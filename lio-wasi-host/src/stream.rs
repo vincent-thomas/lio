@@ -359,15 +359,18 @@ impl ReadBuffer<u8> for Origin {
 }
 
 impl Origin {
-  /// Whether the write in `src` is a guest's. Only a byte lifted from guest
-  /// memory says so: anything else is treated as a host buffer, and copied.
-  fn is_guest<D>(
+  /// Whether the write in `src` is a guest's: `None` when it holds nothing
+  /// to tell by. Only a byte lifted from guest memory says it is: anything
+  /// else is treated as a host buffer, and copied.
+  fn of<D>(
     src: &mut Source<'_, u8>,
     store: &mut StoreContextMut<'_, D>,
-  ) -> wasmtime::Result<bool> {
+  ) -> wasmtime::Result<Option<bool>> {
     let mut origin = Origin::default();
     src.read(store, &mut origin)?;
-    Ok(origin.lifted && !origin.moved)
+    Ok(
+      (origin.lifted || origin.moved).then_some(origin.lifted && !origin.moved),
+    )
   }
 }
 
@@ -385,8 +388,11 @@ pub(crate) struct ByteWriter<E: Ends> {
   lending: Option<LendingRef>,
   /// The lease its writes from guest memory go through, made by the first.
   lease: StreamLease,
-  /// Whether the write being served is a guest's.
-  guest: bool,
+  /// Whether the writes are a guest's, once a write has said. A stream's
+  /// writer does not change: the guest that made it keeps its end, and a
+  /// stream the host produces stays the host's. So [`Origin`] is asked
+  /// once, not before every write.
+  guest: Option<bool>,
   /// Whether writes here have been finishing as soon as they are
   /// submitted.
   guess: Guess,
@@ -405,7 +411,7 @@ impl<E: Ends> ByteWriter<E> {
     let writer = Self {
       lending,
       lease: StreamLease::default(),
-      guest: false,
+      guest: None,
       guess: Guess::default(),
       tried: false,
       to,
@@ -465,7 +471,7 @@ impl<E: Ends> ByteWriter<E> {
     let data = &data[..data.len().min(MAX_IO)];
     let likely = self.guess.likely();
     self.tried = false;
-    if let (true, Some(lending)) = (self.guest, &self.lending) {
+    if let (Some(true), Some(lending)) = (self.guest, &self.lending) {
       let stream = &mut self.lease;
       // Only the range's address is kept, as for a read.
       let (data, len) = (data.as_ptr(), data.len());
@@ -539,9 +545,11 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
     if me.status.is_none() {
       return Poll::Ready(Ok(StreamResult::Dropped));
     }
-    if me.writing.is_none() {
-      me.guest =
-        me.lending.is_some() && Origin::is_guest(&mut src, &mut store)?;
+    if me.writing.is_none() && me.guest.is_none() {
+      me.guest = match me.lending {
+        Some(_) => Origin::of(&mut src, &mut store)?,
+        None => Some(false),
+      };
     }
     let mut src = src.as_direct(store);
 
