@@ -23,7 +23,7 @@ use os::kqueue as sys;
 pub(crate) mod tests;
 
 use std::{
-  collections::{HashMap, VecDeque},
+  collections::{HashMap, VecDeque, hash_map::Entry},
   io,
   os::fd::{AsRawFd, RawFd},
   time::Duration,
@@ -31,6 +31,7 @@ use std::{
 
 use bumpalo::Bump;
 
+use crate::api::resource::{Resource, WeakResource};
 use crate::backend::op::ByteSpan;
 use crate::backend::{
   Attempted, Done, IoBackend, Offered, OpKey, PerOp, Queued, Started,
@@ -62,17 +63,33 @@ pub(crate) trait ReadinessPoll {
   /// The native event type used by this implementation
   type NativeEvent;
 
-  /// Add interest for a file descriptor (one-shot mode).
-  /// This is not idempotent.
+  /// Starts watching `fd` for `interest`, edge-triggered: an event reports
+  /// the descriptor, under `key`, each time it becomes ready for a direction
+  /// it is watched for, or has more there, until it is deleted or closed.
+  /// What is ready already is reported too. A descriptor that is watched
+  /// already is refused with `EEXIST`.
   ///
   /// A poller may leave the registration for its next [`wait`](Self::wait)
   /// to make. If the OS then refuses it, that wait reports an event for the
   /// descriptor with an [`event_error`](Self::event_error).
   fn add(&self, fd: RawFd, key: u64, interest: Interest) -> io::Result<()>;
 
+  /// Watches `fd` for `interest` in place of what it was watched for, under
+  /// `key`. The OS looks at the descriptor again: what is ready now is
+  /// reported, though it was before. One that is not watched is refused
+  /// with `ENOENT`.
+  ///
+  /// It may be left for the next wait, as [`add`](Self::add) may.
+  fn modify(&self, fd: RawFd, key: u64, interest: Interest) -> io::Result<()>;
+
   /// Remove all interest for a file descriptor
   /// This fails if 'fd' hasn't previously been added.
   fn delete(&self, fd: RawFd) -> io::Result<()>;
+
+  /// Forgets `fd`, which was closed while it was watched, without asking
+  /// the OS: closing it ended the watch, or left it reporting under its old
+  /// key. The number may name another descriptor now, which is left alone.
+  fn forget(&self, fd: RawFd);
 
   /// Wait for events, filling the provided buffer
   /// Returns the number of events received
@@ -157,35 +174,88 @@ impl Events {
   }
 }
 
-/// The operations waiting for one descriptor to become ready, oldest first.
+/// What the poller knows of one descriptor: what the OS watches it for, and
+/// which operations wait on it, oldest first.
 ///
-/// The OS poller holds one registration per descriptor, however many
-/// operations wait on it. Its key is the descriptor itself.
-#[derive(Default)]
-struct Waiters {
+/// The OS watches a descriptor from the first time an operation waits on it
+/// until it is closed, edge-triggered, for every direction an operation has
+/// waited for. Nothing is asked of the OS while operations come and go: an
+/// event is a change to report, and an operation that is told of one runs
+/// until it would have to wait.
+///
+/// For every direction it is watched for, the descriptor being ready there
+/// is either on its way as an event or recorded in `unreported`. So an
+/// operation waits without asking the OS anything, unless its direction is
+/// unreported: if the descriptor is ready, an event is on its way, and if
+/// it is not, one comes when it is.
+struct Registration {
+  /// The resource the OS watches the descriptor for. When an operation
+  /// waits on another resource with the same number, this one was closed
+  /// and the number given to it.
+  owner: WeakResource,
+  /// What its events are reported under: the descriptor, and which of the
+  /// registrations made for that number this is. An event under another
+  /// key is from a registration that outlived its resource.
+  key: u64,
+  /// What the OS watches the descriptor for. It only grows: a direction
+  /// nobody waits for any more costs an event at most.
+  watched: Interest,
+  /// The directions the descriptor may be ready for with no event on its
+  /// way to say so: one came while nobody waited there, or the last waiter
+  /// there was served and the descriptor was still ready. The next waiter
+  /// there has the OS look again. An operation that finds the descriptor
+  /// not ready takes the direction out.
+  unreported: Interest,
   readers: VecDeque<OpKey>,
   writers: VecDeque<OpKey>,
-  /// Whether the OS poller holds a registration for the descriptor.
-  registered: bool,
 }
 
-impl Waiters {
-  /// What somebody is waiting for.
-  fn interest(&self) -> Interest {
-    let mut interest = Interest::NONE;
-    if !self.readers.is_empty() {
-      interest |= Interest::READ;
+impl Registration {
+  /// A registration of `resource`, which the OS watches for nothing yet.
+  fn new(resource: &Resource, key: u64) -> Self {
+    Self {
+      owner: resource.downgrade(),
+      key,
+      watched: Interest::NONE,
+      unreported: Interest::NONE,
+      readers: VecDeque::new(),
+      writers: VecDeque::new(),
     }
-    if !self.writers.is_empty() {
-      interest |= Interest::WRITE;
-    }
-    interest
+  }
+
+  /// Whether this is the registration for `resource`. An operation that
+  /// waits holds its resource open, so with any waiting this is for the
+  /// open descriptor of that number, whichever resource it was made for.
+  fn is_for(&self, resource: &Resource) -> bool {
+    self.owner.is(resource)
+      || !(self.readers.is_empty() && self.writers.is_empty())
   }
 
   /// The operations waiting for what `interest` names.
   fn queue(&mut self, interest: Interest) -> &mut VecDeque<OpKey> {
     if interest.is_writable() { &mut self.writers } else { &mut self.readers }
   }
+}
+
+/// The key the events of registration number `generation` for `fd` are
+/// reported under.
+fn registration_key(fd: RawFd, generation: u32) -> u64 {
+  u64::from(fd as u32) | (u64::from(generation) << 32)
+}
+
+/// The descriptor an event's key names, if it names one.
+fn key_fd(key: u64) -> Option<RawFd> {
+  RawFd::try_from(key as u32).ok()
+}
+
+/// What an operation tried at once found.
+enum Now {
+  /// It was performed, with this result.
+  Done(isize),
+  /// It found its descriptor not ready, and has to wait.
+  NotReady,
+  /// It was not tried: it has to wait to be.
+  Untried,
 }
 
 /// Polling-based I/O backend for epoll (Linux) and kqueue (BSD/macOS).
@@ -199,8 +269,11 @@ pub struct Poller {
   /// from a parked operation is with the kernel or another thread between
   /// calls. That is what lets it report one at any time.
   parked: PerOp<Op>,
-  /// Which of `parked` wait on which descriptor.
-  waiters: HashMap<RawFd, Waiters>,
+  /// The descriptors operations have waited on, by number.
+  registrations: HashMap<RawFd, Registration>,
+  /// How many registrations have been made: it tells apart the ones made
+  /// for one number.
+  generation: u32,
 }
 
 /// Reports an operation. `result` is what [`Poller::exec_op`] returned for
@@ -222,115 +295,142 @@ fn raw_error(err: &io::Error) -> isize {
 }
 
 impl Poller {
-  /// Registers `fd` for what its waiters wait for, in place of what was
-  /// registered. With no waiter left, the descriptor is forgotten.
-  ///
-  /// A registration is used up by the event it reports, and names every
-  /// direction at once, so this runs after an event and whenever a
-  /// direction gains its first waiter or loses its last.
-  fn rearm(
+  /// Whether `result` says the descriptor was not ready.
+  fn would_block(result: isize) -> bool {
+    result == EAGAIN_NEG || result == EWOULDBLOCK_NEG
+  }
+
+  /// Has the OS watch `fd` for `interest` too, under `registration`'s key,
+  /// and look at it again.
+  fn watch(
     sys: &sys::OsPoller,
-    waiters: &mut HashMap<RawFd, Waiters>,
     fd: RawFd,
+    registration: &mut Registration,
+    interest: Interest,
   ) -> io::Result<()> {
-    let Some(waiting) = waiters.get_mut(&fd) else {
-      return Ok(());
-    };
-    if std::mem::take(&mut waiting.registered) {
-      let _ = sys.delete(fd);
+    let wanted = registration.watched | interest;
+    if registration.watched.is_none() {
+      match sys.add(fd, registration.key, wanted) {
+        // The OS watches it already: for another resource for the same
+        // descriptor, or from a call that failed after it took it.
+        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
+          sys.modify(fd, registration.key, wanted)?;
+        }
+        result => result?,
+      }
+    } else {
+      sys.modify(fd, registration.key, wanted)?;
     }
-    let interest = waiting.interest();
-    if interest.is_none() {
-      waiters.remove(&fd);
-      return Ok(());
-    }
-    sys.add(fd, fd as u64, interest)?;
-    waiting.registered = true;
+    registration.watched = wanted;
     Ok(())
   }
 
-  /// Completes every operation waiting on `fd` with `result`: the
-  /// descriptor can no longer be watched.
-  fn fail_waiters(
-    parked: &mut PerOp<Op>,
-    waiters: &mut HashMap<RawFd, Waiters>,
-    fd: RawFd,
-    result: isize,
-    done: &mut Done<'_>,
-  ) {
-    let Some(waiting) = waiters.remove(&fd) else {
-      return;
-    };
-    for key in waiting.readers.into_iter().chain(waiting.writers) {
-      if parked.take(key).is_some() {
-        report(done, key, result);
-      }
-    }
-  }
-
-  /// Runs the operations at the front of `queue` until one would have to
-  /// wait. The rest stay queued behind it, in order.
+  /// Runs the operations at the front of `interest`'s queue until one would
+  /// have to wait. The rest stay queued behind it, in order. When none is
+  /// left to wait, the descriptor may be ready still, with no event to come.
   fn serve(
-    queue: &mut VecDeque<OpKey>,
+    registration: &mut Registration,
+    interest: Interest,
     parked: &mut PerOp<Op>,
     done: &mut Done<'_>,
   ) {
+    let Registration { readers, writers, unreported, .. } = registration;
+    let queue = if interest.is_writable() { writers } else { readers };
     while let Some(&key) = queue.front() {
       let Some(op) = parked.get(key) else {
         queue.pop_front();
         continue;
       };
       let result = Poller::exec_op(op);
-      if result == EAGAIN_NEG || result == EWOULDBLOCK_NEG {
+      if Self::would_block(result) {
+        *unreported = unreported.without(interest);
         return;
       }
       queue.pop_front();
       parked.take(key);
       report(done, key, result);
     }
+    *unreported |= interest;
   }
 
-  /// Queues the operation behind those already waiting on its descriptor,
-  /// and has the OS poller watch for it.
-  fn park(&mut self, key: OpKey, op: Op, done: &mut Done<'_>) {
-    let (fd, interest) = self.extract_fd_interest(&op);
-    self.parked.insert(key, op);
-    let queue = self.waiters.entry(fd).or_default().queue(interest);
-    let already_watched = !queue.is_empty();
-    queue.push_back(key);
-    if already_watched {
+  /// Records that `op` found its descriptor not ready: if it becomes ready,
+  /// an event will say so.
+  fn found_not_ready(&mut self, op: &Op) {
+    let Some((resource, interest)) = Self::waits_on(op) else {
       return;
+    };
+    if let Some(registration) =
+      self.registrations.get_mut(&resource.as_raw_fd())
+      && registration.is_for(resource)
+    {
+      registration.unreported = registration.unreported.without(interest);
     }
+  }
 
+  /// Queues the operation behind those already waiting on its descriptor.
+  /// The OS is asked to watch for it only when it does not already, or when
+  /// the descriptor may be ready with no event to come.
+  fn park(&mut self, key: OpKey, op: Op, done: &mut Done<'_>) {
+    self.parked.insert(key, op);
+    let Some(op) = self.parked.get(key) else {
+      unreachable!("the operation was parked just now");
+    };
+    let Some((resource, interest)) = Self::waits_on(op) else {
+      unreachable!("only an operation that waits on a descriptor is parked");
+    };
+    let fd = resource.as_raw_fd();
     let Some(sys) = self.sys.as_ref() else {
       panic!("Poller not initialized: the driver calls init first");
     };
-    let Err(err) = Self::rearm(sys, &mut self.waiters, fd) else {
+    let registration = match self.registrations.entry(fd) {
+      Entry::Occupied(entry) if entry.get().is_for(resource) => {
+        entry.into_mut()
+      }
+      entry => {
+        // The number has no registration, or one for a resource that has
+        // been closed: what the OS watched for it is gone.
+        self.generation = self.generation.wrapping_add(1);
+        let fresh =
+          Registration::new(resource, registration_key(fd, self.generation));
+        match entry {
+          Entry::Occupied(mut entry) => {
+            sys.forget(fd);
+            entry.insert(fresh);
+            entry.into_mut()
+          }
+          Entry::Vacant(entry) => entry.insert(fresh),
+        }
+      }
+    };
+
+    let unwatched = !registration.watched.contains(interest);
+    let unreported = registration.unreported.contains(interest);
+    registration.queue(interest).push_back(key);
+    if !unwatched && !unreported {
+      return; // An event says when the descriptor is ready.
+    }
+    registration.unreported = registration.unreported.without(interest);
+    let Err(err) = Self::watch(sys, fd, registration, interest) else {
       return;
     };
     // The OS will not watch this descriptor for that. Such a descriptor
     // never makes an operation wait, so the operation runs now. Registering
     // is the operation's own business: its failure is the operation's
-    // result, not the backend's.
-    if let Some(waiting) = self.waiters.get_mut(&fd) {
-      waiting.queue(interest).pop_back();
+    // result, not the backend's. Whoever waits for the other direction goes
+    // on waiting: what the OS watched for them, it still does.
+    registration.queue(interest).pop_back();
+    let forgotten = registration.watched.is_none()
+      && registration.readers.is_empty()
+      && registration.writers.is_empty();
+    if forgotten {
+      self.registrations.remove(&fd);
     }
     if let Some(op) = self.parked.take(key) {
       let mut result = Self::exec_op(&op);
-      if result == EAGAIN_NEG || result == EWOULDBLOCK_NEG {
+      if Self::would_block(result) {
         result = raw_error(&err);
       }
       report(done, key, result);
-    }
-    // Whoever waits for the other direction goes on waiting.
-    if let Err(err) = Self::rearm(sys, &mut self.waiters, fd) {
-      Self::fail_waiters(
-        &mut self.parked,
-        &mut self.waiters,
-        fd,
-        raw_error(&err),
-        done,
-      );
     }
   }
 
@@ -737,47 +837,32 @@ impl Poller {
     }
   }
 
-  /// Extract fd and interest from an operation
-  fn extract_fd_interest(
-    &self,
-    op: &crate::backend::op::Op,
-  ) -> (RawFd, Interest) {
+  /// The descriptor `op` waits on, and for what, if it is one that waits.
+  fn waits_on(op: &Op) -> Option<(&Resource, Interest)> {
     match op {
-      crate::backend::op::Op::Read { fd, .. } => {
-        (fd.as_raw_fd(), Interest::READ)
-      }
-      crate::backend::op::Op::Write { fd, .. } => {
-        (fd.as_raw_fd(), Interest::WRITE)
-      }
-      crate::backend::op::Op::Recv { fd, .. } => {
-        (fd.as_raw_fd(), Interest::READ)
-      }
-      crate::backend::op::Op::Send { fd, .. } => {
-        (fd.as_raw_fd(), Interest::WRITE)
-      }
-      crate::backend::op::Op::Accept { fd, .. } => {
-        (fd.as_raw_fd(), Interest::READ)
-      }
-      crate::backend::op::Op::Connect { fd, .. } => {
-        (fd.as_raw_fd(), Interest::WRITE)
-      }
-      crate::backend::op::Op::Socket { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::Bind { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::Listen { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::Shutdown { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::Fsync { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::OpenAt { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::Stat { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::ReadDir { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::UnlinkAt { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::RenameAt { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::MkdirAt { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::LinkAt { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::ReadlinkAt { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::GetCwd { .. } => (0, Interest::NONE),
+      Op::Read { fd, .. } => Some((fd, Interest::READ)),
+      Op::Write { fd, .. } => Some((fd, Interest::WRITE)),
+      Op::Recv { fd, .. } => Some((fd, Interest::READ)),
+      Op::Send { fd, .. } => Some((fd, Interest::WRITE)),
+      Op::Accept { fd, .. } => Some((fd, Interest::READ)),
+      Op::Connect { fd, .. } => Some((fd, Interest::WRITE)),
+      Op::Socket { .. } => None,
+      Op::Bind { .. } => None,
+      Op::Listen { .. } => None,
+      Op::Shutdown { .. } => None,
+      Op::Fsync { .. } => None,
+      Op::OpenAt { .. } => None,
+      Op::Stat { .. } => None,
+      Op::ReadDir { .. } => None,
+      Op::UnlinkAt { .. } => None,
+      Op::RenameAt { .. } => None,
+      Op::MkdirAt { .. } => None,
+      Op::LinkAt { .. } => None,
+      Op::ReadlinkAt { .. } => None,
+      Op::GetCwd { .. } => None,
       #[cfg(unix)]
-      crate::backend::op::Op::Spawn { .. } => (0, Interest::NONE),
-      crate::backend::op::Op::Nop => (0, Interest::NONE),
+      Op::Spawn { .. } => None,
+      Op::Nop => None,
     }
   }
 
@@ -839,20 +924,20 @@ impl Poller {
 
   /// Performs `op` on this thread if that takes no waiting: one that never
   /// waits on a descriptor, or a socket operation with data or room there
-  /// already. `None` for one that has to wait.
-  fn perform_now(op: &Op) -> Option<isize> {
+  /// already. Otherwise it has to wait, and says whether it found that out.
+  fn perform_now(op: &Op) -> Now {
     if matches!(op, Op::Nop) {
-      return Some(0);
+      return Now::Done(0);
     }
     if Self::should_complete_immediately(op) {
-      return Some(Self::exec_op(op));
+      return Now::Done(Self::exec_op(op));
     }
     Self::try_socket_immediately(op)
   }
 
   /// Try nonblocking sockets before paying for readiness registration. Preserve
   /// the existing behavior for externally supplied blocking descriptors.
-  fn try_socket_immediately(op: &Op) -> Option<isize> {
+  fn try_socket_immediately(op: &Op) -> Now {
     match op {
       // A receive that does not wait takes what is there, whichever mode
       // the socket is in: there is nothing to ask the descriptor.
@@ -865,31 +950,30 @@ impl Poller {
         // SAFETY: the message's one buffer stays live until this call
         // returns.
         let buf = unsafe { msg.bufs.as_ref() };
-        return Self::send_one(
+        return match Self::send_one(
           fd.as_raw_fd(),
           buf.ptr.as_ptr(),
           buf.len,
           crate::backend::native::send_flags(*flags),
-        );
+        ) {
+          Some(result) => Now::Done(result),
+          None => Now::NotReady,
+        };
       }
       // A send that does not wait may stop short where a blocking socket
       // would go on, so a blocking one is left to wait for room.
       Op::Send { fd, .. } => {
         let flags = syscall!(raw fcntl(fd.as_raw_fd(), libc::F_GETFL));
         if flags < 0 || flags & libc::O_NONBLOCK as isize == 0 {
-          return None;
+          return Now::Untried;
         }
       }
-      _ => return None,
+      _ => return Now::Untried,
     }
     // Also set the per-call flag so a concurrent change to O_NONBLOCK cannot
     // turn this speculative attempt into a blocking call.
     let result = Self::exec_op_with_socket_flags(op, libc::MSG_DONTWAIT);
-    if result == EAGAIN_NEG || result == EWOULDBLOCK_NEG {
-      None
-    } else {
-      Some(result)
-    }
+    if Self::would_block(result) { Now::NotReady } else { Now::Done(result) }
   }
 
   /// Sends one buffer without waiting. `None` when there is no room at
@@ -1408,7 +1492,7 @@ impl IoBackend for Poller {
     self.sys = Some(sys::OsPoller::new()?);
     self.events = Events::with_capacity(cap.min(4096));
     self.parked = PerOp::new(cap);
-    self.waiters.clear();
+    self.registrations.clear();
     Ok(())
   }
 
@@ -1422,8 +1506,12 @@ impl IoBackend for Poller {
       // SAFETY: the call was made on this thread and has returned, so
       // nothing uses the operation's addresses any more, and the result is
       // the system call's own.
-      Some(result) => unsafe { offered.finish(result) },
-      None => offered.decline(),
+      Now::Done(result) => unsafe { offered.finish(result) },
+      Now::NotReady => {
+        self.found_not_ready(op);
+        offered.decline()
+      }
+      Now::Untried => offered.decline(),
     }
   }
 
@@ -1440,9 +1528,15 @@ impl IoBackend for Poller {
     // declined because it has to wait.
     let attempted = queued.was_attempted();
     let (started, key, op) = queued.begin();
-    if !attempted && let Some(result) = Self::perform_now(op) {
-      report(done, key, result);
-      return started;
+    if !attempted {
+      match Self::perform_now(op) {
+        Now::Done(result) => {
+          report(done, key, result);
+          return started;
+        }
+        Now::NotReady => self.found_not_ready(op),
+        Now::Untried => {}
+      }
     }
 
     if let Op::Connect { fd, addr } = &*op {
@@ -1486,27 +1580,15 @@ impl IoBackend for Poller {
     // SAFETY: the operation was parked, so no call is using its addresses,
     // and none will: it is out of `parked`. The result is negative.
     unsafe { done.cancelled(key, -(libc::ECANCELED as isize)) };
-    // The others waiting on its descriptor go on waiting.
-    let (fd, interest) = self.extract_fd_interest(&op);
-    let Some(waiting) = self.waiters.get_mut(&fd) else {
+    // The others waiting on its descriptor go on waiting, and the OS goes
+    // on watching it: an event that comes with nobody waiting is recorded.
+    let Some((resource, interest)) = Self::waits_on(&op) else {
       return;
     };
-    let queue = waiting.queue(interest);
-    queue.retain(|waiting| *waiting != key);
-    if !queue.is_empty() {
-      return;
-    }
-    let Some(sys) = self.sys.as_ref() else {
-      return;
-    };
-    if let Err(err) = Self::rearm(sys, &mut self.waiters, fd) {
-      Self::fail_waiters(
-        &mut self.parked,
-        &mut self.waiters,
-        fd,
-        raw_error(&err),
-        done,
-      );
+    if let Some(registration) =
+      self.registrations.get_mut(&resource.as_raw_fd())
+    {
+      registration.queue(interest).retain(|waiting| *waiting != key);
     }
   }
 
@@ -1537,21 +1619,28 @@ impl IoBackend for Poller {
     }
 
     while let Some((key, ready, refused)) = self.events.pop_event() {
-      let Ok(fd) = RawFd::try_from(key) else {
+      let Some(fd) = key_fd(key) else {
         continue; // Not a descriptor's key.
       };
+      let Some(registration) = self.registrations.get_mut(&fd) else {
+        continue;
+      };
+      if registration.key != key {
+        continue; // From a registration for a descriptor closed since.
+      }
       if let Some(errno) = refused {
         // The OS will not watch this descriptor, as `park` finds out at
         // once from a poller that registers at once. Such a descriptor
         // never makes an operation wait, so its operations run now.
-        let Some(waiting) = self.waiters.remove(&fd) else {
+        let Some(registration) = self.registrations.remove(&fd) else {
           continue;
         };
         let _ = sys.delete(fd);
-        for key in waiting.readers.into_iter().chain(waiting.writers) {
+        for key in registration.readers.into_iter().chain(registration.writers)
+        {
           if let Some(op) = self.parked.take(key) {
             let mut result = Self::exec_op(&op);
-            if result == EAGAIN_NEG || result == EWOULDBLOCK_NEG {
+            if Self::would_block(result) {
               result = -(errno as isize);
             }
             report(done, key, result);
@@ -1559,30 +1648,20 @@ impl IoBackend for Poller {
         }
         continue;
       }
-      let Some(waiting) = self.waiters.get_mut(&fd) else {
-        continue; // Everything that waited on it was cancelled.
-      };
 
       // An event that names a direction nobody waits for (a hang-up, say)
       // still has to reach whoever is waiting.
-      let readers = ready.is_readable() || waiting.writers.is_empty();
-      let writers = ready.is_writable() || waiting.readers.is_empty();
+      let readers = ready.is_readable()
+        || (registration.writers.is_empty()
+          && !registration.readers.is_empty());
+      let writers = ready.is_writable()
+        || (registration.readers.is_empty()
+          && !registration.writers.is_empty());
       if readers {
-        Self::serve(&mut waiting.readers, &mut self.parked, done);
+        Self::serve(registration, Interest::READ, &mut self.parked, done);
       }
       if writers {
-        Self::serve(&mut waiting.writers, &mut self.parked, done);
-      }
-
-      // The event used the registration up.
-      if let Err(err) = Self::rearm(sys, &mut self.waiters, fd) {
-        Self::fail_waiters(
-          &mut self.parked,
-          &mut self.waiters,
-          fd,
-          raw_error(&err),
-          done,
-        );
+        Self::serve(registration, Interest::WRITE, &mut self.parked, done);
       }
     }
 
