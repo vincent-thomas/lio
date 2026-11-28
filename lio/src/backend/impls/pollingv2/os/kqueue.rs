@@ -1,8 +1,8 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::time::Duration;
 use std::{
-  collections::{HashMap, HashSet},
+  collections::HashMap,
   os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
 };
 use std::{io, ptr};
@@ -40,13 +40,11 @@ fn make_kevent(
   kev
 }
 
-/// The filters of one descriptor's registration that are still in the
-/// kernel.
+/// The filters one descriptor is watched with.
 ///
-/// Every descriptor is registered one-shot, so the kernel removes a filter
-/// as it reports it. Removing it again would be a system call that finds
-/// nothing, and a registration is replaced after every event: this is what
-/// tells [`OsPoller::delete`] there is nothing left to remove.
+/// A filter stays in the kernel from when it is added until it is deleted
+/// or its descriptor is closed. Here, only [`OsPoller::delete`] and a
+/// refusal take one away.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Armed {
   read: bool,
@@ -56,22 +54,17 @@ struct Armed {
 /// Wrapper around a kqueue file descriptor
 ///
 /// This type is intentionally `!Send` to ensure it's only used from a single thread.
-/// Interior mutability is provided via `RefCell` for tracking registered fds/timers.
+/// Interior mutability is provided via `RefCell` for tracking registered fds.
 pub struct OsPoller {
   kq_fd: OwnedFd,
   /// The registered descriptors, to match epoll's strict add semantics,
-  /// each with the filters the kernel still holds for it.
+  /// each with the filters it is watched with.
   registered_fds: RefCell<HashMap<RawFd, Armed>>,
-  /// Track registered timer keys separately (timers don't have fds)
-  registered_timers: RefCell<HashSet<u64>>,
   /// Registrations that have not reached the kernel. `kevent` takes changes
   /// and gives events in one call, so they go with the next wait: however
   /// many descriptors gained a waiter since the last one, that is one
   /// system call instead of one each.
   pending: RefCell<Vec<libc::kevent>>,
-  /// How many registrations at the front of `pending` a call that failed
-  /// may have given the kernel all the same: an interrupted one has.
-  maybe_applied: Cell<usize>,
   /// Registrations the kernel refused when a full `pending` was submitted
   /// on its own. They are handed out by the next wait, as it would have
   /// reported them.
@@ -93,9 +86,7 @@ impl OsPoller {
     let kqueue = Self {
       kq_fd: kqueue_fd,
       registered_fds: RefCell::new(HashMap::new()),
-      registered_timers: RefCell::new(HashSet::new()),
       pending: RefCell::new(Vec::new()),
-      maybe_applied: Cell::new(0),
       refused: RefCell::new(Vec::new()),
       notify: notify::Notify::new()?,
       _not_send: PhantomData,
@@ -141,119 +132,22 @@ impl OsPoller {
     Ok(())
   }
 
-  /// Add or modify multiple interests in a single syscall (batched)
+  /// The change that has the kernel watch `fd` with `filter`, reporting
+  /// under `key`, edge-triggered: an event each time the descriptor becomes
+  /// ready, or has more, for that direction.
   ///
-  /// Helper to build kevent structs for fd-based interests.
-  fn build_fd_kevents(
-    &self,
-    changes: &mut [libc::kevent; 2],
-    n: &mut usize,
-    fd: RawFd,
-    key: usize,
-    interest: Interest,
-    oneshot: bool,
-  ) {
-    let flags = if oneshot {
-      libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT
-    } else {
-      libc::EV_ADD | libc::EV_ENABLE
-    };
-
-    if interest.is_readable() {
-      changes[*n] = make_kevent(
-        fd as libc::uintptr_t,
-        libc::EVFILT_READ,
-        flags,
-        0,
-        0,
-        key as *mut libc::c_void,
-      );
-      *n += 1;
-    }
-
-    if interest.is_writable() {
-      assert!(*n < 2, "Must have space for WRITE event");
-      changes[*n] = make_kevent(
-        fd as libc::uintptr_t,
-        libc::EVFILT_WRITE,
-        flags,
-        0,
-        0,
-        key as *mut libc::c_void,
-      );
-      *n += 1;
-    }
-  }
-
-  /// This is more efficient than calling add_interest/modify_interest twice
-  /// when both readable and writable interests are needed.
-  fn change_interests_batched(
-    &self,
-    fd: RawFd,
-    key: usize,
-    interest: Interest,
-  ) -> io::Result<()> {
-    self.change_interests_inner(fd, key, interest, true)
-  }
-
-  fn change_interests_inner(
-    &self,
-    fd: RawFd,
-    key: usize,
-    interest: Interest,
-    oneshot: bool,
-  ) -> io::Result<()> {
-    // For kqueue timers, fd contains duration in milliseconds
-    if interest.is_timer() {
-      let duration_ms = fd as i64;
-
-      let kev = make_kevent(
-        key as libc::uintptr_t,
-        libc::EVFILT_TIMER,
-        libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
-        0,
-        duration_ms,
-        key as *mut libc::c_void,
-      );
-
-      syscall!(kevent(
-        self.kq_fd.as_raw_fd(),
-        &kev as *const libc::kevent,
-        1,
-        ptr::null_mut(),
-        0,
-        ptr::null(),
-      ))?;
-
-      return Ok(());
-    }
-
-    // SAFETY: libc::kevent is a C struct that is safe to zero-initialize.
-    // All fields are primitive integers/pointers where zero is a valid bit pattern.
-    let mut changes: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
-    let mut n = 0;
-
-    self.build_fd_kevents(&mut changes, &mut n, fd, key, interest, oneshot);
-    assert!(n <= 2, "n must be 0, 1, or 2, got {}", n);
-
-    if n > 0 {
-      let ret = syscall!(kevent(
-        self.kq_fd.as_raw_fd(),
-        changes.as_ptr(),
-        n as i32,
-        ptr::null_mut(),
-        0,
-        ptr::null(),
-      ))?;
-
-      assert_eq!(
-        ret, 0,
-        "kevent with no output events should return 0, got {}",
-        ret
-      );
-    }
-
-    Ok(())
+  /// Adding a filter the kernel holds already gives it the key, and has
+  /// the kernel look at the descriptor again: an event follows for what is
+  /// ready now, though one was reported for it before.
+  fn watch_change(fd: RawFd, filter: i16, key: u64) -> libc::kevent {
+    make_kevent(
+      fd as libc::uintptr_t,
+      filter,
+      libc::EV_ADD | libc::EV_CLEAR,
+      0,
+      0,
+      key as usize as *mut libc::c_void,
+    )
   }
 
   /// Delete interest for a file descriptor
@@ -284,65 +178,52 @@ impl OsPoller {
 }
 
 impl OsPoller {
-  fn add_inner(
-    &self,
-    fd: RawFd,
-    key: u64,
-    interest: Interest,
-  ) -> io::Result<()> {
-    // For timers, track by key instead of fd
-    if interest.is_timer() {
-      if !self.registered_timers.borrow_mut().insert(key) {
-        return Err(io::Error::from_raw_os_error(libc::EEXIST));
-      }
-
-      match Self::change_interests_batched(self, fd, key as usize, interest) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-          self.registered_timers.borrow_mut().remove(&key);
-          Err(e)
-        }
-      }
-    } else {
-      // Check if fd is already registered (match epoll's EEXIST behavior)
-      {
-        let mut registered = self.registered_fds.borrow_mut();
-        if registered.contains_key(&fd) {
-          return Err(io::Error::from_raw_os_error(libc::EEXIST));
-        }
-        let armed =
-          Armed { read: interest.is_readable(), write: interest.is_writable() };
-        registered.insert(fd, armed);
-      }
-
-      // A negative descriptor is no descriptor, and an event cannot name
-      // it: it is refused here.
-      if fd < 0 {
-        self.registered_fds.borrow_mut().remove(&fd);
-        return Err(io::Error::from_raw_os_error(libc::EBADF));
-      }
-
-      // SAFETY: libc::kevent is a C struct that is safe to zero-initialize.
-      let mut changes: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
-      let mut n = 0;
-      self.build_fd_kevents(
-        &mut changes,
-        &mut n,
-        fd,
-        key as usize,
-        interest,
-        true,
-      );
-      let full = {
-        let mut pending = self.pending.borrow_mut();
-        pending.extend_from_slice(&changes[..n]);
-        pending.len() >= Self::MAX_PENDING
+  /// Has the kernel watch `fd`, which is registered, for `interest` in
+  /// place of what it watched.
+  ///
+  /// The filters to add go with the next wait. Every filter `interest`
+  /// names is added, the ones the kernel holds too, so that it looks
+  /// again. Filters it no longer names are deleted now.
+  fn watch(&self, fd: RawFd, key: u64, interest: Interest) -> io::Result<()> {
+    let wanted =
+      Armed { read: interest.is_readable(), write: interest.is_writable() };
+    let had = {
+      let mut registered = self.registered_fds.borrow_mut();
+      let Some(armed) = registered.get_mut(&fd) else {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
       };
-      if full {
-        self.submit_pending()?;
-      }
-      Ok(())
+      std::mem::replace(armed, wanted)
+    };
+    if had.read && !wanted.read {
+      self.drop_queued(fd, libc::EVFILT_READ);
+      self.delete_interest(fd, libc::EVFILT_READ)?;
     }
+    if had.write && !wanted.write {
+      self.drop_queued(fd, libc::EVFILT_WRITE);
+      self.delete_interest(fd, libc::EVFILT_WRITE)?;
+    }
+    let full = {
+      let mut pending = self.pending.borrow_mut();
+      if wanted.read {
+        pending.push(Self::watch_change(fd, libc::EVFILT_READ, key));
+      }
+      if wanted.write {
+        pending.push(Self::watch_change(fd, libc::EVFILT_WRITE, key));
+      }
+      pending.len() >= Self::MAX_PENDING
+    };
+    if full {
+      self.submit_pending()?;
+    }
+    Ok(())
+  }
+
+  /// Takes the queued additions of `filter` for `fd` out of the queue.
+  fn drop_queued(&self, fd: RawFd, filter: i16) {
+    self
+      .pending
+      .borrow_mut()
+      .retain(|change| !(Self::is_for(change, fd) && change.filter == filter));
   }
 
   /// The most registrations left for a wait to submit. A wait has to have
@@ -355,8 +236,8 @@ impl OsPoller {
       && RawFd::try_from(event.ident) == Ok(fd)
   }
 
-  /// Records that the kernel no longer holds the filter `event` names: it
-  /// reported it, which uses a one-shot filter up, or refused it.
+  /// Records that the kernel does not hold the filter `event` names: it
+  /// refused it.
   fn disarm(registered: &mut HashMap<RawFd, Armed>, event: &libc::kevent) {
     let Ok(fd) = RawFd::try_from(event.ident) else { return };
     let Some(armed) = registered.get_mut(&fd) else { return };
@@ -412,18 +293,22 @@ impl OsPoller {
     }
     changes.clear();
     *self.pending.borrow_mut() = changes;
-    self.maybe_applied.set(0);
     Ok(())
   }
 
   /// Puts back registrations a failed call may not have applied, ahead of
-  /// any queued since. It may have applied them too, which `delete` has to
-  /// allow for.
+  /// any queued since. It may have applied them too: adding a filter again
+  /// changes nothing, and `delete` deletes what may be in the kernel.
   fn requeue(&self, mut changes: Vec<libc::kevent>) {
-    self.maybe_applied.set(changes.len());
     let mut pending = self.pending.borrow_mut();
     changes.append(&mut pending);
     *pending = changes;
+  }
+
+  /// Drops what is queued or kept for `fd`.
+  fn drop_changes(&self, fd: RawFd) {
+    self.pending.borrow_mut().retain(|change| !Self::is_for(change, fd));
+    self.refused.borrow_mut().retain(|event| !Self::is_for(event, fd));
   }
 }
 
@@ -431,7 +316,24 @@ impl ReadinessPoll for OsPoller {
   type NativeEvent = libc::kevent;
 
   fn add(&self, fd: RawFd, key: u64, interest: Interest) -> io::Result<()> {
-    self.add_inner(fd, key, interest)
+    // A negative descriptor is no descriptor, and an event cannot name it:
+    // it is refused here.
+    if fd < 0 {
+      return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // One registration per descriptor, as epoll has it.
+    {
+      let mut registered = self.registered_fds.borrow_mut();
+      if registered.contains_key(&fd) {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+      }
+      registered.insert(fd, Armed::default());
+    }
+    self.watch(fd, key, interest)
+  }
+
+  fn modify(&self, fd: RawFd, key: u64, interest: Interest) -> io::Result<()> {
+    self.watch(fd, key, interest)
   }
 
   fn delete(&self, fd: RawFd) -> io::Result<()> {
@@ -439,36 +341,11 @@ impl ReadinessPoll for OsPoller {
     let Some(armed) = self.registered_fds.borrow_mut().remove(&fd) else {
       return Err(io::Error::from_raw_os_error(libc::ENOENT));
     };
-
-    // A registration still queued never reached the kernel: taking it out
-    // of the queue removes it. Unless a call that failed had it: then the
-    // kernel may hold it, and it is removed there as well.
-    {
-      let mut pending = self.pending.borrow_mut();
-      let maybe_applied = self.maybe_applied.get();
-      let (mut at, mut queued, mut submitted) = (0, false, 0);
-      pending.retain(|change| {
-        let index = at;
-        at += 1;
-        if !Self::is_for(change, fd) {
-          return true;
-        }
-        queued = true;
-        if index < maybe_applied {
-          submitted += 1;
-        }
-        false
-      });
-      self.maybe_applied.set(maybe_applied - submitted);
-      if queued && submitted == 0 {
-        return Ok(());
-      }
-    }
-    self.refused.borrow_mut().retain(|event| !Self::is_for(event, fd));
-
-    // Only the filters the kernel still holds are removed: one it has
-    // reported is gone already. `delete_interest` lets a filter that was not
-    // found pass, for a descriptor that was closed while registered.
+    self.drop_changes(fd);
+    // A filter may not have reached the kernel yet, or reached it in a call
+    // that failed. Deleting one the kernel does not hold finds nothing,
+    // which `delete_interest` lets pass, as it does for a descriptor that
+    // was closed while registered.
     if armed.read {
       self.delete_interest(fd, libc::EVFILT_READ)?;
     }
@@ -476,6 +353,12 @@ impl ReadinessPoll for OsPoller {
       self.delete_interest(fd, libc::EVFILT_WRITE)?;
     }
     Ok(())
+  }
+
+  fn forget(&self, fd: RawFd) {
+    // Closing the descriptor took its filters out of the kernel.
+    self.registered_fds.borrow_mut().remove(&fd);
+    self.drop_changes(fd);
   }
 
   fn wait(
@@ -531,7 +414,6 @@ impl ReadinessPoll for OsPoller {
     };
     changes.clear();
     *self.pending.borrow_mut() = changes;
-    self.maybe_applied.set(0);
 
     let n = ret as usize;
     assert!(
@@ -541,18 +423,18 @@ impl ReadinessPoll for OsPoller {
       room.len()
     );
 
-    // A reported filter was one-shot, and a refused one never took: either
-    // way the kernel does not hold it.
+    // A refused filter never took.
     let mut registered = self.registered_fds.borrow_mut();
     if !registered.is_empty() {
       for event in &room[..n] {
-        Self::disarm(&mut registered, event);
+        if Self::event_error(event).is_some() {
+          Self::disarm(&mut registered, event);
+        }
       }
     }
 
     Ok(carried + n)
   }
-
   fn event_key(event: &Self::NativeEvent) -> u64 {
     event.udata as u64
   }
@@ -628,11 +510,9 @@ mod tests {
       ptr::null(),
     ))
     .unwrap();
-    poller.maybe_applied.set(changes.len());
 
     poller.delete(reader.as_raw_fd()).unwrap();
     assert!(poller.pending.borrow().is_empty());
-    assert_eq!(poller.maybe_applied.get(), 0);
     writer.write_all(b"x").unwrap();
     // SAFETY: `libc::kevent` is plain data, valid when zeroed.
     let mut events: [libc::kevent; 8] = unsafe { std::mem::zeroed() };

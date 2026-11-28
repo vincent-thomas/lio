@@ -108,19 +108,30 @@ impl OsPoller {
 
     #[cfg(not(target_os = "redox"))]
     if let Some(ref timer_fd) = epoll.timer_fd {
-      epoll.add(timer_fd.as_raw_fd(), NOTIFY_KEY, Interest::NONE)?;
+      epoll.add_inner(
+        timer_fd.as_raw_fd(),
+        NOTIFY_KEY,
+        Interest::NONE,
+        true,
+      )?;
     }
 
     #[cfg(not(target_os = "redox"))]
     if let Some(ref wheel_timer_fd) = epoll.wheel_timer_fd {
       // Register the wheel timer fd - initially with no interest (disarmed)
-      epoll.add(wheel_timer_fd.as_raw_fd(), WHEEL_TIMER_KEY, Interest::NONE)?;
+      epoll.add_inner(
+        wheel_timer_fd.as_raw_fd(),
+        WHEEL_TIMER_KEY,
+        Interest::NONE,
+        true,
+      )?;
     }
 
-    epoll.add(
+    epoll.add_inner(
       epoll.notifier.as_fd().as_raw_fd(),
       NOTIFY_KEY,
       Interest::READ,
+      true,
     )?;
 
     Ok(epoll)
@@ -143,9 +154,9 @@ impl OsPoller {
       events |= libc::EPOLLOUT as u32;
     }
 
-    if oneshot {
-      events |= libc::EPOLLONESHOT as u32;
-    }
+    // The poller's own descriptors are watched one-shot and rearmed by
+    // each wait. Every other is watched edge-triggered until closed.
+    events |= if oneshot { libc::EPOLLONESHOT } else { libc::EPOLLET } as u32;
     // Note: EPOLLHUP and EPOLLERR are always reported by the kernel regardless of registration
 
     let mut event = libc::epoll_event { events, u64: key };
@@ -208,7 +219,30 @@ impl ReadinessPoll for OsPoller {
   type NativeEvent = libc::epoll_event;
 
   fn add(&self, fd: RawFd, key: u64, interest: Interest) -> io::Result<()> {
-    self.add_inner(fd, key, interest, true)
+    self.add_inner(fd, key, interest, false)
+  }
+
+  fn modify(&self, fd: RawFd, key: u64, interest: Interest) -> io::Result<()> {
+    let mut events = libc::EPOLLET as u32;
+    if interest.is_readable() {
+      events |= libc::EPOLLIN as u32;
+    }
+    if interest.is_writable() {
+      events |= libc::EPOLLOUT as u32;
+    }
+    let mut event = libc::epoll_event { events, u64: key };
+    syscall!(epoll_ctl(
+      self.epoll_fd.as_raw_fd(),
+      libc::EPOLL_CTL_MOD,
+      fd,
+      &mut event as *mut libc::epoll_event,
+    ))?;
+    Ok(())
+  }
+
+  fn forget(&self, _fd: RawFd) {
+    // epoll keeps nothing here. What it watched went with the descriptor,
+    // or reports under a key nobody uses now.
   }
 
   fn delete(&self, fd: RawFd) -> io::Result<()> {

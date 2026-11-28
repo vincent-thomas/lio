@@ -293,6 +293,43 @@ impl Resource {
   pub(crate) fn handles(&self) -> usize {
     Arc::strong_count(&self.0)
   }
+
+  /// Names this resource without keeping it open.
+  #[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "used by the readiness poller")
+  )]
+  pub(crate) fn downgrade(&self) -> WeakResource {
+    WeakResource(Arc::downgrade(&self.0))
+  }
+}
+
+/// One resource, named without keeping it open.
+///
+/// A descriptor's number is reused once it is closed, so the number alone
+/// does not say which resource it is. This does: [`is`](Self::is) answers
+/// whether a live resource is the one this was made from. While this lives,
+/// the resource's allocation does too, so no other resource can take its
+/// address.
+#[cfg_attr(
+  not(unix),
+  allow(dead_code, reason = "used by the readiness poller")
+)]
+pub(crate) struct WeakResource(std::sync::Weak<InnerResource>);
+
+#[cfg_attr(
+  not(unix),
+  allow(dead_code, reason = "used by the readiness poller")
+)]
+impl WeakResource {
+  /// Whether `resource` is the one this was made from.
+  ///
+  /// When it is, that resource has not been closed: `resource` holds it
+  /// open. When it is not, this one may have been closed, and its
+  /// descriptor's number given to another.
+  pub(crate) fn is(&self, resource: &Resource) -> bool {
+    std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&resource.0))
+  }
 }
 
 /// Trait for types that can be converted into a [`Resource`].
@@ -678,6 +715,22 @@ impl std::fmt::Debug for Resource {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_weak_resource_names_only_its_own_resource() {
+    let first = Resource::stdout();
+    let weak = first.downgrade();
+    assert!(weak.is(&first));
+    assert!(weak.is(&first.clone()), "a clone is the same resource");
+    // Another resource for the same descriptor is another resource.
+    let second = Resource::stdout();
+    assert!(!weak.is(&second));
+    // Once the first is gone, nothing that is made after it is it, even
+    // where it reuses everything the first had.
+    drop(first);
+    let third = Resource::stdout();
+    assert!(!weak.is(&third));
+  }
 
   #[test]
   fn test_stdout() {

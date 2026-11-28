@@ -45,6 +45,16 @@ impl Interest {
     self.bits == 0
   }
 
+  /// Whether every direction `other` names is in this.
+  pub const fn contains(self, other: Self) -> bool {
+    self.bits & other.bits == other.bits
+  }
+
+  /// This, without what `other` names.
+  pub const fn without(self, other: Self) -> Self {
+    Self { bits: self.bits & !other.bits }
+  }
+
   /// Combine interests using bitwise OR
   pub const fn or(self, other: Self) -> Self {
     Self { bits: self.bits | other.bits }

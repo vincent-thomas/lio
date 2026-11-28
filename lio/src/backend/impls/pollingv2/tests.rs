@@ -293,6 +293,236 @@ mod immediate_sockets {
   }
 }
 
+/// The OS watches a descriptor from the first operation that waits on it
+/// until it is closed. These check that no operation waits forever for it.
+mod persistent_registrations {
+  use super::super::{Interest, Poller};
+  use crate::api::resource::Resource;
+  use crate::backend::Tracked;
+  use crate::backend::op::{
+    BorrowedOp, MsgBufMut, MsgRecv, Op, RawBufMut, ReadFlags, RecvFlags,
+  };
+  use std::io::Write;
+  use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+  use std::os::unix::net::UnixStream;
+  use std::ptr::NonNull;
+  use std::time::Duration;
+
+  fn backend() -> Tracked<Poller> {
+    let mut backend = Tracked::new(Poller::new());
+    backend.init(8).unwrap();
+    backend
+  }
+
+  fn owned(socket: UnixStream) -> Resource {
+    socket.set_nonblocking(true).unwrap();
+    Resource::from(OwnedFd::from(socket))
+  }
+
+  /// Five bytes to read into, and the region that names them, kept in
+  /// place until the backend is done with them.
+  struct Bytes {
+    bytes: [u8; 5],
+    read: [RawBufMut<'static>; 1],
+    recv: [MsgBufMut; 1],
+  }
+
+  impl Bytes {
+    fn new() -> Box<Self> {
+      let mut this = Box::new(Self {
+        bytes: [0; 5],
+        read: [RawBufMut::empty()],
+        recv: [MsgBufMut::empty()],
+      });
+      let start = this.bytes.as_mut_ptr();
+      // SAFETY: the region is `bytes`, boxed, which outlives the backend's
+      // use of it in every test.
+      this.read = [unsafe { RawBufMut::from_raw_parts(start, 5) }];
+      // SAFETY: as above.
+      this.recv =
+        [unsafe { MsgBufMut::from_raw_parts(NonNull::new(start).unwrap(), 5) }];
+      this
+    }
+  }
+
+  /// A read, which the poller does not try before it waits.
+  fn read(backend: &mut Tracked<Poller>, id: u64, fd: &Resource, to: &Bytes) {
+    // SAFETY: `to` stays in place until the backend is done with it.
+    unsafe {
+      backend.push(
+        id,
+        BorrowedOp::from_op(Op::Read {
+          fd: fd.clone(),
+          iovecs: NonNull::from(&to.read[0]),
+          iov_count: 1,
+          offset: None,
+          flags: ReadFlags::empty(),
+        }),
+      );
+    }
+  }
+
+  /// A receive, which the poller tries first.
+  fn recv(backend: &mut Tracked<Poller>, id: u64, fd: &Resource, to: &Bytes) {
+    // SAFETY: `to` stays in place until the backend is done with it.
+    unsafe {
+      backend.push(
+        id,
+        BorrowedOp::from_op(Op::Recv {
+          fd: fd.clone(),
+          msg: MsgRecv::new(&to.recv),
+          flags: RecvFlags::empty(),
+        }),
+      );
+    }
+  }
+
+  /// What a wait of at most `limit` completed: ids and results.
+  fn wait(backend: &mut Tracked<Poller>, limit: Duration) -> Vec<(u64, isize)> {
+    let mut completed = Vec::new();
+    backend.wait(Some(limit), &mut completed).unwrap();
+    completed.iter().map(|c| (c.registration_id(), c.result())).collect()
+  }
+
+  const SOON: Duration = Duration::from_secs(2);
+
+  /// The registration for `fd`: its key, what is watched and unreported.
+  fn registration(
+    backend: &Tracked<Poller>,
+    fd: RawFd,
+  ) -> (u64, Interest, Interest) {
+    let registration = &backend.backend().registrations[&fd];
+    (registration.key, registration.watched, registration.unreported)
+  }
+
+  #[test]
+  fn a_descriptor_is_registered_once() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let fd = socket.as_raw_fd();
+    let mut backend = backend();
+    let (first, second) = (Bytes::new(), Bytes::new());
+
+    recv(&mut backend, 1, &socket, &first);
+    let (key, watched, _) = registration(&backend, fd);
+    assert_eq!(watched, Interest::READ);
+    peer.write_all(b"hello").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    assert_eq!(registration(&backend, fd).2, Interest::READ, "may be more");
+
+    // The next one finds nothing there, and waits behind the registration
+    // it had: nothing is asked of the OS.
+    recv(&mut backend, 2, &socket, &second);
+    assert_eq!(
+      registration(&backend, fd),
+      (key, Interest::READ, Interest::NONE)
+    );
+    assert!(wait(&mut backend, Duration::ZERO).is_empty());
+    peer.write_all(b"again").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
+    assert_eq!(&second.bytes, b"again");
+  }
+
+  #[test]
+  fn an_event_that_comes_while_nobody_waits_is_kept() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let mut backend = backend();
+    let (first, second) = (Bytes::new(), Bytes::new());
+
+    read(&mut backend, 1, &socket, &first);
+    peer.write_all(b"hello").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    // Its event is taken by a wait that has nobody to give it to.
+    peer.write_all(b"world").unwrap();
+    assert!(wait(&mut backend, Duration::from_millis(50)).is_empty());
+    // A read that waits without trying first is still told.
+    read(&mut backend, 2, &socket, &second);
+    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
+    assert_eq!(&second.bytes, b"world");
+  }
+
+  #[test]
+  fn a_cancelled_waiter_leaves_the_descriptor_watched() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let mut backend = backend();
+    let (first, second) = (Bytes::new(), Bytes::new());
+
+    recv(&mut backend, 1, &socket, &first);
+    backend.cancel(1);
+    let completed = wait(&mut backend, Duration::ZERO);
+    assert_eq!(completed, [(1, -(libc::ECANCELED as isize))]);
+    peer.write_all(b"hello").unwrap();
+    assert!(wait(&mut backend, Duration::from_millis(50)).is_empty());
+    read(&mut backend, 2, &socket, &second);
+    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
+    assert_eq!(&second.bytes, b"hello");
+  }
+
+  /// A socket at the number `fd`, in place of what was there.
+  fn replace(fd: RawFd) -> (Resource, UnixStream) {
+    let (socket, peer) = UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    // SAFETY: `fd` is the test's own, and stays open as the new socket.
+    assert_eq!(unsafe { libc::dup2(socket.as_raw_fd(), fd) }, fd);
+    // SAFETY: the test keeps `fd` open while the resource is used.
+    (unsafe { Resource::borrow_raw(fd) }, peer)
+  }
+
+  /// A descriptor closed while registered, its number reused: `hold` keeps
+  /// the first socket open elsewhere, as a child process might.
+  fn reuse(hold: bool) {
+    let (socket, mut old_peer) = UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let fd = socket.into_raw_fd();
+    // SAFETY: closed by the test, at the end.
+    let _close = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: the test keeps `fd` open while the resource is used.
+    let old = unsafe { Resource::borrow_raw(fd) };
+    let held = hold.then(|| {
+      // SAFETY: `fd` is open.
+      let copy = unsafe { libc::dup(fd) };
+      // SAFETY: `dup` made it, for this.
+      unsafe { OwnedFd::from_raw_fd(copy) }
+    });
+    let mut backend = backend();
+    let (first, second) = (Bytes::new(), Bytes::new());
+
+    read(&mut backend, 1, &old, &first);
+    old_peer.write_all(b"hello").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    let (old_key, ..) = registration(&backend, fd);
+    drop(old);
+
+    let (new, mut new_peer) = replace(fd);
+    read(&mut backend, 2, &new, &second);
+    let (new_key, watched, _) = registration(&backend, fd);
+    assert_ne!(new_key, old_key, "a registration of its own");
+    assert_eq!(watched, Interest::READ);
+    // The first socket, where it is still open, is no business of the new
+    // registration's.
+    if hold {
+      old_peer.write_all(b"stale").unwrap();
+      assert!(wait(&mut backend, Duration::from_millis(50)).is_empty());
+    }
+    new_peer.write_all(b"fresh").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
+    assert_eq!(&second.bytes, b"fresh");
+    drop(held);
+  }
+
+  #[test]
+  fn a_reused_number_is_registered_again() {
+    reuse(false);
+  }
+
+  #[test]
+  fn a_reused_number_is_registered_again_while_the_old_file_is_open() {
+    reuse(true);
+  }
+}
+
 /// RAII wrapper for a socket file descriptor
 pub struct OwnedSocket(RawFd);
 
@@ -1061,7 +1291,7 @@ where
 
 /// A descriptor has one registration. A second `add` is refused with
 /// `EEXIST` and leaves the first as it was: whoever needs to watch for more
-/// deletes the registration and adds one that names everything.
+/// modifies it.
 pub fn test_add_duplicate_fd<P>(poller: P) -> io::Result<()>
 where
   P: ReadinessPoll,
@@ -1492,6 +1722,127 @@ where
   Ok(())
 }
 
+/// Writes `data` to the socket `fd`.
+fn send_bytes(fd: RawFd, data: &[u8]) -> io::Result<()> {
+  let written =
+    syscall!(write(fd, data.as_ptr() as *const libc::c_void, data.len()))?;
+  assert_eq!(written as usize, data.len(), "a short write");
+  Ok(())
+}
+
+/// A registration is edge-triggered: what was reported is not reported
+/// again, and more data is, without registering again.
+pub fn test_edge_triggered<P>(poller: P) -> io::Result<()>
+where
+  P: ReadinessPoll,
+  P::NativeEvent: Clone,
+{
+  let (sock1, sock2) = create_socket_pair()?;
+  make_nonblocking(sock1.as_raw_fd())?;
+  let mut events = zeroed_events(16);
+  poller.add(sock1.as_raw_fd(), 1, Interest::READ)?;
+
+  send_bytes(sock2.as_raw_fd(), b"hello")?;
+  let n = poller.wait(&mut events, Some(Duration::from_secs(1)))?;
+  assert_eq!(n, 1, "the data is reported");
+  let n = poller.wait(&mut events, Some(Duration::from_millis(20)))?;
+  assert_eq!(n, 0, "and not again, though it is still there");
+
+  send_bytes(sock2.as_raw_fd(), b"more")?;
+  let n = poller.wait(&mut events, Some(Duration::from_secs(1)))?;
+  assert_eq!(n, 1, "more data is reported, under the same registration");
+  assert_eq!(P::event_key(&events[0]), 1);
+  assert!(P::event_interest(&events[0]).is_readable());
+  Ok(())
+}
+
+/// `modify` has the OS look again: what is ready is reported, though it
+/// was before, under the new key.
+pub fn test_modify_reports_again<P>(poller: P) -> io::Result<()>
+where
+  P: ReadinessPoll,
+  P::NativeEvent: Clone,
+{
+  let (sock1, sock2) = create_socket_pair()?;
+  make_nonblocking(sock1.as_raw_fd())?;
+  let mut events = zeroed_events(16);
+  poller.add(sock1.as_raw_fd(), 1, Interest::READ)?;
+  send_bytes(sock2.as_raw_fd(), b"hello")?;
+  assert_eq!(poller.wait(&mut events, Some(Duration::from_secs(1)))?, 1);
+
+  poller.modify(sock1.as_raw_fd(), 2, Interest::READ)?;
+  let n = poller.wait(&mut events, Some(Duration::from_secs(1)))?;
+  assert_eq!(n, 1, "what is ready is reported again");
+  assert_eq!(P::event_key(&events[0]), 2);
+  assert!(P::event_interest(&events[0]).is_readable());
+  Ok(())
+}
+
+/// `modify` adds a direction to what a descriptor is watched for, and
+/// keeps the one it had.
+pub fn test_modify_adds_a_direction<P>(poller: P) -> io::Result<()>
+where
+  P: ReadinessPoll,
+  P::NativeEvent: Clone,
+{
+  let (sock1, sock2) = create_socket_pair()?;
+  make_nonblocking(sock1.as_raw_fd())?;
+  let mut events = zeroed_events(16);
+  poller.add(sock1.as_raw_fd(), 1, Interest::READ)?;
+  let n = poller.wait(&mut events, Some(Duration::from_millis(20)))?;
+  assert_eq!(n, 0, "nothing to read, and writing is not watched");
+
+  poller.modify(sock1.as_raw_fd(), 1, Interest::READ | Interest::WRITE)?;
+  let n = poller.wait(&mut events, Some(Duration::from_secs(1)))?;
+  assert!(n >= 1, "the socket has room");
+  assert!((0..n).all(|i| P::event_interest(&events[i]).is_writable()));
+
+  send_bytes(sock2.as_raw_fd(), b"hello")?;
+  let n = poller.wait(&mut events, Some(Duration::from_secs(1)))?;
+  assert!(
+    (0..n).any(|i| P::event_interest(&events[i]).is_readable()),
+    "reading is still watched"
+  );
+  Ok(())
+}
+
+/// `modify` of a descriptor that is not watched is refused.
+pub fn test_modify_unregistered_fd<P>(poller: P) -> io::Result<()>
+where
+  P: ReadinessPoll,
+  P::NativeEvent: Clone,
+{
+  let (sock1, _sock2) = create_socket_pair()?;
+  let refused = poller.modify(sock1.as_raw_fd(), 1, Interest::READ);
+  assert_eq!(refused.err().and_then(|e| e.raw_os_error()), Some(libc::ENOENT));
+  Ok(())
+}
+
+/// A descriptor closed while watched is forgotten, and its number can be
+/// watched again for the descriptor that has it now.
+pub fn test_forget_closed_fd<P>(poller: P) -> io::Result<()>
+where
+  P: ReadinessPoll,
+  P::NativeEvent: Clone,
+{
+  let (sock1, _sock2) = create_socket_pair()?;
+  let (sock3, sock4) = create_socket_pair()?;
+  make_nonblocking(sock3.as_raw_fd())?;
+  let fd = sock1.as_raw_fd();
+  let mut events = zeroed_events(16);
+  poller.add(fd, 1, Interest::READ)?;
+
+  // The number now names the third socket: the first is closed.
+  syscall!(dup2(sock3.as_raw_fd(), fd))?;
+  poller.forget(fd);
+  poller.add(fd, 2, Interest::READ)?;
+  send_bytes(sock4.as_raw_fd(), b"hello")?;
+  let n = poller.wait(&mut events, Some(Duration::from_secs(1)))?;
+  assert_eq!(n, 1, "the descriptor that has the number now is watched");
+  assert_eq!(P::event_key(&events[0]), 2);
+  Ok(())
+}
+
 /// Shared contract tests for [`ReadinessPoll`] implementations.
 ///
 /// Pollers that pass `test_readiness_poll_contract!` conform to the standard
@@ -1502,7 +1853,7 @@ where
 /// - modifying and deleting registrations
 /// - readiness delivery for one or many fds
 /// - notify and timeout behavior
-/// - one-shot no-redelivery semantics
+/// - edge-triggered delivery, and `modify` looking again
 /// - duplicate/add/modify/delete edge cases
 /// - invalid/closed fd handling
 /// - event-key and interest filtering correctness
@@ -1801,6 +2152,41 @@ macro_rules! test_readiness_poll_contract {
       let poller = $poller;
       $crate::backend::impls::pollingv2::tests::test_fd_reuse_after_delete(poller)
         .expect("test_fd_reuse_after_delete: failed when testing fd reuse after delete");
+    }
+
+    #[test]
+    fn test_edge_triggered() {
+      let poller = $poller;
+      $crate::backend::impls::pollingv2::tests::test_edge_triggered(poller)
+        .expect("test_edge_triggered");
+    }
+
+    #[test]
+    fn test_modify_reports_again() {
+      let poller = $poller;
+      $crate::backend::impls::pollingv2::tests::test_modify_reports_again(poller)
+        .expect("test_modify_reports_again");
+    }
+
+    #[test]
+    fn test_modify_adds_a_direction() {
+      let poller = $poller;
+      $crate::backend::impls::pollingv2::tests::test_modify_adds_a_direction(poller)
+        .expect("test_modify_adds_a_direction");
+    }
+
+    #[test]
+    fn test_modify_unregistered_fd() {
+      let poller = $poller;
+      $crate::backend::impls::pollingv2::tests::test_modify_unregistered_fd(poller)
+        .expect("test_modify_unregistered_fd");
+    }
+
+    #[test]
+    fn test_forget_closed_fd() {
+      let poller = $poller;
+      $crate::backend::impls::pollingv2::tests::test_forget_closed_fd(poller)
+        .expect("test_forget_closed_fd");
     }
 
   };
