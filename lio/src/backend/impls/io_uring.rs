@@ -40,6 +40,8 @@ const LINUX_DIRENT64_NAME_OFFSET: usize = 19;
 type CurrentDirent<'a> = (u64, u8, usize, &'a [u8]);
 
 #[cfg(test)]
+mod backoff_tests;
+#[cfg(test)]
 mod deferred_tests;
 #[cfg(test)]
 mod single_socket_tests;
@@ -449,6 +451,68 @@ impl LoweredState {
   }
 }
 
+/// Backs off from trying one kind of operation on the calling thread while
+/// those tries keep failing.
+///
+/// A try that fails is not free. A read of a file that is not cached
+/// (`RWF_NOWAIT`) still starts the kernel's readahead, so the read the ring
+/// makes next finds part of the file on its way and the data reaches the
+/// disk in more and smaller requests: searching a cold source tree took
+/// about 30% longer with every read tried first. So after a failed try the
+/// next `skip` tries are not made, and every further failure doubles that,
+/// up to `MAX_SKIP`. One try that works makes them all again.
+#[derive(Debug, Default)]
+struct Backoff {
+  /// Tries still to leave out.
+  skip: u32,
+  /// How many to leave out after the next failure, less one doubling.
+  last: u32,
+}
+
+impl Backoff {
+  /// The most tries left out after one failure: with every try failing,
+  /// one in `MAX_SKIP + 1` is still made, and sees when they work again.
+  const MAX_SKIP: u32 = 64;
+
+  /// Whether to make this try.
+  fn allows(&mut self) -> bool {
+    if self.skip == 0 {
+      return true;
+    }
+    self.skip -= 1;
+    false
+  }
+
+  /// Records whether a try that was made worked.
+  fn record(&mut self, worked: bool) {
+    if worked {
+      self.last = 0;
+    } else {
+      self.last = (self.last * 2).clamp(1, Self::MAX_SKIP);
+      self.skip = self.last;
+    }
+  }
+
+  /// Makes `try_it` if the backoff allows it, and records how it went.
+  fn attempt<T>(&mut self, try_it: impl FnOnce() -> Option<T>) -> Option<T> {
+    if !self.allows() {
+      return None;
+    }
+    let result = try_it();
+    self.record(result.is_some());
+    result
+  }
+}
+
+/// How the backend backs off from the tries `try_here` makes. Reads and
+/// opens fail for different reasons (the page cache, the path cache), so
+/// each backs off on its own.
+#[derive(Debug, Default)]
+struct DirectTries {
+  read: Backoff,
+  open: Backoff,
+}
+
 #[derive(Default)]
 pub struct IoUring {
   ring: Option<LioUring>,
@@ -461,6 +525,8 @@ pub struct IoUring {
   /// What an operation is lowered to while it is attempted: nothing in it
   /// outlives the attempt.
   scratch: Bump,
+  /// When to stop trying reads and opens on this thread.
+  tries: DirectTries,
 }
 
 #[derive(Debug, Default)]
@@ -1195,8 +1261,13 @@ impl IoUring {
   ///
   /// `None` means the kernel would have had to wait, cannot promise not to,
   /// or failed: the request then goes on the ring, which reports whatever
-  /// there is to report.
-  fn try_here(op: &Op, lowered: LoweredState) -> Option<isize> {
+  /// there is to report. It also means `tries` backs off from reads or
+  /// opens for now, and the request goes on the ring without a try.
+  fn try_here(
+    op: &Op,
+    lowered: LoweredState,
+    tries: &mut DirectTries,
+  ) -> Option<isize> {
     match (op, lowered) {
       (
         Op::Read { fd, iov_count, offset: Some(offset), .. },
@@ -1205,7 +1276,9 @@ impl IoUring {
         // SAFETY: `state` points into the step arena, which outlives this
         // call.
         let iovecs = unsafe { &state.as_ref().iovecs };
-        Self::read_here(fd.as_raw_fd(), &iovecs[..*iov_count], *offset)
+        tries.read.attempt(|| {
+          Self::read_here(fd.as_raw_fd(), &iovecs[..*iov_count], *offset)
+        })
       }
       (
         Op::Write { fd, iov_count, offset, flags, .. },
@@ -1235,6 +1308,9 @@ impl IoUring {
         (sent >= 0).then_some(sent)
       }
       (Op::OpenAt { dir_fd, flags, .. }, LoweredState::Path(state)) => {
+        if !tries.open.allows() {
+          return None;
+        }
         // Invalid flags were rejected by `validate_op`.
         let flags = crate::backend::native::open_flags(*flags).ok()?;
         // SAFETY: `open_how` is plain data, valid when zeroed.
@@ -1252,6 +1328,7 @@ impl IoUring {
             mem::size_of::<libc::open_how>(),
           )
         };
+        tries.open.record(opened >= 0);
         (opened >= 0).then_some(opened as isize)
       }
       _ => None,
@@ -1260,14 +1337,18 @@ impl IoUring {
 
   /// What this thread can do for the operation itself: `path_here`, then
   /// `try_here`.
-  fn here(op: &Op, lowered: LoweredState) -> Option<isize> {
+  fn here(
+    op: &Op,
+    lowered: LoweredState,
+    tries: &mut DirectTries,
+  ) -> Option<isize> {
     if let LoweredState::Path(state) = &lowered {
       // SAFETY: `state` points into an arena that outlives this call.
       if let Some(result) = Self::path_here(op, unsafe { state.as_ref() }) {
         return Some(result);
       }
     }
-    Self::try_here(op, lowered)
+    Self::try_here(op, lowered, tries)
   }
 
   /// A positional read of what the page cache holds. `None` when the rest
@@ -1533,7 +1614,10 @@ impl IoBackend for IoUring {
           iov_base: region.bytes_ptr().cast(),
           iov_len: region.bytes_len(),
         };
-        Self::read_here(fd.as_raw_fd(), &[one], *offset)
+        self
+          .tries
+          .read
+          .attempt(|| Self::read_here(fd.as_raw_fd(), &[one], *offset))
       }
       Op::Write { fd, iovecs, iov_count: 1, offset, flags }
         if Self::validate_op(op).is_none() =>
@@ -1552,14 +1636,22 @@ impl IoBackend for IoUring {
         if Self::validate_op(op).is_none() =>
       {
         NativeRwState::from_raws(*iovecs, *iov_count).and_then(|mut state| {
-          Self::try_here(op, LoweredState::Rw(NonNull::from(&mut state)))
+          Self::try_here(
+            op,
+            LoweredState::Rw(NonNull::from(&mut state)),
+            &mut self.tries,
+          )
         })
       }
       Op::Write { iovecs, iov_count, .. }
         if Self::validate_op(op).is_none() =>
       {
         NativeRwState::from_raws(*iovecs, *iov_count).and_then(|mut state| {
-          Self::try_here(op, LoweredState::Rw(NonNull::from(&mut state)))
+          Self::try_here(
+            op,
+            LoweredState::Rw(NonNull::from(&mut state)),
+            &mut self.tries,
+          )
         })
       }
       Op::Recv { .. }
@@ -1579,7 +1671,7 @@ impl IoBackend for IoUring {
             // call does not reset again, and nothing else refers to it.
             Some(Self::stat_here(op, unsafe { state.as_mut() }))
           }
-          Ok(lowered) => Self::here(op, lowered),
+          Ok(lowered) => Self::here(op, lowered, &mut self.tries),
           Err(_) => None,
         }
       }
@@ -1667,7 +1759,8 @@ impl IoBackend for IoUring {
       return started;
     }
 
-    if !attempted && let Some(result) = Self::here(op, lowered) {
+    if !attempted && let Some(result) = Self::here(op, lowered, &mut self.tries)
+    {
       if let Some(profile) = self.profile.as_mut() {
         profile.immediate_ops += 1;
       }
