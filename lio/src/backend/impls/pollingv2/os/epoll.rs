@@ -45,18 +45,11 @@ fn epoll_pwait2_raw(
 pub struct OsPoller {
   /// File descriptor for the epoll instance.
   epoll_fd: OwnedFd,
-  // /// Notifier used to wake up epoll.
+  /// Wakes a wait from elsewhere. Watched edge-triggered from the start,
+  /// and read only when it has been reported.
   notifier: Notifier,
 
-  /// File descriptor for the timerfd that produces timeouts.
-  ///
-  /// Redox does not support timerfd.
-  #[cfg(not(target_os = "redox"))]
-  timer_fd: Option<OwnedFd>,
-
   /// File descriptor for the timing wheel's kernel timer.
-  ///
-  /// This is separate from timer_fd which is used for wait timeouts.
   #[cfg(not(target_os = "redox"))]
   wheel_timer_fd: Option<OwnedFd>,
 
@@ -78,14 +71,6 @@ impl OsPoller {
     let notifier = Notifier::new()?;
 
     #[cfg(not(target_os = "redox"))]
-    let timer_fd = {
-      let fd: RawFd =
-        syscall!(timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC))?;
-      // SAFETY: fd is valid, just returned successfully from timerfd_create
-      unsafe { OwnedFd::from_raw_fd(fd) }
-    };
-
-    #[cfg(not(target_os = "redox"))]
     let wheel_timer_fd = {
       let fd: RawFd =
         syscall!(timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC))?;
@@ -98,55 +83,38 @@ impl OsPoller {
       notifier,
 
       #[cfg(not(target_os = "redox"))]
-      timer_fd: Some(timer_fd),
-
-      #[cfg(not(target_os = "redox"))]
       wheel_timer_fd: Some(wheel_timer_fd),
 
       _not_send: PhantomData,
     };
 
     #[cfg(not(target_os = "redox"))]
-    if let Some(ref timer_fd) = epoll.timer_fd {
-      epoll.add_inner(
-        timer_fd.as_raw_fd(),
-        NOTIFY_KEY,
-        Interest::NONE,
-        true,
-      )?;
-    }
-
-    #[cfg(not(target_os = "redox"))]
     if let Some(ref wheel_timer_fd) = epoll.wheel_timer_fd {
       // Register the wheel timer fd - initially with no interest (disarmed)
-      epoll.add_inner(
-        wheel_timer_fd.as_raw_fd(),
-        WHEEL_TIMER_KEY,
-        Interest::NONE,
-        true,
-      )?;
+      epoll.add(wheel_timer_fd.as_raw_fd(), WHEEL_TIMER_KEY, Interest::NONE)?;
     }
 
-    epoll.add_inner(
+    epoll.add(
       epoll.notifier.as_fd().as_raw_fd(),
       NOTIFY_KEY,
       Interest::READ,
-      true,
     )?;
 
     Ok(epoll)
   }
 }
 impl OsPoller {
-  fn add_inner(
+  /// Has epoll watch `fd` for `interest`, edge-triggered, as `operation`
+  /// says: adding the descriptor or changing what it is watched for.
+  fn control(
     &self,
+    operation: libc::c_int,
     fd: RawFd,
     key: u64,
     interest: Interest,
-    oneshot: bool,
   ) -> io::Result<()> {
-    let mut events = 0u32;
-
+    // Hang-ups and errors are reported whatever is asked for.
+    let mut events = libc::EPOLLET as u32;
     if interest.is_readable() {
       events |= libc::EPOLLIN as u32;
     }
@@ -154,45 +122,11 @@ impl OsPoller {
       events |= libc::EPOLLOUT as u32;
     }
 
-    // The poller's own descriptors are watched one-shot and rearmed by
-    // each wait. Every other is watched edge-triggered until closed.
-    events |= if oneshot { libc::EPOLLONESHOT } else { libc::EPOLLET } as u32;
-    // Note: EPOLLHUP and EPOLLERR are always reported by the kernel regardless of registration
-
     let mut event = libc::epoll_event { events, u64: key };
 
     syscall!(epoll_ctl(
       self.epoll_fd.as_raw_fd(),
-      libc::EPOLL_CTL_ADD,
-      fd,
-      &mut event as *mut libc::epoll_event,
-    ))?;
-
-    Ok(())
-  }
-
-  fn modify_interest(
-    &self,
-    fd: RawFd,
-    key: u64,
-    interest: Interest,
-  ) -> io::Result<()> {
-    let mut events = 0u32;
-
-    if interest.is_readable() {
-      events |= libc::EPOLLIN as u32;
-    }
-    if interest.is_writable() {
-      events |= libc::EPOLLOUT as u32;
-    }
-
-    events |= libc::EPOLLONESHOT as u32;
-
-    let mut event = libc::epoll_event { events, u64: key };
-
-    syscall!(epoll_ctl(
-      self.epoll_fd.as_raw_fd(),
-      libc::EPOLL_CTL_MOD,
+      operation,
       fd,
       &mut event as *mut libc::epoll_event,
     ))?;
@@ -203,10 +137,6 @@ impl OsPoller {
 
 impl Drop for OsPoller {
   fn drop(&mut self) {
-    #[cfg(not(target_os = "redox"))]
-    if let Some(timer_fd) = self.timer_fd.take() {
-      let _ = self.delete(timer_fd.as_fd().as_raw_fd());
-    }
     #[cfg(not(target_os = "redox"))]
     if let Some(wheel_timer_fd) = self.wheel_timer_fd.take() {
       let _ = self.delete(wheel_timer_fd.as_fd().as_raw_fd());
@@ -219,25 +149,11 @@ impl ReadinessPoll for OsPoller {
   type NativeEvent = libc::epoll_event;
 
   fn add(&self, fd: RawFd, key: u64, interest: Interest) -> io::Result<()> {
-    self.add_inner(fd, key, interest, false)
+    self.control(libc::EPOLL_CTL_ADD, fd, key, interest)
   }
 
   fn modify(&self, fd: RawFd, key: u64, interest: Interest) -> io::Result<()> {
-    let mut events = libc::EPOLLET as u32;
-    if interest.is_readable() {
-      events |= libc::EPOLLIN as u32;
-    }
-    if interest.is_writable() {
-      events |= libc::EPOLLOUT as u32;
-    }
-    let mut event = libc::epoll_event { events, u64: key };
-    syscall!(epoll_ctl(
-      self.epoll_fd.as_raw_fd(),
-      libc::EPOLL_CTL_MOD,
-      fd,
-      &mut event as *mut libc::epoll_event,
-    ))?;
-    Ok(())
+    self.control(libc::EPOLL_CTL_MOD, fd, key, interest)
   }
 
   fn forget(&self, _fd: RawFd) {
@@ -267,51 +183,14 @@ impl ReadinessPoll for OsPoller {
     events: &mut [Self::NativeEvent],
     timeout: Option<Duration>,
   ) -> io::Result<usize> {
-    /// `timespec` value that equals zero.
-    #[cfg(not(target_os = "redox"))]
-    const TS_ZERO: libc::timespec = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    #[cfg(not(target_os = "redox"))]
-    if let Some(ref timer_fd) = self.timer_fd {
-      // Configure the timeout using timerfd.
-      let mut new_val = libc::itimerspec {
-        it_interval: TS_ZERO,
-        it_value: match timeout {
-          None => TS_ZERO,
-          Some(t) => {
-            let mut ts = TS_ZERO;
-            ts.tv_sec = t.as_secs() as _;
-            ts.tv_nsec = t.subsec_nanos() as _;
-            ts
-          }
-        },
-      };
-
-      let mut result = MaybeUninit::<libc::itimerspec>::uninit();
-      syscall!(timerfd_settime(
-        timer_fd.as_raw_fd(),
-        0,
-        &mut new_val as *mut _,
-        result.as_mut_ptr()
-      ))?;
-
-      // Set interest in timerfd.
-      self.modify_interest(timer_fd.as_raw_fd(), NOTIFY_KEY, Interest::READ)?;
-    }
-
-    #[cfg(not(target_os = "redox"))]
-    let timer_fd = &self.timer_fd;
-    #[cfg(target_os = "redox")]
-    let timer_fd: Option<core::convert::Infallible> = None;
-
-    // Timeout for epoll. In case of overflow, use no timeout.
-    let timeout = match (timer_fd, timeout) {
-      (_, Some(t)) if t == Duration::from_secs(0) => Some(TS_ZERO),
-      (None, Some(t)) => Some(libc::timespec {
-        tv_sec: t.as_secs() as i64,
-        tv_nsec: t.subsec_nanos() as i64,
-      }),
-      _ => None,
-    };
+    // `epoll_pwait2` takes the timeout to the nanosecond. One too long to
+    // say is no timeout.
+    let timeout = timeout.and_then(|t| {
+      Some(libc::timespec {
+        tv_sec: libc::time_t::try_from(t.as_secs()).ok()?,
+        tv_nsec: t.subsec_nanos() as _,
+      })
+    });
 
     // Wait for I/O events.
     let n = epoll_pwait2_raw(
@@ -322,20 +201,15 @@ impl ReadinessPoll for OsPoller {
       ptr::null(),
     )?;
 
-    // Clear the notification (if received) and re-register interest in it.
-    self.notifier.clear();
-    self.modify_interest(
-      self.notifier.as_fd().as_raw_fd(),
-      NOTIFY_KEY,
-      Interest::READ,
-    )?;
-
-    // Filter out internal NOTIFY_KEY and WHEEL_TIMER_KEY events before returning to caller
-    // This includes the notifier, timerfd events, and wheel timer events
+    // Filter out internal NOTIFY_KEY and WHEEL_TIMER_KEY events before
+    // returning to caller. A notification is cleared once reported: the
+    // next one is another edge.
     let mut write_idx = 0;
     for read_idx in 0..n as usize {
       let key = events[read_idx].u64;
-      if key != NOTIFY_KEY && key != WHEEL_TIMER_KEY {
+      if key == NOTIFY_KEY {
+        self.notifier.clear();
+      } else if key != WHEEL_TIMER_KEY {
         if write_idx != read_idx {
           events[write_idx] = events[read_idx];
         }
