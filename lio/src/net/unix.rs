@@ -30,7 +30,7 @@ use crate::{
     ShutdownHow,
     io::Io,
     ops::{self, Recv, Shutdown},
-    resource::{AsResource, FromResource, IntoResource, Resource},
+    resource::AsResource,
   },
   backend::op::{SocketAddrBuf, unix_socket_addr_buf},
   buf,
@@ -50,23 +50,7 @@ pub type UnixStreamConnect = StreamConnect<UnixStream>;
 /// A Unix domain socket server, listening for connections.
 pub struct UnixListener(Socket);
 
-impl IntoResource for UnixListener {
-  fn into_resource(self) -> Resource {
-    self.0.into_resource()
-  }
-}
-
-impl AsResource for UnixListener {
-  fn as_resource(&self) -> &Resource {
-    self.0.as_resource()
-  }
-}
-
-impl FromResource for UnixListener {
-  fn from_resource(resource: Resource) -> Self {
-    Self(Socket::from_resource(resource))
-  }
-}
+resource_newtype!(UnixListener(Socket));
 
 impl UnixListener {
   /// Creates a Unix stream socket bound to `path` and starts listening.
@@ -93,23 +77,7 @@ impl UnixListener {
 /// A connected Unix domain stream socket.
 pub struct UnixStream(Socket);
 
-impl IntoResource for UnixStream {
-  fn into_resource(self) -> Resource {
-    self.0.into_resource()
-  }
-}
-
-impl AsResource for UnixStream {
-  fn as_resource(&self) -> &Resource {
-    self.0.as_resource()
-  }
-}
-
-impl FromResource for UnixStream {
-  fn from_resource(resource: Resource) -> Self {
-    Self(Socket::from_resource(resource))
-  }
-}
+resource_newtype!(UnixStream(Socket));
 
 impl UnixStream {
   /// Connects a new Unix stream socket to the listener at `path`.

@@ -5,7 +5,7 @@ use crate::{
     ShutdownHow,
     io::Io,
     ops::{self, Recv, Shutdown},
-    resource::{AsResource, FromResource, IntoResource, Resource},
+    resource::AsResource,
   },
   buf,
   net::ops::{TcpAccept, TcpBindListener, TcpStreamConnect},
@@ -44,17 +44,7 @@ use super::socket::Socket;
 ///
 pub struct TcpListener(Socket);
 
-impl IntoResource for TcpListener {
-  fn into_resource(self) -> Resource {
-    self.0.into_resource()
-  }
-}
-
-impl FromResource for TcpListener {
-  fn from_resource(resource: Resource) -> Self {
-    Self(Socket::from_resource(resource))
-  }
-}
+resource_newtype!(TcpListener(Socket));
 
 impl TcpListener {
   /// Creates a new `TcpListener` bound to the specified address.
@@ -186,23 +176,7 @@ impl TcpListener {
 /// ```
 pub struct TcpStream(Socket);
 
-impl IntoResource for TcpStream {
-  fn into_resource(self) -> Resource {
-    self.0.into_resource()
-  }
-}
-
-impl AsResource for TcpStream {
-  fn as_resource(&self) -> &Resource {
-    self.0.as_resource()
-  }
-}
-
-impl FromResource for TcpStream {
-  fn from_resource(resource: Resource) -> Self {
-    Self(Socket::from_resource(resource))
-  }
-}
+resource_newtype!(TcpStream(Socket));
 
 impl TcpStream {
   /// Opens a TCP connection to a remote host.
