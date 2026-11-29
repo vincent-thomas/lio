@@ -1,7 +1,8 @@
 name: Deep tests
 
-# Nightly sizes, Miri, and every core mutant. These are slow, so they are
-# not on the pull-request path. A failed task fails the job.
+# Nightly sizes, Miri, every core mutant, and RustSec advisories. The first
+# three are slow. Advisories change with the database, not the code, so a
+# new one would fail unrelated pull requests. A failed task fails the job.
 on:
   schedule:
     - cron: "0 3 * * *"
@@ -82,6 +83,8 @@ jobs:
       fail-fast: false
       matrix:
         # With the 8 Miri jobs and search, 20: GitHub's concurrent job limit.
+        # advisories makes 21. It finishes in about a minute, so whichever
+        # job waits for a runner waits only that long.
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@v7
@@ -114,3 +117,24 @@ jobs:
         with:
           name: mutants-out-${{ matrix.shard }}
           path: mutants.out
+
+  advisories:
+    name: advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Checked downloads. The action does not restore an install tree.
+      # https://mise.jdx.dev/continuous-integration.html#trusted-cache
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/mise/downloads-cas
+          key: mise-downloads-${{ runner.os }}-${{ hashFiles('mise.lock') }}
+
+      - uses: jdx/mise-action@v5
+        with:
+          version: "2026.11.12"
+          cache: false
+
+      - name: advisories
+        run: mise run advisories
