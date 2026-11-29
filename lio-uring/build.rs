@@ -68,6 +68,9 @@ fn build_linux() {
   let src_dir = libdir_path.join("src");
 
   let sources = ["setup.c", "queue.c", "syscall.c", "register.c"];
+  // liburing's own build uses these. Without them clang compiles at -O0,
+  // and every submission and wait runs through unoptimized C.
+  let optimize = ["-O3", "-fno-stack-protector"];
 
   let mut obj_files = Vec::new();
 
@@ -80,6 +83,7 @@ fn build_linux() {
       .arg("-o")
       .arg(&obj_file)
       .arg(&src_file)
+      .args(optimize)
       .arg("-include")
       .arg(&atomics_path)
       .arg(format!("-I{}", src_dir.join("include").display()))
@@ -154,6 +158,7 @@ fn build_linux() {
       .arg("-o")
       .arg(&wrapper_obj)
       .arg(&wrapper_c)
+      .args(optimize)
       .arg("-include")
       .arg(&atomics_path)
       .arg(format!("-I{}", manifest_dir.display()))

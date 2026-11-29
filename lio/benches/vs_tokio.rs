@@ -80,11 +80,16 @@ fn tcp_pair() -> (TcpStream, TcpStream) {
   (a, b)
 }
 
+/// The file `read_4k` reads, in Cargo's scratch directory for benchmarks.
+///
+/// Not in `temp_dir()`: that is often tmpfs on Linux, which refuses reads
+/// that must not wait (`RWF_NOWAIT`), so io_uring hands every one to a
+/// kernel worker and the benchmark times that instead of a cached read.
 struct TempFile(PathBuf);
 
 impl TempFile {
   fn new() -> Self {
-    let path = std::env::temp_dir()
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
       .join(format!("lio-vs-tokio-{}.bin", std::process::id()));
     let mut file = File::create(&path).unwrap();
     file.write_all(&[PAYLOAD_BYTE; FILE_LEN]).unwrap();
