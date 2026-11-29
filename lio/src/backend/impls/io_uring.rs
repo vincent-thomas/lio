@@ -239,7 +239,7 @@ impl NativeSocketState {
   }
 }
 
-/// A NUL-terminated path in an operation's step arena.
+/// A NUL-terminated path the operation holds.
 #[derive(Debug, Clone, Copy)]
 struct CPath(NonNull<libc::c_char>);
 
@@ -261,18 +261,11 @@ enum LoweredState {
 }
 
 impl LoweredState {
-  /// `path` as a NUL-terminated string in `arena`, where it lives as long
-  /// as the rest of what the operation was lowered to, and is freed with
-  /// it.
-  fn c_path_in(arena: &Bump, path: &std::ffi::OsString) -> io::Result<CPath> {
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.contains(&0) {
-      return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    }
-    let terminated = arena.alloc_slice_fill_copy(bytes.len() + 1, 0u8);
-    terminated[..bytes.len()].copy_from_slice(bytes);
-    Ok(CPath(NonNull::from(terminated).cast()))
+  /// Where the kernel reads `path`: in place. A `CString` keeps its bytes
+  /// where they are when it moves, and the operation that holds it is kept
+  /// until the kernel reports the request.
+  fn c_path(path: &std::ffi::CStr) -> CPath {
+    CPath(NonNull::from(path).cast())
   }
 
   fn lower_in(op: &Op, arena: &Bump, single_socket: bool) -> io::Result<Self> {
@@ -328,7 +321,7 @@ impl LoweredState {
       Op::Stat { target, out } => {
         let state = match target {
           crate::backend::op::StatTarget::Path { path, .. } => {
-            let path_cstr = Self::c_path_in(arena, path)?;
+            let path_cstr = Self::c_path(path);
             NativeStatState::with_path(*out, path_cstr)
           }
           crate::backend::op::StatTarget::Fd { .. } => {
@@ -340,15 +333,15 @@ impl LoweredState {
       Op::OpenAt { path, .. }
       | Op::UnlinkAt { path, .. }
       | Op::MkdirAt { path, .. } => {
-        let path1 = Self::c_path_in(arena, path)?;
+        let path1 = Self::c_path(path);
         Self::Path(NonNull::from(
           arena.alloc(NativePathState { path1, path2: None }),
         ))
       }
       Op::RenameAt { old_path, new_path, .. }
       | Op::LinkAt { source_path: old_path, new_path, .. } => {
-        let path1 = Self::c_path_in(arena, old_path)?;
-        let path2 = Some(Self::c_path_in(arena, new_path)?);
+        let path1 = Self::c_path(old_path);
+        let path2 = Some(Self::c_path(new_path));
         Self::Path(NonNull::from(arena.alloc(NativePathState { path1, path2 })))
       }
       _ => Self::Plain,
@@ -1357,11 +1350,7 @@ impl IoUring {
   fn execute_immediate(op: &Op) -> Option<io::Result<isize>> {
     match op {
       Op::ReadlinkAt { dir_fd, path, buf, buf_len } => {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(path_cstr) = std::ffi::CString::new(path.as_os_str().as_bytes())
-        else {
-          return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
-        };
+        let path_cstr = path;
         // SAFETY: pointers come directly from validated op arguments and remain
         // valid for the duration of this synchronous syscall.
         let result = unsafe {
@@ -1433,47 +1422,18 @@ impl IoUring {
       }
       #[cfg(unix)]
       Op::Spawn { spec } => {
-        use std::os::unix::ffi::OsStrExt;
-
         unsafe extern "C" {
           static mut environ: *mut *mut libc::c_char;
         }
 
-        let path = match std::ffi::CString::new(spec.program.as_bytes()) {
-          Ok(path) => path,
-          Err(_) => {
-            return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
-          }
-        };
-        let argv = match spec
+        let path = &spec.program;
+        let mut argv_ptrs: Vec<*mut libc::c_char> = spec
           .args
-          .iter()
-          .map(|arg| std::ffi::CString::new(arg.as_bytes()))
-          .collect::<Result<Vec<_>, _>>()
-        {
-          Ok(argv) => argv,
-          Err(_) => {
-            return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
-          }
-        };
-        let mut argv_ptrs: Vec<*mut libc::c_char> = argv
           .iter()
           .map(|arg| arg.as_ptr().cast_mut())
           .chain(std::iter::once(std::ptr::null_mut()))
           .collect();
-        let env = match spec.env.as_ref().map(|env| {
-          env
-            .iter()
-            .map(|var| std::ffi::CString::new(var.as_bytes()))
-            .collect::<Result<Vec<_>, _>>()
-        }) {
-          Some(Ok(env)) => Some(env),
-          Some(Err(_)) => {
-            return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
-          }
-          None => None,
-        };
-        let mut env_ptrs = env.as_ref().map(|env| {
+        let mut env_ptrs = spec.env.as_ref().map(|env| {
           env
             .iter()
             .map(|var| var.as_ptr().cast_mut())

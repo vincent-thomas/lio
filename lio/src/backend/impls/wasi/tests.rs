@@ -112,8 +112,13 @@ fn scratch(test: &str) -> String {
   path
 }
 
+/// `path` as an operation takes it.
+fn c(path: impl Into<Vec<u8>>) -> CString {
+  CString::new(path).unwrap()
+}
+
 fn open(backend: &mut Tracked<Wasi>, path: &str, flags: OpenFlags) -> isize {
-  run(backend, BorrowedOp::open_at(Resource::cwd(), path.into(), flags, mode()))
+  run(backend, BorrowedOp::open_at(Resource::cwd(), c(path), flags, mode()))
 }
 
 fn loopback() -> SocketAddr {
@@ -213,18 +218,14 @@ fn a_batch_completes_each_registration_under_its_own_id() {
   push(
     &mut backend,
     2,
-    BorrowedOp::mkdir_at(
-      Resource::cwd(),
-      format!("{root}/made").into(),
-      mode(),
-    ),
+    BorrowedOp::mkdir_at(Resource::cwd(), c(format!("{root}/made")), mode()),
   );
   push(
     &mut backend,
     3,
     BorrowedOp::open_at(
       Resource::cwd(),
-      format!("{root}/absent").into(),
+      c(format!("{root}/absent")),
       READ,
       mode(),
     ),
@@ -387,15 +388,11 @@ fn path_errors_keep_their_code() {
   let root = scratch("paths");
   let missing = format!("{root}/absent");
   assert_eq!(open(&mut backend, &missing, READ), fail(libc::ENOENT));
-  let made = || {
-    BorrowedOp::mkdir_at(Resource::cwd(), format!("{root}/d").into(), mode())
-  };
+  let made =
+    || BorrowedOp::mkdir_at(Resource::cwd(), c(format!("{root}/d")), mode());
   assert_eq!(run(&mut backend, made()), 0);
   assert_eq!(run(&mut backend, made()), fail(libc::EEXIST));
-  let not_utf8 = {
-    use std::os::wasi::ffi::OsStringExt;
-    OsString::from_vec(vec![b'/', 0xff, 0xfe])
-  };
+  let not_utf8 = c(vec![b'/', 0xff, 0xfe]);
   let opened = run(
     &mut backend,
     BorrowedOp::open_at(Resource::cwd(), not_utf8, READ, mode()),

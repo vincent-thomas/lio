@@ -17,7 +17,7 @@
 //! `io::Error::from_raw_os_error` expects on Windows.
 
 use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CStr, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::mem::{self, ManuallyDrop};
@@ -34,9 +34,9 @@ use std::time::{Duration, Instant};
 use bumpalo::Bump;
 use windows_sys::Win32::Foundation::{
   CloseHandle, ERROR_BROKEN_PIPE, ERROR_DIRECTORY, ERROR_HANDLE_EOF,
-  ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_SUPPORTED,
-  ERROR_OPERATION_ABORTED, FALSE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-  NO_ERROR, TRUE, WAIT_TIMEOUT,
+  ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NO_UNICODE_TRANSLATION,
+  ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, FALSE, GetLastError, HANDLE,
+  INVALID_HANDLE_VALUE, NO_ERROR, TRUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Networking::WinSock as ws;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -1446,20 +1446,24 @@ fn final_path(handle: HANDLE) -> io::Result<PathBuf> {
   }
 }
 
+/// `s` read as UTF-8, as [`Op`] says a backend reads it. Bytes that are
+/// not UTF-8 name no Windows path.
+fn os_str(s: &CStr) -> io::Result<&OsStr> {
+  s.to_str().map(OsStr::new).map_err(|_| {
+    io::Error::from_raw_os_error(ERROR_NO_UNICODE_TRANSLATION as i32)
+  })
+}
+
 /// Resolves `path` relative to the directory `dir`, like the `*at` syscalls.
-fn resolve(dir: &Resource, path: &OsStr) -> io::Result<PathBuf> {
-  let path = Path::new(path);
+fn resolve(dir: &Resource, path: &CStr) -> io::Result<PathBuf> {
+  let path = Path::new(os_str(path)?);
   if path.has_root() || handle_of(dir) == CWD_HANDLE {
     return Ok(path.to_path_buf());
   }
   Ok(final_path(handle_of(dir))?.join(path))
 }
 
-fn open_at(
-  dir: &Resource,
-  path: &OsStr,
-  flags: OpenFlags,
-) -> io::Result<isize> {
+fn open_at(dir: &Resource, path: &CStr, flags: OpenFlags) -> io::Result<isize> {
   if !flags.reads() && !flags.writes() {
     return Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32));
   }
@@ -1630,9 +1634,9 @@ fn read_dir(
 fn link_at(
   kind: LinkKind,
   source_dir: &Resource,
-  source: &OsStr,
+  source: &CStr,
   new_dir: &Resource,
-  new: &OsStr,
+  new: &CStr,
 ) -> io::Result<()> {
   let new = resolve(new_dir, new)?;
   match kind {
@@ -1640,6 +1644,7 @@ fn link_at(
     LinkKind::Soft => {
       // Windows distinguishes file and directory symlinks; pick by what the
       // target currently is, relative to the link's own directory.
+      let source = os_str(source)?;
       let target = new.parent().unwrap_or(Path::new("")).join(source);
       if target.is_dir() {
         std::os::windows::fs::symlink_dir(source, new)
@@ -1651,13 +1656,16 @@ fn link_at(
 }
 
 fn spawn(spec: &SpawnSpec) -> io::Result<isize> {
-  let mut command = std::process::Command::new(&spec.program);
+  let mut command = std::process::Command::new(os_str(&spec.program)?);
   // `args[0]` is the conventional program name (as for `posix_spawn`);
   // `Command` supplies its own.
-  command.args(spec.args.iter().skip(1));
+  for arg in spec.args.iter().skip(1) {
+    command.arg(os_str(arg)?);
+  }
   if let Some(env) = &spec.env {
     command.env_clear();
     for var in env {
+      let var = os_str(var)?;
       let bytes = var.as_encoded_bytes();
       let split = bytes.iter().position(|&b| b == b'=').unwrap_or(bytes.len());
       // SAFETY: splitting at an ASCII byte keeps both halves valid encoded

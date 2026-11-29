@@ -34,7 +34,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
@@ -2513,8 +2513,8 @@ impl Drop for Wasi {
 }
 
 /// The path as the UTF-8 string WASI requires.
-fn text(path: &'static OsString) -> Result<&'static str, isize> {
-  path.to_str().ok_or(fail(libc::EILSEQ))
+fn text(path: &'static CString) -> Result<&'static str, isize> {
+  path.to_str().map_err(|_| fail(libc::EILSEQ))
 }
 
 /// Builds a call on the open file `raw`.
@@ -2533,7 +2533,7 @@ fn descriptor<C>(
 /// Builds a call on `path` resolved against `dir`.
 fn locate<C>(
   dir: RawResource,
-  path: &'static OsString,
+  path: &'static CString,
   build: impl FnOnce(&'static Descriptor, &'static str) -> C,
 ) -> Result<C, isize> {
   let path = text(path)?;
@@ -2547,8 +2547,8 @@ fn locate<C>(
 
 /// Builds a call on two paths, each resolved against its own directory.
 fn locate2<C>(
-  (old_dir, old_path): (RawResource, &'static OsString),
-  (new_dir, new_path): (RawResource, &'static OsString),
+  (old_dir, old_path): (RawResource, &'static CString),
+  (new_dir, new_path): (RawResource, &'static CString),
   build: impl FnOnce(
     &'static Descriptor,
     &'static str,
