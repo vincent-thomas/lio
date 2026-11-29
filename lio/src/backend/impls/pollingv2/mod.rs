@@ -300,6 +300,19 @@ impl Poller {
     result == EAGAIN_NEG || result == EWOULDBLOCK_NEG
   }
 
+  /// What a nonblocking connect's own result says: `None` while the
+  /// connection is being made, the result to report otherwise.
+  ///
+  /// Only `EINPROGRESS` says a connection is under way. `EAGAIN` says none
+  /// was started: the listener's queue is full (a Unix socket on Linux), or
+  /// there is no local port or route for it (TCP). The socket stays
+  /// unconnected, so waiting for it to be writable either waits forever (a
+  /// kqueue reports no such socket writable) or wakes at once and finds no
+  /// error, as if it had connected (epoll).
+  fn connect_finished(result: isize) -> Option<isize> {
+    (result != -(libc::EINPROGRESS as isize)).then_some(result)
+  }
+
   /// Has the OS watch `fd` for `interest` too, under `registration`'s key,
   /// and look at it again.
   fn watch(
@@ -1550,19 +1563,9 @@ impl IoBackend for Poller {
         len,
       ));
 
-      match result {
-        0 => {
-          report(done, key, 0);
-          return started;
-        }
-        #[allow(unreachable_patterns)]
-        EAGAIN_NEG | EWOULDBLOCK_NEG => {}
-        #[cfg(unix)]
-        x if x == -(libc::EINPROGRESS as isize) => {}
-        _ => {
-          report(done, key, result);
-          return started;
-        }
+      if let Some(result) = Self::connect_finished(result) {
+        report(done, key, result);
+        return started;
       }
     }
 
