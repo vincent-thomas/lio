@@ -48,8 +48,12 @@ fn a_success_ends_the_backoff() {
 }
 
 fn read(offset: Option<u64>) -> Op {
+  read_on(&Resource::cwd(), offset)
+}
+
+fn read_on(fd: &Resource, offset: Option<u64>) -> Op {
   Op::Read {
-    fd: Resource::cwd(),
+    fd: fd.clone(),
     iovecs: NonNull::dangling(),
     iov_count: 1,
     offset,
@@ -76,6 +80,14 @@ fn write() -> Op {
   }
 }
 
+/// A file of its own, and the number of its descriptor.
+fn file() -> (Resource, isize) {
+  let fd =
+    std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+  let number = fd.as_raw_fd() as isize;
+  (Resource::from(fd), number)
+}
+
 /// Whether `tries` makes the try of `op`, which then has `result`.
 fn made(tries: &mut Tries, op: &Op, result: Option<isize>) -> bool {
   let mut made = false;
@@ -95,7 +107,7 @@ fn a_try_that_is_made_returns_its_result() {
 }
 
 #[test]
-fn reads_opens_and_file_starts_back_off_apart() {
+fn reads_and_file_starts_back_off_apart() {
   let mut tries = Tries::default();
   let start = read(Some(0));
   let within = read(Some(4096));
@@ -103,26 +115,80 @@ fn reads_opens_and_file_starts_back_off_apart() {
   // nothing else.
   assert!(made(&mut tries, &start, None));
   assert!(made(&mut tries, &within, Some(4096)));
-  assert!(made(&mut tries, &open(), Some(3)));
   assert!(!made(&mut tries, &start, Some(0)));
   assert!(made(&mut tries, &start, Some(0)));
 
-  // The same for a read within a file, and for an open.
+  // The same for a read within a file.
   assert!(made(&mut tries, &within, None));
   assert!(!made(&mut tries, &within, Some(4096)));
   assert!(made(&mut tries, &start, Some(0)));
-  assert!(made(&mut tries, &open(), None));
-  assert!(!made(&mut tries, &open(), Some(3)));
   assert!(made(&mut tries, &within, Some(4096)));
-  assert!(made(&mut tries, &open(), Some(3)));
 }
 
 #[test]
 fn other_operations_are_always_tried() {
   let mut tries = Tries::default();
-  for op in [write(), read(None)] {
+  for op in [write(), read(None), open()] {
     for _ in 0..10 {
       assert!(made(&mut tries, &op, None));
     }
   }
+}
+
+#[test]
+fn the_first_read_of_a_file_opened_through_the_ring_is_not_tried() {
+  let mut tries = Tries::default();
+  let (cold, cold_fd) = file();
+  let (warm, _) = file();
+  tries.opened(cold_fd, true);
+  assert!(!made(&mut tries, &read_on(&cold, Some(0)), Some(0)));
+  // That was no failure: the next read at a file's start is tried.
+  assert!(made(&mut tries, &read_on(&warm, Some(0)), Some(0)));
+  // Nor are the file's later reads held back.
+  assert!(made(&mut tries, &read_on(&cold, Some(0)), Some(0)));
+
+  // At any offset.
+  tries.opened(cold_fd, true);
+  assert!(!made(&mut tries, &read_on(&cold, Some(4096)), Some(0)));
+  assert!(made(&mut tries, &read_on(&cold, Some(4096)), Some(0)));
+}
+
+#[test]
+fn an_open_that_returns_the_number_again_clears_it() {
+  let mut tries = Tries::default();
+  let (file, fd) = file();
+  // Opened by a try.
+  tries.opened(fd, true);
+  assert!(made(&mut tries, &open(), Some(fd)));
+  assert!(made(&mut tries, &read_on(&file, Some(0)), Some(0)));
+  // Opened by a call that may create the file.
+  tries.opened(fd, true);
+  tries.opened(fd, false);
+  assert!(made(&mut tries, &read_on(&file, Some(0)), Some(0)));
+}
+
+#[test]
+fn what_is_no_descriptor_marks_nothing() {
+  let mut tries = Tries::default();
+  // An open that failed, and the descriptor of the working directory.
+  tries.opened(-(libc::ENOENT as isize), true);
+  tries.opened(libc::AT_FDCWD as isize, true);
+  assert!(made(&mut tries, &read(Some(0)), Some(0)));
+  assert!(tries.cold.words.is_empty());
+}
+
+#[test]
+fn numbers_past_the_first_word_are_kept() {
+  let mut cold = ColdFiles::default();
+  cold.set(1000, true);
+  cold.set(63, true);
+  assert!(!cold.take(64));
+  assert!(cold.take(1000));
+  assert!(!cold.take(1000));
+  assert!(cold.take(63));
+  // Clearing a number past the end allocates nothing.
+  let mut cold = ColdFiles::default();
+  cold.set(1000, false);
+  assert!(cold.words.is_empty());
+  assert!(!cold.take(1000));
 }

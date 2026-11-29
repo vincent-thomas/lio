@@ -50,7 +50,7 @@ mod try_tests;
 #[derive(Debug)]
 struct PendingOp {
   /// Holds the operation's resources until the kernel reports the request.
-  _op: Op,
+  op: Op,
   lowered: LoweredState,
 }
 
@@ -506,9 +506,17 @@ impl TryGate {
   }
 }
 
-/// A `TryGate` for each kind of try that fails when the data or path is not
-/// cached.
+/// Which reads are worth trying on this thread.
 ///
+/// A file whose open the kernel's path cache could not serve was not looked
+/// at lately, so its data is almost never cached either: its first read is
+/// not tried (`ColdFiles`). That says nothing about the files around it,
+/// which a backoff over all reads would hold back too when cached and cold
+/// files are mixed. Opens are always tried, so that each one says which it
+/// is: a failed open costs a system call, and starts no I/O.
+///
+/// What the opens do not tell, a `TryGate` learns: a file whose path is
+/// cached and whose data is not, as after the kernel drops only page cache.
 /// The read that starts a file is kept apart from the reads that go on from
 /// within it. When files are cold the first fails and the rest mostly do
 /// not, as the first one's readahead brought them in: sharing a gate, the
@@ -520,22 +528,32 @@ struct Tries {
   file_starts: TryGate,
   /// Reads at any other offset. A read at the file position is not tried.
   reads: TryGate,
-  /// Opens of a path that is resolved through the kernel's cache.
-  opens: TryGate,
+  /// Files opened through the ring, until their first read.
+  cold: ColdFiles,
 }
 
 impl Tries {
-  /// Makes `attempt`, the try of `op`, if its kind's gate admits it, and
-  /// returns its result. `None` when it was not made, or failed.
+  /// Makes `attempt`, the try of `op`, if it is worth making, and returns
+  /// its result. `None` when it was not made, or failed.
   fn make(
     &mut self,
     op: &Op,
     attempt: impl FnOnce() -> Option<isize>,
   ) -> Option<isize> {
     let gate = match op {
-      Op::Read { offset: Some(0), .. } => &mut self.file_starts,
-      Op::Read { offset: Some(_), .. } => &mut self.reads,
-      Op::OpenAt { .. } => &mut self.opens,
+      Op::Read { fd, offset: Some(offset), .. } => {
+        if self.cold.take(fd.as_raw_fd()) {
+          return None;
+        }
+        if *offset == 0 { &mut self.file_starts } else { &mut self.reads }
+      }
+      Op::OpenAt { .. } => {
+        let opened = attempt();
+        if let Some(fd) = opened {
+          self.opened(fd, false);
+        }
+        return opened;
+      }
       _ => return attempt(),
     };
     if !gate.admit() {
@@ -544,6 +562,66 @@ impl Tries {
     let result = attempt();
     gate.record(result.is_some());
     result
+  }
+
+  /// An open finished with `result`: through the ring when `cold`, which
+  /// is when the kernel's path cache could not serve its try.
+  fn opened(&mut self, result: isize, cold: bool) {
+    self.cold.set(result, cold);
+  }
+}
+
+/// The descriptors of files opened through the ring that have not been read
+/// since, one bit for each descriptor number.
+///
+/// Every open the backend makes sets or clears the bit of the number it
+/// returns, so a number the kernel hands out again is not taken for the file
+/// that had it before. A descriptor made some other way (a socket, one taken
+/// from outside lio) may find a bit left from a file that was closed without
+/// being read: its first positional read then goes to the ring untried,
+/// which is slower but no less correct.
+#[derive(Debug, Default)]
+struct ColdFiles {
+  words: Vec<u64>,
+}
+
+impl ColdFiles {
+  /// Where `fd`'s bit is: a word and the bit in it. `None` for a value that
+  /// is no descriptor.
+  fn place(fd: impl TryInto<usize>) -> Option<(usize, u64)> {
+    let fd = fd.try_into().ok()?;
+    Some((fd / 64, 1 << (fd % 64)))
+  }
+
+  /// Marks `fd` cold, or not.
+  fn set(&mut self, fd: isize, cold: bool) {
+    let Some((word, bit)) = Self::place(fd) else {
+      return;
+    };
+    if cold && word >= self.words.len() {
+      self.words.resize(word + 1, 0);
+    }
+    let Some(word) = self.words.get_mut(word) else {
+      return;
+    };
+    if cold {
+      *word |= bit;
+    } else {
+      *word &= !bit;
+    }
+  }
+
+  /// Whether `fd` was marked cold; it no longer is.
+  fn take(&mut self, fd: std::os::fd::RawFd) -> bool {
+    let Some((word, bit)) = Self::place(fd) else {
+      return false;
+    };
+    let Some(word) = self.words.get_mut(word) else {
+      return false;
+    };
+    let cold = *word & bit != 0;
+    *word &= !bit;
+    cold
   }
 }
 
@@ -690,13 +768,14 @@ impl IoUring {
   /// being dropped: nobody is left to report to.
   #[inline]
   fn reap(&mut self, user_data: u64, result: i32, done: Option<&mut Done<'_>>) {
-    Self::reap_in(&mut self.pending, user_data, result, done);
+    Self::reap_in(&mut self.pending, &mut self.tries, user_data, result, done);
   }
 
   /// [`reap`](Self::reap), with the ring borrowed elsewhere.
   #[inline]
   fn reap_in(
     pending: &mut PerOp<PendingOp>,
+    tries: &mut Tries,
     user_data: u64,
     result: i32,
     done: Option<&mut Done<'_>>,
@@ -710,6 +789,10 @@ impl IoUring {
       return;
     };
     pending.lowered.finalize(result);
+    // Only an open whose try failed goes on the ring: see `Tries`.
+    if let Op::OpenAt { .. } = pending.op {
+      tries.opened(result as isize, true);
+    }
     let Some(done) = done else {
       return;
     };
@@ -1296,8 +1379,8 @@ impl IoUring {
   /// of 32 TCP transfers 10% slower, and UDP 15%. A send that is tried here
   /// usually succeeds, and is faster than taking a slot on the ring.
   ///
-  /// A read or open that fails because what it needs is not cached costs
-  /// more than it saves, so those are tried only as `tries` admits.
+  /// A read that fails because its data is not cached costs more than it
+  /// saves, so reads are tried only as `tries` admits.
   ///
   /// `None` means the kernel would have had to wait, cannot promise not to,
   /// or failed, or the try was not made: the request then goes on the ring,
@@ -1370,6 +1453,9 @@ impl IoUring {
     if let LoweredState::Path(state) = &lowered {
       // SAFETY: `state` points into an arena that outlives this call.
       if let Some(result) = Self::path_here(op, unsafe { state.as_ref() }) {
+        if let Op::OpenAt { .. } = op {
+          tries.opened(result, false);
+        }
         return Some(result);
       }
     }
@@ -1796,7 +1882,7 @@ impl IoBackend for IoUring {
     }
     // Kept until the kernel reports the request.
     let op = mem::replace(op, Op::Nop);
-    self.pending.insert(key, PendingOp { _op: op, lowered });
+    self.pending.insert(key, PendingOp { op, lowered });
     self.needs_submit = true;
     if let Some(profile) = self.profile.as_mut() {
       profile.submitted_ops += 1;
@@ -1867,13 +1953,14 @@ impl IoBackend for IoUring {
       loop {
         // What the ring holds is read in place, then `try_wait` brings in
         // what the kernel held back, if anything, until nothing is left.
-        let Self { ring, pending, .. } = self;
+        let Self { ring, pending, tries, .. } = self;
         let Some(ring) = ring.as_mut() else {
           unreachable!("IoUring: a completion came from no ring");
         };
         ring.drain_ready(|completion| {
           Self::reap_in(
             pending,
+            tries,
             completion.user_data(),
             completion.result(),
             Some(&mut *done),
