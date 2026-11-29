@@ -474,7 +474,8 @@ impl Clock {
   }
 
   /// Empties a wheel slot, and returns the first timer that was in it.
-  /// The rest follow by `next`, back round to that one.
+  /// The rest follow by `next`, back round to that one, and the last is
+  /// that one's `prev`.
   fn take_slot(&mut self, level: usize, slot: usize) -> u32 {
     let wheel = &mut self.levels[level];
     let head = std::mem::replace(&mut wheel.heads[slot], NIL);
@@ -505,8 +506,11 @@ impl Clock {
     if head == NIL {
       return;
     }
+    // End the list at its last timer, so that the walk ends at `NIL`.
+    let tail = self.timers[head as usize].prev;
+    self.timers[tail as usize].next = NIL;
     let mut at = head;
-    loop {
+    while at != NIL {
       // Read before the timer is put elsewhere.
       let next = self.timers[at as usize].next;
       let timer = &mut self.timers[at as usize];
@@ -518,9 +522,6 @@ impl Clock {
         // A level-0 slot holds the timers due at the tick it is processed.
         assert!(level != 0, "clock: timer {} in level 0 not due", timer.id);
         self.link(at as usize, deadline);
-      }
-      if next == head {
-        break;
       }
       at = next;
     }
