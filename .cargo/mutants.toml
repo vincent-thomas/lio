@@ -32,6 +32,9 @@ exclude_re = [
   # passed, which next comes round at its deadline rounded down to that
   # level's granularity: when the next level up would hand it down too.
   "replace < with <= in Clock::place",
+  # Level 3's first slot is one of its busy slots, which the loop after the
+  # one over the lower levels looks at anyway.
+  "replace - with / in Clock::earliest_active_deadline",
 ]
 # Each mutant builds and runs these only: the core suites, which drive the
 # scripted backend (`model` also runs one copy on the simulated one). The real-backend integration suites barely touch the
