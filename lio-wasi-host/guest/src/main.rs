@@ -517,6 +517,42 @@ fn churn(set: &mut WaitableSet, dir: &Descriptor, count: usize) -> String {
   format!("{count} files made, written, checked and removed")
 }
 
+/// Writes `count` 100-byte pieces to `seen.bin` through one stream, which
+/// stays open, and checks after each that the file already holds them:
+/// its size by `stat-at`, and its bytes read back through a second stream.
+/// A host that gathers small writes must flush before both.
+fn seen(set: &mut WaitableSet, dir: &Descriptor, count: usize) -> String {
+  let how = OpenFlags::CREATE | OpenFlags::TRUNCATE;
+  let flags = DescriptorFlags::READ | DescriptorFlags::WRITE;
+  let file = open(set, dir, "seen.bin", how, flags);
+  let (writer, reader) = lio_wasi::stream();
+  let mut status = StreamStatus::new(file.write_via_stream(reader, 0));
+  let writer = set.add_writer(writer);
+  let piece: Vec<u8> = (0..100u8).collect();
+  for written in 1..=count {
+    assert_eq!(write(set, writer, &piece).count(), piece.len());
+    let mut stat = StatAt::new(dir, PathFlags::empty(), "seen.bin");
+    run(set, &mut stat);
+    match stat.result() {
+      Some(Ok(stat)) => assert_eq!(stat.size, (written * piece.len()) as u64),
+      other => panic!("stat-at failed: {:?}", other.map(|r| r.map(|_| ()))),
+    }
+  }
+  let (back, _back_status) = file.read_via_stream(0);
+  let back = set.add_reader(back);
+  let mut buf = vec![0u8; count * piece.len()];
+  read_all(set, back, &mut buf);
+  assert!(buf.chunks(piece.len()).all(|chunk| chunk == piece.as_slice()));
+  let _ = set.close_reader(back);
+  assert_eq!(set.close_writer(writer), Ok(None));
+  read_status(set, &mut status);
+  assert!(matches!(status.result(), Some(Ok(()))));
+  let mut unlink = UnlinkFileAt::new(dir, "seen.bin");
+  run(set, &mut unlink);
+  assert!(matches!(unlink.result(), Some(Ok(()))));
+  format!("{count} writes, each seen at once by stat-at and by a read")
+}
+
 fn main() {
   let arguments = lio_wasi::cli::environment::get_arguments();
   let workload = arguments.get(1).map_or("", String::as_str).to_owned();
@@ -536,6 +572,7 @@ fn main() {
     "echo" => echo(&mut set, count),
     "conns" => conns(&mut set, count),
     "churn" => churn(&mut set, dir(), count),
+    "seen" => seen(&mut set, dir(), count),
     "stat" => stat(&mut set, dir(), count),
     "open" => open_close(&mut set, dir(), count),
     "nofollow" => open_nofollow(&mut set, dir(), count),

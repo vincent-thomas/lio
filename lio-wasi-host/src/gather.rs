@@ -1,0 +1,228 @@
+//! Small writes to a file, gathered into one system call.
+//!
+//! A guest that writes a file a few KiB at a time would make a system call
+//! for every write. A file stream's writes smaller than [`GATHER`] are
+//! copied into its [`Gathered`] buffer instead, and the guest's write is
+//! over at once. The buffer goes to the kernel as one write when it holds
+//! [`GATHER`] bytes, when a larger write comes, and when the stream ends.
+//!
+//! The guest never sees a file without its own writes: every filesystem
+//! call it makes, and every read from a file stream, first waits until
+//! every buffer on this thread has been written ([`settled`]). Two things
+//! do change, as with any buffered writer:
+//!
+//! - Another process sees the bytes only once they are flushed.
+//! - A write that fails is reported on the stream's next write, or in its
+//!   status, not on the guest write whose bytes it carried.
+
+use std::cell::{Cell, RefCell};
+use std::future::poll_fn;
+use std::io;
+use std::rc::{Rc, Weak};
+use std::task::{Context, Poll, Waker};
+
+use lio::api;
+use lio::api::resource::Resource;
+
+use crate::lend::count;
+use crate::local::Local;
+
+/// Writes smaller than this are gathered, and a buffer this full is
+/// flushed.
+pub(crate) const GATHER: usize = 64 * 1024;
+
+thread_local! {
+  /// Every buffer on this thread, for [`settled`] to flush.
+  static ALL: RefCell<Vec<Weak<Gathered>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What [`Gathered::end`] runs once every write has come back: with the
+/// first error, if one failed.
+type Ended = Box<dyn FnOnce(Option<io::Error>)>;
+
+/// One file stream's gathered writes.
+pub(crate) struct Gathered {
+  file: Resource,
+  /// Bytes the guest wrote and the kernel has not been given, which go at
+  /// `offset`.
+  buf: RefCell<Vec<u8>>,
+  offset: Cell<u64>,
+  /// A buffer back from the kernel, for the next flush.
+  spare: RefCell<Vec<u8>>,
+  /// Writes given to the kernel that have not come back.
+  in_flight: Cell<usize>,
+  /// The first write that failed, until the stream reports it.
+  error: Cell<Option<io::Error>>,
+  /// Woken when the last write in flight comes back.
+  waiting: RefCell<Vec<Waker>>,
+  /// Set once the stream has ended.
+  ended: Cell<Option<Ended>>,
+}
+
+/// A stream's [`Gathered`], where a `Send` value has to hold it.
+pub(crate) type GatheredRef = Local<Rc<Gathered>>;
+
+impl Gathered {
+  /// A buffer for writes to `file`, the first of them at `offset`.
+  pub(crate) fn new(file: Resource, offset: u64) -> GatheredRef {
+    let gathered = Rc::new(Self {
+      file,
+      buf: RefCell::new(Vec::new()),
+      offset: Cell::new(offset),
+      spare: RefCell::new(Vec::new()),
+      in_flight: Cell::new(0),
+      error: Cell::new(None),
+      waiting: RefCell::new(Vec::new()),
+      ended: Cell::new(None),
+    });
+    ALL.with(|all| {
+      let mut all = all.borrow_mut();
+      all.retain(|weak| weak.strong_count() > 0);
+      all.push(Rc::downgrade(&gathered));
+    });
+    Local::new(gathered)
+  }
+
+  /// Takes the first write that failed, to report it.
+  pub(crate) fn take_error(&self) -> Option<io::Error> {
+    self.error.take()
+  }
+
+  /// Whether a flush is still in flight with the buffer full again: the
+  /// next write waits until it comes back.
+  pub(crate) fn is_full(&self, cx: &mut Context<'_>) -> bool {
+    let full = self.in_flight.get() > 0 && self.buf.borrow().len() >= GATHER;
+    if full {
+      self.waiting.borrow_mut().push(cx.waker().clone());
+    }
+    full
+  }
+
+  /// Copies `data` in. It goes at `at`, where the stream is: the buffer
+  /// starts there if it is empty. Flushes once the buffer holds
+  /// [`GATHER`] bytes.
+  pub(crate) fn push(self: &Rc<Self>, at: u64, data: &[u8]) {
+    count(|stats| stats.writes_gathered += 1);
+    let full = {
+      let mut buf = self.buf.borrow_mut();
+      if buf.is_empty() {
+        self.offset.set(at);
+        if buf.capacity() == 0 {
+          *buf = std::mem::take(&mut *self.spare.borrow_mut());
+        }
+      }
+      buf.extend_from_slice(data);
+      buf.len() >= GATHER
+    };
+    if full {
+      self.flush();
+    }
+  }
+
+  /// Gives the kernel what the buffer holds.
+  pub(crate) fn flush(self: &Rc<Self>) {
+    let buf = std::mem::take(&mut *self.buf.borrow_mut());
+    if buf.is_empty() {
+      *self.buf.borrow_mut() = buf;
+      return;
+    }
+    let at = self.offset.get();
+    self.offset.set(at + buf.len() as u64);
+    self.in_flight.set(self.in_flight.get() + 1);
+    self.write(at, buf);
+  }
+
+  /// Writes `buf` at `at`, and all of it: what a short write leaves is
+  /// written again.
+  fn write(self: &Rc<Self>, at: u64, buf: Vec<u8>) {
+    count(|stats| stats.flushes += 1);
+    let me = Rc::clone(self);
+    // The task runs whether or not its handle is kept.
+    let _task = api::write_at(&self.file, buf, at).when_done(
+      move |(written, mut buf): (io::Result<usize>, Vec<u8>)| {
+        match written {
+          Ok(n) if n > 0 && n < buf.len() => {
+            buf.drain(..n);
+            me.write(at + n as u64, buf);
+            return;
+          }
+          Ok(n) if n == buf.len() => {}
+          Ok(_) => me.failed(io::Error::from(io::ErrorKind::WriteZero)),
+          Err(error) => me.failed(error),
+        }
+        me.returned(buf);
+      },
+    );
+  }
+
+  fn failed(&self, error: io::Error) {
+    let first = self.error.take().unwrap_or(error);
+    self.error.set(Some(first));
+  }
+
+  /// One write in flight came back. Its buffer is kept for the next.
+  fn returned(&self, mut buf: Vec<u8>) {
+    if buf.capacity() <= 2 * GATHER {
+      buf.clear();
+      *self.spare.borrow_mut() = buf;
+    }
+    self.in_flight.set(self.in_flight.get() - 1);
+    if self.in_flight.get() > 0 {
+      return;
+    }
+    let waiting = std::mem::take(&mut *self.waiting.borrow_mut());
+    for waker in waiting {
+      waker.wake();
+    }
+    if let Some(ended) = self.ended.take() {
+      ended(self.error.take());
+    }
+  }
+
+  /// The stream has ended: flushes, and runs `ended` once every write has
+  /// come back.
+  pub(crate) fn end(self: &Rc<Self>, ended: Ended) {
+    self.flush();
+    if self.in_flight.get() == 0 {
+      ended(self.error.take());
+    } else {
+      self.ended.set(Some(ended));
+    }
+  }
+
+  fn is_settled(&self) -> bool {
+    self.in_flight.get() == 0 && self.buf.borrow().is_empty()
+  }
+}
+
+/// Flushes every buffer on this thread, and is ready once every write has
+/// come back.
+pub(crate) fn poll_settled(cx: &mut Context<'_>) -> Poll<()> {
+  let live: Vec<Rc<Gathered>> = ALL.with(|all| {
+    let mut all = all.borrow_mut();
+    all.retain(|weak| weak.strong_count() > 0);
+    all.iter().filter_map(Weak::upgrade).filter(|g| !g.is_settled()).collect()
+  });
+  let mut busy = false;
+  for gathered in &live {
+    gathered.flush();
+    if gathered.in_flight.get() > 0 {
+      gathered.waiting.borrow_mut().push(cx.waker().clone());
+      busy = true;
+    }
+  }
+  if busy { Poll::Pending } else { Poll::Ready(()) }
+}
+
+/// [`poll_settled`] as a future: what each filesystem call awaits first.
+pub(crate) async fn settled() {
+  poll_fn(poll_settled).await;
+}
+
+/// Whether a write is in flight anywhere on this thread: one a stream
+/// started as it ended may still be.
+pub(crate) fn is_writing() -> bool {
+  ALL.with(|all| {
+    all.borrow().iter().filter_map(Weak::upgrade).any(|g| !g.is_settled())
+  })
+}

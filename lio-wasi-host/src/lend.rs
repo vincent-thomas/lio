@@ -126,6 +126,14 @@ impl<T: 'static> Drop for Store<T> {
     self.lending.close();
     // SAFETY: dropped once, here, and not used again.
     unsafe { ManuallyDrop::drop(&mut self.store) };
+    // Streams the store held flushed what they had gathered as they went.
+    // The bytes are the guest's writes, so they are written before the
+    // store is gone.
+    while crate::gather::is_writing() {
+      if self.lio.run_timeout(Duration::from_millis(10)).is_err() {
+        return;
+      }
+    }
   }
 }
 
@@ -136,6 +144,8 @@ thread_local! {
       reads_copied: 0,
       writes_lent: 0,
       writes_copied: 0,
+      writes_gathered: 0,
+      flushes: 0,
     })
   };
 }
@@ -151,6 +161,10 @@ pub struct Stats {
   pub writes_lent: usize,
   /// Writes copied to a host buffer first.
   pub writes_copied: usize,
+  /// Small writes to a file, gathered into a buffer (`crate::gather`).
+  pub writes_gathered: usize,
+  /// Writes of gathered buffers given to the kernel.
+  pub flushes: usize,
 }
 
 /// The counts so far, on this thread.

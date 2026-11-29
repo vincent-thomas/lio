@@ -79,10 +79,14 @@ impl Descriptor {
 
 type Fs<T> = wasmtime::Result<Result<T, ErrorCode>>;
 
-fn get<T>(
+/// The descriptor `fd` names, once every gathered write is in its file
+/// (`crate::gather`): each filesystem call starts here, so the guest sees
+/// its own writes.
+async fn get<T>(
   accessor: &Accessor<T, LioWasi>,
   fd: &Handle<Descriptor>,
 ) -> wasmtime::Result<Descriptor> {
+  crate::gather::settled().await;
   accessor.with(|mut store| Ok(store.get().table.get(fd)?.clone()))
 }
 
@@ -446,7 +450,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     _advice: Advice,
   ) -> Fs<()> {
     // Advice changes no result, and lio has no operation for it.
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok(if descriptor.is_dir() { Err(ErrorCode::BadDescriptor) } else { Ok(()) })
   }
 
@@ -455,7 +459,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
   ) -> Fs<()> {
     // lio syncs data and metadata together.
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok(op(api::fsync(&descriptor.resource)).await.map_err(|e| fs_error(&e)))
   }
 
@@ -463,14 +467,14 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     accessor: &Accessor<T, Self>,
     fd: Handle<Descriptor>,
   ) -> Fs<DescriptorFlags> {
-    Ok(Ok(get(accessor, &fd)?.flags))
+    Ok(Ok(get(accessor, &fd).await?.flags))
   }
 
   async fn get_type(
     accessor: &Accessor<T, Self>,
     fd: Handle<Descriptor>,
   ) -> Fs<DescriptorType> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok(
       op(api::fstat(&descriptor.resource))
         .await
@@ -484,7 +488,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     size: Filesize,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     if descriptor.is_dir() {
       return Ok(Err(ErrorCode::BadDescriptor));
     }
@@ -500,7 +504,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     access: NewTimestamp,
     modification: NewTimestamp,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     // The system lets a file's owner set its times through any descriptor.
     // Here it takes the right to change what the descriptor names.
     let may = if descriptor.is_dir() {
@@ -556,7 +560,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     accessor: &Accessor<T, Self>,
     fd: Handle<Descriptor>,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok(op(api::fsync(&descriptor.resource)).await.map_err(|e| fs_error(&e)))
   }
 
@@ -565,7 +569,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     at: String,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok(
       async {
         let dir = descriptor.dir_mut()?;
@@ -581,7 +585,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     accessor: &Accessor<T, Self>,
     fd: Handle<Descriptor>,
   ) -> Fs<DescriptorStat> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok(rustix::fs::fstat(&descriptor.resource).map(stat).map_err(errno))
   }
 
@@ -591,7 +595,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     path_flags: PathFlags,
     at: String,
   ) -> Fs<DescriptorStat> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok((|| {
       let dir = descriptor.dir()?;
       rustix::fs::statat(dir, path(&at)?, at_flags(path_flags))
@@ -608,7 +612,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     access: NewTimestamp,
     modification: NewTimestamp,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok((|| {
       let dir = descriptor.dir_mut()?;
       let times = timestamps(access, modification)?;
@@ -625,7 +629,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     new_fd: Handle<Descriptor>,
     new_path: String,
   ) -> Fs<()> {
-    let (old, new) = (get(accessor, &fd)?, get(accessor, &new_fd)?);
+    let (old, new) = (get(accessor, &fd).await?, get(accessor, &new_fd).await?);
     Ok(
       async {
         if old_path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
@@ -652,7 +656,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     open_flags: OpenFlags,
     flags: DescriptorFlags,
   ) -> Fs<Handle<Descriptor>> {
-    let parent = get(accessor, &fd)?;
+    let parent = get(accessor, &fd).await?;
     let opened = async {
       let dir = parent.dir()?;
       let at = path(&at)?;
@@ -726,7 +730,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     at: String,
   ) -> Fs<String> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok(
       async {
         let buf = Vec::with_capacity(4096);
@@ -744,7 +748,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     at: String,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok(
       async {
         let dir = descriptor.dir_mut()?;
@@ -763,7 +767,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     new_fd: Handle<Descriptor>,
     new_path: String,
   ) -> Fs<()> {
-    let (old, new) = (get(accessor, &fd)?, get(accessor, &new_fd)?);
+    let (old, new) = (get(accessor, &fd).await?, get(accessor, &new_fd).await?);
     Ok(
       async {
         let rename = api::renameat(
@@ -784,7 +788,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     old_path: String,
     new_path: String,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok(
       async {
         let dir = descriptor.dir_mut()?;
@@ -807,7 +811,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     at: String,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok(
       async {
         let dir = descriptor.dir_mut()?;
@@ -824,7 +828,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     other: Handle<Descriptor>,
   ) -> wasmtime::Result<bool> {
-    let (a, b) = (get(accessor, &fd)?, get(accessor, &other)?);
+    let (a, b) = (get(accessor, &fd).await?, get(accessor, &other).await?);
     let (a, b) =
       (rustix::fs::fstat(&a.resource)?, rustix::fs::fstat(&b.resource)?);
     Ok(a.st_dev == b.st_dev && a.st_ino == b.st_ino)
@@ -834,7 +838,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     accessor: &Accessor<T, Self>,
     fd: Handle<Descriptor>,
   ) -> Fs<MetadataHashValue> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok(
       rustix::fs::fstat(&descriptor.resource)
         .map(|stat| hash(&stat))
@@ -848,7 +852,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     path_flags: PathFlags,
     at: String,
   ) -> Fs<MetadataHashValue> {
-    let descriptor = get(accessor, &fd)?;
+    let descriptor = get(accessor, &fd).await?;
     Ok((|| {
       let dir = descriptor.dir()?;
       rustix::fs::statat(dir, path(&at)?, at_flags(path_flags))
