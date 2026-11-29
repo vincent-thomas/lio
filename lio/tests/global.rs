@@ -1,4 +1,5 @@
 //! The thread-local global `Lio`.
+#![cfg(feature = "backend_impls")]
 
 use lio::{Lio, install_global, uninstall_global};
 

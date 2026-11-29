@@ -14,7 +14,7 @@
 //! - [`TcpListener`]: High-level TCP server for accepting incoming connections
 //! - [`TcpStream`]: High-level TCP client/server connection
 //! - [`UdpSocket`]: High-level UDP socket for datagram send/receive
-//! - [`ops`]: Low-level async operations (advanced users only)
+//! - `ops`: Low-level async operations (advanced users only)
 //!
 //! # Async Design
 //!
@@ -73,7 +73,7 @@
 //! # Unix Domain Sockets
 //!
 //! Unix domain sockets are supported on Unix-like platforms via the `unix`
-//! feature. See the [`unix`](unix) module for details.
+//! feature. See [`UnixListener`] and [`UnixStream`] for details.
 //!
 //! # See Also
 //!

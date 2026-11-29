@@ -2085,6 +2085,7 @@ mod tests {
   /// A removed timer can leave its deadline as the earliest of the wheel
   /// slot it shared. Waking then brings nothing, and `run` waits on.
   #[test]
+  #[cfg(feature = "backend_impls")]
   #[cfg_attr(miri, ignore = "needs a real backend")]
   fn a_run_waits_on_past_a_removed_timer_s_deadline() {
     let lio = Lio::new(4).unwrap();

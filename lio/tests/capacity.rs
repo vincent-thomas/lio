@@ -1,5 +1,6 @@
 //! Going over `Lio::new(cap)` must not panic: futures wait for a free slot,
 //! and `when_done` / `send` / `send_with` queue the operation.
+#![cfg(feature = "backend_impls")]
 
 use lio::ready;
 use std::cell::RefCell;

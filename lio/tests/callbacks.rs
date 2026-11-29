@@ -1,6 +1,7 @@
 //! User code that runs on completion (callbacks and task wake-ups) must be
 //! free to use the same `Lio`: schedule follow-ups, drop operations, or drive
 //! the loop.
+#![cfg(feature = "backend_impls")]
 
 use std::cell::{Cell, RefCell};
 use std::future::{Future, IntoFuture};

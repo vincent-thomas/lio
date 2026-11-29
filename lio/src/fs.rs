@@ -447,7 +447,7 @@ const REMOVE_DIR_ALL_CONCURRENCY: usize = 16;
 /// Recursive directory-removal operation specialized to return `()`.
 ///
 /// The files of a directory are removed concurrently, up to
-/// [`REMOVE_DIR_ALL_CONCURRENCY`] at a time. Its subdirectories are removed
+/// `REMOVE_DIR_ALL_CONCURRENCY` at a time. Its subdirectories are removed
 /// one after another, so the number of open directories stays the depth of
 /// the tree.
 pub struct RemoveDirAll {
