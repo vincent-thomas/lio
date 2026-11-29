@@ -219,6 +219,7 @@ macro_rules! leaf {
 /// [`AsResource`](crate::api::resource::AsResource) and
 /// [`FromResource`](crate::api::resource::FromResource) for a newtype over a
 /// `Resource`, or over another newtype that has them.
+#[cfg(feature = "high")]
 macro_rules! resource_newtype {
   ($ty:ident(Resource)) => {
     impl crate::api::resource::IntoResource for $ty {
