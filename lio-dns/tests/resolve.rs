@@ -101,9 +101,17 @@ struct Server {
 impl Server {
   fn udp(
     count: usize,
+    answer: impl FnMut(&UdpSocket, SocketAddr, &Message) + Send + 'static,
+  ) -> Self {
+    Self::udp_on(UdpSocket::bind("127.0.0.1:0").unwrap(), count, answer)
+  }
+
+  /// [`udp`](Self::udp), answering on `socket`.
+  fn udp_on(
+    socket: UdpSocket,
+    count: usize,
     mut answer: impl FnMut(&UdpSocket, SocketAddr, &Message) + Send + 'static,
   ) -> Self {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let addr = socket.local_addr().unwrap();
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -311,12 +319,19 @@ fn a_failing_nameserver_is_passed_over() {
 fn a_truncated_answer_is_asked_again_over_tcp() {
   let lio = Lio::new(64).unwrap();
   let _guard = install_global(lio.clone());
-  let server = Server::udp(1, |socket, from, request| {
+  // The same port for both: the one the OS gave TCP may be taken for UDP,
+  // so ask again until it is not.
+  let (tcp, udp) = loop {
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()) {
+      break (tcp, udp);
+    }
+  };
+  let server = Server::udp_on(udp, 1, |socket, from, request| {
     let mut truncated = reply(request, ResponseCode::NoError, vec![]);
     truncated.metadata.truncation = true;
     socket.send_to(&truncated.to_vec().unwrap(), from).unwrap();
   });
-  let tcp = TcpListener::bind(server.addr).unwrap();
   let tcp_server = thread::spawn(move || {
     let (mut stream, _) = tcp.accept().unwrap();
     let mut len = [0; 2];
