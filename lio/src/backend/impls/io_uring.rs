@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bumpalo::Bump;
 use lio_uring::{
-  Entry, Errno, LioUring,
+  Entry, Errno, LioUring, SqeFlags,
   operation::{
     Accept, AsyncCancel, Bind, Connect, Fsync, LinkAt, Listen, MkDirAt, Nop,
     OpenAt, Readv, Recv, RecvMsg, RenameAt, Send, SendMsg, Shutdown, Socket,
@@ -43,12 +43,14 @@ type CurrentDirent<'a> = (u64, u8, usize, &'a [u8]);
 mod deferred_tests;
 #[cfg(test)]
 mod single_socket_tests;
+#[cfg(test)]
+mod try_tests;
 
 /// One request the ring has: what the kernel's completion is matched to.
 #[derive(Debug)]
 struct PendingOp {
   /// Holds the operation's resources until the kernel reports the request.
-  _op: Op,
+  op: Op,
   lowered: LoweredState,
 }
 
@@ -454,6 +456,173 @@ pub struct IoUring {
   /// What an operation is lowered to while it is attempted: nothing in it
   /// outlives the attempt.
   scratch: Bump,
+  /// Which operations are worth trying on this thread: see `try_here`.
+  tries: Tries,
+}
+
+/// The longest run of operations of one kind that `TryGate` sends straight
+/// to the ring: 1 in 65 is still tried while the tries keep failing.
+const MAX_TRY_BACKOFF: u16 = 64;
+
+/// Whether the next direct try of one kind is worth making.
+///
+/// A try that fails is not free. Besides its system call, a read that finds
+/// none of its data cached starts the kernel's readahead for it, one file at
+/// a time, and the read the ring makes next finds part of that data already
+/// on its way. Reading many files the page cache does not hold, nearly every
+/// try fails, and the files reach the disk in more, smaller requests: a
+/// search through a cold source tree took about 30% longer, with 45% more
+/// disk requests for the same bytes, than with no tries at all.
+///
+/// So tries back off as they fail. After the n-th failure in a row the next
+/// 2^(n-1) operations of the kind, up to `MAX_TRY_BACKOFF`, go straight to
+/// the ring; then one is tried again. A try that succeeds ends the backoff.
+#[derive(Debug, Default)]
+struct TryGate {
+  /// How many more operations go straight to the ring.
+  skip: u16,
+  /// How many went at the last failure.
+  backoff: u16,
+}
+
+impl TryGate {
+  /// Whether to try the next operation, or send it straight to the ring.
+  fn admit(&mut self) -> bool {
+    let Some(skip) = self.skip.checked_sub(1) else {
+      return true;
+    };
+    self.skip = skip;
+    false
+  }
+
+  /// How the try that was admitted went.
+  fn record(&mut self, succeeded: bool) {
+    if succeeded {
+      self.backoff = 0;
+    } else {
+      self.backoff = self.backoff.saturating_mul(2).clamp(1, MAX_TRY_BACKOFF);
+      self.skip = self.backoff;
+    }
+  }
+}
+
+/// Which reads are worth trying on this thread.
+///
+/// A file whose open the kernel's path cache could not serve was not looked
+/// at lately, so its data is almost never cached either: its first read is
+/// not tried (`ColdFiles`). That says nothing about the files around it,
+/// which a backoff over all reads would hold back too when cached and cold
+/// files are mixed. Opens are always tried, so that each one says which it
+/// is: a failed open costs a system call, and starts no I/O.
+///
+/// What the opens do not tell, a `TryGate` learns: a file whose path is
+/// cached and whose data is not, as after the kernel drops only page cache.
+/// The read that starts a file is kept apart from the reads that go on from
+/// within it. When files are cold the first fails and the rest mostly do
+/// not, as the first one's readahead brought them in: sharing a gate, the
+/// reads that succeed would keep ending the backoff of those that fail.
+/// Writes and sends are always tried: they rarely fail.
+#[derive(Debug, Default)]
+struct Tries {
+  /// Reads at offset 0.
+  file_starts: TryGate,
+  /// Reads at any other offset. A read at the file position is not tried.
+  reads: TryGate,
+  /// Files opened through the ring, until their first read.
+  cold: ColdFiles,
+}
+
+impl Tries {
+  /// Makes `attempt`, the try of `op`, if it is worth making, and returns
+  /// its result. `None` when it was not made, or failed.
+  fn make(
+    &mut self,
+    op: &Op,
+    attempt: impl FnOnce() -> Option<isize>,
+  ) -> Option<isize> {
+    let gate = match op {
+      Op::Read { fd, offset: Some(offset), .. } => {
+        if self.cold.take(fd.as_raw_fd()) {
+          return None;
+        }
+        if *offset == 0 { &mut self.file_starts } else { &mut self.reads }
+      }
+      Op::OpenAt { .. } => {
+        let opened = attempt();
+        if let Some(fd) = opened {
+          self.opened(fd, false);
+        }
+        return opened;
+      }
+      _ => return attempt(),
+    };
+    if !gate.admit() {
+      return None;
+    }
+    let result = attempt();
+    gate.record(result.is_some());
+    result
+  }
+
+  /// An open finished with `result`: through the ring when `cold`, which
+  /// is when the kernel's path cache could not serve its try.
+  fn opened(&mut self, result: isize, cold: bool) {
+    self.cold.set(result, cold);
+  }
+}
+
+/// The descriptors of files opened through the ring that have not been read
+/// since, one bit for each descriptor number.
+///
+/// Every open the backend makes sets or clears the bit of the number it
+/// returns, so a number the kernel hands out again is not taken for the file
+/// that had it before. A descriptor made some other way (a socket, one taken
+/// from outside lio) may find a bit left from a file that was closed without
+/// being read: its first positional read then goes to the ring untried,
+/// which is slower but no less correct.
+#[derive(Debug, Default)]
+struct ColdFiles {
+  words: Vec<u64>,
+}
+
+impl ColdFiles {
+  /// Where `fd`'s bit is: a word and the bit in it. `None` for a value that
+  /// is no descriptor.
+  fn place(fd: impl TryInto<usize>) -> Option<(usize, u64)> {
+    let fd = fd.try_into().ok()?;
+    Some((fd / 64, 1 << (fd % 64)))
+  }
+
+  /// Marks `fd` cold, or not.
+  fn set(&mut self, fd: isize, cold: bool) {
+    let Some((word, bit)) = Self::place(fd) else {
+      return;
+    };
+    if cold && word >= self.words.len() {
+      self.words.resize(word + 1, 0);
+    }
+    let Some(word) = self.words.get_mut(word) else {
+      return;
+    };
+    if cold {
+      *word |= bit;
+    } else {
+      *word &= !bit;
+    }
+  }
+
+  /// Whether `fd` was marked cold; it no longer is.
+  fn take(&mut self, fd: std::os::fd::RawFd) -> bool {
+    let Some((word, bit)) = Self::place(fd) else {
+      return false;
+    };
+    let Some(word) = self.words.get_mut(word) else {
+      return false;
+    };
+    let cold = *word & bit != 0;
+    *word &= !bit;
+    cold
+  }
 }
 
 #[derive(Debug, Default)]
@@ -599,13 +768,14 @@ impl IoUring {
   /// being dropped: nobody is left to report to.
   #[inline]
   fn reap(&mut self, user_data: u64, result: i32, done: Option<&mut Done<'_>>) {
-    Self::reap_in(&mut self.pending, user_data, result, done);
+    Self::reap_in(&mut self.pending, &mut self.tries, user_data, result, done);
   }
 
   /// [`reap`](Self::reap), with the ring borrowed elsewhere.
   #[inline]
   fn reap_in(
     pending: &mut PerOp<PendingOp>,
+    tries: &mut Tries,
     user_data: u64,
     result: i32,
     done: Option<&mut Done<'_>>,
@@ -619,6 +789,10 @@ impl IoUring {
       return;
     };
     pending.lowered.finalize(result);
+    // Only an open whose try failed goes on the ring: see `Tries`.
+    if let Op::OpenAt { .. } = pending.op {
+      tries.opened(result as isize, true);
+    }
     let Some(done) = done else {
       return;
     };
@@ -1205,10 +1379,22 @@ impl IoUring {
   /// of 32 TCP transfers 10% slower, and UDP 15%. A send that is tried here
   /// usually succeeds, and is faster than taking a slot on the ring.
   ///
+  /// A read that fails because its data is not cached costs more than it
+  /// saves, so reads are tried only as `tries` admits.
+  ///
   /// `None` means the kernel would have had to wait, cannot promise not to,
-  /// or failed: the request then goes on the ring, which reports whatever
-  /// there is to report.
-  fn try_here(op: &Op, lowered: LoweredState) -> Option<isize> {
+  /// or failed, or the try was not made: the request then goes on the ring,
+  /// which reports whatever there is to report.
+  fn try_here(
+    tries: &mut Tries,
+    op: &Op,
+    lowered: LoweredState,
+  ) -> Option<isize> {
+    tries.make(op, || Self::try_now(op, lowered))
+  }
+
+  /// The try `try_here` makes when it is admitted.
+  fn try_now(op: &Op, lowered: LoweredState) -> Option<isize> {
     match (op, lowered) {
       (
         Op::Read { fd, iov_count, offset: Some(offset), .. },
@@ -1263,14 +1449,17 @@ impl IoUring {
 
   /// What this thread can do for the operation itself: `path_here`, then
   /// `try_here`.
-  fn here(op: &Op, lowered: LoweredState) -> Option<isize> {
+  fn here(tries: &mut Tries, op: &Op, lowered: LoweredState) -> Option<isize> {
     if let LoweredState::Path(state) = &lowered {
       // SAFETY: `state` points into an arena that outlives this call.
       if let Some(result) = Self::path_here(op, unsafe { state.as_ref() }) {
+        if let Op::OpenAt { .. } = op {
+          tries.opened(result, false);
+        }
         return Some(result);
       }
     }
-    Self::try_here(op, lowered)
+    Self::try_here(tries, op, lowered)
   }
 
   /// A positional read of what the page cache holds. `None` when the rest
@@ -1503,7 +1692,7 @@ impl IoBackend for IoUring {
           iov_base: region.bytes_ptr().cast(),
           iov_len: region.bytes_len(),
         };
-        Self::read_here(fd.as_raw_fd(), &[one], *offset)
+        self.tries.make(op, || Self::read_here(fd.as_raw_fd(), &[one], *offset))
       }
       Op::Write { fd, iovecs, iov_count: 1, offset, flags }
         if Self::validate_op(op).is_none() =>
@@ -1522,14 +1711,22 @@ impl IoBackend for IoUring {
         if Self::validate_op(op).is_none() =>
       {
         NativeRwState::from_raws(*iovecs, *iov_count).and_then(|mut state| {
-          Self::try_here(op, LoweredState::Rw(NonNull::from(&mut state)))
+          Self::try_here(
+            &mut self.tries,
+            op,
+            LoweredState::Rw(NonNull::from(&mut state)),
+          )
         })
       }
       Op::Write { iovecs, iov_count, .. }
         if Self::validate_op(op).is_none() =>
       {
         NativeRwState::from_raws(*iovecs, *iov_count).and_then(|mut state| {
-          Self::try_here(op, LoweredState::Rw(NonNull::from(&mut state)))
+          Self::try_here(
+            &mut self.tries,
+            op,
+            LoweredState::Rw(NonNull::from(&mut state)),
+          )
         })
       }
       // A receive is not: see `try_here`.
@@ -1549,7 +1746,7 @@ impl IoBackend for IoUring {
             // call does not reset again, and nothing else refers to it.
             Some(Self::stat_here(op, unsafe { state.as_mut() }))
           }
-          Ok(lowered) => Self::here(op, lowered),
+          Ok(lowered) => Self::here(&mut self.tries, op, lowered),
           Err(_) => None,
         }
       }
@@ -1637,7 +1834,8 @@ impl IoBackend for IoUring {
       return started;
     }
 
-    if !attempted && let Some(result) = Self::here(op, lowered) {
+    if !attempted && let Some(result) = Self::here(&mut self.tries, op, lowered)
+    {
       if let Some(profile) = self.profile.as_mut() {
         profile.immediate_ops += 1;
       }
@@ -1666,12 +1864,19 @@ impl IoBackend for IoUring {
 
     let push_started = profiling.then(Instant::now);
     lowered.prepare();
+    // An open reaches the ring only when its try missed the kernel's path
+    // cache (see `Tries`). The ring would look in that cache again before
+    // handing the open to a worker thread; this hands it over at once.
+    let flags = match op {
+      Op::OpenAt { .. } => SqeFlags::ASYNC,
+      _ => SqeFlags::NONE,
+    };
     let ring = self.ring();
     // SAFETY: the entry points into the operation's memory and into its
     // step arena. Both stay in place until the key is reported, which
     // happens when the kernel's completion for it is reaped.
     let push = |ring: &mut LioUring| unsafe {
-      ring.push(lowered.create_entry(op), key.as_u64())
+      ring.push_with_flags(lowered.create_entry(op), key.as_u64(), flags)
     };
     // A full queue is submitted to make room, and the request pushed again.
     let pushed = push(ring).or_else(|_| ring.submit().and_then(|_| push(ring)));
@@ -1684,7 +1889,7 @@ impl IoBackend for IoUring {
     }
     // Kept until the kernel reports the request.
     let op = mem::replace(op, Op::Nop);
-    self.pending.insert(key, PendingOp { _op: op, lowered });
+    self.pending.insert(key, PendingOp { op, lowered });
     self.needs_submit = true;
     if let Some(profile) = self.profile.as_mut() {
       profile.submitted_ops += 1;
@@ -1755,13 +1960,14 @@ impl IoBackend for IoUring {
       loop {
         // What the ring holds is read in place, then `try_wait` brings in
         // what the kernel held back, if anything, until nothing is left.
-        let Self { ring, pending, .. } = self;
+        let Self { ring, pending, tries, .. } = self;
         let Some(ring) = ring.as_mut() else {
           unreachable!("IoUring: a completion came from no ring");
         };
         ring.drain_ready(|completion| {
           Self::reap_in(
             pending,
+            tries,
             completion.user_data(),
             completion.result(),
             Some(&mut *done),
