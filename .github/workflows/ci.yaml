@@ -7,6 +7,12 @@ on:
     branches: ["main"]
   pull_request:
 
+# A new push to a pull request cancels the run it replaces. Runs on main
+# all finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
@@ -33,6 +39,29 @@ jobs:
       - name: no-debug-assert
         run: mise run no-debug-assert
 
+  # Licenses, bans, and sources. The graph is the same on every OS, so
+  # once. Advisories run nightly (deep.yaml).
+  deny:
+    name: deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Checked downloads. The action does not restore an install tree.
+      # https://mise.jdx.dev/continuous-integration.html#trusted-cache
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/mise/downloads-cas
+          key: mise-downloads-${{ runner.os }}-${{ hashFiles('mise.lock') }}
+
+      - uses: jdx/mise-action@v5
+        with:
+          version: "2026.11.12"
+          cache: false
+
+      - name: deny
+        run: mise run deny
+
   ci:
     name: ci-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -57,7 +86,7 @@ jobs:
           version: "2026.11.12"
           cache: false
 
-      # fmt, check, check-clean, clippy, cargo deny, then test. Each runs once. Windows skips check-clean.
+      # fmt, check, check-clean, clippy, then test. Each runs once. Windows skips check-clean.
       - name: ci
         run: mise run ci
 
