@@ -943,12 +943,7 @@ pub unsafe extern "C" fn lio_sleep(
   // SAFETY: caller guarantees lio is valid per fn contract
   api::sleep(Duration::from_millis(millis as u64))
     .with_lio(&unsafe { handle(lio) }.inner)
-    .when_done(move |res| {
-      callback(match res {
-        Ok(_) => 0,
-        Err(e) => -e.raw_os_error().unwrap_or(1),
-      });
-    });
+    .when_done(move |res| callback(errno_result(res)));
 }
 
 /// Runs an interval and invokes `callback` for every tick until the lio handle is destroyed.
@@ -985,12 +980,9 @@ pub unsafe extern "C" fn lio_nop(
   callback: extern "C" fn(libc::c_int),
 ) {
   // SAFETY: caller guarantees lio is valid per fn contract
-  api::nop().with_lio(&unsafe { handle(lio) }.inner).when_done(move |res| {
-    callback(match res {
-      Ok(_) => 0,
-      Err(e) => -e.raw_os_error().unwrap_or(1),
-    });
-  });
+  api::nop()
+    .with_lio(&unsafe { handle(lio) }.inner)
+    .when_done(move |res| callback(errno_result(res)));
 }
 
 /// Connect a socket to an address.
@@ -1020,12 +1012,7 @@ pub unsafe extern "C" fn lio_connect(
   // SAFETY: caller guarantees lio is valid per fn contract
   api::connect(&resource, socket_addr)
     .with_lio(&unsafe { handle(lio) }.inner)
-    .when_done(move |res| {
-      callback(match res {
-        Ok(_) => 0,
-        Err(e) => -e.raw_os_error().unwrap_or(1),
-      });
-    });
+    .when_done(move |res| callback(errno_result(res)));
 }
 
 /// Send data to a specific address (UDP).
@@ -1105,13 +1092,11 @@ pub unsafe extern "C" fn lio_openat(
   mode: libc::mode_t,
   callback: extern "C" fn(libc::intptr_t),
 ) {
-  if path.is_null() {
+  // SAFETY: caller guarantees path is a valid null-terminated string
+  let Some(path_owned) = (unsafe { cstr_to_owned(path) }) else {
     callback(-libc::EINVAL as libc::intptr_t);
     return;
-  }
-  // SAFETY: caller guarantees path is valid null-terminated string
-  let c_path = unsafe { std::ffi::CStr::from_ptr(path) };
-  let path_owned = std::ffi::CString::from(c_path);
+  };
 
   // SAFETY: caller guarantees dir_fd is valid per fn contract
   let dir_resource = unsafe { fd_to_borrowed_resource(dir_fd) };
@@ -1232,12 +1217,7 @@ pub unsafe extern "C" fn lio_linkat(
     kind,
   )
   .with_lio(&unsafe { handle(lio) }.inner)
-  .when_done(move |res| {
-    callback(match res {
-      Ok(_) => 0,
-      Err(e) => -e.raw_os_error().unwrap_or(1),
-    });
-  });
+  .when_done(move |res| callback(errno_result(res)));
 }
 
 /// Remove a file or directory.
@@ -1257,12 +1237,11 @@ pub unsafe extern "C" fn lio_unlinkat(
   flags: libc::c_int,
   callback: extern "C" fn(libc::c_int),
 ) {
-  if path.is_null() {
+  // SAFETY: caller guarantees string is valid per fn contract
+  let Some(path_cstr) = (unsafe { cstr_to_owned(path) }) else {
     callback(-libc::EINVAL);
     return;
-  }
-  // SAFETY: caller guarantees string is valid per fn contract
-  let path_cstr = unsafe { std::ffi::CStr::from_ptr(path) }.to_owned();
+  };
   // SAFETY: caller guarantees dir_fd is valid per fn contract
   let dir_res = unsafe { fd_to_borrowed_resource(dir_fd) };
   // SAFETY: caller guarantees lio is valid per fn contract
@@ -1273,12 +1252,7 @@ pub unsafe extern "C" fn lio_unlinkat(
   };
   api::unlinkat(&dir_res, path_cstr, kind)
     .with_lio(&unsafe { handle(lio) }.inner)
-    .when_done(move |res| {
-      callback(match res {
-        Ok(_) => 0,
-        Err(e) => -e.raw_os_error().unwrap_or(1),
-      });
-    });
+    .when_done(move |res| callback(errno_result(res)));
 }
 
 /// Rename a file or directory.
@@ -1300,22 +1274,17 @@ pub unsafe extern "C" fn lio_renameat(
   new_path: *const libc::c_char,
   callback: extern "C" fn(libc::c_int),
 ) {
-  if old_path.is_null() || new_path.is_null() {
+  let (Some(old_path_cstr), Some(new_path_cstr)) =
+    (unsafe { cstr_to_owned(old_path) }, unsafe { cstr_to_owned(new_path) })
+  else {
     callback(-libc::EINVAL);
     return;
-  }
-  let old_path_cstr = unsafe { std::ffi::CStr::from_ptr(old_path) }.to_owned();
-  let new_path_cstr = unsafe { std::ffi::CStr::from_ptr(new_path) }.to_owned();
+  };
   let old_dir_res = unsafe { fd_to_borrowed_resource(old_dir_fd) };
   let new_dir_res = unsafe { fd_to_borrowed_resource(new_dir_fd) };
   api::renameat(&old_dir_res, old_path_cstr, &new_dir_res, new_path_cstr)
     .with_lio(&unsafe { handle(lio) }.inner)
-    .when_done(move |res| {
-      callback(match res {
-        Ok(_) => 0,
-        Err(e) => -e.raw_os_error().unwrap_or(1),
-      });
-    });
+    .when_done(move |res| callback(errno_result(res)));
 }
 
 /// Create a directory.
@@ -1335,11 +1304,10 @@ pub unsafe extern "C" fn lio_mkdirat(
   mode: libc::mode_t,
   callback: extern "C" fn(libc::c_int),
 ) {
-  if path.is_null() {
+  let Some(path_cstr) = (unsafe { cstr_to_owned(path) }) else {
     callback(-libc::EINVAL);
     return;
-  }
-  let path_cstr = unsafe { std::ffi::CStr::from_ptr(path) }.to_owned();
+  };
   let dir_res = unsafe { fd_to_borrowed_resource(dir_fd) };
   let Some(mode) = file_mode_from_posix(mode) else {
     callback(-libc::EINVAL);
@@ -1347,12 +1315,7 @@ pub unsafe extern "C" fn lio_mkdirat(
   };
   api::mkdirat(&dir_res, path_cstr, mode)
     .with_lio(&unsafe { handle(lio) }.inner)
-    .when_done(move |res| {
-      callback(match res {
-        Ok(_) => 0,
-        Err(e) => -e.raw_os_error().unwrap_or(1),
-      });
-    });
+    .when_done(move |res| callback(errno_result(res)));
 }
 
 /// Reads metadata for a path relative to a directory file descriptor.
