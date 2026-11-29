@@ -1773,11 +1773,11 @@ impl IoBackend for IoUring {
         self.ring().try_wait()?
       }
       Some(d) => {
-        if self.needs_submit {
-          self.ring().submit()?;
-          self.needs_submit = false;
-        }
-        self.ring().wait_timeout(d)?
+        // One system call for both, where submitting and then waiting
+        // would be two. Without anything to submit it is a timed wait.
+        let first = self.ring().submit_and_wait_timeout(d)?;
+        self.needs_submit = false;
+        first
       }
     };
 
