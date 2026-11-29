@@ -373,11 +373,15 @@ fn prop_test_read_arbitrary_data_and_offsets() {
     cases: 20,
     ..Default::default()
   });
+  // One driver for every case: a new one per case also starts a new backend,
+  // which on Windows is a pool of worker threads.
+  let lio = Lio::new(64).unwrap();
 
   runner
     .run(&(1..=4096usize, 0..=2048u64, 1..=2048usize, any::<u64>()), |props| {
       let (data_size, read_offset, buffer_size, seed) = props;
       prop_test_read_arbitrary_data_and_offsets_run(
+        &mut lio.clone(),
         data_size,
         read_offset,
         buffer_size,
@@ -388,27 +392,27 @@ fn prop_test_read_arbitrary_data_and_offsets() {
 }
 
 fn prop_test_read_arbitrary_data_and_offsets_run(
+  lio: &mut Lio,
   data_size: usize,
   read_offset: u64,
   buffer_size: usize,
   seed: u64,
 ) -> Result<(), TestCaseError> {
-  let mut lio = Lio::new(64).unwrap();
   let test_data: Vec<u8> = (0..data_size)
     .map(|i| ((seed.wrapping_add(i as u64)) % 256) as u8)
     .collect();
 
   let path = common::temp_cpath(&format!("prop_read_{seed}"));
-  let writer = open_rw_file(&mut lio, path.clone());
-  let _ = write_all_at(&mut lio, &writer, &test_data, 0);
+  let writer = open_rw_file(lio, path.clone());
+  let _ = write_all_at(lio, &writer, &test_data, 0);
 
-  let reader = open_ro_file(&mut lio, path.clone());
+  let reader = open_ro_file(lio, path.clone());
   let file_size = test_data.len();
   let offset = read_offset as usize;
 
   if offset >= file_size {
     let (bytes_read, _buf) =
-      read_once_at(&mut lio, &reader, buffer_size, read_offset);
+      read_once_at(lio, &reader, buffer_size, read_offset);
     if bytes_read != 0 {
       return Err(TestCaseError::fail(format!(
         "Reading beyond EOF should return 0 bytes, got {}",
@@ -417,8 +421,7 @@ fn prop_test_read_arbitrary_data_and_offsets_run(
     }
   } else {
     let expected_bytes = std::cmp::min(buffer_size, file_size - offset);
-    let result_buf =
-      read_exact_at(&mut lio, &reader, expected_bytes, read_offset);
+    let result_buf = read_exact_at(lio, &reader, expected_bytes, read_offset);
     let expected_data = &test_data[offset..offset + expected_bytes];
     if result_buf != expected_data {
       return Err(TestCaseError::fail(
@@ -427,7 +430,7 @@ fn prop_test_read_arbitrary_data_and_offsets_run(
     }
   }
 
-  unlink_file(&mut lio, path);
+  unlink_file(lio, path);
   Ok(())
 }
 
@@ -475,48 +478,53 @@ fn write_concurrent() {
 #[test]
 fn prop_test_write_arbitrary_data_and_offsets() {
   let mut runner = TestRunner::new(ProptestConfig::default());
+  // One driver for every case, as in the read test above.
+  let lio = Lio::new(64).unwrap();
 
   runner
     .run(&(0usize..=8192, 0u64..=4096, any::<u64>()), |props| {
-      prop_test_write_arbitrary_data_and_offsets_run(props.0, props.1, props.2)
+      prop_test_write_arbitrary_data_and_offsets_run(
+        &mut lio.clone(),
+        props.0,
+        props.1,
+        props.2,
+      )
     })
     .unwrap();
 }
 
 fn prop_test_write_arbitrary_data_and_offsets_run(
+  lio: &mut Lio,
   data_size: usize,
   write_offset: u64,
   seed: u64,
 ) -> Result<(), TestCaseError> {
-  let mut lio = Lio::new(64).unwrap();
   let test_data: Vec<u8> = (0..data_size)
     .map(|i| ((seed.wrapping_add(i as u64)) % 256) as u8)
     .collect();
 
   let path = common::temp_cpath(&format!("prop_write_{seed}"));
-  let resource = open_rw_file(&mut lio, path.clone());
+  let resource = open_rw_file(lio, path.clone());
 
   if write_offset > 0 {
     let zeros = vec![0u8; write_offset as usize];
-    let _ = write_all_at(&mut lio, &resource, &zeros, 0);
+    let _ = write_all_at(lio, &resource, &zeros, 0);
   }
 
-  let returned_buf =
-    write_all_at(&mut lio, &resource, &test_data, write_offset);
+  let returned_buf = write_all_at(lio, &resource, &test_data, write_offset);
   if returned_buf != test_data {
     return Err(TestCaseError::fail(
       "Returned buffer should match original data".to_string(),
     ));
   }
 
-  let read_buf =
-    read_exact_at(&mut lio, &resource, test_data.len(), write_offset);
+  let read_buf = read_exact_at(lio, &resource, test_data.len(), write_offset);
   if read_buf != test_data {
     return Err(TestCaseError::fail(
       "Read data does not match written data".to_string(),
     ));
   }
 
-  unlink_file(&mut lio, path);
+  unlink_file(lio, path);
   Ok(())
 }
