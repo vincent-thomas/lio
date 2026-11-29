@@ -121,7 +121,9 @@ impl Gathered {
 
   /// Copies `data` in. It goes at `at`, where the stream is: the buffer
   /// starts there if it is empty. Flushes once the buffer holds
-  /// [`FLUSH`] bytes.
+  /// [`FLUSH`] bytes, unless a flush is still in flight: the full buffer
+  /// then waits for it ([`is_full`](Self::is_full) holds the next write
+  /// back), so a stream holds at most two buffers.
   pub(crate) fn push(self: &Rc<Self>, at: u64, data: &[u8]) {
     count(|stats| stats.writes_gathered += 1);
     let full = {
@@ -135,7 +137,7 @@ impl Gathered {
       buf.extend_from_slice(data);
       buf.len() >= FLUSH
     };
-    if full {
+    if full && self.in_flight.get() == 0 {
       self.flush();
     }
   }
@@ -181,8 +183,10 @@ impl Gathered {
     self.error.set(Some(first));
   }
 
-  /// One write in flight came back. Its buffer is kept for the next.
-  fn returned(&self, mut buf: Vec<u8>) {
+  /// One write in flight came back. Its buffer is kept for the next. A
+  /// full buffer that waited for it goes now, before the writes held back
+  /// are woken.
+  fn returned(self: &Rc<Self>, mut buf: Vec<u8>) {
     if buf.capacity() <= 2 * FLUSH {
       buf.clear();
       *self.spare.borrow_mut() = buf;
@@ -190,6 +194,9 @@ impl Gathered {
     self.in_flight.set(self.in_flight.get() - 1);
     if self.in_flight.get() > 0 {
       return;
+    }
+    if self.buf.borrow().len() >= FLUSH {
+      self.flush();
     }
     let waiting = std::mem::take(&mut *self.waiting.borrow_mut());
     for waker in waiting {
@@ -243,13 +250,15 @@ pub(crate) async fn settled() {
   poll_fn(poll_settled).await;
 }
 
-/// Whether a write is in flight anywhere on this thread: one a stream
-/// started as it ended may still be.
+/// Whether a write to the kernel is in flight anywhere on this thread: one
+/// a stream started as it ended may still be. Only those: bytes another
+/// stream has gathered and not flushed are that stream's to write, and
+/// waiting for them would wait for nothing.
 pub(crate) fn is_writing() -> bool {
   if !any() {
     return false;
   }
   ALL.with(|all| {
-    all.borrow().iter().filter_map(Weak::upgrade).any(|g| !g.is_settled())
+    all.borrow().iter().filter_map(Weak::upgrade).any(|g| g.in_flight.get() > 0)
   })
 }
