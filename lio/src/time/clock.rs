@@ -70,14 +70,11 @@ impl Wheel {
     if ahead != 0 {
       return Some(word * 64 + ahead.trailing_zeros() as usize);
     }
+    // Round the other words, and back to the start word last, where only
+    // the bits before `start` can be set now.
     for step in 1..=words {
       let at = (word + step) % words;
-      // Back at the start word: only the bits before `start` are left.
-      let bits = if step == words {
-        self.occupied[at] & !(!0u64 << bit)
-      } else {
-        self.occupied[at]
-      };
+      let bits = self.occupied[at];
       if bits != 0 {
         return Some(at * 64 + bits.trailing_zeros() as usize);
       }
@@ -88,14 +85,12 @@ impl Wheel {
   /// The slots holding timers.
   fn occupied_slots(&self) -> impl Iterator<Item = usize> + '_ {
     self.occupied.iter().enumerate().flat_map(|(word, &bits)| {
-      let mut bits = bits;
-      std::iter::from_fn(move || {
-        if bits == 0 {
-          return None;
-        }
-        let bit = bits.trailing_zeros() as usize;
-        bits &= bits - 1;
-        Some(word * 64 + bit)
+      let mut left = bits;
+      // One step for each bit set, counted first, so the walk ends.
+      (0..bits.count_ones()).map(move |_| {
+        let bit = left.trailing_zeros() as usize;
+        left &= left - 1;
+        word * 64 + bit
       })
     })
   }
@@ -1065,11 +1060,13 @@ mod tests {
     assert_eq!(collect_expired(&mut clock), vec![1]);
   }
 
+  /// Every busy slot of the top level is looked at: a word's lowest one
+  /// need not hold the earliest, and nor need the first word.
   #[test]
   fn the_top_level_earliest_is_found_in_any_slot_word() {
     let mut clock = Clock::new();
-    let far = (1 << 32) + (1 << 24) + 7; // Level 3, slot 1, a turn on.
-    let near = 70 * (1 << 24) + 5; // Level 3, slot 70: the second word.
+    let far = (1 << 32) + 67 * (1 << 24) + 7; // Level 3, slot 67, a turn on.
+    let near = 70 * (1 << 24) + 5; // Level 3, slot 70: the same word.
     clock.schedule_at(1, far);
     clock.schedule_at(2, near);
     assert_eq!(clock.earliest_active_deadline(), Some(near));

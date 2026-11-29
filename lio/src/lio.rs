@@ -1704,11 +1704,12 @@ impl Lio {
     // yet (the clock only knew no timer was due before then).
     let started = timeout.filter(|t| !t.is_zero()).map(|_| Instant::now());
     let mut left = timeout;
+    // Work already queued is ready now; don't block on the backend first.
+    // A wait does not take it out of the queue, so it holds for every pass.
+    let queued = !inner_ref.ready_io.is_empty()
+      || !inner_ref.ready_timers.is_empty()
+      || !inner_ref.woken.is_empty();
     loop {
-      // Work already queued is ready now; don't block on the backend first.
-      let queued = !inner_ref.ready_io.is_empty()
-        || !inner_ref.ready_timers.is_empty()
-        || !inner_ref.woken.is_empty();
       let effective_timeout = if queued {
         Some(Duration::ZERO)
       } else {
@@ -1754,9 +1755,12 @@ impl Lio {
       );
       stats.count_timer_expirations(before, inner_ref.ready_timers.len());
 
+      if queued {
+        break; // It did not wait.
+      }
       let brought =
         !inner_ref.ready_io.is_empty() || inner_ref.ready_timers.len() > before;
-      if queued || brought || effective_timeout == left {
+      if brought || effective_timeout == left {
         break;
       }
       left = match timeout {
