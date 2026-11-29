@@ -43,6 +43,7 @@
 //! - [`crate::buf`] - Buffer types and pooling
 
 pub mod io;
+mod oneshot;
 pub(crate) mod op;
 pub mod ops;
 pub mod pid;
