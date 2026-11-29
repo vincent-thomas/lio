@@ -10,7 +10,7 @@ use crate::api::{
   FileMode, FileType, OpenFlags, ReadDirBuf, UnlinkKind,
   io::Io,
   ops,
-  resource::{AsResource, FromResource, IntoResource, Resource},
+  resource::{FromResource, Resource},
 };
 use crate::model::{Cx, OpModel, Step};
 use crate::ready;
@@ -31,23 +31,7 @@ const DEFAULT_FILE_MODE: FileMode = match FileMode::from_octal(0o666) {
 /// A regular file resource opened through lio.
 pub struct File(Resource);
 
-impl IntoResource for File {
-  fn into_resource(self) -> Resource {
-    self.0
-  }
-}
-
-impl AsResource for File {
-  fn as_resource(&self) -> &Resource {
-    &self.0
-  }
-}
-
-impl FromResource for File {
-  fn from_resource(resource: Resource) -> Self {
-    Self(resource)
-  }
-}
+resource_newtype!(File(Resource));
 
 impl File {
   /// Reads from a fixed offset into the provided buffer.
@@ -80,23 +64,7 @@ impl File {
 /// An opened directory handle.
 pub struct Directory(Resource);
 
-impl IntoResource for Directory {
-  fn into_resource(self) -> Resource {
-    self.0
-  }
-}
-
-impl AsResource for Directory {
-  fn as_resource(&self) -> &Resource {
-    &self.0
-  }
-}
-
-impl FromResource for Directory {
-  fn from_resource(resource: Resource) -> Self {
-    Self(resource)
-  }
-}
+resource_newtype!(Directory(Resource));
 
 impl Directory {
   /// Opens a directory relative to the current working directory.

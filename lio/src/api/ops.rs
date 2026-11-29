@@ -17,6 +17,9 @@
 //!   the driver, says what to submit from it, and says how the result is
 //!   read back out of it.
 //!
+//! An operation that only submits an op pointing at no memory, and reports
+//! whether it succeeded, names that op in place of a method.
+//!
 //! The type's `poll` calls the method. Nothing else can: the methods are
 //! private to lio, so the result an operation produces is always the result
 //! of what it submitted.
@@ -174,15 +177,8 @@ fn filled<B: IoBufMutVec, R>(
 
 leaf!(
   /// Does nothing, through the driver.
-  [] pub struct Nop() -> io::Result<()> = cx.nop
+  [] pub struct Nop() -> io::Result<()> = status Op::Nop
 );
-
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn nop(&mut self) -> Ticket<io::Result<()>> {
-    self.status(Op::Nop)
-  }
-}
 
 leaf!(
   /// Completes after a duration.
@@ -358,64 +354,26 @@ impl Cx<'_> {
 leaf!(
   /// Connects a socket.
   [] pub struct Connect(socket: Resource, addr: SocketAddrBuf)
-    -> io::Result<()> = cx.connect
+    -> io::Result<()> = status Op::Connect { fd: socket, addr }
 );
 
 leaf!(
   /// Binds a socket to an address.
   [] pub struct Bind(socket: Resource, addr: SocketAddrBuf)
-    -> io::Result<()> = cx.bind
+    -> io::Result<()> = status Op::Bind { fd: socket, addr }
 );
 
 leaf!(
   /// Marks a socket as listening.
   [] pub struct Listen(socket: Resource, backlog: i32)
-    -> io::Result<()> = cx.listen
+    -> io::Result<()> = status Op::Listen { fd: socket, backlog }
 );
 
 leaf!(
   /// Shuts down part of a connection.
   [] pub struct Shutdown(socket: Resource, how: ShutdownHow)
-    -> io::Result<()> = cx.shutdown
+    -> io::Result<()> = status Op::Shutdown { fd: socket, how }
 );
-
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn connect(
-    &mut self,
-    socket: Resource,
-    addr: SocketAddrBuf,
-  ) -> Ticket<io::Result<()>> {
-    self.status(Op::Connect { fd: socket, addr })
-  }
-
-  #[inline]
-  pub(crate) fn bind(
-    &mut self,
-    socket: Resource,
-    addr: SocketAddrBuf,
-  ) -> Ticket<io::Result<()>> {
-    self.status(Op::Bind { fd: socket, addr })
-  }
-
-  #[inline]
-  pub(crate) fn listen(
-    &mut self,
-    socket: Resource,
-    backlog: i32,
-  ) -> Ticket<io::Result<()>> {
-    self.status(Op::Listen { fd: socket, backlog })
-  }
-
-  #[inline]
-  pub(crate) fn shutdown(
-    &mut self,
-    socket: Resource,
-    how: ShutdownHow,
-  ) -> Ticket<io::Result<()>> {
-    self.status(Op::Shutdown { fd: socket, how })
-  }
-}
 
 leaf!(
   /// Receives from a socket into an owned buffer.
@@ -675,15 +633,9 @@ impl Cx<'_> {
 
 leaf!(
   /// Flushes a file to disk.
-  [] pub struct Fsync(file: Resource) -> io::Result<()> = cx.fsync
+  [] pub struct Fsync(file: Resource)
+    -> io::Result<()> = status Op::Fsync { fd: file }
 );
-
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn fsync(&mut self, file: Resource) -> Ticket<io::Result<()>> {
-    self.status(Op::Fsync { fd: file })
-  }
-}
 
 leaf!(
   /// Opens a file relative to a directory.
@@ -801,7 +753,7 @@ impl Cx<'_> {
 leaf!(
   /// Removes a file or an empty directory.
   [] pub struct UnlinkAt(dir: Resource, path: CString, kind: UnlinkKind)
-    -> io::Result<()> = cx.unlinkat
+    -> io::Result<()> = status Op::UnlinkAt { dir_fd: dir, path, kind }
 );
 
 leaf!(
@@ -811,13 +763,18 @@ leaf!(
     old_path: CString,
     new_dir: Resource,
     new_path: CString,
-  ) -> io::Result<()> = cx.renameat
+  ) -> io::Result<()> = status Op::RenameAt {
+    old_dir_fd: old_dir,
+    old_path,
+    new_dir_fd: new_dir,
+    new_path,
+  }
 );
 
 leaf!(
   /// Creates a directory.
   [] pub struct MkdirAt(dir: Resource, path: CString, mode: FileMode)
-    -> io::Result<()> = cx.mkdirat
+    -> io::Result<()> = status Op::MkdirAt { dir_fd: dir, path, mode }
 );
 
 leaf!(
@@ -828,64 +785,14 @@ leaf!(
     new_dir: Resource,
     new_path: CString,
     kind: LinkKind,
-  ) -> io::Result<()> = cx.linkat
+  ) -> io::Result<()> = status Op::LinkAt {
+    kind,
+    source_dir_fd: source_dir,
+    source_path,
+    new_dir_fd: new_dir,
+    new_path,
+  }
 );
-
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn unlinkat(
-    &mut self,
-    dir: Resource,
-    path: CString,
-    kind: UnlinkKind,
-  ) -> Ticket<io::Result<()>> {
-    self.status(Op::UnlinkAt { dir_fd: dir, path, kind })
-  }
-
-  #[inline]
-  pub(crate) fn renameat(
-    &mut self,
-    old_dir: Resource,
-    old_path: CString,
-    new_dir: Resource,
-    new_path: CString,
-  ) -> Ticket<io::Result<()>> {
-    self.status(Op::RenameAt {
-      old_dir_fd: old_dir,
-      old_path,
-      new_dir_fd: new_dir,
-      new_path,
-    })
-  }
-
-  #[inline]
-  pub(crate) fn mkdirat(
-    &mut self,
-    dir: Resource,
-    path: CString,
-    mode: FileMode,
-  ) -> Ticket<io::Result<()>> {
-    self.status(Op::MkdirAt { dir_fd: dir, path, mode })
-  }
-
-  #[inline]
-  pub(crate) fn linkat(
-    &mut self,
-    source_dir: Resource,
-    source_path: CString,
-    new_dir: Resource,
-    new_path: CString,
-    kind: LinkKind,
-  ) -> Ticket<io::Result<()>> {
-    self.status(Op::LinkAt {
-      kind,
-      source_dir_fd: source_dir,
-      source_path,
-      new_dir_fd: new_dir,
-      new_path,
-    })
-  }
-}
 
 leaf!(
   /// Reads the target of a symbolic link into an owned buffer.
