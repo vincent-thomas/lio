@@ -173,7 +173,12 @@ fn test_openat_append_mode() {
     0,
   )
   .expect("Failed to open append mode file");
-  write_all_at(&mut lio, &append_fd, b"World", 0);
+  // A write at an offset need not honor APPEND (pwrite on macOS does not),
+  // so this one has none.
+  let mut receiver =
+    api::write(&append_fd, b"World".to_vec()).with_lio(&mut lio).send();
+  let (result, _) = common::poll_recv(&mut lio, &mut receiver);
+  assert_eq!(result.unwrap(), 5);
 
   let reader = open_file(
     &mut lio,
