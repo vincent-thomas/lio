@@ -33,9 +33,9 @@ target/release/lio-wasi-run --dir .::/ --inherit-network guest.wasm
 - A guest's write is the same the other way: the kernel reads from the
   guest's memory. A write in flight is not cancelled, and the guest's
   write is not over until it is. Only a store being torn down stops one.
-- A file stream's writes smaller than 64 KiB are gathered (`src/gather.rs`):
+- A file stream's writes smaller than 128 KiB are gathered (`src/gather.rs`):
   copied into a host buffer, and the guest's write is over at once. The
-  buffer goes to the kernel as one write when it holds 64 KiB, before a
+  buffer goes to the kernel as one write when it holds 1 MiB, before a
   larger write, and when the stream ends; the stream's status waits for it.
   Every filesystem call and every file read first waits until every
   buffer is written, so the guest always sees its own writes. Another
