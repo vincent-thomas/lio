@@ -50,6 +50,7 @@
 //! leave it: [`Receiver`] and [`StreamReceiver`] are `Send`, so an operation's
 //! result can be consumed on another thread than the one that started it.
 
+use super::oneshot;
 use crate::{
   driver,
   driver::Lio,
@@ -64,7 +65,7 @@ use std::{
   rc::Rc,
   sync::mpsc as std_mpsc,
   task::{Context, Poll},
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 /// A model, with the ways to run it and get its result.
@@ -189,9 +190,14 @@ where
   where
     T::Item: Send + 'static,
   {
-    let (sender, receiver) = std_mpsc::channel();
-
-    self.send_with(sender);
+    let (sender, receiver) = oneshot::channel();
+    let mut sender = Some(sender);
+    // The handle is dropped: the model runs until it is done.
+    let _task = self.when_done(move |res| {
+      if let Some(sender) = sender.take() {
+        sender.send(res);
+      }
+    });
 
     Receiver { recv: Some(receiver) }
   }
@@ -300,7 +306,7 @@ where
 /// [`recv_timeout`](Self::recv_timeout) keep returning `None`, and
 /// [`recv`](Self::recv) panics instead of blocking forever.
 pub struct Receiver<T> {
-  recv: Option<std_mpsc::Receiver<T>>,
+  recv: Option<oneshot::Receiver<T>>,
 }
 
 impl<T> Receiver<T> {
@@ -314,21 +320,24 @@ impl<T> Receiver<T> {
   /// Panics if the [`Lio`] is dropped before the operation completes, since
   /// the result can then never arrive.
   pub fn recv(mut self) -> T {
-    match self.get_inner() {
-      Some(value) => match value.recv() {
-        Ok(value) => value,
-        Err(_) => {
-          panic!("lio: the Lio was dropped before the operation completed")
-        }
-      },
-      None => unreachable!(),
+    match self.receiver("recv").recv_until(None) {
+      Some(Ok(value)) => value,
+      Some(Err(oneshot::Closed)) => {
+        panic!("lio: the Lio was dropped before the operation completed")
+      }
+      None => unreachable!("lio: a wait with no deadline timed out"),
     }
   }
 
   /// Blocks with a timeout waiting for the operation to complete.
   ///
-  /// Returns `Ok(result)` if the operation completes within the timeout,
-  /// or `Err(RecvTimeoutError)` if the timeout expires.
+  /// Returns `Some(result)` if the operation completes within the timeout,
+  /// or `None` if the timeout expires.
+  ///
+  /// # Panics
+  ///
+  /// Panics if called after it, or [`try_recv`](Self::try_recv), returned
+  /// the result.
   ///
   /// # Example
   ///
@@ -347,26 +356,25 @@ impl<T> Receiver<T> {
   /// }
   /// ```
   pub fn recv_timeout(&mut self, duration: Duration) -> Option<T> {
-    match self.get_inner() {
-      Some(value) => match value.recv_timeout(duration) {
-        Ok(v) => Some(v),
-        Err(err) => match err {
-          std_mpsc::RecvTimeoutError::Timeout => {
-            self.set_inner(value);
-            None
-          }
-          // The Lio was dropped, so the operation never completes: wait out
-          // the timeout like any operation still in flight would.
-          std_mpsc::RecvTimeoutError::Disconnected => {
-            std::thread::sleep(duration);
-            self.set_inner(value);
-            None
-          }
-        },
-      },
-      None => panic!(
-        "lio consumer error: Tried running BlockingReceiver::recv_timeout after first one returned value."
-      ),
+    let deadline = Instant::now().checked_add(duration);
+    let received = self.receiver("recv_timeout").recv_until(deadline);
+    match received {
+      Some(Ok(value)) => {
+        self.recv = None;
+        Some(value)
+      }
+      // The Lio was dropped, so the operation never completes: wait out
+      // the timeout like any operation still in flight would.
+      Some(Err(oneshot::Closed)) => {
+        match deadline {
+          Some(deadline) => std::thread::sleep(
+            deadline.saturating_duration_since(Instant::now()),
+          ),
+          None => std::thread::sleep(duration),
+        }
+        None
+      }
+      None => None,
     }
   }
 
@@ -400,35 +408,24 @@ impl<T> Receiver<T> {
   /// }
   /// ```
   pub fn try_recv(&mut self) -> Option<T> {
-    match self.get_inner() {
-      Some(receiver) => match receiver.try_recv() {
-        Ok(value) => Some(value),
-        Err(err) => match err {
-          // `Disconnected`: the Lio was dropped, so the operation never
-          // completes.
-          std_mpsc::TryRecvError::Empty
-          | std_mpsc::TryRecvError::Disconnected => {
-            self.set_inner(receiver);
-            None
-          }
-        },
-      },
-      None => panic!(
-        "lio consumer error: Tried running BlockingReceiver::try_recv after first one returned value."
-      ),
+    match self.receiver("try_recv").try_recv() {
+      Some(Ok(value)) => {
+        self.recv = None;
+        Some(value)
+      }
+      // `Closed`: the Lio was dropped, so the operation never completes.
+      Some(Err(oneshot::Closed)) | None => None,
     }
   }
-}
 
-impl<T> Receiver<T> {
-  fn get_inner(&mut self) -> Option<std_mpsc::Receiver<T>> {
-    self.recv.take()
-  }
-
-  fn set_inner(&mut self, value: std_mpsc::Receiver<T>) {
-    if self.recv.replace(value).is_some() {
-      panic!("internal lio error");
+  /// The channel, which is gone once the result was returned.
+  fn receiver(&mut self, method: &str) -> &mut oneshot::Receiver<T> {
+    let Some(receiver) = self.recv.as_mut() else {
+      panic!(
+        "lio consumer error: Tried running Receiver::{method} after it returned the result."
+      );
     };
+    receiver
   }
 }
 
