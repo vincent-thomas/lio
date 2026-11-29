@@ -376,7 +376,7 @@ mod immediate_sockets {
 /// The OS watches a descriptor from the first operation that waits on it
 /// until it is closed. These check that no operation waits forever for it.
 mod persistent_registrations {
-  use super::super::{Interest, Poller};
+  use super::super::{Interest, MAX_SPIN, Poller};
   use crate::api::resource::Resource;
   use crate::backend::Tracked;
   use crate::backend::op::{
@@ -444,6 +444,16 @@ mod persistent_registrations {
 
   /// A receive, which the poller tries first.
   fn recv(backend: &mut Tracked<Poller>, id: u64, fd: &Resource, to: &Bytes) {
+    recv_with(backend, id, fd, to, RecvFlags::empty());
+  }
+
+  fn recv_with(
+    backend: &mut Tracked<Poller>,
+    id: u64,
+    fd: &Resource,
+    to: &Bytes,
+    flags: RecvFlags,
+  ) {
     // SAFETY: `to` stays in place until the backend is done with it.
     unsafe {
       backend.push(
@@ -451,10 +461,17 @@ mod persistent_registrations {
         BorrowedOp::from_op(Op::Recv {
           fd: fd.clone(),
           msg: MsgRecv::new(&to.recv),
-          flags: RecvFlags::empty(),
+          flags,
         }),
       );
     }
+  }
+
+  /// What is left unreported once a read took every byte the event said
+  /// was there: nothing, for a poller that counts them (kqueue). One that
+  /// does not (epoll) cannot tell that the descriptor is empty.
+  fn after_reading_everything() -> Interest {
+    if cfg!(target_os = "linux") { Interest::READ } else { Interest::NONE }
   }
 
   /// What a wait of at most `limit` completed: ids and results.
@@ -488,7 +505,7 @@ mod persistent_registrations {
     assert_eq!(watched, Interest::READ);
     peer.write_all(b"hello").unwrap();
     assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    assert_eq!(registration(&backend, fd).2, Interest::READ, "may be more");
+    assert_eq!(registration(&backend, fd).2, after_reading_everything());
 
     // The next one finds nothing there, and waits behind the registration
     // it had: nothing is asked of the OS.
@@ -538,6 +555,186 @@ mod persistent_registrations {
     read(&mut backend, 2, &socket, &second);
     assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
     assert_eq!(&second.bytes, b"hello");
+  }
+
+  #[test]
+  fn bytes_left_after_a_read_are_tried_for_at_once() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let fd = socket.as_raw_fd();
+    let mut backend = backend();
+    let (first, second) = (Bytes::new(), Bytes::new());
+
+    recv(&mut backend, 1, &socket, &first);
+    peer.write_all(b"helloworld").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    // Half of what the event reported is still there, with no event to come.
+    assert_eq!(registration(&backend, fd).2, Interest::READ);
+    recv(&mut backend, 2, &socket, &second);
+    assert_eq!(wait(&mut backend, Duration::ZERO), [(2, 5)]);
+    assert_eq!(&second.bytes, b"world");
+  }
+
+  #[test]
+  fn every_datagram_queued_together_is_read() {
+    let (socket, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let socket = Resource::from(OwnedFd::from(socket));
+    let mut backend = backend();
+    let bytes = [Bytes::new(), Bytes::new(), Bytes::new()];
+
+    recv(&mut backend, 1, &socket, &bytes[0]);
+    for datagram in [b"aaaaa", b"bbbbb", b"ccccc"] {
+      assert_eq!(peer.send(datagram).unwrap(), 5);
+    }
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    // The event counted all three: one read leaves two to try for.
+    recv(&mut backend, 2, &socket, &bytes[1]);
+    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
+    recv(&mut backend, 3, &socket, &bytes[2]);
+    assert_eq!(wait(&mut backend, SOON), [(3, 5)]);
+    assert_eq!(&bytes[2].bytes, b"ccccc");
+  }
+
+  #[test]
+  fn an_end_after_everything_was_read_is_reported() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let mut backend = backend();
+    let (first, second) = (Bytes::new(), Bytes::new());
+
+    recv(&mut backend, 1, &socket, &first);
+    peer.write_all(b"hello").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    // Nothing is left to try for: this one waits for an event, and the end
+    // is one.
+    recv(&mut backend, 2, &socket, &second);
+    drop(peer);
+    assert_eq!(wait(&mut backend, SOON), [(2, 0)]);
+  }
+
+  #[test]
+  fn an_end_that_came_with_the_bytes_is_found_by_the_next_read() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let fd = socket.as_raw_fd();
+    let mut backend = backend();
+    let (first, second) = (Bytes::new(), Bytes::new());
+
+    read(&mut backend, 1, &socket, &first);
+    peer.write_all(b"hello").unwrap();
+    drop(peer);
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    // An end is not counted: it stays for every read to find, with no
+    // event to say so again.
+    assert_eq!(registration(&backend, fd).2, Interest::READ);
+    read(&mut backend, 2, &socket, &second);
+    assert_eq!(wait(&mut backend, Duration::ZERO), [(2, 0)]);
+  }
+
+  #[test]
+  fn a_peek_takes_nothing_out() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let fd = socket.as_raw_fd();
+    let mut backend = backend();
+    let (first, second) = (Bytes::new(), Bytes::new());
+
+    recv_with(&mut backend, 1, &socket, &first, RecvFlags::PEEK);
+    peer.write_all(b"hello").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    assert_eq!(registration(&backend, fd).2, Interest::READ, "still there");
+    recv(&mut backend, 2, &socket, &second);
+    assert_eq!(wait(&mut backend, Duration::ZERO), [(2, 5)]);
+    assert_eq!(&second.bytes, b"hello");
+  }
+
+  #[test]
+  fn a_read_at_an_offset_is_tried_while_an_event_is_due() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let mut backend = backend();
+    let (first, second) = (Bytes::new(), Bytes::new());
+
+    recv(&mut backend, 1, &socket, &first);
+    peer.write_all(b"hello").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    // An offset is for a file: on a socket it fails at once, whatever the
+    // socket's registration says.
+    // SAFETY: `second` stays in place until the backend is done with it.
+    unsafe {
+      backend.push(
+        2,
+        BorrowedOp::from_op(Op::Read {
+          fd: socket.clone(),
+          iovecs: NonNull::from(&second.read[0]),
+          iov_count: 1,
+          offset: Some(0),
+          flags: ReadFlags::empty(),
+        }),
+      );
+    }
+    let completed = wait(&mut backend, Duration::ZERO);
+    assert_eq!(completed, [(2, -(libc::ESPIPE as isize))]);
+  }
+
+  #[test]
+  fn a_reply_that_comes_soon_has_the_next_wait_look_first() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let mut backend = backend();
+    let first = Bytes::new();
+
+    assert_eq!(backend.backend().spin, Duration::ZERO, "nothing came yet");
+    recv(&mut backend, 1, &socket, &first);
+    peer.write_all(b"hello").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    // It was there at once: the next wait looks for a while before it
+    // sleeps, never longer than the limit.
+    let spin = backend.backend().spin;
+    assert!(!spin.is_zero() && spin <= MAX_SPIN, "{spin:?}");
+  }
+
+  #[test]
+  fn a_wait_that_finds_nothing_has_the_next_sleep_at_once() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let mut backend = backend();
+    let (first, second) = (Bytes::new(), Bytes::new());
+
+    recv(&mut backend, 1, &socket, &first);
+    peer.write_all(b"hello").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    assert!(!backend.backend().spin.is_zero());
+    recv(&mut backend, 2, &socket, &second);
+    assert!(wait(&mut backend, Duration::from_millis(5)).is_empty());
+    assert_eq!(backend.backend().spin, Duration::ZERO);
+  }
+
+  #[test]
+  fn a_wait_that_looks_first_keeps_to_its_timeout() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let mut backend = backend();
+    let (first, second) = (Bytes::new(), Bytes::new());
+
+    recv(&mut backend, 1, &socket, &first);
+    peer.write_all(b"hello").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    // Far longer than its timeout: it looks for as long as its timeout,
+    // not as long as it was told to.
+    backend.backend_mut().spin = Duration::from_secs(10);
+    recv(&mut backend, 2, &socket, &second);
+    let started = std::time::Instant::now();
+    assert!(wait(&mut backend, Duration::from_millis(5)).is_empty());
+    assert!(
+      started.elapsed() < Duration::from_secs(1),
+      "{:?}",
+      started.elapsed()
+    );
+    // And a reply that comes while it sleeps is still reported.
+    peer.write_all(b"again").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
   }
 
   /// A socket at the number `fd`, in place of what was there.
