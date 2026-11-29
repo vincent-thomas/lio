@@ -693,6 +693,11 @@ macro_rules! test_io_backend {
       return own_raw(dir.into_raw_handle() as isize);
     }
 
+    /// `path` as an operation takes it.
+    fn c_path(path: &std::path::Path) -> std::ffi::CString {
+      std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap()
+    }
+
     fn symlink_file(target: &std::path::Path, link: &std::path::Path) {
       #[cfg(unix)]
       std::os::unix::fs::symlink(target, link).unwrap();
@@ -704,14 +709,14 @@ macro_rules! test_io_backend {
     fn success_spawn_spec() -> SpawnSpec {
       #[cfg(unix)]
       return SpawnSpec {
-        program: OsString::from("/bin/sh"),
-        args: vec![OsString::from("sh"), OsString::from("-c"), OsString::from("exit 0")],
+        program: c"/bin/sh".to_owned(),
+        args: vec![c"sh".to_owned(), c"-c".to_owned(), c"exit 0".to_owned()],
         env: None,
       };
       #[cfg(windows)]
       return SpawnSpec {
-        program: OsString::from(r"C:\Windows\System32\cmd.exe"),
-        args: vec![OsString::from("cmd"), OsString::from("/C"), OsString::from("exit 0")],
+        program: cr"C:\Windows\System32\cmd.exe".to_owned(),
+        args: vec![c"cmd".to_owned(), c"/C".to_owned(), c"exit 0".to_owned()],
         env: None,
       };
     }
@@ -1915,7 +1920,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           80,
-          BorrowedOp::open_at(Resource::cwd(), path.as_os_str().to_os_string(), OpenFlags::READ, FileMode::empty()),
+          BorrowedOp::open_at(Resource::cwd(), c_path(&path), OpenFlags::READ, FileMode::empty()),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -1938,7 +1943,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           81,
-          BorrowedOp::open_at(Resource::cwd(), path.as_os_str().to_os_string(), OpenFlags::READ, FileMode::empty()),
+          BorrowedOp::open_at(Resource::cwd(), c_path(&path), OpenFlags::READ, FileMode::empty()),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -1959,7 +1964,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           82,
-          BorrowedOp::open_at(Resource::cwd(), link.as_os_str().to_os_string(), how, FileMode::empty()),
+          BorrowedOp::open_at(Resource::cwd(), c_path(&link), how, FileMode::empty()),
         );
         let completed = wait_for_single_completion(&mut backend);
         assert_eq!(completed.registration_id(), 82);
@@ -1971,7 +1976,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           83,
-          BorrowedOp::open_at(Resource::cwd(), path.as_os_str().to_os_string(), how, FileMode::empty()),
+          BorrowedOp::open_at(Resource::cwd(), c_path(&path), how, FileMode::empty()),
         );
         let completed = wait_for_single_completion(&mut backend);
         assert_eq!(completed.registration_id(), 83);
@@ -1998,7 +2003,7 @@ macro_rules! test_io_backend {
           82,
           BorrowedOp::stat(__lio_test_lio::backend::op::StatTarget::Path {
               dir_fd: Resource::cwd(),
-              path: path.as_os_str().to_os_string(),
+              path: c_path(&path),
               follow_symlinks: true,
             }, &mut out),
         );
@@ -2022,7 +2027,7 @@ macro_rules! test_io_backend {
           83,
           BorrowedOp::stat(__lio_test_lio::backend::op::StatTarget::Path {
               dir_fd: Resource::cwd(),
-              path: path.as_os_str().to_os_string(),
+              path: c_path(&path),
               follow_symlinks: true,
             }, &mut out),
         );
@@ -2046,7 +2051,7 @@ macro_rules! test_io_backend {
           84,
           BorrowedOp::stat(__lio_test_lio::backend::op::StatTarget::Path {
               dir_fd: Resource::cwd(),
-              path: link.as_os_str().to_os_string(),
+              path: c_path(&link),
               follow_symlinks: false,
             }, &mut out),
         );
@@ -2132,7 +2137,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           70,
-          BorrowedOp::unlink_at(Resource::cwd(), path.as_os_str().to_os_string(), UnlinkKind::File),
+          BorrowedOp::unlink_at(Resource::cwd(), c_path(&path), UnlinkKind::File),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -2149,7 +2154,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           71,
-          BorrowedOp::unlink_at(Resource::cwd(), path.as_os_str().to_os_string(), UnlinkKind::File),
+          BorrowedOp::unlink_at(Resource::cwd(), c_path(&path), UnlinkKind::File),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -2172,7 +2177,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           72,
-          BorrowedOp::rename_at(Resource::cwd(), source.as_os_str().to_os_string(), Resource::cwd(), dest.as_os_str().to_os_string()),
+          BorrowedOp::rename_at(Resource::cwd(), c_path(&source), Resource::cwd(), c_path(&dest)),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -2193,7 +2198,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           73,
-          BorrowedOp::rename_at(Resource::cwd(), source.as_os_str().to_os_string(), Resource::cwd(), dest.as_os_str().to_os_string()),
+          BorrowedOp::rename_at(Resource::cwd(), c_path(&source), Resource::cwd(), c_path(&dest)),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -2214,7 +2219,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           74,
-          BorrowedOp::mkdir_at(Resource::cwd(), path.as_os_str().to_os_string(), FileMode::from_octal(0o755).unwrap()),
+          BorrowedOp::mkdir_at(Resource::cwd(), c_path(&path), FileMode::from_octal(0o755).unwrap()),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -2233,7 +2238,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           75,
-          BorrowedOp::mkdir_at(Resource::cwd(), path.as_os_str().to_os_string(), FileMode::from_octal(0o755).unwrap()),
+          BorrowedOp::mkdir_at(Resource::cwd(), c_path(&path), FileMode::from_octal(0o755).unwrap()),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -2257,7 +2262,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           76,
-          BorrowedOp::link_at(LinkKind::Hard, Resource::cwd(), source.as_os_str().to_os_string(), Resource::cwd(), dest.as_os_str().to_os_string()),
+          BorrowedOp::link_at(LinkKind::Hard, Resource::cwd(), c_path(&source), Resource::cwd(), c_path(&dest)),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -2279,7 +2284,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           77,
-          BorrowedOp::link_at(LinkKind::Soft, Resource::cwd(), source.as_os_str().to_os_string(), Resource::cwd(), dest.as_os_str().to_os_string()),
+          BorrowedOp::link_at(LinkKind::Soft, Resource::cwd(), c_path(&source), Resource::cwd(), c_path(&dest)),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -2303,7 +2308,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           78,
-          BorrowedOp::link_at(LinkKind::Hard, Resource::cwd(), source.as_os_str().to_os_string(), Resource::cwd(), dest.as_os_str().to_os_string()),
+          BorrowedOp::link_at(LinkKind::Hard, Resource::cwd(), c_path(&source), Resource::cwd(), c_path(&dest)),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -2327,7 +2332,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           79,
-          BorrowedOp::readlink_at(Resource::cwd(), link.as_os_str().to_os_string(), &mut buf),
+          BorrowedOp::readlink_at(Resource::cwd(), c_path(&link), &mut buf),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -2351,7 +2356,7 @@ macro_rules! test_io_backend {
 
         push_op(&mut backend,
           80,
-          BorrowedOp::readlink_at(Resource::cwd(), link.as_os_str().to_os_string(), &mut buf),
+          BorrowedOp::readlink_at(Resource::cwd(), c_path(&link), &mut buf),
         );
 
         let completed = wait_for_single_completion(&mut backend);
@@ -2420,8 +2425,8 @@ macro_rules! test_io_backend {
         push_op(&mut backend,
           84,
           BorrowedOp::spawn(SpawnSpec {
-              program: OsString::from("/definitely/missing/spawn-binary"),
-              args: vec![OsString::from("spawn-binary")],
+              program: c"/definitely/missing/spawn-binary".to_owned(),
+              args: vec![c"spawn-binary".to_owned()],
               env: None,
             }),
         );

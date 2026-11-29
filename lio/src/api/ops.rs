@@ -50,18 +50,6 @@ pub use crate::backend::op::LinkKind;
 // Shared pieces
 // ============================================================================
 
-fn path_to_os_string(path: &CString) -> OsString {
-  #[cfg(unix)]
-  {
-    use std::os::unix::ffi::OsStringExt;
-    OsString::from_vec(path.as_bytes().to_vec())
-  }
-  #[cfg(not(unix))]
-  {
-    OsString::from(path.to_string_lossy().as_ref())
-  }
-}
-
 fn os_string_from_bytes(bytes: &[u8]) -> OsString {
   #[cfg(unix)]
   {
@@ -716,7 +704,6 @@ impl Cx<'_> {
     flags: OpenFlags,
     mode: FileMode,
   ) -> Ticket<io::Result<Resource>> {
-    let path = path_to_os_string(&path);
     // SAFETY: a successful open completion carries a new owned descriptor.
     unsafe { self.created(Op::OpenAt { dir_fd: dir, path, flags, mode }) }
   }
@@ -744,11 +731,9 @@ impl Cx<'_> {
   #[inline]
   pub(crate) fn stat(&mut self, of: StatOf) -> Ticket<io::Result<FileStat>> {
     let target = match of {
-      StatOf::Path { dir, path, follow_symlinks } => StatTarget::Path {
-        dir_fd: dir,
-        path: path_to_os_string(&path),
-        follow_symlinks,
-      },
+      StatOf::Path { dir, path, follow_symlinks } => {
+        StatTarget::Path { dir_fd: dir, path, follow_symlinks }
+      }
       StatOf::File(fd) => StatTarget::Fd { fd },
       StatOf::InvalidPath => return self.refused(|| Err(nul_path_error())),
     };
@@ -854,7 +839,6 @@ impl Cx<'_> {
     path: CString,
     kind: UnlinkKind,
   ) -> Ticket<io::Result<()>> {
-    let path = path_to_os_string(&path);
     self.status(Op::UnlinkAt { dir_fd: dir, path, kind })
   }
 
@@ -868,9 +852,9 @@ impl Cx<'_> {
   ) -> Ticket<io::Result<()>> {
     self.status(Op::RenameAt {
       old_dir_fd: old_dir,
-      old_path: path_to_os_string(&old_path),
+      old_path,
       new_dir_fd: new_dir,
-      new_path: path_to_os_string(&new_path),
+      new_path,
     })
   }
 
@@ -881,7 +865,6 @@ impl Cx<'_> {
     path: CString,
     mode: FileMode,
   ) -> Ticket<io::Result<()>> {
-    let path = path_to_os_string(&path);
     self.status(Op::MkdirAt { dir_fd: dir, path, mode })
   }
 
@@ -897,9 +880,9 @@ impl Cx<'_> {
     self.status(Op::LinkAt {
       kind,
       source_dir_fd: source_dir,
-      source_path: path_to_os_string(&source_path),
+      source_path,
       new_dir_fd: new_dir,
-      new_path: path_to_os_string(&new_path),
+      new_path,
     })
   }
 }
@@ -921,7 +904,6 @@ impl Cx<'_> {
     path: CString,
     buf: B,
   ) -> Ticket<BufResult<usize, B>> {
-    let path = path_to_os_string(&path);
     self.submit(
       (dir, Some(path), Some(buf), NonNull::<u8>::dangling(), 0usize),
       |(dir, path, buf, lent, lent_len)| {
@@ -1016,11 +998,7 @@ impl Cx<'_> {
     args: Vec<CString>,
     env: Option<Vec<CString>>,
   ) -> Ticket<io::Result<Pid>> {
-    let spec = SpawnSpec {
-      program: path_to_os_string(&program),
-      args: args.iter().map(path_to_os_string).collect(),
-      env: env.map(|vars| vars.iter().map(path_to_os_string).collect()),
-    };
+    let spec = SpawnSpec { program, args, env };
     self.submit(Some(Op::Spawn { spec }), owned, |_, done| {
       done.status().map(|()| Pid::from_raw(done.result() as i64))
     })
@@ -1127,19 +1105,19 @@ mod tests {
     reports_status(|| Fsync::new(file()), |op| matches!(op, Op::Fsync { .. }));
     reports_status(
       || UnlinkAt::new(file(), path("gone"), UnlinkKind::File),
-      |op| matches!(op, Op::UnlinkAt { path, kind: UnlinkKind::File, .. } if path == "gone"),
+      |op| matches!(op, Op::UnlinkAt { path, kind: UnlinkKind::File, .. } if path.as_bytes() == b"gone"),
     );
     reports_status(
       || RenameAt::new(file(), path("old"), file(), path("new")),
-      |op| matches!(op, Op::RenameAt { old_path, new_path, .. } if old_path == "old" && new_path == "new"),
+      |op| matches!(op, Op::RenameAt { old_path, new_path, .. } if old_path.as_bytes() == b"old" && new_path.as_bytes() == b"new"),
     );
     reports_status(
       || MkdirAt::new(file(), path("dir"), FileMode::empty()),
-      |op| matches!(op, Op::MkdirAt { path, .. } if path == "dir"),
+      |op| matches!(op, Op::MkdirAt { path, .. } if path.as_bytes() == b"dir"),
     );
     reports_status(
       || LinkAt::new(file(), path("from"), file(), path("to"), LinkKind::Soft),
-      |op| matches!(op, Op::LinkAt { kind: LinkKind::Soft, source_path, new_path, .. } if source_path == "from" && new_path == "to"),
+      |op| matches!(op, Op::LinkAt { kind: LinkKind::Soft, source_path, new_path, .. } if source_path.as_bytes() == b"from" && new_path.as_bytes() == b"to"),
     );
   }
 
@@ -1158,7 +1136,7 @@ mod tests {
     let open =
       || OpenAt::new(file(), path("f"), OpenFlags::READ, FileMode::empty());
     for (op, item) in run(open, 9) {
-      assert!(matches!(op, Op::OpenAt { path, .. } if path == "f"));
+      assert!(matches!(op, Op::OpenAt { path, .. } if path.as_bytes() == b"f"));
       item.unwrap();
     }
     for (_, item) in run(open, EIO) {
@@ -1351,7 +1329,7 @@ mod tests {
     for (op, item) in run(by_path, 0) {
       assert!(matches!(
         op,
-        Op::Stat { target: StatTarget::Path { path, follow_symlinks: true, .. }, .. } if path == "f"
+        Op::Stat { target: StatTarget::Path { path, follow_symlinks: true, .. }, .. } if path.as_bytes() == b"f"
       ));
       item.unwrap();
     }
@@ -1383,7 +1361,7 @@ mod tests {
       || ReadlinkAt::new(file(), path("link"), Vec::<u8>::with_capacity(8));
     for (op, (result, buf)) in run(readlink, 3) {
       assert!(
-        matches!(op, Op::ReadlinkAt { path, buf_len: 8, .. } if path == "link")
+        matches!(op, Op::ReadlinkAt { path, buf_len: 8, .. } if path.as_bytes() == b"link")
       );
       assert_eq!(result.unwrap(), 3);
       assert_eq!(buf, [POISON; 3]);
@@ -1414,8 +1392,8 @@ mod tests {
       || Spawn::new(path("/bin/true"), vec![path("true")], Some(vec![]));
     for (op, item) in run(spawn, 1234) {
       let Op::Spawn { spec } = op else { panic!("spawn must submit a spawn") };
-      assert_eq!(spec.program, "/bin/true");
-      assert_eq!(spec.args, ["true"]);
+      assert_eq!(spec.program.as_bytes(), b"/bin/true");
+      assert_eq!(spec.args, [path("true")]);
       assert_eq!(spec.env, Some(vec![]));
       assert_eq!(item.unwrap().as_raw(), 1234);
     }

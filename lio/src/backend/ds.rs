@@ -1650,8 +1650,8 @@ impl DSBackend {
     1 + self.payload_rng.range_usize(total)
   }
 
-  fn os_path(path: &std::ffi::OsString) -> Vec<u8> {
-    Self::normalize_path(path.as_encoded_bytes())
+  fn os_path(path: &std::ffi::CStr) -> Vec<u8> {
+    Self::normalize_path(path.to_bytes())
   }
 
   fn normalize_path_from(dir: &[u8], path: &[u8]) -> Vec<u8> {
@@ -1711,9 +1711,9 @@ impl DSBackend {
   fn resolve_open_path(
     &self,
     dir_fd: &Resource,
-    path: &std::ffi::OsString,
+    path: &std::ffi::CStr,
   ) -> Result<Vec<u8>, isize> {
-    let bytes = path.as_encoded_bytes();
+    let bytes = path.to_bytes();
     if bytes.first() == Some(&b'/') {
       return Ok(Self::normalize_path(bytes));
     }
@@ -2497,7 +2497,7 @@ impl DSBackend {
         OpAction::Complete(0)
       }
       Op::Spawn { spec } => {
-        let path = Self::normalize_path(spec.program.as_encoded_bytes());
+        let path = Self::normalize_path(spec.program.to_bytes());
 
         if path.is_empty() || !self.world.fs.contains_key(&path) {
           return OpAction::Complete(-(errno::ENOENT as isize));
@@ -5382,7 +5382,7 @@ mod tests {
       SimNode::File { bytes: b"demo-bytes".to_vec(), mode: 0o644 },
     );
 
-    let path = std::ffi::OsString::from("/tmp/demo");
+    let path = c"/tmp/demo".to_owned();
     let mut step_bump = Bump::new();
     submit(
       &mut backend,

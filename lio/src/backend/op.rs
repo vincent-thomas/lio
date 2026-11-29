@@ -4,7 +4,7 @@
 //! as pure data. Backends match on this enum to execute operations.
 
 use crate::api::resource::Resource;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::io;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
@@ -277,9 +277,9 @@ pub enum LinkKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnSpec {
-  pub program: OsString,
-  pub args: Vec<OsString>,
-  pub env: Option<Vec<OsString>>,
+  pub program: CString,
+  pub args: Vec<CString>,
+  pub env: Option<Vec<CString>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -925,7 +925,7 @@ impl FileStat {
 
 #[derive(Clone, Debug)]
 pub enum StatTarget {
-  Path { dir_fd: Resource, path: OsString, follow_symlinks: bool },
+  Path { dir_fd: Resource, path: CString, follow_symlinks: bool },
   Fd { fd: Resource },
 }
 
@@ -933,6 +933,11 @@ pub enum StatTarget {
 ///
 /// Each variant contains only the data needed to execute the operation.
 /// Backends match on this enum to create submission entries or execute syscalls.
+///
+/// Paths, and a spawned program with its arguments and environment, are the
+/// caller's [`CString`]s, moved in: a backend hands them to the system as
+/// they are, with no copy. A backend whose system takes another encoding
+/// reads them as UTF-8, and fails an operation whose bytes are not.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Op {
@@ -1091,8 +1096,8 @@ pub enum Op {
   OpenAt {
     /// Directory file descriptor used as the base for relative paths.
     dir_fd: Resource,
-    /// Platform-native path.
-    path: OsString,
+    /// Path, relative to `dir_fd`. See [`Op`] for how it is read.
+    path: CString,
     /// Semantic open flags.
     flags: OpenFlags,
     /// Permissions for a file the open creates.
@@ -1105,8 +1110,8 @@ pub enum Op {
   UnlinkAt {
     /// Directory file descriptor used as the base for relative paths.
     dir_fd: Resource,
-    /// Platform-native path.
-    path: OsString,
+    /// Path, relative to `dir_fd`. See [`Op`] for how it is read.
+    path: CString,
     /// Whether to remove a file-like object or directory.
     kind: UnlinkKind,
   },
@@ -1118,11 +1123,11 @@ pub enum Op {
     /// Directory file descriptor used as the base for the old path.
     old_dir_fd: Resource,
     /// Old path, relative to `old_dir_fd`.
-    old_path: OsString,
+    old_path: CString,
     /// Directory file descriptor used as the base for the new path.
     new_dir_fd: Resource,
     /// New path, relative to `new_dir_fd`.
-    new_path: OsString,
+    new_path: CString,
   },
   /// Create a directory relative to a directory file descriptor.
   ///
@@ -1131,8 +1136,8 @@ pub enum Op {
   MkdirAt {
     /// Directory file descriptor used as the base for relative paths.
     dir_fd: Resource,
-    /// Platform-native path.
-    path: OsString,
+    /// Path, relative to `dir_fd`. See [`Op`] for how it is read.
+    path: CString,
     /// Permissions for the new directory.
     mode: FileMode,
   },
@@ -1146,11 +1151,11 @@ pub enum Op {
     /// Directory file descriptor used as the base for the source path.
     source_dir_fd: Resource,
     /// Source path, or the symlink target string when `kind` is [`LinkKind::Soft`].
-    source_path: OsString,
+    source_path: CString,
     /// Directory file descriptor used as the base for the new path.
     new_dir_fd: Resource,
     /// New path, relative to `new_dir_fd`.
-    new_path: OsString,
+    new_path: CString,
   },
   /// Read the target of a symbolic link relative to a directory file descriptor.
   ///
@@ -1161,7 +1166,7 @@ pub enum Op {
     /// Directory file descriptor used as the base for relative paths.
     dir_fd: Resource,
     /// Path of the symbolic link, relative to `dir_fd`.
-    path: OsString,
+    path: CString,
     /// Bytes the link target is written into.
     buf: NonNull<u8>,
     /// Number of bytes `buf` can hold.
@@ -1520,7 +1525,7 @@ impl<'a> BorrowedOp<'a> {
   /// Opens `path` relative to `dir_fd`.
   pub fn open_at(
     dir_fd: Resource,
-    path: OsString,
+    path: CString,
     flags: OpenFlags,
     mode: FileMode,
   ) -> BorrowedOp<'static> {
@@ -1530,7 +1535,7 @@ impl<'a> BorrowedOp<'a> {
   /// Unlinks `path` relative to `dir_fd`.
   pub fn unlink_at(
     dir_fd: Resource,
-    path: OsString,
+    path: CString,
     kind: UnlinkKind,
   ) -> BorrowedOp<'static> {
     branded(Op::UnlinkAt { dir_fd, path, kind })
@@ -1539,9 +1544,9 @@ impl<'a> BorrowedOp<'a> {
   /// Renames `old_path` to `new_path`.
   pub fn rename_at(
     old_dir_fd: Resource,
-    old_path: OsString,
+    old_path: CString,
     new_dir_fd: Resource,
-    new_path: OsString,
+    new_path: CString,
   ) -> BorrowedOp<'static> {
     branded(Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path })
   }
@@ -1549,7 +1554,7 @@ impl<'a> BorrowedOp<'a> {
   /// Creates a directory.
   pub fn mkdir_at(
     dir_fd: Resource,
-    path: OsString,
+    path: CString,
     mode: FileMode,
   ) -> BorrowedOp<'static> {
     branded(Op::MkdirAt { dir_fd, path, mode })
@@ -1559,9 +1564,9 @@ impl<'a> BorrowedOp<'a> {
   pub fn link_at(
     kind: LinkKind,
     source_dir_fd: Resource,
-    source_path: OsString,
+    source_path: CString,
     new_dir_fd: Resource,
-    new_path: OsString,
+    new_path: CString,
   ) -> BorrowedOp<'static> {
     branded(Op::LinkAt {
       kind,
@@ -1575,7 +1580,7 @@ impl<'a> BorrowedOp<'a> {
   /// Reads a symlink into `buf`.
   pub fn readlink_at(
     dir_fd: Resource,
-    path: OsString,
+    path: CString,
     buf: &'a mut [u8],
   ) -> Self {
     branded(Op::ReadlinkAt {
