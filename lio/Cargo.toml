@@ -57,6 +57,8 @@ lio-test = { path = "../lio-test" }
 # The benchmarks do not run on WASI: criterion needs threads there.
 [target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
 criterion = "0.5"
+# Only for the vs_tokio bench, which runs the same workloads on tokio.
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "macros"] }
 
 [[example]]
 name = "tour"
@@ -68,4 +70,8 @@ harness = false
 
 [[bench]]
 name = "backends"
+harness = false
+
+[[bench]]
+name = "vs_tokio"
 harness = false
