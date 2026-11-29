@@ -1052,6 +1052,29 @@ mod tests {
     assert_eq!(clock.earliest_active_deadline(), Some(far));
   }
 
+  /// The search for a busy slot goes round to the slots behind where it
+  /// started, in the same 64-slot word too.
+  #[test]
+  fn a_timer_behind_the_clock_in_its_slot_word_is_found() {
+    let mut clock = Clock::new();
+    clock.advance_to(10);
+    // Level 0, slot 5: behind slot 11, where the search starts.
+    clock.schedule_at(1, 261);
+    assert_eq!(clock.earliest_active_deadline(), Some(261));
+    clock.advance_to(261);
+    assert_eq!(collect_expired(&mut clock), vec![1]);
+  }
+
+  #[test]
+  fn the_top_level_earliest_is_found_in_any_slot_word() {
+    let mut clock = Clock::new();
+    let far = (1 << 32) + (1 << 24) + 7; // Level 3, slot 1, a turn on.
+    let near = 70 * (1 << 24) + 5; // Level 3, slot 70: the second word.
+    clock.schedule_at(1, far);
+    clock.schedule_at(2, near);
+    assert_eq!(clock.earliest_active_deadline(), Some(near));
+  }
+
   #[test]
   fn timers_due_at_one_tick_fire_in_the_order_they_were_scheduled() {
     let mut clock = Clock::new();

@@ -3126,6 +3126,54 @@ mod tests {
     }
   }
 
+  /// A driver over a backend that holds operations until the test
+  /// completes them, and the timeouts it waited with.
+  fn recording() -> (ScriptedBackend, Rc<RefCell<Vec<Option<Duration>>>>, Lio) {
+    let timeouts = Rc::new(RefCell::new(Vec::new()));
+    let inner = ScriptedBackend::new();
+    let backend =
+      Recording { inner: inner.clone(), timeouts: timeouts.clone() };
+    (inner, timeouts, Lio::new_with_backend(backend, 4).unwrap())
+  }
+
+  /// A wait a timer cut short is waited again only when it brought
+  /// nothing: one that brought a completion ends the run.
+  #[test]
+  fn a_run_a_completion_ends_waits_once() {
+    let (backend, timeouts, lio) = recording();
+    // Due before the run's own timeout, so it cuts the wait short.
+    let _later = crate::api::sleep(Duration::from_secs(1))
+      .with_lio(&lio)
+      .when_done(|_| {});
+    let done = Rc::new(Cell::new(false));
+    let set = done.clone();
+    crate::api::nop().with_lio(&lio).when_done(move |_| set.set(true));
+    backend.complete_all(0);
+    timeouts.borrow_mut().clear();
+    // Short: a run that kept waiting would take all of it.
+    assert_eq!(lio.run_timeout(Duration::from_secs(2)).unwrap(), 1);
+    assert!(done.get());
+    assert_eq!(timeouts.borrow().len(), 1, "waits: {:?}", timeouts.borrow());
+  }
+
+  /// As [`a_run_a_completion_ends_waits_once`], for a timer that fired.
+  #[test]
+  fn a_run_a_fired_timer_ends_waits_once() {
+    let (_, timeouts, lio) = recording();
+    crate::time::pause(&lio);
+    let fired = Rc::new(Cell::new(false));
+    let set = fired.clone();
+    crate::api::sleep(Duration::from_millis(5))
+      .with_lio(&lio)
+      .when_done(move |_| set.set(true));
+    lio.advance_time_by_ticks(5);
+    timeouts.borrow_mut().clear();
+    // Short: a run that kept waiting would take all of it.
+    assert_eq!(lio.run_timeout(Duration::from_secs(2)).unwrap(), 1);
+    assert!(fired.get());
+    assert_eq!(timeouts.borrow().len(), 1, "waits: {:?}", timeouts.borrow());
+  }
+
   #[test]
   #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic")]
   fn queued_completions_do_not_wait_on_the_backend() {
