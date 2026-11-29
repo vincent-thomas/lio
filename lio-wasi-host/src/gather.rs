@@ -4,7 +4,7 @@
 //! for every write. A file stream's writes smaller than [`GATHER`] are
 //! copied into its [`Gathered`] buffer instead, and the guest's write is
 //! over at once. The buffer goes to the kernel as one write when it holds
-//! [`GATHER`] bytes, when a larger write comes, and when the stream ends.
+//! [`FLUSH`] bytes, when a larger write comes, and when the stream ends.
 //!
 //! The guest never sees a file without its own writes: every filesystem
 //! call it makes, and every read from a file stream, first waits until
@@ -27,13 +27,33 @@ use lio::api::resource::Resource;
 use crate::lend::count;
 use crate::local::Local;
 
-/// Writes smaller than this are gathered, and a buffer this full is
-/// flushed.
-pub(crate) const GATHER: usize = 64 * 1024;
+/// Writes smaller than this are gathered. A larger one goes to the kernel
+/// straight from the guest, after what was gathered.
+pub(crate) const GATHER: usize = 128 * 1024;
+
+/// A buffer this full is flushed. One system call per MiB costs less than
+/// copying it: 64 KiB writes gathered this way beat sending each from guest
+/// memory (`bench-guest write`, 31 against 45 ms for 256 MiB).
+const FLUSH: usize = 1024 * 1024;
 
 thread_local! {
   /// Every buffer on this thread, for [`settled`] to flush.
   static ALL: RefCell<Vec<Weak<Gathered>>> = const { RefCell::new(Vec::new()) };
+  /// How many of them are alive: with none, there is nothing to settle,
+  /// and a filesystem call asks no more than this.
+  static LIVE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether any buffer is alive on this thread.
+#[inline]
+pub(crate) fn any() -> bool {
+  LIVE.with(Cell::get) > 0
+}
+
+impl Drop for Gathered {
+  fn drop(&mut self) {
+    LIVE.with(|live| live.set(live.get() - 1));
+  }
 }
 
 /// What [`Gathered::end`] runs once every write has come back: with the
@@ -75,6 +95,7 @@ impl Gathered {
       waiting: RefCell::new(Vec::new()),
       ended: Cell::new(None),
     });
+    LIVE.with(|live| live.set(live.get() + 1));
     ALL.with(|all| {
       let mut all = all.borrow_mut();
       all.retain(|weak| weak.strong_count() > 0);
@@ -91,7 +112,7 @@ impl Gathered {
   /// Whether a flush is still in flight with the buffer full again: the
   /// next write waits until it comes back.
   pub(crate) fn is_full(&self, cx: &mut Context<'_>) -> bool {
-    let full = self.in_flight.get() > 0 && self.buf.borrow().len() >= GATHER;
+    let full = self.in_flight.get() > 0 && self.buf.borrow().len() >= FLUSH;
     if full {
       self.waiting.borrow_mut().push(cx.waker().clone());
     }
@@ -100,7 +121,7 @@ impl Gathered {
 
   /// Copies `data` in. It goes at `at`, where the stream is: the buffer
   /// starts there if it is empty. Flushes once the buffer holds
-  /// [`GATHER`] bytes.
+  /// [`FLUSH`] bytes.
   pub(crate) fn push(self: &Rc<Self>, at: u64, data: &[u8]) {
     count(|stats| stats.writes_gathered += 1);
     let full = {
@@ -112,7 +133,7 @@ impl Gathered {
         }
       }
       buf.extend_from_slice(data);
-      buf.len() >= GATHER
+      buf.len() >= FLUSH
     };
     if full {
       self.flush();
@@ -162,7 +183,7 @@ impl Gathered {
 
   /// One write in flight came back. Its buffer is kept for the next.
   fn returned(&self, mut buf: Vec<u8>) {
-    if buf.capacity() <= 2 * GATHER {
+    if buf.capacity() <= 2 * FLUSH {
       buf.clear();
       *self.spare.borrow_mut() = buf;
     }
@@ -198,6 +219,9 @@ impl Gathered {
 /// Flushes every buffer on this thread, and is ready once every write has
 /// come back.
 pub(crate) fn poll_settled(cx: &mut Context<'_>) -> Poll<()> {
+  if !any() {
+    return Poll::Ready(());
+  }
   let live: Vec<Rc<Gathered>> = ALL.with(|all| {
     let mut all = all.borrow_mut();
     all.retain(|weak| weak.strong_count() > 0);
@@ -222,6 +246,9 @@ pub(crate) async fn settled() {
 /// Whether a write is in flight anywhere on this thread: one a stream
 /// started as it ended may still be.
 pub(crate) fn is_writing() -> bool {
+  if !any() {
+    return false;
+  }
   ALL.with(|all| {
     all.borrow().iter().filter_map(Weak::upgrade).any(|g| !g.is_settled())
   })

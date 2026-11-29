@@ -86,7 +86,9 @@ async fn get<T>(
   accessor: &Accessor<T, LioWasi>,
   fd: &Handle<Descriptor>,
 ) -> wasmtime::Result<Descriptor> {
-  crate::gather::settled().await;
+  if crate::gather::any() {
+    crate::gather::settled().await;
+  }
   accessor.with(|mut store| Ok(store.get().table.get(fd)?.clone()))
 }
 
@@ -103,6 +105,10 @@ fn path(path: &str) -> Result<CString, ErrorCode> {
   }
   if path.starts_with('/') {
     return Err(ErrorCode::NotPermitted);
+  }
+  // Names alone, the common case, resolve to themselves.
+  if path.split('/').all(|part| !matches!(part, "" | "." | "..")) {
+    return CString::new(path).map_err(|_| ErrorCode::Invalid);
   }
   let mut names: Vec<&str> = Vec::new();
   for part in path.split('/') {
