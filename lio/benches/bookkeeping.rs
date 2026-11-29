@@ -20,6 +20,11 @@
 //! - `bookkeeping/buffer_256` — the round trip for `qd` reads of a 256-byte
 //!   buffer. The backend does not write the buffer, so the gap above
 //!   `round_trip` is building the iovec and handing the buffer back.
+//! - `bookkeeping/parked_256` — `buffer_256`, with the read declined when it
+//!   is offered and kept in flight when it starts, until the next `wait`
+//!   completes it: the path of a receive that has to wait for data. The gap
+//!   above `buffer_256` is the slot the read then takes, and routing its
+//!   completion from `wait`.
 //! - `bookkeeping/resubmit` — one yielded stream item from a model that
 //!   completes `steps` extra nops before it. Every nop is its own operation,
 //!   submitted when the model is polled after the one before it.
@@ -78,12 +83,22 @@ const CANCEL_RESULT: isize = -1;
 struct BenchBackend {
   hold: bool,
   held: PerOp<()>,
+  /// Declines what it is offered, and completes what it starts at the next
+  /// `wait`.
+  defer: bool,
+  deferred: Vec<(OpKey, isize)>,
 }
 
 impl BenchBackend {
   /// Started ops stay in flight until `cancel` completes them.
   fn holding() -> Self {
     Self { hold: true, ..Self::default() }
+  }
+
+  /// Offered ops are declined, and started ones complete at the next
+  /// `wait`, as a receive that waits for data does.
+  fn deferring() -> Self {
+    Self { defer: true, ..Self::default() }
   }
 }
 
@@ -96,7 +111,7 @@ impl IoBackend for BenchBackend {
   }
 
   fn attempt(&mut self, op: Offered<'_>) -> Attempted {
-    if self.hold {
+    if self.hold || self.defer {
       return op.decline();
     }
     let result = match op.as_op() {
@@ -123,6 +138,8 @@ impl IoBackend for BenchBackend {
     let (started, key, _) = op.begin();
     if self.hold {
       self.held.insert(key, ());
+    } else if self.defer {
+      self.deferred.push((key, result));
     } else {
       // SAFETY: this backend never copies an address. Every buffer the
       // benches submit is initialized for the length a read reports.
@@ -142,8 +159,13 @@ impl IoBackend for BenchBackend {
   fn wait(
     &mut self,
     _timeout: Option<Duration>,
-    _done: &mut Done<'_>,
+    done: &mut Done<'_>,
   ) -> io::Result<()> {
+    for (key, result) in self.deferred.drain(..) {
+      // SAFETY: this backend never copies an address. Every buffer the
+      // benches submit is initialized for the length a read reports.
+      unsafe { done.complete(key, result) };
+    }
     Ok(())
   }
 
@@ -273,6 +295,49 @@ fn buffer(criterion: &mut Criterion) {
             );
           }
           // Routes what the backend did not finish as it started.
+          lio.try_run().unwrap();
+          assert_eq!(completed.get() - before, depth);
+        });
+      },
+    );
+  }
+  group.finish();
+}
+
+fn parked(criterion: &mut Criterion) {
+  let mut group =
+    criterion.benchmark_group(format!("bookkeeping/parked_{BUFFER_LEN}"));
+  // Borrowed, so the op's descriptor is not closed, and the backend never
+  // reads it.
+  let file = Resource::stdout();
+  for depth in QUEUE_DEPTHS {
+    let lio = Lio::new_with_backend(BenchBackend::deferring(), depth).unwrap();
+    let buffers = Rc::new(RefCell::new(
+      (0..depth).map(|_| vec![0u8; BUFFER_LEN]).collect::<Vec<_>>(),
+    ));
+    let completed = Rc::new(Cell::new(0usize));
+
+    group.throughput(Throughput::Elements(depth as u64));
+    group.bench_with_input(
+      BenchmarkId::from_parameter(format!("qd_{depth}")),
+      &depth,
+      |bencher, &depth| {
+        bencher.iter(|| {
+          let before = completed.get();
+          for _ in 0..depth {
+            let buf = buffers.borrow_mut().pop().unwrap();
+            let buffers = Rc::clone(&buffers);
+            let completed = Rc::clone(&completed);
+            api::read_at(&file, buf, 0).with_lio(&lio).when_done(
+              move |(result, buf)| {
+                assert_eq!(result.unwrap(), BUFFER_LEN);
+                black_box(buf[0]);
+                buffers.borrow_mut().push(buf);
+                completed.set(completed.get() + 1);
+              },
+            );
+          }
+          // Completes and routes every read: none finished as it started.
           lio.try_run().unwrap();
           assert_eq!(completed.get() - before, depth);
         });
@@ -418,6 +483,6 @@ criterion_group! {
     .warm_up_time(Duration::from_millis(500))
     .measurement_time(Duration::from_secs(2))
     .sample_size(50);
-  targets = no_driver, round_trip, awaited, cancel, buffer, resubmit, timer
+  targets = no_driver, round_trip, awaited, cancel, buffer, parked, resubmit, timer
 }
 criterion_main!(benches);
