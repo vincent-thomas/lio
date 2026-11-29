@@ -142,20 +142,27 @@ impl<T> Receiver<T> {
       if let Some(received) = self.try_recv() {
         return Some(received);
       }
-      if self.shared.state.load(Ordering::Relaxed) == EMPTY {
-        // SAFETY: while the state is `EMPTY` the sender does not read
-        // `waiter`: it reads it only after finding `PARKED`, which is set
-        // below, after this write.
-        unsafe { *self.shared.waiter.get() = Some(thread::current()) };
-        let parked = self.shared.state.compare_exchange(
-          EMPTY,
-          PARKED,
-          Ordering::Release,
-          Ordering::Relaxed,
-        );
-        if parked.is_err() {
-          continue; // Sent or closed meanwhile.
+      match self.shared.state.load(Ordering::Relaxed) {
+        EMPTY => {
+          // SAFETY: while the state is `EMPTY` the sender does not read
+          // `waiter`: it reads it only after finding `PARKED`, which is set
+          // below, after this write.
+          unsafe { *self.shared.waiter.get() = Some(thread::current()) };
+          let parked = self.shared.state.compare_exchange(
+            EMPTY,
+            PARKED,
+            Ordering::Release,
+            Ordering::Relaxed,
+          );
+          if parked.is_err() {
+            continue; // Sent or closed meanwhile.
+          }
         }
+        // Waiting already: the sender wakes this thread.
+        PARKED => {}
+        // Sent or closed since `try_recv` looked, by a sender that found
+        // nobody waiting and so wakes nobody: take it, never park.
+        _ => continue,
       }
       match deadline {
         None => thread::park(),
@@ -196,6 +203,7 @@ mod tests {
   }
 
   #[test]
+  #[cfg_attr(target_family = "wasm", ignore = "blocks a thread")]
   fn nothing_is_received_before_the_send() {
     let (tx, mut rx) = channel::<u8>();
     assert_eq!(rx.try_recv(), None);
@@ -206,6 +214,7 @@ mod tests {
   }
 
   #[test]
+  #[cfg_attr(target_family = "wasm", ignore = "blocks a thread")]
   fn a_waiting_receiver_is_woken_by_the_send() {
     let (tx, mut rx) = channel();
     let sender = thread::spawn(move || {
@@ -217,6 +226,7 @@ mod tests {
   }
 
   #[test]
+  #[cfg_attr(target_family = "wasm", ignore = "blocks a thread")]
   fn a_waiting_receiver_is_woken_when_the_sender_goes() {
     let (tx, mut rx) = channel::<u8>();
     let sender = thread::spawn(move || {
@@ -230,6 +240,7 @@ mod tests {
   /// A wait that timed out leaves no thread behind to wake: the next one,
   /// on another thread, is woken.
   #[test]
+  #[cfg_attr(target_family = "wasm", ignore = "blocks a thread")]
   fn a_wait_after_a_timeout_is_woken_on_its_own_thread() {
     let (tx, mut rx) = channel();
     let soon = Instant::now() + Duration::from_millis(5);
@@ -263,6 +274,7 @@ mod tests {
   }
 
   #[test]
+  #[cfg_attr(target_family = "wasm", ignore = "blocks a thread")]
   fn many_sends_race_their_receivers() {
     for n in 0..if cfg!(miri) { 20 } else { 2_000 } {
       let (tx, mut rx) = channel();
