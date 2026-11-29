@@ -57,15 +57,8 @@ lio-test = { path = "../lio-test" }
 # The benchmarks do not run on WASI: criterion needs threads there.
 [target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
 criterion = "0.5"
-# Only for the vs_runtimes bench, which runs the same workloads on other runtimes.
+# Only for the vs_tokio bench, which runs the same workloads on tokio.
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "macros"] }
-compio = { version = "0.19", default-features = false, features = ["runtime", "net", "fs", "io", "io-uring"] }
-monoio = { version = "0.2", default-features = false, features = ["iouring", "legacy"] }
-
-# glommio runs on io_uring alone. Its streams use futures-lite's traits.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-glommio = "0.9"
-futures-lite = "1"
 
 [[example]]
 name = "tour"
@@ -80,5 +73,5 @@ name = "backends"
 harness = false
 
 [[bench]]
-name = "vs_runtimes"
+name = "vs_tokio"
 harness = false

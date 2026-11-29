@@ -45,12 +45,11 @@ compiled in. The module docs on `lio/benches/bookkeeping.rs` and
 Criterion flags go after `--`, for example
 `cargo bench -p lio --bench bookkeeping -- --sample-size 100`.
 
-`cargo bench -p lio --bench vs_runtimes` runs UDP and TCP loopback
-transfers and a file read on lio's backends and on tokio, compio, monoio
-and (on Linux) glommio, each single-threaded. On a busy machine,
-`VS_INTERLEAVE=<rounds>` alternates them in one process and prints the
-median ratios instead; the module docs on `lio/benches/vs_runtimes.rs` say
-why.
+`cargo bench -p lio --bench vs_tokio` runs UDP and TCP loopback transfers
+and a file read on lio's backends and on tokio's current-thread runtime.
+On a busy machine, `VS_TOKIO_INTERLEAVE=<rounds>` alternates the two in one
+process and prints the median ratio instead; the module docs on
+`lio/benches/vs_tokio.rs` say why.
 
 ## Documentation
 
