@@ -612,6 +612,88 @@ impl LioUring {
     Ok(Some(completion))
   }
 
+  /// Takes every completion the ring holds now, oldest first, handing each
+  /// to `f`, and returns how many that was.
+  ///
+  /// This is [`try_wait`](Self::try_wait) in a loop, without its two calls
+  /// into liburing per completion: the ring is read in place and its head
+  /// moved once. It never enters the kernel, so completions the kernel is
+  /// holding back (an overflowed queue, or task work it defers until it is
+  /// asked) stay where they are. A [`try_wait`](Self::try_wait) after this
+  /// returns brings those in.
+  ///
+  /// If `f` panics, the completions it was given are taken, and the rest
+  /// stay in the ring.
+  #[inline]
+  pub fn drain_ready(&mut self, mut f: impl FnMut(Completion)) -> usize {
+    // A kernel without `EXT_ARG` gets liburing's own timeout entries in the
+    // ring, which liburing knows to skip.
+    if self.ring.features & bindings::IORING_FEAT_EXT_ARG == 0 {
+      let mut taken = 0;
+      while let Ok(Some(completion)) = self.try_wait() {
+        f(completion);
+        taken += 1;
+      }
+      return taken;
+    }
+    let cq = &self.ring.cq;
+    let shift = u32::from(self.ring.flags & bindings::IORING_SETUP_CQE32 != 0);
+    // SAFETY: `khead` and `ktail` point into the ring's mapping, which lives
+    // as long as `self`, and are aligned `u32`s. The kernel writes the tail
+    // and reads the head; only this thread, which has `&mut self`, writes
+    // the head.
+    let (khead, ktail) = unsafe {
+      (
+        core::sync::atomic::AtomicU32::from_ptr(cq.khead),
+        core::sync::atomic::AtomicU32::from_ptr(cq.ktail),
+      )
+    };
+    // Acquire: the entries before the tail are written before it.
+    let tail = ktail.load(core::sync::atomic::Ordering::Acquire);
+    let mut head = khead.load(core::sync::atomic::Ordering::Relaxed);
+    /// Gives the kernel back the room of the entries read, also when `f`
+    /// panics.
+    struct Advance<'a> {
+      khead: &'a core::sync::atomic::AtomicU32,
+      head: u32,
+    }
+    impl Drop for Advance<'_> {
+      fn drop(&mut self) {
+        // Release: the entries are read before the kernel may reuse them.
+        self.khead.store(self.head, core::sync::atomic::Ordering::Release);
+      }
+    }
+    let start = head;
+    let mut advance = Advance { khead, head };
+    let mut taken = 0;
+    while head != tail {
+      // SAFETY: entries between the head and the tail are the kernel's
+      // completions, and the index is masked into the array.
+      let cqe =
+        unsafe { &*cq.cqes.add(((head & cq.ring_mask) << shift) as usize) };
+      // A 32-byte entry in a ring of mixed sizes takes two places.
+      head = head.wrapping_add(
+        1 << u32::from(cqe.flags & bindings::IORING_CQE_F_32 != 0),
+      );
+      if cqe.flags & bindings::IORING_CQE_F_SKIP == 0 {
+        let completion = Completion {
+          user_data: cqe.user_data,
+          res: cqe.res,
+          flags: cqe.flags,
+        };
+        advance.head = head;
+        f(completion);
+        taken += 1;
+      }
+      advance.head = head;
+    }
+    if head == start {
+      // Nothing read: nothing to give back.
+      core::mem::forget(advance);
+    }
+    taken
+  }
+
   /// Peek at the next completion without removing it from the queue.
   ///
   /// Returns `None` if no completions are available.
