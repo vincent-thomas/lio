@@ -56,3 +56,47 @@ fn read_to_string_reports_a_missing_file() {
   let err = poll_recv(&mut lio, &mut recv).unwrap_err();
   assert_eq!(err.kind(), ErrorKind::NotFound, "{err}");
 }
+
+/// A FIFO has no offsets: the reads fall back to where it is.
+#[cfg(unix)]
+#[test]
+fn read_to_string_reads_a_fifo() {
+  read_fifo(Lio::new(8).unwrap(), "default");
+}
+
+/// The polling backend reports a read at an offset of a FIFO as an error,
+/// where io_uring reads it from where it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn read_to_string_reads_a_fifo_on_the_polling_backend() {
+  let lio = Lio::new_with_backend(lio::backend::impls::Poller::new(), 8);
+  read_fifo(lio.unwrap(), "polling");
+}
+
+#[cfg(unix)]
+fn read_fifo(mut lio: Lio, backend: &str) {
+  use std::io::Write;
+
+  let path = temp_path(&format!("read_to_string_fifo_{backend}"));
+  let c_path = common::path_to_cstring(&path);
+  // SAFETY: `c_path` is a NUL-terminated path.
+  assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+  // More than the first read, so the stat, which says 0, is made too.
+  let expected = text(FIRST_READ * 3 + 7);
+  let writer = {
+    let (path, expected) = (path.clone(), expected.clone());
+    std::thread::spawn(move || {
+      std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|mut fifo| fifo.write_all(expected.as_bytes()))
+    })
+  };
+  let mut recv = fs::read_to_string(&path).with_lio(&lio).send();
+  let read = poll_recv(&mut lio, &mut recv);
+  writer.join().unwrap().unwrap();
+  std::fs::remove_file(&path).unwrap();
+  let read = read.unwrap();
+  assert_eq!(read.len(), expected.len());
+  assert!(read == expected, "the FIFO read back differently");
+}

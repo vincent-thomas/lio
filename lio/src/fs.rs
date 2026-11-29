@@ -731,10 +731,16 @@ impl OpModel for ReadLink {
 /// Each read appends to the bytes read so far, so no byte is copied after
 /// it is read. A file that does not fit the first read is sized with a
 /// stat, and the rest of it is read into room made for exactly that size.
+///
+/// Reads give their offset, so that a backend can make one at once when the
+/// data is cached. A file with no offsets, such as a pipe, is read from where
+/// it is instead.
 pub struct ReadToString {
   state: ReadToStringState,
   /// The stat after the first read was made.
   sized: bool,
+  /// No read has failed for lack of offsets.
+  seekable: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -795,6 +801,7 @@ impl ReadToString {
         FileMode::empty(),
       )),
       sized: false,
+      seekable: true,
     }
   }
 }
@@ -832,6 +839,12 @@ impl OpModel for ReadToString {
               continue;
             }
             (Ok(_), Tail(bytes)) => (fd.clone(), bytes),
+            (Err(err), Tail(bytes))
+              if self.seekable && err.kind() == io::ErrorKind::NotSeekable =>
+            {
+              self.seekable = false;
+              (fd.clone(), bytes)
+            }
             (Err(err), _) => return Step::Done(Err(err)),
           }
         }
@@ -855,8 +868,9 @@ impl OpModel for ReadToString {
       if bytes.len() == bytes.capacity() {
         bytes.reserve(DEFAULT_READ_TO_STRING_BYTES);
       }
+      let offset = self.seekable.then_some(bytes.len() as u64);
       self.state = ReadToStringState::Reading {
-        read: ops::Read::new(fd.clone(), Tail(bytes), None),
+        read: ops::Read::new(fd.clone(), Tail(bytes), offset),
         fd,
       };
     }
@@ -925,6 +939,7 @@ pub fn read_to_string<P: AsRef<Path>>(path: P) -> Io<ReadToString> {
     None => ReadToString {
       state: ReadToStringState::InvalidPath(ops::Nop::new()),
       sized: false,
+      seekable: true,
     },
   })
 }
