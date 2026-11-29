@@ -8,19 +8,7 @@ use super::common;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use lio::{
-  Lio, api,
-  api::resource::Resource,
-  backend::ds::{DSBackend, DSConfig},
-};
-
-fn new_ds_lio() -> Lio {
-  Lio::new_with_backend(
-    DSBackend::with_config(DSConfig { fault_every: 0, ..DSConfig::default() }),
-    64,
-  )
-  .unwrap()
-}
+use lio::{Lio, api, api::resource::Resource};
 
 fn open_rw_file(lio: &mut Lio, path: std::ffi::CString) -> Resource {
   let mut receiver = api::openat(
@@ -93,7 +81,7 @@ fn run_sleep_and_measure(lio: &mut Lio, duration: Duration) -> Duration {
 
 #[test]
 fn basic() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
 
   let start = Instant::now();
   let timeout_duration = Duration::from_millis(500);
@@ -124,7 +112,7 @@ fn basic() {
 
 #[test]
 fn multiple() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
 
   let start = Instant::now();
 
@@ -184,7 +172,7 @@ fn multiple() {
 
 #[test]
 fn zero_duration() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
 
   let start = Instant::now();
 
@@ -206,7 +194,7 @@ fn zero_duration() {
 
 #[test]
 fn short_duration() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
 
   let start = Instant::now();
   let timeout_duration = Duration::from_millis(10);
@@ -229,7 +217,7 @@ fn short_duration() {
 
 #[test]
 fn concurrent_same_duration() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
 
   let (sender, receiver) = mpsc::channel();
   let timeout_duration = Duration::from_millis(100);
@@ -272,10 +260,9 @@ fn concurrent_same_duration() {
 
 #[test]
 fn interleaved_with_io() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
 
-  let path =
-    std::ffi::CString::new("/tmp/lio_sleep_interleaved_with_io.txt").unwrap();
+  let path = common::temp_cpath("sleep_interleaved_with_io");
   let file = open_rw_file(&mut lio, path.clone());
   write_all_at(&mut lio, &file, b"abc", 0);
 
@@ -319,7 +306,7 @@ fn interleaved_with_io() {
 
 #[test]
 fn ordering() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
 
   // Start timeouts in reverse order of duration
   let mut recv_long =
@@ -359,11 +346,7 @@ fn ordering() {
 
 #[test]
 fn many_concurrent() {
-  let mut lio = Lio::new_with_backend(
-    DSBackend::with_config(DSConfig { fault_every: 0, ..DSConfig::default() }),
-    256,
-  )
-  .unwrap();
+  let mut lio = Lio::new(256).unwrap();
 
   let (sender, receiver) = mpsc::channel();
 
@@ -407,7 +390,7 @@ fn pause_resume_preserves_remaining_duration() {
   // it due early; the checks use measured time, not sleep accuracy.
   const SLEEP: Duration = Duration::from_millis(500);
   let slack = Duration::from_millis(2);
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
   let started = Instant::now();
   let mut recv = api::sleep(SLEEP).with_lio(&mut lio).send();
 
@@ -443,7 +426,7 @@ fn pause_resume_preserves_remaining_duration() {
 
 #[test]
 fn accuracy_within_five_milliseconds() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
   let sleep_duration = Duration::from_millis(100);
   let threshold = Duration::from_millis(5);
 

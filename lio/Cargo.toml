@@ -18,7 +18,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["backend_impls"]
-nightly = []
 unstable_ffi = ["dep:cbindgen"]
 high = []
 backend_impls = ["dep:lio-uring", "dep:lio-wasi"]

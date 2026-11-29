@@ -6,11 +6,8 @@ use std::{
   path::{Path, PathBuf},
 };
 
-#[cfg(unix)]
-use std::os::unix::ffi::OsStringExt;
-
 use crate::api::{
-  FileMode, FileStat, FileType, OpenFlags, ReadDirBuf, UnlinkKind,
+  FileMode, FileType, OpenFlags, ReadDirBuf, UnlinkKind,
   io::Io,
   ops,
   resource::{AsResource, FromResource, IntoResource, Resource},
@@ -131,7 +128,7 @@ impl DirEntry {
   fn from_view(parent: PathBuf, view: crate::api::DirEntryView<'_>) -> Self {
     Self {
       parent,
-      file_name: os_string_from_bytes(view.name),
+      file_name: ops::os_string_from_bytes(view.name),
       file_type: view.file_type,
       ino: view.ino,
     }
@@ -749,7 +746,9 @@ impl OpModel for ReadLink {
             self.state = ReadLinkState::reading(&self.path, next_len);
           }
           (Ok(_), buf) => {
-            return Step::Done(Ok(PathBuf::from(os_string_from_bytes(&buf))));
+            return Step::Done(Ok(PathBuf::from(ops::os_string_from_bytes(
+              &buf,
+            ))));
           }
           (Err(err), _) => return Step::Done(Err(err)),
         },
@@ -919,21 +918,6 @@ pub fn remove_dir(path: std::ffi::CString) -> Io<ops::UnlinkAt> {
 /// Recursively removes a directory relative to the current working directory.
 pub fn remove_dir_all(path: std::ffi::CString) -> Io<RemoveDirAll> {
   Io::from_op(RemoveDirAll::new(path))
-}
-
-#[allow(dead_code)]
-fn _assert_file_stat(_: FileStat) {}
-
-fn os_string_from_bytes(bytes: &[u8]) -> OsString {
-  #[cfg(unix)]
-  {
-    OsString::from_vec(bytes.to_vec())
-  }
-
-  #[cfg(not(unix))]
-  {
-    OsString::from(String::from_utf8_lossy(bytes).into_owned())
-  }
 }
 
 /// `None` if the path contains a NUL byte.

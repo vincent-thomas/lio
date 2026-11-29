@@ -50,7 +50,7 @@ pub use crate::backend::op::LinkKind;
 // Shared pieces
 // ============================================================================
 
-fn os_string_from_bytes(bytes: &[u8]) -> OsString {
+pub(crate) fn os_string_from_bytes(bytes: &[u8]) -> OsString {
   #[cfg(unix)]
   {
     use std::os::unix::ffi::OsStringExt;

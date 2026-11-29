@@ -11,17 +11,8 @@ use common::raw_id;
 use lio::{
   Lio,
   api::{self, resource::Resource},
-  backend::ds::{DSBackend, DSConfig},
 };
 use std::ffi::CString;
-
-fn new_ds_lio() -> Lio {
-  Lio::new_with_backend(
-    DSBackend::with_config(DSConfig { fault_every: 0, ..DSConfig::default() }),
-    64,
-  )
-  .unwrap()
-}
 
 fn open_file(
   lio: &mut Lio,
@@ -89,10 +80,9 @@ fn read_exact_at(
 
 #[test]
 fn test_openat_with_directory_fd() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
 
-  let dir_path =
-    CString::new(format!("/tmp/openat-dirfd-{}", std::process::id())).unwrap();
+  let dir_path = common::temp_cpath("openat_dirfd");
   mkdir(&mut lio, dir_path.clone());
 
   let dir_res = open_file(
@@ -102,7 +92,7 @@ fn test_openat_with_directory_fd() {
     lio::api::OpenFlags::READ | lio::api::OpenFlags::DIRECTORY,
     0,
   )
-  .expect("Failed to open synthetic directory");
+  .expect("Failed to open directory");
 
   let file_path = CString::new("child.txt").unwrap();
   let fd = open_file(
@@ -122,16 +112,17 @@ fn test_openat_with_directory_fd() {
   let child_path =
     CString::new(format!("{}/child.txt", dir_path.to_string_lossy())).unwrap();
   unlink_file(&mut lio, child_path);
+  drop((fd, dir_res));
+  std::fs::remove_dir(dir_path.to_str().unwrap()).unwrap();
 }
 
 #[test]
 fn test_openat_concurrent() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
   let mut fds = Vec::new();
 
   for i in 0..10 {
-    let path =
-      CString::new(format!("/tmp/openat-concurrent-{}.txt", i)).unwrap();
+    let path = common::temp_cpath(&format!("openat_concurrent_{i}"));
     let fd = open_file(
       &mut lio,
       &Resource::cwd(),
@@ -158,8 +149,8 @@ fn test_openat_concurrent() {
 
 #[test]
 fn test_openat_append_mode() {
-  let mut lio = new_ds_lio();
-  let path = CString::new("/tmp/openat-append.txt").unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("openat_append");
 
   let writer = open_file(
     &mut lio,
@@ -200,8 +191,8 @@ fn test_openat_append_mode() {
 
 #[test]
 fn test_openat_excl_flag() {
-  let mut lio = new_ds_lio();
-  let path = CString::new("/tmp/openat-excl.txt").unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("openat_excl");
 
   let fd = open_file(
     &mut lio,
@@ -223,18 +214,15 @@ fn test_openat_excl_flag() {
       | lio::api::OpenFlags::EXCLUSIVE,
     0o666,
   );
-  assert_eq!(
-    result.unwrap_err().raw_os_error(),
-    Some(lio::backend::ds::errno::EEXIST)
-  );
+  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
 
   unlink_file(&mut lio, path);
 }
 
 #[test]
 fn test_openat_directory() {
-  let mut lio = new_ds_lio();
-  let path = CString::new("/tmp").unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::path_to_cstring(&std::env::temp_dir());
 
   let fd = open_file(
     &mut lio,
@@ -249,8 +237,8 @@ fn test_openat_directory() {
 
 #[test]
 fn test_openat_directory_flag_on_file() {
-  let mut lio = new_ds_lio();
-  let path = CString::new("/tmp/openat-dir-flag.txt").unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("openat_dir_flag");
   let _fd = open_file(
     &mut lio,
     &Resource::cwd(),
@@ -270,10 +258,7 @@ fn test_openat_directory_flag_on_file() {
     lio::api::OpenFlags::READ | lio::api::OpenFlags::DIRECTORY,
     0,
   );
-  assert_eq!(
-    result.unwrap_err().raw_os_error(),
-    Some(lio::backend::ds::errno::ENOTDIR)
-  );
+  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotADirectory);
 
   unlink_file(&mut lio, path);
 }

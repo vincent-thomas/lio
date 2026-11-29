@@ -194,7 +194,7 @@ fn close_owned(raw: RawResource) {
 impl ResourceClose {
   /// Closes nothing.
   ///
-  /// A simulation uses this. The descriptor is not an OS resource.
+  /// For a backend whose descriptors are not OS resources.
   pub const fn noop() -> Self {
     Self { close: noop_close }
   }

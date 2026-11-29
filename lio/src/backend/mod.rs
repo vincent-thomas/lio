@@ -41,16 +41,8 @@
 //! io.wait(Some(Duration::ZERO), &mut completions).unwrap();
 //! ```
 
-pub mod ds;
 pub mod op;
 pub mod testing;
-
-/// Test utilities for IoBackend implementations.
-///
-/// Use the `test_io_backend!` macro to generate a comprehensive test suite
-/// for your IoBackend implementation.
-#[macro_use]
-pub mod test_macro;
 
 #[cfg(feature = "backend_impls")]
 pub mod impls {

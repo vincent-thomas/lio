@@ -34,7 +34,7 @@ trap 'rm -rf "${scratch}"' EXIT
 
 # The integration tests that build for WASI. The others share fixtures that
 # turn std files and sockets into resources, which WASI cannot do.
-tests=(callbacks capacity ds_cluster global model net_socket_datagram net_udp)
+tests=(callbacks capacity global model)
 
 mkdir -p "${scratch}/tests/tmp"
 echo "--- lio tests"
