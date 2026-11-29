@@ -1,6 +1,7 @@
 //! Dropping a future or stream whose operation is still in the backend must
 //! not free the memory that operation uses: the registration (op model,
 //! buffers, arenas) lives until the backend reports the operation done.
+#![cfg(feature = "backend_impls")]
 
 use lio::ready;
 use std::cell::RefCell;

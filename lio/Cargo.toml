@@ -62,7 +62,15 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "io-
 
 [[example]]
 name = "tour"
-required-features = ["high"]
+required-features = ["high", "backend_impls"]
+
+[[example]]
+name = "curl"
+required-features = ["backend_impls"]
+
+[[example]]
+name = "sleep_accuracy"
+required-features = ["backend_impls"]
 
 [[bench]]
 name = "bookkeeping"
@@ -71,7 +79,9 @@ harness = false
 [[bench]]
 name = "backends"
 harness = false
+required-features = ["backend_impls"]
 
 [[bench]]
 name = "vs_tokio"
 harness = false
+required-features = ["backend_impls"]

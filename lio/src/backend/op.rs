@@ -546,6 +546,7 @@ impl<'a> RawBufMut<'a> {
 unsafe impl Send for RawBufMut<'_> {}
 
 /// Pointer and length shared by the portable buffer descriptors.
+#[cfg_attr(not(feature = "backend_impls"), allow(dead_code))]
 pub(crate) trait ByteSpan {
   fn bytes_ptr(&self) -> *mut u8;
   fn bytes_len(&self) -> usize;
@@ -781,7 +782,10 @@ impl OpaqueDrop {
   /// `call(ptr)` drops the allocation `ptr` owns, and it is the only drop of
   /// that allocation.
   // The WASI backend keeps a listing with its directory, not in this slot.
-  #[cfg_attr(target_os = "wasi", allow(dead_code))]
+  #[cfg_attr(
+    any(target_os = "wasi", not(feature = "backend_impls")),
+    allow(dead_code)
+  )]
   pub(crate) const unsafe fn new(call: unsafe fn(*mut ())) -> Self {
     Self { call }
   }

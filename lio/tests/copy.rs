@@ -1,4 +1,5 @@
 //! `lio::io::copy` / `copy_n` over real sockets.
+#![cfg(feature = "backend_impls")]
 
 mod common;
 
