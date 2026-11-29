@@ -561,3 +561,50 @@ fn test_rapid_submit_cycles() {
     ring.wait().unwrap();
   }
 }
+
+// ============================================================================
+// drain_ready
+// ============================================================================
+
+#[test]
+fn drain_ready_takes_every_completion_in_order() {
+  let mut ring = LioUring::new(16).unwrap();
+  for user_data in 0..10u64 {
+    unsafe { ring.push(Nop::new().build(), user_data) }.unwrap();
+  }
+  ring.submit_and_wait(10).unwrap();
+  let mut seen = Vec::new();
+  let taken = ring.drain_ready(|completion| {
+    assert_eq!(completion.result(), 0);
+    seen.push(completion.user_data());
+  });
+  assert_eq!(taken, 10);
+  assert_eq!(seen, (0..10).collect::<Vec<_>>());
+  // Their room is the kernel's again, and nothing is left to take.
+  assert_eq!(ring.cq_ready(), 0);
+  assert_eq!(ring.drain_ready(|_| panic!("nothing is ready")), 0);
+  assert!(ring.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn drain_ready_keeps_what_it_did_not_hand_out_when_its_callback_panics() {
+  let mut ring = LioUring::new(8).unwrap();
+  for user_data in 0..4u64 {
+    unsafe { ring.push(Nop::new().build(), user_data) }.unwrap();
+  }
+  ring.submit_and_wait(4).unwrap();
+  let mut seen = Vec::new();
+  let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    ring.drain_ready(|completion| {
+      seen.push(completion.user_data());
+      assert!(completion.user_data() != 1, "stops at the second");
+    });
+  }));
+  assert!(unwound.is_err());
+  assert_eq!(seen, [0, 1]);
+  // The two it handed out are taken; the other two are still there.
+  assert_eq!(ring.cq_ready(), 2);
+  let mut rest = Vec::new();
+  ring.drain_ready(|completion| rest.push(completion.user_data()));
+  assert_eq!(rest, [2, 3]);
+}

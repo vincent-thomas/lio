@@ -599,12 +599,23 @@ impl IoUring {
   /// being dropped: nobody is left to report to.
   #[inline]
   fn reap(&mut self, user_data: u64, result: i32, done: Option<&mut Done<'_>>) {
+    Self::reap_in(&mut self.pending, user_data, result, done);
+  }
+
+  /// [`reap`](Self::reap), with the ring borrowed elsewhere.
+  #[inline]
+  fn reap_in(
+    pending: &mut PerOp<PendingOp>,
+    user_data: u64,
+    result: i32,
+    done: Option<&mut Done<'_>>,
+  ) {
     if user_data == CANCEL_USER_DATA {
       // The cancelled operation reports through its own completion.
       return;
     }
     let key = OpKey::from_u64(user_data);
-    let Some(pending) = self.pending.take(key) else {
+    let Some(pending) = pending.take(key) else {
       return;
     };
     pending.lowered.finalize(result);
@@ -1182,9 +1193,17 @@ impl IoUring {
   /// as it is submitted, on this thread too, but only after the ring's own
   /// bookkeeping on both sides. Asking directly for only what needs no
   /// waiting does the same work without it: a read of cached file data
-  /// (`RWF_NOWAIT`), a write the page cache can take, a socket with bytes
-  /// or room waiting (`MSG_DONTWAIT`), an open of a path the kernel has
-  /// cached (`RESOLVE_CACHED`).
+  /// (`RWF_NOWAIT`), a write the page cache can take, a send a socket has
+  /// room for (`MSG_DONTWAIT`), an open of a path the kernel has cached
+  /// (`RESOLVE_CACHED`).
+  ///
+  /// A receive is not tried here. It is usually submitted before its data
+  /// arrives, and then the direct call is one more system call that fails
+  /// before the request goes on the ring anyway; the kernel tries the
+  /// receive itself in the `io_uring_enter` that submits it. Measured on
+  /// loopback (`benches/vs_runtimes.rs`), trying receives here made a batch
+  /// of 32 TCP transfers 10% slower, and UDP 15%. A send that is tried here
+  /// usually succeeds, and is faster than taking a slot on the ring.
   ///
   /// `None` means the kernel would have had to wait, cannot promise not to,
   /// or failed: the request then goes on the ring, which reports whatever
@@ -1208,20 +1227,11 @@ impl IoUring {
         let iovecs = unsafe { &state.as_ref().iovecs };
         Self::write_here(fd.as_raw_fd(), &iovecs[..*iov_count], *offset, *flags)
       }
-      (Op::Recv { fd, flags, .. }, LoweredState::SingleMsg { ptr, len }) => {
-        let flags =
-          crate::backend::native::recv_flags(*flags) | libc::MSG_DONTWAIT;
-        // SAFETY: `ptr` is the operation's buffer of `len` bytes, valid
-        // until the operation is reported.
-        let received = unsafe {
-          libc::recv(fd.as_raw_fd(), ptr.as_ptr().cast(), len as usize, flags)
-        };
-        (received >= 0).then_some(received)
-      }
       (Op::Send { fd, flags, .. }, LoweredState::SingleMsg { ptr, len }) => {
         let flags =
           crate::backend::native::send_flags(*flags) | libc::MSG_DONTWAIT;
-        // SAFETY: as for the receive.
+        // SAFETY: `ptr` is the operation's buffer of `len` bytes, valid
+        // until the operation is reported.
         let sent = unsafe {
           libc::send(fd.as_raw_fd(), ptr.as_ptr().cast(), len as usize, flags)
         };
@@ -1522,8 +1532,8 @@ impl IoBackend for IoUring {
           Self::try_here(op, LoweredState::Rw(NonNull::from(&mut state)))
         })
       }
-      Op::Recv { .. }
-      | Op::Send { .. }
+      // A receive is not: see `try_here`.
+      Op::Send { .. }
       | Op::OpenAt { .. }
       | Op::UnlinkAt { .. }
       | Op::MkdirAt { .. }
@@ -1657,15 +1667,14 @@ impl IoBackend for IoUring {
     let push_started = profiling.then(Instant::now);
     lowered.prepare();
     let ring = self.ring();
-    let pushed =
-      if ring.sq_space_left() == 0 { ring.submit().map(drop) } else { Ok(()) }
-        .and_then(|()| {
-          let entry = lowered.create_entry(op);
-          // SAFETY: the entry points into the operation's memory and into its
-          // step arena. Both stay in place until the key is reported, which
-          // happens when the kernel's completion for it is reaped.
-          unsafe { ring.push(entry, key.as_u64()) }
-        });
+    // SAFETY: the entry points into the operation's memory and into its
+    // step arena. Both stay in place until the key is reported, which
+    // happens when the kernel's completion for it is reaped.
+    let push = |ring: &mut LioUring| unsafe {
+      ring.push(lowered.create_entry(op), key.as_u64())
+    };
+    // A full queue is submitted to make room, and the request pushed again.
+    let pushed = push(ring).or_else(|_| ring.submit().and_then(|_| push(ring)));
     if let Err(err) = pushed {
       // The request never reached the ring. It is reported with the error,
       // like one performed here, so that it neither stays in flight with
@@ -1743,7 +1752,22 @@ impl IoBackend for IoUring {
 
     if let Some(completion) = first {
       self.reap(completion.user_data(), completion.result(), Some(&mut *done));
-      while let Some(completion) = self.ring().try_wait()? {
+      loop {
+        // What the ring holds is read in place, then `try_wait` brings in
+        // what the kernel held back, if anything, until nothing is left.
+        let Self { ring, pending, .. } = self;
+        let Some(ring) = ring.as_mut() else {
+          unreachable!("IoUring: a completion came from no ring");
+        };
+        ring.drain_ready(|completion| {
+          Self::reap_in(
+            pending,
+            completion.user_data(),
+            completion.result(),
+            Some(&mut *done),
+          );
+        });
+        let Some(completion) = ring.try_wait()? else { break };
         self.reap(
           completion.user_data(),
           completion.result(),
