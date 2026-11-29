@@ -1,10 +1,10 @@
 //! What lio's bookkeeping costs, with no system calls.
 //!
-//! Every group except `timer` runs on [`BenchBackend`], which completes nops
+//! Every group except `timer` and `timer_reset` runs on [`BenchBackend`], which completes nops
 //! and reads in memory as the driver starts them. `cancel` keeps
 //! started operations in flight until the driver cancels them, then
 //! completes those in memory too.
-//! `timer` drives [`Clock`](lio::time::Clock) directly. None of this enters
+//! The timer groups drive [`Clock`](lio::time::Clock) directly. None of this enters
 //! the kernel. Kernel time is `cargo bench -p lio --bench backends`.
 //!
 //! Throughput is operations per second. `resubmit` counts yielded items.
@@ -32,6 +32,9 @@
 //! - `bookkeeping/timer` — insert and fire `qd` timers on the wheel, advanced
 //!   one tick with no driver. A sleep through `Lio` waits out a real 1 ms
 //!   tick, which would hide the wheel.
+//! - `bookkeeping/timer_reset` — schedule `qd` timers with distinct deadlines
+//!   on levels 0 and 1, push each one's deadline back once, as an idle
+//!   timeout is on every read, then remove them all. None fires.
 //!
 //! `qd` is 1, 32, 256, and 1024. This file is
 //! `cargo bench -p lio --bench bookkeeping`. `mise run bench` runs it and
@@ -477,12 +480,40 @@ fn timer(criterion: &mut Criterion) {
   group.finish();
 }
 
+fn timer_reset(criterion: &mut Criterion) {
+  let mut group = criterion.benchmark_group("bookkeeping/timer_reset");
+  for depth in QUEUE_DEPTHS {
+    let mut clock = Clock::with_capacity(depth);
+
+    group.throughput(Throughput::Elements(depth as u64));
+    group.bench_with_input(
+      BenchmarkId::from_parameter(format!("qd_{depth}")),
+      &depth,
+      |bencher, &depth| {
+        bencher.iter(|| {
+          for id in 0..depth as u64 {
+            clock.schedule(id, Duration::from_millis(1 + id * 37));
+          }
+          for id in 0..depth as u64 {
+            clock.schedule(id, Duration::from_millis(40 + id * 37));
+          }
+          for id in 0..depth as u64 {
+            assert!(clock.remove(id));
+          }
+        });
+      },
+    );
+  }
+  group.finish();
+}
+
 criterion_group! {
   name = benches;
   config = Criterion::default()
     .warm_up_time(Duration::from_millis(500))
     .measurement_time(Duration::from_secs(2))
     .sample_size(50);
-  targets = no_driver, round_trip, awaited, cancel, buffer, parked, resubmit, timer
+  targets = no_driver, round_trip, awaited, cancel, buffer, parked, resubmit,
+    timer, timer_reset
 }
 criterion_main!(benches);

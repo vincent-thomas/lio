@@ -28,13 +28,10 @@ exclude_re = [
   # is always later (short of tick 2^64, some 584 million years in). For
   # the same reason the assertion that it is later never sees them equal.
   "replace < with <= in Clock::advance_to",
-  # An equal deadline is handled by the arm before.
-  "replace < with <= in Clock::increment_active_deadline",
   # A timer exactly one level's range away lands in the slot the clock just
   # passed, which next comes round at its deadline rounded down to that
   # level's granularity: when the next level up would hand it down too.
-  "replace < with <= in Clock::insert_timer",
-  "replace < with <= in Clock::insert_higher_timer",
+  "replace < with <= in Clock::place",
 ]
 # Each mutant builds and runs these only: the core suites, which drive the
 # scripted backend (`model` also runs one copy on the simulated one). The real-backend integration suites barely touch the
