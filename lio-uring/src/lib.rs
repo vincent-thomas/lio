@@ -413,6 +413,74 @@ impl LioUring {
     Ok(ret as usize)
   }
 
+  /// Submit queued operations and wait up to `timeout` for the next
+  /// completion, which is returned consumed.
+  ///
+  /// `submit` then `wait_timeout` enter the kernel twice. This enters it
+  /// once, and not at all when there is nothing to submit and a completion
+  /// is ready.
+  ///
+  /// Returns `Ok(None)` if the timeout expires with no completion. A zero
+  /// timeout still submits.
+  ///
+  /// # Errors
+  /// Returns an error if submitting or waiting fails (other than timeout).
+  /// What was queued stays queued, for the next submit, unless the kernel
+  /// took it.
+  pub fn submit_and_wait_timeout(
+    &mut self,
+    timeout: Duration,
+  ) -> Result<Option<Completion>, Errno> {
+    let deadline = monotonic_now().saturating_add(timeout);
+
+    loop {
+      let remaining = deadline.saturating_sub(monotonic_now());
+      if remaining.is_zero() {
+        self.submit()?;
+        return self.try_wait();
+      }
+
+      let mut cqe_ptr = ptr::null_mut();
+      let mut ts = bindings::__kernel_timespec {
+        tv_sec: remaining.as_secs() as i64,
+        tv_nsec: remaining.subsec_nanos() as i64,
+      };
+      // SAFETY: the ring is initialized, and `cqe_ptr` and `ts` are valid
+      // for the call. No signal mask is passed.
+      let ret = unsafe {
+        bindings::io_uring_submit_and_wait_timeout(
+          &raw mut self.ring,
+          &raw mut cqe_ptr,
+          1,
+          &raw mut ts,
+          ptr::null_mut(),
+        )
+      };
+
+      if ret < 0 {
+        match -ret {
+          // A signal arrived before anything was submitted.
+          libc::EINTR => continue,
+          libc::ETIME => return Ok(None),
+          errno => return Err(Errno::new(errno)),
+        }
+      }
+      if cqe_ptr.is_null() {
+        // The wait ended without a completion: the deadline decides
+        // whether to wait again.
+        continue;
+      }
+
+      // SAFETY: liburing returned a posted completion, not yet seen.
+      let cqe = unsafe { &*cqe_ptr };
+      let completion =
+        Completion { user_data: cqe.user_data, res: cqe.res, flags: cqe.flags };
+      // SAFETY: `cqe_ptr` is the completion just read, seen once.
+      unsafe { bindings::io_uring_cqe_seen(&raw mut self.ring, cqe_ptr) };
+      return Ok(Some(completion));
+    }
+  }
+
   /// Check if SQPOLL mode is enabled.
   pub fn is_sqpoll(&self) -> bool {
     (self.flags & bindings::IORING_SETUP_SQPOLL) != 0

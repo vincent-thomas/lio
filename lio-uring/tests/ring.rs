@@ -186,6 +186,80 @@ fn test_wait_timeout_immediate_completion() {
 }
 
 #[test]
+fn test_submit_and_wait_timeout_submits_what_is_queued() {
+  let mut ring = LioUring::new(8).unwrap();
+  let entries = ring.sq_space_left();
+  unsafe { ring.push(Nop::new().build(), 5) }.unwrap();
+
+  let result = ring.submit_and_wait_timeout(Duration::from_secs(5)).unwrap();
+
+  assert_eq!(result.map(|c| c.user_data()), Some(5));
+  assert_eq!(ring.sq_space_left(), entries);
+  assert!(ring.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn test_submit_and_wait_timeout_expires() {
+  let mut ring = LioUring::new(8).unwrap();
+
+  let start = std::time::Instant::now();
+  let result = ring.submit_and_wait_timeout(Duration::from_millis(50)).unwrap();
+
+  assert!(result.is_none());
+  assert!(start.elapsed() >= Duration::from_millis(40));
+}
+
+#[test]
+fn test_submit_and_wait_timeout_zero_still_submits() {
+  let mut ring = LioUring::new(8).unwrap();
+  let entries = ring.sq_space_left();
+  unsafe { ring.push(Nop::new().build(), 6) }.unwrap();
+
+  let first = ring.submit_and_wait_timeout(Duration::ZERO).unwrap();
+
+  assert_eq!(ring.sq_space_left(), entries, "the no-op was submitted");
+  let completion = match first {
+    Some(completion) => completion,
+    None => ring.wait().unwrap(),
+  };
+  assert_eq!(completion.user_data(), 6);
+}
+
+/// A request that completes only after the call has started waiting: the
+/// one call submits it, then sleeps until it is done.
+fn waits_for_a_later_completion(params: Params) {
+  use std::os::unix::net::UnixStream;
+  let mut ring = LioUring::with_params(params).unwrap();
+  let (mut ours, theirs) = UnixStream::pair().unwrap();
+  let mut buf = [0u8; 8];
+  let recv =
+    Recv::new(theirs.as_raw_fd(), buf.as_mut_ptr(), buf.len() as u32).build();
+  unsafe { ring.push(recv, 9) }.unwrap();
+
+  let writer = std::thread::spawn(move || {
+    std::thread::sleep(Duration::from_millis(20));
+    ours.write_all(b"late").unwrap();
+    ours
+  });
+  let result = ring.submit_and_wait_timeout(Duration::from_secs(5)).unwrap();
+  let _ours = writer.join().unwrap();
+
+  let completion = result.expect("the receive completed before the timeout");
+  assert_eq!((completion.user_data(), completion.result()), (9, 4));
+  assert_eq!(&buf[..4], b"late");
+}
+
+#[test]
+fn test_submit_and_wait_timeout_waits_for_a_later_completion() {
+  waits_for_a_later_completion(Params::default());
+}
+
+#[test]
+fn test_submit_and_wait_timeout_waits_with_deferred_task_work() {
+  waits_for_a_later_completion(Params::default().deferred_taskrun());
+}
+
+#[test]
 fn test_peek_does_not_consume() {
   let mut ring = LioUring::new(8).unwrap();
 
