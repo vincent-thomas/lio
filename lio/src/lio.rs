@@ -5,7 +5,7 @@ use crate::{
     store::{Detached, OpStore},
   },
   model::{Cx, Drive, Turn},
-  registration::{Abandon, AfterPoll, Mail, RawTask, Registration},
+  registration::{Abandon, AfterPoll, Mail, RawTask, Registration, Task},
   time::TimeManager,
 };
 
@@ -231,14 +231,22 @@ pub(crate) type BoxedPlace =
   Box<dyn FnOnce(&mut Registration, &mut Bump, u64) -> u64>;
 
 /// How a model's first poll, made before it has a slot, ended.
-pub(crate) enum Trial<M> {
+pub(crate) enum Trial<'a, M> {
   /// The model is done, and dropped.
   Finished,
   /// It has to wait. With a slot, that slot holds the operation it waits
-  /// for, and takes the model.
-  Waiting(M, Option<u64>),
+  /// for, and takes the model: see [`Lio::adopt`].
+  Waiting(M, Option<Home<'a>>),
   /// It was not polled: every slot is taken.
   Skipped(M),
+}
+
+/// The slot a model that waits is to be given, with the driver borrowed
+/// already: the poll that found it waiting ends, the slot is checked, and
+/// the model goes in, under one borrow.
+pub(crate) struct Home<'a> {
+  id: u64,
+  inner: RefMut<'a, LioInner>,
 }
 
 /// Counts one model being polled, until dropped.
@@ -1012,7 +1020,7 @@ impl Lio {
     &self,
     mut model: M,
     sink: &mut impl FnMut(M::Item) -> bool,
-  ) -> Trial<M> {
+  ) -> Trial<'_, M> {
     let polling = {
       let mut inner = self.inner.borrow_mut();
       if !inner.overflow.is_empty() || inner.store.is_full() {
@@ -1024,10 +1032,13 @@ impl Lio {
     loop {
       match model.drive(&mut cx) {
         Turn::Pending => {
-          drop(polling);
-          let home = cx.home().filter(|&home| {
-            self.inner.borrow_mut().store.get_mut(home).is_some()
-          });
+          let mut inner = self.inner.borrow_mut();
+          polling.leave(&mut inner);
+          // Its operation there may be over, and the slot given back.
+          let home = cx
+            .home()
+            .filter(|&home| inner.store.get_mut(home).is_some())
+            .map(|id| Home { id, inner });
           return Trial::Waiting(model, home);
         }
         Turn::Yield(item) => {
@@ -1050,12 +1061,11 @@ impl Lio {
   /// model: what `make` builds in the slot's arena. `mail` is what wakes
   /// the future of a model that runs for one.
   pub(crate) fn adopt(
-    &self,
-    home: u64,
-    make: impl FnOnce(&mut Bump) -> Registration,
+    home: Home<'_>,
+    make: impl FnOnce(&mut Bump) -> Task,
     mail: Option<&Waker>,
   ) -> Spawned {
-    let mut inner = self.inner.borrow_mut();
+    let Home { id: home, mut inner } = home;
     let adopted = inner.store.adopt(home, make);
     assert!(adopted, "driver: the slot a model waits in was given back");
     if let Some(waker) = mail
@@ -1731,15 +1741,13 @@ impl Lio {
       );
       // Queue what the backend reported even if it then failed, so those
       // operations are not lost.
-      // One at a time is the common case, and far cheaper moved by hand than
-      // through `extend`.
-      if inner_ref.completed.len() == 1 {
-        if let Some(only) = inner_ref.completed.pop() {
-          inner_ref.ready_io.push_back(only);
-        }
-      } else {
-        inner_ref.ready_io.extend(inner_ref.completed.drain(..));
-      }
+      // Moved in one copy: a `VecDeque` takes a `Vec` as it is, and `append`
+      // copies the block where `extend` would step through it. The emptied
+      // buffer, with its capacity, is the next wait's.
+      let mut reported =
+        VecDeque::from(std::mem::take(&mut inner_ref.completed));
+      inner_ref.ready_io.append(&mut reported);
+      inner_ref.completed = reported.into();
       waited?;
 
       let before = inner_ref.ready_timers.len();
