@@ -31,7 +31,7 @@ struct StoreSlot {
 /// memory layout. Each slot owns a persistent model-lifetime bump, reset
 /// before slot reuse.
 pub(crate) struct OpStore {
-  slots: SlotPool<StoreSlot, false>,
+  slots: SlotPool<StoreSlot>,
 }
 
 #[cfg(test)]
@@ -269,11 +269,11 @@ impl OpStore {
 
   /// Inserts an operation and submits it while its model is borrowed.
   ///
-  /// `submit` returns whether the model produced an action. The slot stays
-  /// free, and the registration is dropped, when `submit` returns `false` or
-  /// panics before it asks the caller to keep the slot. Once `submit` has
-  /// called [`keep_on_panic`](Insert::keep_on_panic), a later panic leaves the
-  /// registration in the store: the backend may already hold its addresses.
+  /// The slot stays free, and the registration is dropped, when `submit`
+  /// returns or panics without having called
+  /// [`keep_on_panic`](Insert::keep_on_panic). Once it has, the slot is
+  /// claimed, also if `submit` then panics: the backend may already hold
+  /// the registration's addresses.
   ///
   /// The caller must have checked [`is_full`](Self::is_full) first.
   #[inline]
@@ -285,7 +285,7 @@ impl OpStore {
     let Some(slot_idx) = self.slots.peek_free() else {
       panic!("insert on a full store: check is_full first");
     };
-    let slots = &mut self.slots as *mut SlotPool<StoreSlot, false>;
+    let slots = &mut self.slots as *mut SlotPool<StoreSlot>;
     // SAFETY: `slots` is this store's pool, and `slot_idx` came from
     // `peek_free`. The driver is borrowed for this insert, so nothing else
     // allocates a slot until `submit` returns or panics.
@@ -297,8 +297,7 @@ impl OpStore {
     }
     // SAFETY: same pointer as above, still the only use of this pool.
     let key = unsafe { (*slots).pending_key(slot_idx) };
-    let mut guard =
-      InsertGuard { slots, slot_idx, drop_registration: true, keep: false };
+    let mut guard = InsertGuard { slots, slot_idx, keep: false };
     let id = key.as_u64();
     // SAFETY: the registration was just written, and the lease is a
     // different field. Both borrows end before `guard` drops the registration
@@ -310,19 +309,16 @@ impl OpStore {
       submit(id, registration, &*lease, &mut guard.token());
     }
     if !guard.keep {
-      if guard.drop_registration {
-        guard.drop_registration = false;
-        // SAFETY: `submit` did not keep the registration, and nothing else has
-        // read it. The slot stays free. The flag is cleared first so a panic
-        // in the destructor does not drop the registration twice.
-        unsafe {
-          std::ptr::drop_in_place(
-            (*slots).state_mut(slot_idx).registration.as_mut_ptr(),
-          );
-        }
-      }
-      // Nothing unwound: the guard has nothing to do, and owns nothing.
+      // Nothing unwound. The guard goes first, so a panic in the destructor
+      // below does not drop the registration twice.
       std::mem::forget(guard);
+      // SAFETY: `submit` did not keep the registration, and nothing else has
+      // read it. The slot stays free.
+      unsafe {
+        std::ptr::drop_in_place(
+          (*slots).state_mut(slot_idx).registration.as_mut_ptr(),
+        );
+      }
       return None;
     }
     // Publishing is the guard's job only if `submit` panics after
@@ -345,7 +341,6 @@ impl OpStore {
 /// Tells [`OpStore::insert_submitting`] to keep the registration if `submit`
 /// panics after this call.
 pub(crate) struct Insert<'a> {
-  drop_registration: &'a mut bool,
   keep: &'a mut bool,
 }
 
@@ -356,25 +351,21 @@ impl Insert<'_> {
   /// and not before: a panic earlier must free the slot.
   #[inline]
   pub(crate) fn keep_on_panic(&mut self) {
-    *self.drop_registration = false;
     *self.keep = true;
   }
 }
 
 struct InsertGuard {
-  slots: *mut SlotPool<StoreSlot, false>,
+  slots: *mut SlotPool<StoreSlot>,
   slot_idx: u32,
-  drop_registration: bool,
+  /// Whether `submit` called [`Insert::keep_on_panic`].
   keep: bool,
 }
 
 impl InsertGuard {
   #[inline]
   fn token(&mut self) -> Insert<'_> {
-    Insert {
-      drop_registration: &mut self.drop_registration,
-      keep: &mut self.keep,
-    }
+    Insert { keep: &mut self.keep }
   }
 }
 
@@ -383,7 +374,12 @@ impl InsertGuard {
 impl Drop for InsertGuard {
   #[cold]
   fn drop(&mut self) {
-    if self.drop_registration {
+    if self.keep {
+      // SAFETY: `keep_on_panic` ran, so the backend may hold addresses from
+      // this registration. Publishing the slot keeps those addresses alive.
+      // `slots` points at the pool this guard was created from.
+      unsafe { (*self.slots).commit(self.slot_idx) };
+    } else {
       // SAFETY: the registration was written and has not been claimed, so
       // nothing else will drop it. A panic before `keep_on_panic` must not
       // leave it in a free slot.
@@ -392,12 +388,6 @@ impl Drop for InsertGuard {
           (*self.slots).state_mut(self.slot_idx).registration.as_mut_ptr(),
         );
       }
-    }
-    if self.keep {
-      // SAFETY: `keep_on_panic` ran, so the backend may hold addresses from
-      // this registration. Publishing the slot keeps those addresses alive.
-      // `slots` points at the pool this guard was created from.
-      unsafe { (*self.slots).commit(self.slot_idx) };
     }
   }
 }
