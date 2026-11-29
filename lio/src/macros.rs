@@ -7,7 +7,7 @@
 ///
 /// ```ignore
 /// doc_op! {
-///     // Optional: short one-sentence description
+///     // Required: short one-sentence description
 ///     short: "Brief description.",
 ///
 ///     // Optional: syscall reference
@@ -76,17 +76,6 @@
 /// }
 /// // Generates: "Waits for a specified duration."
 /// ```
-///
-/// No short, no syscall (passthrough):
-/// ```ignore
-/// doc_op! {
-///     /// Custom documentation here.
-///     pub fn custom_fn() -> io::Result<()> {
-///         // implementation
-///     }
-/// }
-/// // Generates: Just the user's docs
-/// ```
 macro_rules! doc_op {
     // Variant 1: With short description, syscall, and doc link
     (
@@ -123,34 +112,6 @@ macro_rules! doc_op {
     ) => {
         #[doc = $short]
         #[inline]
-        $($rest)*
-    };
-
-    // Variant 4: With syscall and doc link (no short)
-    (
-        syscall: $syscall:literal,
-        doc_link: $url:literal,
-
-        $($rest:tt)*
-    ) => {
-        #[doc = concat!("\n\nEquivalent to the [`", $syscall, "`](", $url, ") syscall.\n")]
-        $($rest)*
-    };
-
-    // Variant 5: With syscall only (no link, no short)
-    (
-        syscall: $syscall:literal,
-
-        $($rest:tt)*
-    ) => {
-        #[doc = concat!("\n\nEquivalent to the `", $syscall, "` syscall.\n")]
-        $($rest)*
-    };
-
-    // Variant 6: No syscall, no short - just pass through
-    (
-        $($rest:tt)*
-    ) => {
         $($rest)*
     };
 }

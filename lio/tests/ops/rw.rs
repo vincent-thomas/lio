@@ -10,18 +10,12 @@ use lio::{
   Lio,
   api::{self, resource::Resource},
   backend::{
-    ds::{DSBackend, DSConfig},
     op::Op,
     testing::{Checked, ScriptedBackend},
   },
 };
 use proptest::{prelude::*, test_runner::TestRunner};
 use std::ffi::CString;
-
-fn new_ds_lio() -> Lio {
-  Lio::new_with_backend(DSBackend::with_config(DSConfig::default()), 64)
-    .unwrap()
-}
 
 fn open_file(
   lio: &mut Lio,
@@ -145,8 +139,8 @@ fn read_exact_at(
 
 #[test]
 fn read_basic() {
-  let mut lio = new_ds_lio();
-  let path = CString::new("/tmp/lio_test_read_basic.txt").unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("read_basic");
   let test_data = b"Hello, World!";
 
   let writer = open_rw_file(&mut lio, path.clone());
@@ -161,8 +155,8 @@ fn read_basic() {
 
 #[test]
 fn read_large_buffer() {
-  let mut lio = new_ds_lio();
-  let path = CString::new("/tmp/lio_test_read_large.txt").unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("read_large");
 
   #[cfg(miri)]
   const LARGE_READ_LEN: usize = 16 * 1024;
@@ -184,12 +178,10 @@ fn read_large_buffer() {
 
 #[test]
 fn read_concurrent() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
   let files: Vec<_> = (0..10)
     .map(|i| {
-      let path =
-        CString::new(format!("/tmp/lio_test_read_concurrent_{}.txt", i))
-          .unwrap();
+      let path = common::temp_cpath(&format!("read_concurrent_{i}"));
       let data = format!("Data for file {}", i).into_bytes();
       let writer = open_rw_file(&mut lio, path.clone());
       let _ = write_all_at(&mut lio, &writer, &data, 0);
@@ -210,8 +202,8 @@ fn read_concurrent() {
 
 #[test]
 fn read_at_basic() {
-  let mut lio = new_ds_lio();
-  let path = CString::new("/tmp/lio_test_read_at_basic.txt").unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("read_at_basic");
   let test_data = b"0123456789ABCDEF";
 
   let writer = open_rw_file(&mut lio, path.clone());
@@ -226,8 +218,8 @@ fn read_at_basic() {
 
 #[test]
 fn read_at_offset_beyond_file() {
-  let mut lio = new_ds_lio();
-  let path = CString::new("/tmp/lio_test_read_at_beyond.txt").unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("read_at_beyond");
   let test_data = b"Hello";
 
   let writer = open_rw_file(&mut lio, path.clone());
@@ -339,8 +331,8 @@ fn offset_at_i64_max_is_submitted() {
 
 #[test]
 fn read_empty_file() {
-  let mut lio = new_ds_lio();
-  let path = CString::new("/tmp/lio_test_read_empty.txt").unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("read_empty");
 
   let _writer = open_rw_file(&mut lio, path.clone());
   let reader = open_ro_file(&mut lio, path.clone());
@@ -352,8 +344,8 @@ fn read_empty_file() {
 
 #[test]
 fn read_partial_buffer() {
-  let mut lio = new_ds_lio();
-  let path = CString::new("/tmp/lio_test_read_partial.txt").unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("read_partial");
   let test_data = b"0123456789";
 
   let writer = open_rw_file(&mut lio, path.clone());
@@ -368,12 +360,11 @@ fn read_partial_buffer() {
 
 #[test]
 fn read_nonexistent_file() {
-  let mut lio = new_ds_lio();
-  let path =
-    CString::new("/tmp/lio_test_nonexistent_12345_abcdef.txt").unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("nonexistent_12345_abcdef");
   let err =
     open_file(&mut lio, path, lio::api::OpenFlags::READ, 0).unwrap_err();
-  assert_eq!(err.raw_os_error(), Some(lio::backend::ds::errno::ENOENT));
+  assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
 
 #[test]
@@ -402,12 +393,12 @@ fn prop_test_read_arbitrary_data_and_offsets_run(
   buffer_size: usize,
   seed: u64,
 ) -> Result<(), TestCaseError> {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
   let test_data: Vec<u8> = (0..data_size)
     .map(|i| ((seed.wrapping_add(i as u64)) % 256) as u8)
     .collect();
 
-  let path = common::make_temp_path("read", seed);
+  let path = common::temp_cpath(&format!("prop_read_{seed}"));
   let writer = open_rw_file(&mut lio, path.clone());
   let _ = write_all_at(&mut lio, &writer, &test_data, 0);
 
@@ -442,14 +433,14 @@ fn prop_test_read_arbitrary_data_and_offsets_run(
 
 #[test]
 fn write_large_buffer() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
 
   #[cfg(miri)]
   const LARGE_WRITE_LEN: usize = 16 * 1024;
   #[cfg(not(miri))]
   const LARGE_WRITE_LEN: usize = 16 * 1024;
 
-  let path = CString::new("/tmp/lio_test_write_large.txt").unwrap();
+  let path = common::temp_cpath("write_large");
   let fd = open_rw_file(&mut lio, path.clone());
   let data: Vec<u8> = (0..LARGE_WRITE_LEN).map(|i| (i % 256) as u8).collect();
 
@@ -464,12 +455,10 @@ fn write_large_buffer() {
 
 #[test]
 fn write_concurrent() {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
 
   for i in 0..10 {
-    let path =
-      CString::new(format!("/tmp/lio_test_write_concurrent_{}.txt", i))
-        .unwrap();
+    let path = common::temp_cpath(&format!("write_concurrent_{i}"));
     let data = format!("Task {}", i).into_bytes();
 
     let fd = open_rw_file(&mut lio, path.clone());
@@ -499,12 +488,12 @@ fn prop_test_write_arbitrary_data_and_offsets_run(
   write_offset: u64,
   seed: u64,
 ) -> Result<(), TestCaseError> {
-  let mut lio = new_ds_lio();
+  let mut lio = Lio::new(64).unwrap();
   let test_data: Vec<u8> = (0..data_size)
     .map(|i| ((seed.wrapping_add(i as u64)) % 256) as u8)
     .collect();
 
-  let path = common::make_temp_path("write", seed);
+  let path = common::temp_cpath(&format!("prop_write_{seed}"));
   let resource = open_rw_file(&mut lio, path.clone());
 
   if write_offset > 0 {

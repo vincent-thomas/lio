@@ -31,56 +31,10 @@ use crate::api::{
   resource::{AsResource, Resource},
 };
 use crate::model::{Cx, OpModel, Step};
-use crate::{IoBuf, IoBufMut, IoBufVec};
+use crate::{IoBuf, IoBufMut};
 
 /// Default buffer size for I/O operations (64 KB).
 const DEFAULT_BUF_SIZE: usize = 64 * 1024;
-
-pub struct WriteCursor<B> {
-  inner: B,
-  chunk_idx: usize,
-  chunk_offset: usize,
-}
-
-impl<B> WriteCursor<B> {
-  pub fn new(inner: B) -> Self {
-    Self { inner, chunk_idx: 0, chunk_offset: 0 }
-  }
-}
-
-impl<B: IoBufVec> WriteCursor<B> {
-  pub fn is_empty(&self) -> bool {
-    self.chunk_idx >= self.inner.buf_count()
-  }
-
-  pub fn advance(&mut self, mut written: usize) {
-    while written > 0 && self.chunk_idx < self.inner.buf_count() {
-      let len = self.inner.buf(self.chunk_idx).len();
-      let remaining = len.saturating_sub(self.chunk_offset);
-      if written < remaining {
-        self.chunk_offset += written;
-        return;
-      }
-      written -= remaining;
-      self.chunk_idx += 1;
-      self.chunk_offset = 0;
-    }
-  }
-}
-
-// SAFETY: every slice is a subslice of `inner`, whose `IoBufVec` promise
-// keeps those bytes in place.
-unsafe impl<B: IoBufVec> IoBufVec for WriteCursor<B> {
-  fn buf_count(&self) -> usize {
-    self.inner.buf_count().saturating_sub(self.chunk_idx)
-  }
-
-  fn buf(&self, i: usize) -> &[u8] {
-    let buf = self.inner.buf(self.chunk_idx + i);
-    let offset = if i == 0 { self.chunk_offset } else { 0 };
-    buf.get(offset..).unwrap_or_default()
-  }
-}
 
 /// Copies all data from reader to writer.
 ///
@@ -311,65 +265,5 @@ unsafe impl IoBufMut for CappedBuf {
       "commit length exceeds the capped buffer"
     );
     initialized.apply_to_vec(&mut self.buf);
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::WriteCursor;
-  use crate::IoBufVec;
-
-  fn buf_bytes<B: IoBufVec>(bufs: &B, idx: usize) -> Vec<u8> {
-    bufs.buf(idx).to_vec()
-  }
-
-  #[test]
-  fn write_cursor_starts_at_first_chunk() {
-    let cursor =
-      WriteCursor::new((b"abc".to_vec(), b"de".to_vec(), b"f".to_vec()));
-
-    assert!(!cursor.is_empty());
-    assert_eq!(cursor.buf_count(), 3);
-    assert_eq!(buf_bytes(&cursor, 0), b"abc");
-    assert_eq!(buf_bytes(&cursor, 1), b"de");
-    assert_eq!(buf_bytes(&cursor, 2), b"f");
-  }
-
-  #[test]
-  fn write_cursor_advances_within_current_chunk() {
-    let mut cursor =
-      WriteCursor::new((b"abc".to_vec(), b"de".to_vec(), b"f".to_vec()));
-
-    cursor.advance(2);
-
-    assert!(!cursor.is_empty());
-    assert_eq!(cursor.buf_count(), 3);
-    assert_eq!(buf_bytes(&cursor, 0), b"c");
-    assert_eq!(buf_bytes(&cursor, 1), b"de");
-    assert_eq!(buf_bytes(&cursor, 2), b"f");
-  }
-
-  #[test]
-  fn write_cursor_advances_across_chunk_boundaries() {
-    let mut cursor =
-      WriteCursor::new((b"abc".to_vec(), b"de".to_vec(), b"fghi".to_vec()));
-
-    cursor.advance(4);
-
-    assert!(!cursor.is_empty());
-    assert_eq!(cursor.buf_count(), 2);
-    assert_eq!(buf_bytes(&cursor, 0), b"e");
-    assert_eq!(buf_bytes(&cursor, 1), b"fghi");
-  }
-
-  #[test]
-  fn write_cursor_becomes_empty_after_exact_consumption() {
-    let mut cursor =
-      WriteCursor::new((b"abc".to_vec(), b"de".to_vec(), b"fghi".to_vec()));
-
-    cursor.advance(9);
-
-    assert!(cursor.is_empty());
-    assert_eq!(cursor.buf_count(), 0);
   }
 }

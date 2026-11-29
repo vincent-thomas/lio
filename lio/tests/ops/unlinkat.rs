@@ -10,17 +10,8 @@ mod common;
 use lio::{
   Lio,
   api::{self, resource::Resource},
-  backend::ds::{DSBackend, DSConfig},
 };
 use std::ffi::CString;
-
-fn new_ds_lio() -> Lio {
-  Lio::new_with_backend(
-    DSBackend::with_config(DSConfig { fault_every: 0, ..DSConfig::default() }),
-    64,
-  )
-  .unwrap()
-}
 
 fn open_file(
   lio: &mut Lio,
@@ -54,14 +45,10 @@ fn stat_path(
 
 #[test]
 fn test_unlinkat_file() {
-  let mut lio = new_ds_lio();
-  let path = CString::new(format!(
-    "/tmp/lio_test_unlinkat_file_{}.txt",
-    std::process::id()
-  ))
-  .unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("unlinkat_file");
 
-  let _file = open_file(
+  let file = open_file(
     &mut lio,
     path.clone(),
     lio::api::OpenFlags::WRITE
@@ -69,6 +56,7 @@ fn test_unlinkat_file() {
       | lio::api::OpenFlags::TRUNCATE,
     0o644,
   );
+  drop(file);
 
   let mut receiver =
     api::unlinkat(&Resource::cwd(), path.clone(), api::UnlinkKind::File)
@@ -77,18 +65,13 @@ fn test_unlinkat_file() {
   common::poll_recv(&mut lio, &mut receiver).expect("unlinkat should succeed");
 
   let result = stat_path(&mut lio, path);
-  assert_eq!(
-    result.unwrap_err().raw_os_error(),
-    Some(lio::backend::ds::errno::ENOENT)
-  );
+  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
 
 #[test]
 fn test_unlinkat_directory() {
-  let mut lio = new_ds_lio();
-  let path =
-    CString::new(format!("/tmp/lio_test_unlinkat_dir_{}", std::process::id()))
-      .unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("unlinkat_dir");
 
   mkdir(&mut lio, path.clone());
 
@@ -100,8 +83,5 @@ fn test_unlinkat_directory() {
     .expect("unlinkat AT_REMOVEDIR should succeed");
 
   let result = stat_path(&mut lio, path);
-  assert_eq!(
-    result.unwrap_err().raw_os_error(),
-    Some(lio::backend::ds::errno::ENOENT)
-  );
+  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }

@@ -12,31 +12,6 @@ typedef struct sockaddr_storage sockaddr_storage;
 #endif
 
 /**
- * Watch for file content modifications
- */
-#define WATCH_MODIFY 1
-
-/**
- * Watch for attribute changes (permissions, ownership, etc.)
- */
-#define WATCH_ATTRIB 2
-
-/**
- * Watch for file deletion
- */
-#define WATCH_DELETE 4
-
-/**
- * Watch for file rename
- */
-#define WATCH_RENAME 8
-
-/**
- * Watch for file size extension (BSD/macOS)
- */
-#define WATCH_EXTEND 16
-
-/**
  * Opaque lio driver handle.  Create with [`lio_create`], destroy with
  * [`lio_destroy`].  Not thread-safe; use one handle per thread.
  */

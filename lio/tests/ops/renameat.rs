@@ -10,17 +10,8 @@ mod common;
 use lio::{
   Lio,
   api::{self, resource::Resource},
-  backend::ds::{DSBackend, DSConfig},
 };
 use std::ffi::CString;
-
-fn new_ds_lio() -> Lio {
-  Lio::new_with_backend(
-    DSBackend::with_config(DSConfig { fault_every: 0, ..DSConfig::default() }),
-    64,
-  )
-  .unwrap()
-}
 
 fn open_file(
   lio: &mut Lio,
@@ -54,19 +45,11 @@ fn unlink_file(lio: &mut Lio, path: CString) {
 
 #[test]
 fn test_renameat_basic() {
-  let mut lio = new_ds_lio();
-  let old_path = CString::new(format!(
-    "/tmp/lio_test_renameat_old_{}.txt",
-    std::process::id()
-  ))
-  .unwrap();
-  let new_path = CString::new(format!(
-    "/tmp/lio_test_renameat_new_{}.txt",
-    std::process::id()
-  ))
-  .unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let old_path = common::temp_cpath("renameat_old");
+  let new_path = common::temp_cpath("renameat_new");
 
-  let _file = open_file(
+  let file = open_file(
     &mut lio,
     old_path.clone(),
     lio::api::OpenFlags::WRITE
@@ -74,6 +57,7 @@ fn test_renameat_basic() {
       | lio::api::OpenFlags::TRUNCATE,
     0o644,
   );
+  drop(file);
 
   let mut receiver = api::renameat(
     &Resource::cwd(),
@@ -86,10 +70,7 @@ fn test_renameat_basic() {
   common::poll_recv(&mut lio, &mut receiver).expect("renameat should succeed");
 
   let old_result = stat_path(&mut lio, old_path);
-  assert_eq!(
-    old_result.unwrap_err().raw_os_error(),
-    Some(lio::backend::ds::errno::ENOENT)
-  );
+  assert_eq!(old_result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 
   let new_stat =
     stat_path(&mut lio, new_path.clone()).expect("new path should exist");
@@ -100,25 +81,14 @@ fn test_renameat_basic() {
 
 #[test]
 fn test_renameat_missing_source_fails() {
-  let mut lio = new_ds_lio();
-  let old_path = CString::new(format!(
-    "/tmp/lio_test_renameat_missing_{}.txt",
-    std::process::id()
-  ))
-  .unwrap();
-  let new_path = CString::new(format!(
-    "/tmp/lio_test_renameat_target_{}.txt",
-    std::process::id()
-  ))
-  .unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let old_path = common::temp_cpath("renameat_missing");
+  let new_path = common::temp_cpath("renameat_target");
 
   let mut receiver =
     api::renameat(&Resource::cwd(), old_path, &Resource::cwd(), new_path)
       .with_lio(&mut lio)
       .send();
   let result = common::poll_recv(&mut lio, &mut receiver);
-  assert_eq!(
-    result.unwrap_err().raw_os_error(),
-    Some(lio::backend::ds::errno::ENOENT)
-  );
+  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }

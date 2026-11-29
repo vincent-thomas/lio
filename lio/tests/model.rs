@@ -3,15 +3,13 @@
 
 use lio::ready;
 use std::cell::RefCell;
-use std::ffi::CString;
 use std::future::Future;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use lio::api::ops::{Read, Write};
+use lio::api::ops::Read;
 use lio::api::resource::Resource;
-use lio::api::{self, Io, OpenFlags};
-use lio::backend::ds::{DSBackend, DSConfig};
+use lio::api::{self, Io};
 use lio::backend::op::Op;
 use lio::backend::testing::{Checked, POISON, ScriptedBackend};
 use lio::model::{Cx, Join, Next, OpModel, OpStream, Step, Task};
@@ -343,121 +341,6 @@ fn a_stream_yields_until_it_is_done() {
     items.borrow().iter().map(|(_, buf)| buf.len()).collect();
   assert_eq!(lens, [4, 2, 0]);
   assert!(backend.in_flight().is_empty());
-}
-
-fn open(lio: &Lio, path: &str, flags: OpenFlags) -> Resource {
-  let mode = api::FileMode::from_octal(0o644).unwrap();
-  let path = CString::new(path).unwrap();
-  let mut opened =
-    api::openat(&Resource::cwd(), path, flags, mode).with_lio(lio).send();
-  for _ in 0..10_000 {
-    if let Some(resource) = opened.try_recv() {
-      return resource.unwrap();
-    }
-    lio.try_run().unwrap();
-  }
-  panic!("the open did not finish");
-}
-
-/// Runs the driver until `items` holds one item.
-fn run_to_item<T>(lio: &Lio, items: &Rc<RefCell<Vec<T>>>) -> T {
-  for _ in 0..10_000 {
-    if let Some(item) = items.borrow_mut().pop() {
-      return item;
-    }
-    lio.try_run().unwrap();
-  }
-  panic!("the model did not finish");
-}
-
-/// Writes a whole buffer at an offset, however short each write is.
-struct WriteAll {
-  to: Resource,
-  offset: u64,
-  write: Io<Write<Vec<u8>>>,
-}
-
-impl WriteAll {
-  fn new(to: &Resource, data: Vec<u8>) -> Self {
-    Self { to: to.clone(), offset: 0, write: api::write_at(to, data, 0) }
-  }
-}
-
-impl OpModel for WriteAll {
-  type Item = std::io::Result<u64>;
-
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    loop {
-      let (result, mut buf) = ready!(self.write.poll(cx));
-      let written = match result {
-        Ok(written) => written,
-        Err(err) => return Step::Done(Err(err)),
-      };
-      self.offset += written as u64;
-      buf.drain(..written);
-      if buf.is_empty() {
-        return Step::Done(Ok(self.offset));
-      }
-      self.write = api::write_at(&self.to, buf, self.offset);
-    }
-  }
-}
-
-/// Reads a resource from the start until it ends.
-struct ReadToEnd {
-  from: Resource,
-  bytes: Vec<u8>,
-  read: ReadOp,
-}
-
-impl ReadToEnd {
-  fn new(from: &Resource) -> Self {
-    let read = api::read_at(from, Vec::with_capacity(512), 0);
-    Self { from: from.clone(), bytes: Vec::new(), read }
-  }
-}
-
-impl OpModel for ReadToEnd {
-  type Item = std::io::Result<Vec<u8>>;
-
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    loop {
-      let (result, mut buf) = ready!(self.read.poll(cx));
-      match result {
-        Ok(0) => return Step::Done(Ok(std::mem::take(&mut self.bytes))),
-        Ok(_) => self.bytes.extend_from_slice(&buf),
-        Err(err) => return Step::Done(Err(err)),
-      }
-      buf.clear();
-      self.read = api::read_at(&self.from, buf, self.bytes.len() as u64);
-    }
-  }
-}
-
-#[test]
-fn copy_moves_a_file_through_a_simulated_backend() {
-  let lio =
-    Lio::new_with_backend(DSBackend::with_config(DSConfig::default()), 64)
-      .unwrap();
-  let create = OpenFlags::READ
-    | OpenFlags::WRITE
-    | OpenFlags::CREATE
-    | OpenFlags::TRUNCATE;
-  let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-
-  let src = open(&lio, "/tmp/lio_model_copy_src", create);
-  let (written, _task) = collect(&lio, WriteAll::new(&src, data.clone()));
-  assert_eq!(run_to_item(&lio, &written).unwrap(), data.len() as u64);
-
-  let src = open(&lio, "/tmp/lio_model_copy_src", OpenFlags::READ);
-  let dst = open(&lio, "/tmp/lio_model_copy_dst", create);
-  // The file is larger than the copy buffer: several read/write rounds.
-  let (copied, _task) = collect(&lio, lio::io::copy(&src, &dst));
-  assert_eq!(run_to_item(&lio, &copied).unwrap(), data.len() as u64);
-
-  let dst = open(&lio, "/tmp/lio_model_copy_dst", OpenFlags::READ);
-  let (read_back, _task) = collect(&lio, ReadToEnd::new(&dst));
-  assert_eq!(run_to_item(&lio, &read_back).unwrap(), data);
 }
 
 #[test]
