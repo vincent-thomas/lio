@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bumpalo::Bump;
 use lio_uring::{
-  Entry, Errno, LioUring,
+  Entry, Errno, LioUring, SqeFlags,
   operation::{
     Accept, AsyncCancel, Bind, Connect, Fsync, LinkAt, Listen, MkDirAt, Nop,
     OpenAt, Readv, Recv, RecvMsg, RenameAt, Send, SendMsg, Shutdown, Socket,
@@ -1864,12 +1864,19 @@ impl IoBackend for IoUring {
 
     let push_started = profiling.then(Instant::now);
     lowered.prepare();
+    // An open reaches the ring only when its try missed the kernel's path
+    // cache (see `Tries`). The ring would look in that cache again before
+    // handing the open to a worker thread; this hands it over at once.
+    let flags = match op {
+      Op::OpenAt { .. } => SqeFlags::ASYNC,
+      _ => SqeFlags::NONE,
+    };
     let ring = self.ring();
     // SAFETY: the entry points into the operation's memory and into its
     // step arena. Both stay in place until the key is reported, which
     // happens when the kernel's completion for it is reaped.
     let push = |ring: &mut LioUring| unsafe {
-      ring.push(lowered.create_entry(op), key.as_u64())
+      ring.push_with_flags(lowered.create_entry(op), key.as_u64(), flags)
     };
     // A full queue is submitted to make room, and the request pushed again.
     let pushed = push(ring).or_else(|_| ring.submit().and_then(|_| push(ring)));
