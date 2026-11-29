@@ -17,6 +17,7 @@ use crate::api::{
 };
 use crate::model::{Cx, OpModel, Step};
 use crate::ready;
+use crate::{Initialized, IoBufMutVec, IoSlicesMut};
 
 const DEFAULT_READ_DIR_SCRATCH_BYTES: usize = 4096;
 const DEFAULT_READ_DIR_ENTRIES_CAP: usize = 32;
@@ -759,9 +760,14 @@ impl OpModel for ReadLink {
 }
 
 /// High-level UTF-8 file reader.
+///
+/// Each read appends to the bytes read so far, so no byte is copied after
+/// it is read. A file that does not fit the first read is sized with a
+/// stat, and the rest of it is read into room made for exactly that size.
 pub struct ReadToString {
   state: ReadToStringState,
-  bytes: Vec<u8>,
+  /// The stat after the first read was made.
+  sized: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -771,8 +777,45 @@ enum ReadToStringState {
   Opening(ops::OpenAt),
   Reading {
     fd: Resource,
-    read: ops::Read<Vec<u8>>,
+    read: ops::Read<Tail>,
   },
+  /// The first read filled its room: the file's size says how much room
+  /// the rest needs.
+  Sizing {
+    fd: Resource,
+    stat: ops::Stat,
+    bytes: Vec<u8>,
+  },
+}
+
+/// Room left after a read of the size a stat reported, for the read that
+/// finds the end of the file.
+const READ_TO_STRING_END_BYTES: usize = 32;
+
+/// A read buffer that lends the spare capacity of a `Vec<u8>`, so that a
+/// read appends to the bytes the `Vec` holds.
+struct Tail(Vec<u8>);
+
+// SAFETY: the one region is the `Vec`'s spare capacity, which stays in place
+// because nothing touches the `Vec` while the read owns it. `commit` takes
+// only a proof for that region, and publishes only the prefix it names.
+unsafe impl IoBufMutVec for Tail {
+  fn bufs_mut<'a>(&'a mut self, out: &mut IoSlicesMut<'a>) {
+    out.push(self.0.spare_capacity_mut());
+  }
+
+  fn commit(&mut self, _index: usize, initialized: Initialized<'_>) {
+    let len = self.0.len();
+    let spare = self.0.spare_capacity_mut();
+    assert!(
+      initialized.as_ptr() == spare.as_mut_ptr().cast::<u8>()
+        && initialized.region_len() == spare.len(),
+      "initialized proof does not match this buffer's spare capacity"
+    );
+    // SAFETY: the proof names the spare capacity, and says its first
+    // `initialized.len()` bytes, no more than that capacity, were written.
+    unsafe { self.0.set_len(len + initialized.len()) }
+  }
 }
 
 impl ReadToString {
@@ -784,7 +827,7 @@ impl ReadToString {
         OpenFlags::READ,
         FileMode::empty(),
       )),
-      bytes: Vec::new(),
+      sized: false,
     }
   }
 }
@@ -794,33 +837,59 @@ impl OpModel for ReadToString {
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
     loop {
-      let (fd, buf) = match &mut self.state {
+      let (fd, mut bytes) = match &mut self.state {
         ReadToStringState::InvalidPath(nop) => {
           let _ = ready!(nop.poll(cx));
           return Step::Done(Err(ops::nul_path_error()));
         }
         ReadToStringState::Opening(open) => match ready!(open.poll(cx)) {
-          Ok(fd) => (fd, vec![0u8; DEFAULT_READ_TO_STRING_BYTES]),
+          Ok(fd) => (fd, Vec::new()),
           Err(err) => return Step::Done(Err(err)),
         },
         ReadToStringState::Reading { fd, read } => {
           match ready!(read.poll(cx)) {
-            (Ok(0), _) => {
-              let bytes = std::mem::take(&mut self.bytes);
+            (Ok(0), Tail(bytes)) => {
               return Step::Done(String::from_utf8(bytes).map_err(|err| {
                 io::Error::new(io::ErrorKind::InvalidData, err)
               }));
             }
-            (Ok(n), buf) => {
-              self.bytes.extend_from_slice(&buf[..n]);
-              (fd.clone(), buf)
+            (Ok(_), Tail(bytes))
+              if !self.sized && bytes.len() == bytes.capacity() =>
+            {
+              self.sized = true;
+              self.state = ReadToStringState::Sizing {
+                stat: ops::Stat::new(ops::StatOf::File(fd.clone())),
+                fd: fd.clone(),
+                bytes,
+              };
+              continue;
             }
+            (Ok(_), Tail(bytes)) => (fd.clone(), bytes),
             (Err(err), _) => return Step::Done(Err(err)),
           }
         }
+        ReadToStringState::Sizing { fd, stat, bytes } => {
+          // Without a size, the reads go on without one.
+          let size = ready!(stat.poll(cx))
+            .ok()
+            .and_then(|stat| usize::try_from(stat.size).ok());
+          let mut bytes = std::mem::take(bytes);
+          if let Some(size) = size
+            && size > bytes.len()
+          {
+            bytes.reserve_exact(size - bytes.len() + READ_TO_STRING_END_BYTES);
+          }
+          (fd.clone(), bytes)
+        }
       };
+      // A full `Vec` grows to at least this much room, and to twice its
+      // size, so a file the stat did not size takes a number of reads that
+      // grows with the log of its size.
+      if bytes.len() == bytes.capacity() {
+        bytes.reserve(DEFAULT_READ_TO_STRING_BYTES);
+      }
       self.state = ReadToStringState::Reading {
-        read: ops::Read::new(fd.clone(), buf, None),
+        read: ops::Read::new(fd.clone(), Tail(bytes), None),
         fd,
       };
     }
@@ -888,7 +957,7 @@ pub fn read_to_string<P: AsRef<Path>>(path: P) -> Io<ReadToString> {
     Some(path) => ReadToString::new(path),
     None => ReadToString {
       state: ReadToStringState::InvalidPath(ops::Nop::new()),
-      bytes: Vec::new(),
+      sized: false,
     },
   })
 }
