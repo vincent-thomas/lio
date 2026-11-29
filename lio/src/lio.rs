@@ -2367,8 +2367,13 @@ mod tests {
       .when_done(move |_| set.set(true));
     removed.cancel();
     let started = Instant::now();
+    // Bounded, so that a timer that never fires fails the test instead of
+    // hanging it: each run may wait well past the kept timer's deadline.
+    let deadline = started + Duration::from_secs(5);
     while !fired.get() {
-      assert_ne!(lio.run().unwrap(), 0, "a run came back with nothing");
+      assert!(Instant::now() < deadline, "the kept timer never fired");
+      let ran = lio.run_timeout(Duration::from_secs(2)).unwrap();
+      assert_ne!(ran, 0, "a run came back with nothing");
     }
     assert!(started.elapsed() >= Duration::from_millis(440));
   }
