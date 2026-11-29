@@ -957,7 +957,7 @@ mod tests {
   }
 
   fn scripted(cap: usize) -> (crate::driver::Kernel, Lio) {
-    crate::driver::Kernel::with_lio(cap)
+    crate::driver::scripted_lio(cap)
   }
 
   /// Counts the clones and wakes of the wakers made by [`counting_waker`].

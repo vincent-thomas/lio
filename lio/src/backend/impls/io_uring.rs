@@ -12,9 +12,8 @@ use bumpalo::Bump;
 use lio_uring::{
   Entry, Errno, LioUring, SqeFlags,
   operation::{
-    Accept, AsyncCancel, Bind, Connect, Fsync, LinkAt, Listen, MkDirAt, Nop,
-    OpenAt, Readv, Recv, RecvMsg, RenameAt, Send, SendMsg, Shutdown, Socket,
-    SymlinkAt, UnlinkAt, Writev,
+    Accept, AsyncCancel, Bind, Connect, Fsync, Listen, Nop, OpenAt, Readv,
+    Recv, RecvMsg, Send, SendMsg, Shutdown, Socket, Writev,
   },
 };
 
@@ -1040,53 +1039,9 @@ impl IoUring {
           .mode(crate::backend::native::file_mode(*mode))
           .build()
       }
-      Op::UnlinkAt { dir_fd, kind, .. } => {
-        let flags = match kind {
-          crate::backend::op::UnlinkKind::File => 0,
-          crate::backend::op::UnlinkKind::Directory => libc::AT_REMOVEDIR,
-        };
-        UnlinkAt::new(dir_fd.as_raw_fd(), state.path1.as_ptr())
-          .flags(flags)
-          .build()
-      }
-      Op::RenameAt { old_dir_fd, new_dir_fd, .. } => {
-        let Some(path2) = state.path2.as_ref() else {
-          unreachable!("RenameAt must have path2");
-        };
-        RenameAt::new(
-          old_dir_fd.as_raw_fd(),
-          state.path1.as_ptr(),
-          new_dir_fd.as_raw_fd(),
-          path2.as_ptr(),
-        )
-        .build()
-      }
-      Op::MkdirAt { dir_fd, mode, .. } => {
-        MkDirAt::new(dir_fd.as_raw_fd(), state.path1.as_ptr())
-          .mode(crate::backend::native::file_mode(*mode))
-          .build()
-      }
-      Op::LinkAt { kind, source_dir_fd, new_dir_fd, .. } => {
-        let Some(path2) = state.path2.as_ref() else {
-          unreachable!("LinkAt must have path2");
-        };
-        match kind {
-          LinkKind::Hard => LinkAt::new(
-            source_dir_fd.as_raw_fd(),
-            state.path1.as_ptr(),
-            new_dir_fd.as_raw_fd(),
-            path2.as_ptr(),
-          )
-          .build(),
-          LinkKind::Soft => SymlinkAt::new(
-            new_dir_fd.as_raw_fd(),
-            state.path1.as_ptr(),
-            path2.as_ptr(),
-          )
-          .build(),
-        }
-      }
-      _ => unreachable!("create_path_entry called with non-path operation"),
+      // `path_here` performs every other path operation before it would
+      // reach the ring.
+      _ => unreachable!("only an open reaches the ring as a path operation"),
     }
   }
 
