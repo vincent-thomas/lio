@@ -291,6 +291,86 @@ mod immediate_sockets {
     assert_eq!(completed[0].result(), -(libc::EINVAL as isize));
     assert!(buffers.iter().flatten().all(|&byte| byte == 0));
   }
+
+  #[test]
+  fn only_a_connect_in_progress_waits() {
+    let finished = Poller::connect_finished;
+    assert_eq!(finished(-(libc::EINPROGRESS as isize)), None);
+    assert_eq!(finished(0), Some(0));
+    // Not started: nothing would ever make the socket writable.
+    assert_eq!(
+      finished(-(libc::EAGAIN as isize)),
+      Some(-(libc::EAGAIN as isize))
+    );
+    assert_eq!(
+      finished(-(libc::EWOULDBLOCK as isize)),
+      Some(-(libc::EWOULDBLOCK as isize))
+    );
+    assert_eq!(
+      finished(-(libc::ECONNREFUSED as isize)),
+      Some(-(libc::ECONNREFUSED as isize))
+    );
+  }
+
+  /// Connects to a listener that accepts nothing until its queue is full.
+  /// Linux refuses the connect that does not fit with `EAGAIN`, macOS with
+  /// `ECONNREFUSED`: either way it is reported, not left waiting for a
+  /// socket that never connects.
+  #[test]
+  fn connect_to_a_full_queue_is_reported() {
+    use crate::backend::op::{BorrowedOp, unix_socket_addr_buf};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixListener;
+
+    let path = std::env::temp_dir()
+      .join(format!("lio-full-queue-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    // SAFETY: the listener's descriptor is open; listening again only
+    // shortens its queue.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let addr = unix_socket_addr_buf(path.as_os_str().as_bytes()).unwrap();
+
+    let mut backend = backend();
+    let mut clients = Vec::new();
+    let mut refused = None;
+    for id in 0..1000 {
+      // SAFETY: plain calls on a socket this test owns.
+      let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+      assert!(fd >= 0);
+      // SAFETY: `fd` is a new descriptor this test owns.
+      assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) },
+        0
+      );
+      // SAFETY: `fd` is open, and nothing else owns it.
+      let client =
+        Resource::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+      // SAFETY: a connect borrows nothing.
+      unsafe { backend.push(id, BorrowedOp::connect(client.clone(), addr)) };
+      clients.push(client);
+      let mut completed = Vec::new();
+      backend.wait(Some(Duration::from_secs(1)), &mut completed).unwrap();
+      assert_eq!(completed.len(), 1, "connect {id} was left waiting");
+      let result = completed[0].result();
+      if result < 0 {
+        refused = Some(result);
+        break;
+      }
+      assert_eq!(result, 0);
+    }
+    let _ = std::fs::remove_file(&path);
+    let Some(refused) = refused else {
+      panic!("every connect was said to succeed, past the queue's end");
+    };
+    assert!(
+      [-(libc::EAGAIN as isize), -(libc::ECONNREFUSED as isize)]
+        .contains(&refused),
+      "{refused}"
+    );
+    assert_eq!(backend.backend().parked.len(), 0);
+  }
 }
 
 /// The OS watches a descriptor from the first operation that waits on it
