@@ -1699,50 +1699,79 @@ impl Lio {
     let mut stats = LioProfile::default();
     let inner_ref = &mut *inner;
 
-    // Work already queued is ready now; don't block on the backend first.
-    let queued = !inner_ref.ready_io.is_empty()
-      || !inner_ref.ready_timers.is_empty()
-      || !inner_ref.woken.is_empty();
-    let effective_timeout = if queued {
-      Some(Duration::ZERO)
-    } else {
+    // A wait that a timer cut short and that brought nothing is waited
+    // again, for what is left of the caller's timeout: the timer was not due
+    // yet (the clock only knew no timer was due before then).
+    let started = timeout.filter(|t| !t.is_zero()).map(|_| Instant::now());
+    let mut left = timeout;
+    loop {
+      // Work already queued is ready now; don't block on the backend first.
+      let queued = !inner_ref.ready_io.is_empty()
+        || !inner_ref.ready_timers.is_empty()
+        || !inner_ref.woken.is_empty();
+      let effective_timeout = if queued {
+        Some(Duration::ZERO)
+      } else {
+        timed!(
+          PROFILE,
+          stats,
+          next_deadline_time,
+          inner_ref.time.wait_timeout(left)
+        )
+      };
+
+      inner_ref.completed.clear();
+      let (io, completed) = (&mut inner_ref.io, &mut inner_ref.completed);
+      let waited = timed!(
+        PROFILE,
+        stats,
+        wait_time,
+        io.wait(effective_timeout, completed)
+      );
+      // Queue what the backend reported even if it then failed, so those
+      // operations are not lost.
+      // One at a time is the common case, and far cheaper moved by hand than
+      // through `extend`.
+      if inner_ref.completed.len() == 1 {
+        if let Some(only) = inner_ref.completed.pop() {
+          inner_ref.ready_io.push_back(only);
+        }
+      } else {
+        inner_ref.ready_io.extend(inner_ref.completed.drain(..));
+      }
+      waited?;
+
+      let before = inner_ref.ready_timers.len();
+      let ready_timers = &mut inner_ref.ready_timers;
+      // `for_each` takes the expiry iterator's `fold`, which skips the
+      // per-timer staleness check when no fired timer went stale; `extend`
+      // would step it with `next`.
       timed!(
         PROFILE,
         stats,
-        next_deadline_time,
-        inner_ref.time.wait_timeout(timeout)
-      )
-    };
+        timer_poll_time,
+        inner_ref.time.poll_expired().for_each(|id| ready_timers.push_back(id))
+      );
+      stats.count_timer_expirations(before, inner_ref.ready_timers.len());
 
-    inner_ref.completed.clear();
-    let (io, completed) = (&mut inner_ref.io, &mut inner_ref.completed);
-    let waited =
-      timed!(PROFILE, stats, wait_time, io.wait(effective_timeout, completed));
-    // Queue what the backend reported even if it then failed, so those
-    // operations are not lost.
-    // One at a time is the common case, and far cheaper moved by hand than
-    // through `extend`.
-    if inner_ref.completed.len() == 1 {
-      if let Some(only) = inner_ref.completed.pop() {
-        inner_ref.ready_io.push_back(only);
+      let brought =
+        !inner_ref.ready_io.is_empty() || inner_ref.ready_timers.len() > before;
+      if queued || brought || effective_timeout == left {
+        break;
       }
-    } else {
-      inner_ref.ready_io.extend(inner_ref.completed.drain(..));
+      left = match timeout {
+        None => None,
+        Some(timeout) => {
+          // A zero timeout never waits, so never comes here.
+          let Some(started) = started else { break };
+          let left = timeout.saturating_sub(started.elapsed());
+          if left.is_zero() {
+            break;
+          }
+          Some(left)
+        }
+      };
     }
-    waited?;
-
-    let before = inner_ref.ready_timers.len();
-    let ready_timers = &mut inner_ref.ready_timers;
-    // `for_each` takes the expiry iterator's `fold`, which skips the
-    // per-timer staleness check when no fired timer went stale; `extend`
-    // would step it with `next`.
-    timed!(
-      PROFILE,
-      stats,
-      timer_poll_time,
-      inner_ref.time.poll_expired().for_each(|id| ready_timers.push_back(id))
-    );
-    stats.count_timer_expirations(before, inner_ref.ready_timers.len());
     let resource_close = inner_ref.resource_close;
 
     // Route what is queued now, not what nested runs queue meanwhile, so
@@ -2319,6 +2348,29 @@ mod tests {
     assert!(later.borrow().is_none());
     assert!(fired.get(), "only the dropped sleep's firing is forgotten");
     assert!(!lio.is_full());
+  }
+
+  /// A removed timer can leave its deadline as the earliest of the wheel
+  /// slot it shared. Waking then brings nothing, and `run` waits on.
+  #[test]
+  #[cfg_attr(miri, ignore = "needs a real backend")]
+  fn a_run_waits_on_past_a_removed_timer_s_deadline() {
+    let lio = Lio::new(4).unwrap();
+    // Both on level 1 of the wheel, in its slot for ticks 256 to 511.
+    let removed = crate::api::sleep(Duration::from_millis(300))
+      .with_lio(&lio)
+      .when_done(|_| panic!("a removed timer fired"));
+    let fired = Rc::new(Cell::new(false));
+    let set = fired.clone();
+    let _kept = crate::api::sleep(Duration::from_millis(450))
+      .with_lio(&lio)
+      .when_done(move |_| set.set(true));
+    removed.cancel();
+    let started = Instant::now();
+    while !fired.get() {
+      assert_ne!(lio.run().unwrap(), 0, "a run came back with nothing");
+    }
+    assert!(started.elapsed() >= Duration::from_millis(440));
   }
 
   #[test]

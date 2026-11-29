@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Unique identifier for a timer (matches operation ID).
@@ -17,60 +16,88 @@ pub(crate) fn ticks_duration(ticks: u64) -> Duration {
 const ACTIVE_TIMER: usize = usize::MAX;
 const EMPTY_TIMER: usize = usize::MAX - 1;
 
-/// Entry stored in a wheel slot.
-#[derive(Debug, Clone, Copy)]
-struct WheelEntry {
-  id: TimerId,
-  /// Absolute deadline in ticks from epoch.
-  deadline_ticks: u64,
-}
+/// No timer: an empty slot of the wheel.
+const NIL: u32 = u32::MAX;
 
-/// A single level of the timing wheel with compile-time size.
+/// Number of bits per wheel level (256 slots).
+const LEVEL_BITS: u32 = 8;
+/// Number of slots per wheel level (levels 0-3).
+const LEVEL_SIZE: usize = 1 << LEVEL_BITS;
+/// Bit mask for slot index.
+const LEVEL_MASK: u64 = (LEVEL_SIZE - 1) as u64;
+/// Levels of the wheel.
+const LEVELS: usize = 4;
+
+/// One level of the timing wheel.
+///
+/// Each slot holds a list of timers, threaded through the clock's timer
+/// table: a timer is in one list while it is scheduled, and the wheel itself
+/// never allocates.
 #[derive(Debug)]
-struct Wheel<const SIZE: usize> {
-  slots: [Vec<WheelEntry>; SIZE],
-  /// Entries across all slots, so advancing can skip empty levels.
-  len: usize,
+struct Wheel {
+  /// The first timer of each slot's list, or [`NIL`].
+  heads: [u32; LEVEL_SIZE],
+  /// For each slot that holds timers, a tick none of them is due before:
+  /// the earliest deadline put in the slot since it was last empty. A timer
+  /// that leaves does not change it, so it can be earlier than any left.
+  earliest: [u64; LEVEL_SIZE],
+  /// Bit `s` is set while slot `s` holds timers.
+  occupied: [u64; LEVEL_SIZE / 64],
 }
 
-impl<const SIZE: usize> Wheel<SIZE> {
-  fn new() -> Self {
-    Self { slots: std::array::from_fn(|_| Vec::new()), len: 0 }
-  }
-
-  fn insert(&mut self, slot: usize, entry: WheelEntry) {
-    self.slots[slot].push(entry);
-    self.len += 1;
-  }
-
-  fn take_slot(&mut self, slot: usize) -> Vec<WheelEntry> {
-    let entries = std::mem::take(&mut self.slots[slot]);
-    self.len -= entries.len();
-    entries
-  }
-
-  /// Gives a drained slot's allocation back for reuse.
-  fn restore_slot(&mut self, slot: usize, entries: Vec<WheelEntry>) {
-    assert!(entries.is_empty());
-    let slot = &mut self.slots[slot];
-    if slot.is_empty() {
-      *slot = entries;
+impl Wheel {
+  const fn new() -> Self {
+    Self {
+      heads: [NIL; LEVEL_SIZE],
+      earliest: [0; LEVEL_SIZE],
+      occupied: [0; LEVEL_SIZE / 64],
     }
   }
 
-  fn clear_slot(&mut self, slot: usize) {
-    self.len -= self.slots[slot].len();
-    self.slots[slot].clear();
+  fn mark(&mut self, slot: usize) {
+    self.occupied[slot / 64] |= 1 << (slot % 64);
   }
 
-  /// Keeps only the entries `live` accepts.
-  fn retain(&mut self, mut live: impl FnMut(&WheelEntry) -> bool) {
-    for slot in &mut self.slots {
-      if !slot.is_empty() {
-        slot.retain(&mut live);
+  fn unmark(&mut self, slot: usize) {
+    self.occupied[slot / 64] &= !(1 << (slot % 64));
+  }
+
+  /// The first slot holding timers at or after `start`, going round.
+  fn first_from(&self, start: usize) -> Option<usize> {
+    let words = self.occupied.len();
+    let (word, bit) = (start / 64, start % 64);
+    let ahead = self.occupied[word] & (!0u64 << bit);
+    if ahead != 0 {
+      return Some(word * 64 + ahead.trailing_zeros() as usize);
+    }
+    for step in 1..=words {
+      let at = (word + step) % words;
+      // Back at the start word: only the bits before `start` are left.
+      let bits = if step == words {
+        self.occupied[at] & !(!0u64 << bit)
+      } else {
+        self.occupied[at]
+      };
+      if bits != 0 {
+        return Some(at * 64 + bits.trailing_zeros() as usize);
       }
     }
-    self.len = self.slots.iter().map(Vec::len).sum();
+    None
+  }
+
+  /// The slots holding timers.
+  fn occupied_slots(&self) -> impl Iterator<Item = usize> + '_ {
+    self.occupied.iter().enumerate().flat_map(|(word, &bits)| {
+      let mut bits = bits;
+      std::iter::from_fn(move || {
+        if bits == 0 {
+          return None;
+        }
+        let bit = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        Some(word * 64 + bit)
+      })
+    })
   }
 }
 
@@ -83,18 +110,29 @@ struct TimerEntry {
   pending_index: usize,
 }
 
-/// Occupant of one operation-store slot. The full generational ID rejects
-/// stale wheel entries after the slot is reused.
+/// Occupant of one operation-store slot. The full generational ID tells a
+/// timer from an older one that held the slot.
 #[derive(Debug, Clone, Copy)]
 struct TimerSlot {
   id: TimerId,
   entry: TimerEntry,
+  /// Neighbours in the circular list of the wheel slot it is in, while it
+  /// is scheduled.
+  prev: u32,
+  next: u32,
+  /// That wheel slot: its level, then its index in the level.
+  level: u8,
+  slot: u8,
 }
 
 impl TimerSlot {
   const EMPTY: Self = Self {
     id: 0,
     entry: TimerEntry { deadline_ticks: 0, pending_index: EMPTY_TIMER },
+    prev: NIL,
+    next: NIL,
+    level: 0,
+    slot: 0,
   };
 
   fn is_occupied(&self) -> bool {
@@ -107,28 +145,17 @@ struct PendingTimer {
   id: TimerId,
 }
 
-/// Number of bits per wheel level (256 slots).
-const LEVEL_BITS: u32 = 8;
-/// Number of slots per wheel level (levels 0-3).
-const LEVEL_SIZE: usize = 1 << LEVEL_BITS;
-/// Bit mask for slot index.
-const LEVEL_MASK: u64 = (LEVEL_SIZE - 1) as u64;
-
 /// Pure timer-wheel clock with deterministic, manually-advanced time.
+///
+/// Scheduling, removing and firing a timer take constant time, and nothing
+/// allocates once the timer table has room for every timer id in use.
 #[derive(Debug)]
 pub struct Clock {
-  level0: Wheel<LEVEL_SIZE>,
-  level1: Wheel<LEVEL_SIZE>,
-  level2: Wheel<LEVEL_SIZE>,
-  level3: Wheel<LEVEL_SIZE>,
+  levels: [Wheel; LEVELS],
   /// Current logical tick count.
   current_tick: u64,
   timers: Vec<TimerSlot>,
   timer_count: usize,
-  /// Earliest active deadline and the number of timers sharing it.
-  earliest_deadline: Option<(u64, usize)>,
-  /// Counts for active deadlines later than `earliest_deadline`.
-  later_deadline_counts: BTreeMap<u64, usize>,
   pending_fire: Vec<PendingTimer>,
   pending_index: usize,
   pending_has_stale: bool,
@@ -149,18 +176,15 @@ impl Clock {
     Self::with_capacity(64)
   }
 
+  /// A clock with room for timers whose ids index below `capacity`, and
+  /// for that many to fire at once, made now.
   pub fn with_capacity(capacity: usize) -> Self {
     Self {
-      level0: Wheel::new(),
-      level1: Wheel::new(),
-      level2: Wheel::new(),
-      level3: Wheel::new(),
+      levels: [const { Wheel::new() }; LEVELS],
       current_tick: 0,
       timers: vec![TimerSlot::EMPTY; capacity],
       timer_count: 0,
-      earliest_deadline: None,
-      later_deadline_counts: BTreeMap::new(),
-      pending_fire: Vec::with_capacity(32),
+      pending_fire: Vec::with_capacity(capacity),
       pending_index: 0,
       pending_has_stale: false,
     }
@@ -194,55 +218,44 @@ impl Clock {
     let deadline_ticks =
       deadline_ticks.max(self.current_tick.saturating_add(1));
 
-    let slot_index = id as u32 as usize;
-    if slot_index >= self.timers.len() {
+    let index = id as u32 as usize;
+    if index >= self.timers.len() {
       // Checked: on 32-bit targets `u32::MAX + 1` would wrap to 0.
-      let Some(required) = slot_index.checked_add(1) else {
+      let Some(required) = index.checked_add(1) else {
         panic!("timer id {id} out of range");
       };
       self.grow_timer_slots(required);
     }
-    let entry = TimerEntry { deadline_ticks, pending_index: ACTIVE_TIMER };
-    let previous =
-      std::mem::replace(&mut self.timers[slot_index], TimerSlot { id, entry });
-
-    let previous_state = previous.entry.pending_index;
-    if previous_state >= EMPTY_TIMER {
-      if previous_state == EMPTY_TIMER {
-        self.activate_timer_slot();
-      } else {
-        self.replace_active_timer(previous.entry.deadline_ticks);
-        // The previous deadline's wheel entry is stale now.
-        self.compact_if_mostly_stale();
-      }
-    } else if self.pending_is_undelivered(previous.id, previous_state) {
+    let previous = self.timers[index];
+    if !previous.is_occupied() {
+      self.timer_count += 1;
+    } else if previous.entry.pending_index == ACTIVE_TIMER {
+      self.unlink(index);
+    } else if self
+      .pending_is_undelivered(previous.id, previous.entry.pending_index)
+    {
       self.pending_has_stale = true;
     }
-    self.insert_timer(id, deadline_ticks);
-    self.increment_active_deadline(deadline_ticks);
+    let timer = &mut self.timers[index];
+    timer.id = id;
+    timer.entry = TimerEntry { deadline_ticks, pending_index: ACTIVE_TIMER };
+    self.link(index, deadline_ticks);
   }
 
   #[cold]
   #[inline(never)]
   fn grow_timer_slots(&mut self, required_len: usize) {
-    // Never shrinks: wheel and pending entries index slots unchecked.
+    // Never shrinks: wheel lists name timers by their index here.
     if required_len > self.timers.len() {
       self.timers.resize(required_len, TimerSlot::EMPTY);
     }
   }
 
-  #[cold]
-  #[inline(never)]
-  fn replace_active_timer(&mut self, previous_deadline: u64) {
-    self.decrement_active_deadline(previous_deadline);
-  }
-
-  #[cold]
-  #[inline(never)]
-  fn activate_timer_slot(&mut self) {
-    self.timer_count += 1;
-  }
-
+  /// How long until the clock next needs advancing, or `None` if no timer
+  /// is scheduled. No timer is due before then. It is the time to the
+  /// earliest deadline, unless the timer that had it was removed while
+  /// another shared its wheel slot: then it is the time to that removed
+  /// deadline, once.
   pub fn next_deadline(&self) -> Option<Duration> {
     self.earliest_active_deadline().map(|deadline_ticks| {
       if deadline_ticks <= self.current_tick {
@@ -268,8 +281,8 @@ impl Clock {
   #[inline]
   pub fn advance_to(&mut self, now_ticks: u64) {
     while self.current_tick < now_ticks {
-      // Ticks before the next one that processes a non-empty slot change
-      // nothing, so skip them instead of stepping one millisecond at a time.
+      // Ticks before the next one that processes a slot holding timers
+      // change nothing, so skip them.
       let Some(next) = self.next_busy_tick() else {
         self.current_tick = now_ticks;
         break;
@@ -286,37 +299,40 @@ impl Clock {
       );
       self.current_tick = next - 1;
       self.tick();
-      assert!(
-        self.current_tick == next,
-        "clock: a tick from {} ended at {}",
-        next - 1,
-        self.current_tick
-      );
-    }
-    // Every timer due by now has fired, so its deadline is no longer
-    // counted. One still counted lost its wheel entry and never will.
-    if let Some((deadline, count)) = self.earliest_deadline {
-      assert!(
-        deadline > self.current_tick,
-        "clock: {count} timers due at tick {deadline} did not fire by tick \
-         {}: their wheel entry is lost",
-        self.current_tick
-      );
     }
   }
 
+  /// Where the clock is in level `level`: the slot that level's tick
+  /// processed last.
+  fn position(&self, level: usize) -> u64 {
+    self.current_tick >> (LEVEL_BITS * level as u32)
+  }
+
+  /// The first slot after the clock's position in `level` that holds
+  /// timers, and the tick [`tick`](Self::tick) processes it at.
+  fn next_slot(&self, level: usize) -> Option<(usize, u64)> {
+    let position = self.position(level);
+    let start = ((position + 1) & LEVEL_MASK) as usize;
+    let slot = self.levels[level].first_from(start)?;
+    // 1 to 256 slots on: the clock's own slot comes round last.
+    let ahead = (slot as u64).wrapping_sub(position + 1) & LEVEL_MASK;
+    let at = position
+      .checked_add(ahead + 1)
+      .and_then(|slots| slots.checked_mul(1 << (LEVEL_BITS * level as u32)))
+      .unwrap_or(u64::MAX);
+    Some((slot, at))
+  }
+
   /// The first tick after the current one whose [`tick`](Self::tick)
-  /// processes a slot that holds entries, or `None` if the wheel is empty.
+  /// processes a slot that holds timers, or `None` if the wheel is empty.
   ///
   /// `tick` processes the level-0 slot every tick and a level-`k` slot only
-  /// when the tick is a multiple of `256^k`, so with the lower levels empty
-  /// nothing happens before the next such multiple.
+  /// when the tick is a multiple of `256^k`.
   fn next_busy_tick(&self) -> Option<u64> {
-    let lens =
-      [self.level0.len, self.level1.len, self.level2.len, self.level3.len];
-    let level = lens.iter().position(|&len| len != 0)?;
-    let period = 1u64 << (LEVEL_BITS * level as u32);
-    Some((self.current_tick / period).saturating_add(1).saturating_mul(period))
+    (0..LEVELS)
+      .filter_map(|level| self.next_slot(level))
+      .map(|(_, at)| at)
+      .min()
   }
 
   #[inline]
@@ -334,49 +350,22 @@ impl Clock {
   }
 
   pub fn remove(&mut self, id: TimerId) -> bool {
-    let slot_index = id as u32 as usize;
-    let Some(slot) = self.timers.get_mut(slot_index) else {
+    let index = id as u32 as usize;
+    let Some(slot) = self.timers.get(index) else {
       return false;
     };
     if !slot.is_occupied() || slot.id != id {
       return false;
     }
-    let timer = std::mem::replace(slot, TimerSlot::EMPTY);
-    self.timer_count -= 1;
+    let timer = *slot;
     if timer.entry.pending_index == ACTIVE_TIMER {
-      self.decrement_active_deadline(timer.entry.deadline_ticks);
-      // Its wheel entry stays behind until its slot comes round.
-      self.compact_if_mostly_stale();
+      self.unlink(index);
     } else if self.pending_is_undelivered(timer.id, timer.entry.pending_index) {
       self.pending_has_stale = true;
     }
+    self.timers[index] = TimerSlot::EMPTY;
+    self.timer_count -= 1;
     true
-  }
-
-  /// Wheel entries of removed or rescheduled timers stay in their slot until
-  /// it is processed, which for a long timeout can be far off. Drop them
-  /// once they outnumber the timers still tracked, so memory stays bounded
-  /// by the live timers. The sweep costs about the entries plus the slots, so
-  /// spread over the removals that triggered it, each costs O(1).
-  fn compact_if_mostly_stale(&mut self) {
-    const FLOOR: usize = 4 * LEVEL_SIZE;
-    let entries =
-      self.level0.len + self.level1.len + self.level2.len + self.level3.len;
-    if entries <= 2 * self.timer_count + FLOOR {
-      return;
-    }
-    let timers = &self.timers;
-    let live = |entry: &WheelEntry| {
-      timers.get(entry.id as u32 as usize).is_some_and(|timer| {
-        timer.id == entry.id
-          && timer.entry.pending_index == ACTIVE_TIMER
-          && timer.entry.deadline_ticks == entry.deadline_ticks
-      })
-    };
-    self.level0.retain(live);
-    self.level1.retain(live);
-    self.level2.retain(live);
-    self.level3.retain(live);
   }
 
   pub(crate) fn current_tick(&self) -> u64 {
@@ -398,188 +387,147 @@ impl Clock {
     self.pending_index < self.pending_fire.len()
   }
 
+  /// A tick no scheduled timer is due before, or `None` if none is
+  /// scheduled. Advancing to it moves the timers due soonest to where their
+  /// exact deadline is known.
+  ///
+  /// It is the earliest deadline, unless the timer that had it was removed
+  /// or rescheduled while another timer shared its wheel slot: then it is
+  /// that removed deadline, once.
   pub(crate) fn earliest_active_deadline(&self) -> Option<u64> {
-    self.earliest_deadline.map(|(deadline, _)| deadline)
+    let mut earliest = None::<u64>;
+    let mut consider = |tick: u64| {
+      earliest = Some(earliest.map_or(tick, |known| known.min(tick)));
+    };
+    // Up to level 2, slots ahead hold later deadlines than the slots
+    // before them, so the first one holds the earliest of its level.
+    for level in 0..LEVELS - 1 {
+      if let Some((slot, _)) = self.next_slot(level) {
+        consider(self.levels[level].earliest[slot]);
+      }
+    }
+    // Level 3 also holds timers more than one turn of it away, in any slot.
+    let top = &self.levels[LEVELS - 1];
+    for slot in top.occupied_slots() {
+      consider(top.earliest[slot]);
+    }
+    earliest
   }
 
+  /// The wheel slot for a timer due at `deadline_ticks`.
   #[inline]
-  fn insert_timer(&mut self, id: TimerId, deadline_ticks: u64) {
+  fn place(&self, deadline_ticks: u64) -> (usize, usize) {
     let delta = deadline_ticks.saturating_sub(self.current_tick);
-    let entry = WheelEntry { id, deadline_ticks };
-
-    if delta < Self::LEVEL0_RANGE {
-      let slot = (deadline_ticks & LEVEL_MASK) as usize;
-      self.level0.insert(slot, entry);
-    } else {
-      self.insert_higher_timer(delta, entry);
-    }
-  }
-
-  #[cold]
-  #[inline(never)]
-  fn insert_higher_timer(&mut self, delta: u64, entry: WheelEntry) {
-    if delta < Self::LEVEL1_RANGE {
-      let slot = ((entry.deadline_ticks >> LEVEL_BITS) & LEVEL_MASK) as usize;
-      self.level1.insert(slot, entry);
+    let level = if delta < Self::LEVEL0_RANGE {
+      0
+    } else if delta < Self::LEVEL1_RANGE {
+      1
     } else if delta < Self::LEVEL2_RANGE {
-      let slot =
-        ((entry.deadline_ticks >> (LEVEL_BITS * 2)) & LEVEL_MASK) as usize;
-      self.level2.insert(slot, entry);
+      2
     } else {
-      let slot =
-        ((entry.deadline_ticks >> (LEVEL_BITS * 3)) & LEVEL_MASK) as usize;
-      self.level3.insert(slot, entry);
-    }
+      3
+    };
+    let slot = (deadline_ticks >> (LEVEL_BITS * level as u32)) & LEVEL_MASK;
+    (level, slot as usize)
   }
 
+  /// Puts timer `index`, due at `deadline_ticks`, last in its wheel slot.
   #[inline]
-  fn increment_active_deadline(&mut self, deadline_ticks: u64) {
-    match self.earliest_deadline {
-      None => self.earliest_deadline = Some((deadline_ticks, 1)),
-      Some((earliest, count)) if deadline_ticks == earliest => {
-        self.earliest_deadline = Some((earliest, count + 1));
-      }
-      Some((earliest, count)) if deadline_ticks < earliest => {
-        self.later_deadline_counts.insert(earliest, count);
-        self.earliest_deadline = Some((deadline_ticks, 1));
-      }
-      Some(_) => {
-        *self.later_deadline_counts.entry(deadline_ticks).or_insert(0) += 1;
+  fn link(&mut self, index: usize, deadline_ticks: u64) {
+    let (level, slot) = self.place(deadline_ticks);
+    let Self { levels, timers, .. } = self;
+    let wheel = &mut levels[level];
+    let head = wheel.heads[slot];
+    let this = index as u32;
+    let (prev, next) = if head == NIL {
+      wheel.heads[slot] = this;
+      wheel.earliest[slot] = deadline_ticks;
+      wheel.mark(slot);
+      (this, this)
+    } else {
+      let tail = timers[head as usize].prev;
+      timers[tail as usize].next = this;
+      timers[head as usize].prev = this;
+      let earliest = &mut wheel.earliest[slot];
+      *earliest = (*earliest).min(deadline_ticks);
+      (tail, head)
+    };
+    let timer = &mut timers[index];
+    timer.prev = prev;
+    timer.next = next;
+    timer.level = level as u8;
+    timer.slot = slot as u8;
+  }
+
+  /// Takes scheduled timer `index` out of its wheel slot.
+  #[inline]
+  fn unlink(&mut self, index: usize) {
+    let Self { levels, timers, .. } = self;
+    let TimerSlot { prev, next, level, slot, .. } = timers[index];
+    let (wheel, slot) = (&mut levels[level as usize], slot as usize);
+    if next == index as u32 {
+      // The only timer there.
+      wheel.heads[slot] = NIL;
+      wheel.unmark(slot);
+    } else {
+      timers[prev as usize].next = next;
+      timers[next as usize].prev = prev;
+      if wheel.heads[slot] == index as u32 {
+        wheel.heads[slot] = next;
       }
     }
   }
 
-  fn decrement_active_deadline(&mut self, deadline_ticks: u64) {
-    self.decrement_active_deadline_by(deadline_ticks, 1);
-  }
-
-  fn decrement_active_deadline_by(
-    &mut self,
-    deadline_ticks: u64,
-    amount: usize,
-  ) {
-    match self.earliest_deadline {
-      Some((earliest, count))
-        if deadline_ticks == earliest && count > amount =>
-      {
-        self.earliest_deadline = Some((earliest, count - amount));
-      }
-      Some((earliest, count)) if deadline_ticks == earliest => {
-        assert_eq!(
-          count, amount,
-          "clock: {amount} timers left deadline {deadline_ticks}, which only \
-           {count} had"
-        );
-        self.earliest_deadline = self.later_deadline_counts.pop_first();
-      }
-      _ => {
-        let Some(count) = self.later_deadline_counts.get_mut(&deadline_ticks)
-        else {
-          panic!(
-            "clock: {amount} timers left deadline {deadline_ticks}, which none \
-             had"
-          );
-        };
-        assert!(
-          *count >= amount,
-          "clock: {amount} timers left deadline {deadline_ticks}, which only \
-           {count} had"
-        );
-        *count -= amount;
-        if *count == 0 {
-          self.later_deadline_counts.remove(&deadline_ticks);
-        }
-      }
-    }
+  /// Empties a wheel slot, and returns the first timer that was in it.
+  /// The rest follow by `next`, back round to that one.
+  fn take_slot(&mut self, level: usize, slot: usize) -> u32 {
+    let wheel = &mut self.levels[level];
+    let head = std::mem::replace(&mut wheel.heads[slot], NIL);
+    wheel.unmark(slot);
+    head
   }
 
   fn tick(&mut self) {
     self.current_tick += 1;
 
     let slot0 = (self.current_tick & LEVEL_MASK) as usize;
-    self.expire_level0_slot(slot0);
+    self.process_slot(0, slot0);
 
-    if slot0 == 0 {
-      let slot1 = ((self.current_tick >> LEVEL_BITS) & LEVEL_MASK) as usize;
-      let mut entries = self.level1.take_slot(slot1);
-      self.process_entries(&mut entries);
-      self.level1.restore_slot(slot1, entries);
-
-      if slot1 == 0 {
-        let slot2 =
-          ((self.current_tick >> (LEVEL_BITS * 2)) & LEVEL_MASK) as usize;
-        let mut entries = self.level2.take_slot(slot2);
-        self.process_entries(&mut entries);
-        self.level2.restore_slot(slot2, entries);
-
-        if slot2 == 0 {
-          let slot3 =
-            ((self.current_tick >> (LEVEL_BITS * 3)) & LEVEL_MASK) as usize;
-          let mut entries = self.level3.take_slot(slot3);
-          self.process_entries(&mut entries);
-          self.level3.restore_slot(slot3, entries);
-        }
+    for level in 1..LEVELS {
+      let lower = (self.position(level - 1) & LEVEL_MASK) as usize;
+      if lower != 0 {
+        break;
       }
+      let slot = (self.position(level) & LEVEL_MASK) as usize;
+      self.process_slot(level, slot);
     }
   }
 
-  fn expire_level0_slot(&mut self, slot: usize) {
-    let mut expired_count = 0;
-    let current_tick = self.current_tick;
-    let entries = &self.level0.slots[slot];
-    let timers = &mut self.timers;
-    let pending_fire = &mut self.pending_fire;
-
-    for &entry in entries.iter() {
-      let slot_index = entry.id as u32 as usize;
-      // SAFETY: wheel entries are only created after their timer slot exists,
-      // and the timer-slot vector never shrinks.
-      let timer = unsafe { timers.get_unchecked_mut(slot_index) };
-      if timer.id != entry.id
-        || timer.entry.pending_index != ACTIVE_TIMER
-        || timer.entry.deadline_ticks != entry.deadline_ticks
-      {
-        continue;
-      }
-
-      assert!(entry.deadline_ticks <= current_tick);
-      timer.entry.pending_index = pending_fire.len();
-      expired_count += 1;
-      pending_fire.push(PendingTimer { id: entry.id });
+  /// Fires the timers of a wheel slot that are due, and moves the others
+  /// down to where their deadline is.
+  fn process_slot(&mut self, level: usize, slot: usize) {
+    let head = self.take_slot(level, slot);
+    if head == NIL {
+      return;
     }
-    self.level0.clear_slot(slot);
-
-    if expired_count != 0 {
-      self.decrement_active_deadline_by(current_tick, expired_count);
-    }
-  }
-
-  fn process_entries(&mut self, entries: &mut Vec<WheelEntry>) {
-    let mut expired_count = 0;
-    for entry in entries.drain(..) {
-      let slot_index = entry.id as u32 as usize;
-      // SAFETY: wheel entries are only created after their timer slot exists,
-      // and the timer-slot vector never shrinks.
-      let timer = unsafe { self.timers.get_unchecked_mut(slot_index) };
-      if timer.id != entry.id
-        || timer.entry.pending_index != ACTIVE_TIMER
-        || timer.entry.deadline_ticks != entry.deadline_ticks
-      {
-        continue;
-      }
-
-      if entry.deadline_ticks <= self.current_tick {
+    let mut at = head;
+    loop {
+      // Read before the timer is put elsewhere.
+      let next = self.timers[at as usize].next;
+      let timer = &mut self.timers[at as usize];
+      let deadline = timer.entry.deadline_ticks;
+      if deadline <= self.current_tick {
         timer.entry.pending_index = self.pending_fire.len();
-        expired_count += 1;
-        self.pending_fire.push(PendingTimer { id: entry.id });
+        self.pending_fire.push(PendingTimer { id: timer.id });
       } else {
-        self.insert_timer(entry.id, entry.deadline_ticks);
+        // A level-0 slot holds the timers due at the tick it is processed.
+        assert!(level != 0, "clock: timer {} in level 0 not due", timer.id);
+        self.link(at as usize, deadline);
       }
-    }
-
-    if expired_count != 0 {
-      // Active entries can only become due in the slot for the current tick.
-      self.decrement_active_deadline_by(self.current_tick, expired_count);
+      if next == head {
+        break;
+      }
+      at = next;
     }
   }
 
@@ -688,7 +636,7 @@ impl Iterator for ExpiredIterator<'_> {
 mod tests {
   use std::time::Duration;
 
-  use super::{TICK_MS, Wheel};
+  use super::{ACTIVE_TIMER, LEVEL_SIZE, NIL};
   use crate::time::{Clock, TimerId};
 
   fn collect_expired(clock: &mut Clock) -> Vec<TimerId> {
@@ -907,6 +855,7 @@ mod tests {
       .collect();
     sorted.sort();
     for (deadline, id) in sorted {
+      assert_eq!(clock.earliest_active_deadline(), Some(deadline));
       clock.advance_to(deadline - 1);
       assert!(collect_expired(&mut clock).is_empty(), "{id} fired early");
       clock.advance_to(deadline);
@@ -917,47 +866,58 @@ mod tests {
     }
   }
 
-  /// Each level counts exactly the entries its slots hold, and holds none
-  /// that was due by now: the tick that reached its slot took it out.
+  /// Every scheduled timer is in the list of the wheel slot it says, and
+  /// only those: due after now, no earlier than the slot's recorded
+  /// earliest. A slot is marked exactly while its list has timers.
   fn assert_wheel_counts(clock: &Clock) {
-    fn held<const N: usize>(wheel: &Wheel<N>) -> usize {
-      wheel.slots.iter().map(Vec::len).sum()
-    }
-    fn overdue<const N: usize>(wheel: &Wheel<N>, now: u64) -> usize {
-      let entries = wheel.slots.iter().flatten();
-      entries.filter(|entry| entry.deadline_ticks <= now).count()
-    }
     let now = clock.current_tick;
-    let overdue = [
-      overdue(&clock.level0, now),
-      overdue(&clock.level1, now),
-      overdue(&clock.level2, now),
-      overdue(&clock.level3, now),
-    ];
-    assert_eq!(overdue, [0; 4], "wheel entries left behind at tick {now}");
-    let counted =
-      [clock.level0.len, clock.level1.len, clock.level2.len, clock.level3.len];
-    let held = [
-      held(&clock.level0),
-      held(&clock.level1),
-      held(&clock.level2),
-      held(&clock.level3),
-    ];
-    assert_eq!(counted, held, "wheel entry counts");
-  }
-
-  #[test]
-  fn a_drained_slot_keeps_its_allocation() {
-    let mut clock = Clock::new();
-    // Due at tick 300: level 1, slot 1, until tick 256 moves it down.
-    clock.schedule(1, Duration::from_millis(300 * TICK_MS));
-    clock.advance_to(256);
-    assert_wheel_counts(&clock);
-    assert!(clock.level1.slots[1].is_empty());
-    assert!(clock.level1.slots[1].capacity() > 0, "reused, not freed");
-    clock.advance_to(300);
-    assert_wheel_counts(&clock);
-    assert_eq!(collect_expired(&mut clock), vec![1]);
+    let mut linked = 0;
+    for (level, wheel) in clock.levels.iter().enumerate() {
+      for slot in 0..LEVEL_SIZE {
+        let head = wheel.heads[slot];
+        let marked = wheel.occupied[slot / 64] & (1 << (slot % 64)) != 0;
+        assert_eq!(marked, head != NIL, "level {level} slot {slot} mark");
+        if head == NIL {
+          continue;
+        }
+        let mut at = head;
+        loop {
+          let timer = clock.timers[at as usize];
+          assert_eq!(
+            timer.entry.pending_index, ACTIVE_TIMER,
+            "{} linked",
+            timer.id
+          );
+          assert_eq!(
+            (timer.level as usize, timer.slot as usize),
+            (level, slot)
+          );
+          let deadline = timer.entry.deadline_ticks;
+          assert!(
+            deadline > now,
+            "{} due at {deadline}, left at {now}",
+            timer.id
+          );
+          assert!(
+            wheel.earliest[slot] <= deadline,
+            "{} before its slot's earliest",
+            timer.id
+          );
+          assert_eq!(clock.timers[timer.next as usize].prev, at, "list links");
+          linked += 1;
+          at = timer.next;
+          if at == head {
+            break;
+          }
+        }
+      }
+    }
+    let scheduled = clock
+      .timers
+      .iter()
+      .filter(|timer| timer.entry.pending_index == ACTIVE_TIMER)
+      .count();
+    assert_eq!(linked, scheduled, "scheduled timers in the wheel");
   }
 
   #[test]
@@ -990,34 +950,24 @@ mod tests {
     assert_eq!(collect_expired(&mut clock), vec![9]);
   }
 
-  /// Cancelled long timers must not pile up in the wheel until their
-  /// deadline; the ones still scheduled keep firing on time.
+  /// Removed and rescheduled timers leave the wheel at once; the ones still
+  /// scheduled keep firing on time.
   #[test]
-  fn cancelled_timers_do_not_accumulate_in_the_wheel() {
+  fn removed_timers_leave_the_wheel() {
     let mut clock = Clock::new();
-    let entries = |clock: &Clock| {
-      clock.level0.len + clock.level1.len + clock.level2.len + clock.level3.len
-    };
-    // Twice the tracked timers plus the sweep's floor, and one entry that
-    // may have been inserted after the last sweep.
-    let bound = |timers: usize| 2 * timers + 4 * super::LEVEL_SIZE + 1;
-    // One long timer that stays, behind many that are cancelled.
+    // One long timer that stays, behind many that are removed.
     clock.schedule(0, Duration::from_secs(600));
-    // Under Miri, fewer rounds: still well past what forces a sweep.
-    for round in 0..if cfg!(miri) { 3 } else { 20u64 } {
+    for round in 0..3u64 {
       for slot in 1..1000u64 {
         let id = (round << 32) | slot;
         clock.schedule(id, Duration::from_secs(600));
         assert!(clock.remove(id));
       }
     }
-    assert!(entries(&clock) <= bound(1), "{}", entries(&clock));
-
-    // Rescheduling leaves a stale entry behind too.
-    for n in 0..if cfg!(miri) { 1500 } else { 5000u64 } {
+    for n in 0..1000u64 {
       clock.schedule(1, Duration::from_secs(600 + n));
     }
-    assert!(entries(&clock) <= bound(2), "{}", entries(&clock));
+    assert_wheel_counts(&clock);
 
     clock.advance_to(600_000 - 1);
     assert!(collect_expired(&mut clock).is_empty());
@@ -1026,23 +976,7 @@ mod tests {
   }
 
   #[test]
-  #[should_panic(expected = "which none had")]
-  fn leaving_an_uncounted_deadline_panics() {
-    let mut clock = Clock::new();
-    clock.schedule_at(1, 5);
-    clock.decrement_active_deadline(9);
-  }
-
-  #[test]
-  #[should_panic(expected = "which only 1 had")]
-  fn leaving_a_deadline_more_often_than_counted_panics() {
-    let mut clock = Clock::new();
-    clock.schedule_at(1, 5);
-    clock.decrement_active_deadline_by(5, 2);
-  }
-
-  #[test]
-  fn deadline_counts_survive_mixed_operations() {
+  fn mixed_operations_keep_the_wheel_consistent() {
     let mut clock = Clock::with_capacity(16);
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = move || {
@@ -1051,7 +985,6 @@ mod tests {
       state ^= state << 17;
       state
     };
-    // Every step goes through the asserting bookkeeping.
     for _ in 0..if cfg!(miri) { 300 } else { 20_000 } {
       let roll = next();
       let id = (next() % 4) << 32 | (next() % 16);
@@ -1069,45 +1002,65 @@ mod tests {
           }
         }
       }
+      assert_wheel_counts(&clock);
     }
   }
 
   #[test]
-  #[should_panic(
-    expected = "did not fire by tick 10: their wheel entry is lost"
-  )]
-  fn a_timer_lost_from_the_wheel_panics_once_due() {
-    let mut clock = Clock::new();
-    clock.schedule_at(1, 5);
-    clock.level0.clear_slot(5);
-    clock.advance_to(10);
+  fn the_earliest_deadline_is_exact_on_every_level() {
+    for deadline in [5, 300, 70_000, (1 << 24) + 5, (1 << 33) + 300] {
+      let mut clock = Clock::new();
+      clock.schedule_at(1, deadline);
+      clock.schedule_at(2, deadline + 1);
+      assert_eq!(
+        clock.earliest_active_deadline(),
+        Some(deadline),
+        "{deadline}"
+      );
+    }
   }
 
   #[test]
-  fn stale_wheel_entries_are_swept_just_past_their_bound() {
-    fn entries(clock: &Clock) -> usize {
-      clock.level0.len + clock.level1.len + clock.level2.len + clock.level3.len
-    }
+  fn removing_a_slots_earliest_timer_leaves_its_deadline_once() {
     let mut clock = Clock::new();
-    let live = 100;
-    // Live timers on level 1 and removed ones on level 0, so every level's
-    // entries count.
-    for id in 0..live {
-      clock.schedule_at(id, 1_000);
+    // Both in level 1, slot 1: ticks 256 to 511.
+    clock.schedule_at(1, 300);
+    clock.schedule_at(2, 400);
+    assert!(clock.remove(1));
+    // No timer is due before 300 still, and nothing fires there.
+    assert_eq!(clock.earliest_active_deadline(), Some(300));
+    clock.advance_to(300);
+    assert!(collect_expired(&mut clock).is_empty());
+    // Moved to level 0 on the way, where its deadline is exact.
+    assert_eq!(clock.earliest_active_deadline(), Some(400));
+    clock.advance_to(400);
+    assert_eq!(collect_expired(&mut clock), vec![2]);
+  }
+
+  /// Level 3 holds timers more than a turn of it away in the slots before
+  /// nearer ones: the earliest is looked for in every slot there.
+  #[test]
+  fn a_timer_beyond_a_turn_of_the_top_level_is_not_the_earliest() {
+    let mut clock = Clock::new();
+    let far = (1 << 33) + (1 << 24) + 7; // Level 3, slot 1, two turns on.
+    let near = 2 * (1 << 24) + 5; // Level 3, slot 2.
+    clock.schedule_at(1, far);
+    clock.schedule_at(2, near);
+    assert_eq!(clock.earliest_active_deadline(), Some(near));
+    clock.advance_to(near);
+    assert_eq!(collect_expired(&mut clock), vec![2]);
+    assert_eq!(clock.earliest_active_deadline(), Some(far));
+  }
+
+  #[test]
+  fn timers_due_at_one_tick_fire_in_the_order_they_were_scheduled() {
+    let mut clock = Clock::new();
+    // On level 1, then moved down together.
+    for id in [3, 1, 2] {
+      clock.schedule_at(id, 700);
     }
-    // Removed timers leave their entries until they outnumber twice the
-    // live timers plus a floor of four levels' slots.
-    let bound = 2 * live as usize + 4 * super::LEVEL_SIZE;
-    let mut id = live;
-    for _ in live as usize..bound {
-      clock.schedule_at(id, 100);
-      assert!(clock.remove(id));
-      id += 1;
-    }
-    assert_eq!(entries(&clock), bound, "swept before the bound");
-    clock.schedule_at(id, 100);
-    assert!(clock.remove(id));
-    assert_eq!(entries(&clock), live as usize, "not swept past the bound");
+    clock.advance_to(700);
+    assert_eq!(collect_expired(&mut clock), vec![3, 1, 2]);
   }
 
   #[test]
@@ -1218,11 +1171,17 @@ mod tests {
       let mut clock = Clock::with_capacity(4);
       let mut timers: HashMap<u32, Timer> = HashMap::new();
       let mut now = 0u64;
+      // A scheduled timer taken out of the wheel may leave its deadline as
+      // its slot's earliest: then that is only a bound.
+      let mut exact = true;
 
       for step in steps {
         match step {
           Step::Schedule { slot, generation, delay } => {
             let id = id(slot, generation);
+            if timers.get(&slot).is_some_and(|t| t.deadline > now) {
+              exact = false;
+            }
             clock.schedule_at(id, now + delay);
             // A newer timer in the same slot replaces the older one.
             let deadline = (now + delay).max(now + 1);
@@ -1233,6 +1192,9 @@ mod tests {
             let tracked = timers.get(&slot).is_some_and(|t| t.id == id);
             assert_eq!(clock.remove(id), tracked, "remove({id:#x})");
             if tracked {
+              if timers[&slot].deadline > now {
+                exact = false;
+              }
               timers.remove(&slot);
             }
           }
@@ -1291,11 +1253,25 @@ mod tests {
         for timer in timers.values() {
           assert!(clock.contains(timer.id), "{:#x} is tracked", timer.id);
         }
-        let active = timers.values().filter(|t| t.deadline > now);
+        let earliest = timers
+          .values()
+          .filter(|t| t.deadline > now)
+          .map(|t| t.deadline)
+          .min();
+        let bound = clock.earliest_active_deadline();
         assert_eq!(
-          clock.earliest_active_deadline(),
-          active.map(|t| t.deadline).min()
+          bound.is_some(),
+          earliest.is_some(),
+          "a bound iff a timer is scheduled"
         );
+        if exact {
+          assert_eq!(bound, earliest);
+        } else if let (Some(bound), Some(earliest)) = (bound, earliest) {
+          assert!(
+            now < bound && bound <= earliest,
+            "{bound} for {earliest} at {now}"
+          );
+        }
         if timers.values().any(|t| t.deadline <= now && !t.delivered) {
           assert!(clock.has_expired(), "an undelivered timer is due");
         }
