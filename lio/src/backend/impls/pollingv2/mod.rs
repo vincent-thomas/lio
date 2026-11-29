@@ -1062,10 +1062,63 @@ impl Poller {
     Self::exec_op_with_socket_flags(op, 0)
   }
 
+  /// A read or write of one region at a valid offset, with no write
+  /// flags: the most common operation, performed with one question asked
+  /// of it. Only a file that can be sought takes an offset, and one never
+  /// waits. `None` for any other operation, which [`perform_now`] and
+  /// [`exec_op_with_socket_flags`] take.
+  ///
+  /// [`perform_now`]: Self::perform_now
+  /// [`exec_op_with_socket_flags`]: Self::exec_op_with_socket_flags
+  #[inline]
+  fn at_offset_now(op: &Op) -> Option<isize> {
+    match op {
+      Op::Read { fd, iovecs, iov_count: 1, offset: Some(offset), flags: _ } => {
+        let offset = Self::seek_offset(*offset)?;
+        // SAFETY: the op's one region stays live until this call returns.
+        let region = unsafe { iovecs.as_ref() };
+        Some(syscall!(raw pread(
+          fd.as_raw_fd(),
+          region.bytes_ptr().cast(),
+          region.bytes_len(),
+          offset
+        )))
+      }
+      Op::Write { fd, iovecs, iov_count: 1, offset: Some(offset), flags }
+        if flags.is_empty() =>
+      {
+        let offset = Self::seek_offset(*offset)?;
+        // SAFETY: as above.
+        let region = unsafe { iovecs.as_ref() };
+        Some(syscall!(raw pwrite(
+          fd.as_raw_fd(),
+          region.bytes_ptr().cast(),
+          region.bytes_len(),
+          offset
+        )))
+      }
+      _ => None,
+    }
+  }
+
+  /// `offset` as the system's, when it is a valid one. An offset past
+  /// [`MAX_FILE_OFFSET`](crate::backend::op::MAX_FILE_OFFSET) is not: it
+  /// is left for [`validate_op`](Self::validate_op) to refuse.
+  #[inline]
+  fn seek_offset(offset: u64) -> Option<libc::off_t> {
+    if !is_valid_file_offset(Some(offset)) {
+      return None;
+    }
+    libc::off_t::try_from(offset).ok()
+  }
+
   /// Performs `op` on this thread if that takes no waiting: one that never
   /// waits on a descriptor, or a socket operation with data or room there
   /// already. Otherwise it has to wait, and says whether it found that out.
   fn perform_now(op: &Op) -> Now {
+    if let Some(result) = Self::at_offset_now(op) {
+      return Now::Done(result);
+    }
     if matches!(op, Op::Nop) {
       return Now::Done(0);
     }
@@ -1638,6 +1691,13 @@ impl IoBackend for Poller {
 
   fn attempt(&mut self, offered: Offered<'_>) -> Attempted {
     let op = offered.as_op();
+    // The common case first: it is valid, and done.
+    if let Some(result) = Self::at_offset_now(op) {
+      // SAFETY: the call was made on this thread and has returned, so
+      // nothing uses the operation's addresses any more, and the result is
+      // the system call's own.
+      return unsafe { offered.finish(result) };
+    }
     // One that is not valid is left for `start` to refuse.
     if Self::validate_op(op).is_some() || self.event_due(op) {
       return offered.decline();

@@ -55,6 +55,7 @@ pub mod cli;
 mod clocks;
 mod exec;
 pub mod filesystem;
+mod gather;
 mod io;
 mod lend;
 mod local;

@@ -25,6 +25,7 @@ use wasmtime::component::{
   StreamResult, VecBuffer, WriteBuffer,
 };
 
+use crate::gather::{GATHER, Gathered, GatheredRef};
 use crate::io::{Guess, Op, op};
 use crate::lend::{LendingRef, Lent, StreamLease, count};
 
@@ -166,6 +167,17 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
         return Poll::Ready(Ok(StreamResult::Dropped));
       }
       let starting = me.reading.is_none();
+      // A file is read with every gathered write in it.
+      if starting
+        && matches!(me.from, ReadFrom::File(..))
+        && crate::gather::poll_settled(cx).is_pending()
+      {
+        return if finish {
+          Poll::Ready(Ok(StreamResult::Cancelled))
+        } else {
+          Poll::Pending
+        };
+      }
       if starting {
         let likely = me.guess.likely();
         me.tried = false;
@@ -359,15 +371,18 @@ impl ReadBuffer<u8> for Origin {
 }
 
 impl Origin {
-  /// Whether the write in `src` is a guest's. Only a byte lifted from guest
-  /// memory says so: anything else is treated as a host buffer, and copied.
-  fn is_guest<D>(
+  /// Whether the write in `src` is a guest's: `None` when it holds nothing
+  /// to tell by. Only a byte lifted from guest memory says it is: anything
+  /// else is treated as a host buffer, and copied.
+  fn of<D>(
     src: &mut Source<'_, u8>,
     store: &mut StoreContextMut<'_, D>,
-  ) -> wasmtime::Result<bool> {
+  ) -> wasmtime::Result<Option<bool>> {
     let mut origin = Origin::default();
     src.read(store, &mut origin)?;
-    Ok(origin.lifted && !origin.moved)
+    Ok(
+      (origin.lifted || origin.moved).then_some(origin.lifted && !origin.moved),
+    )
   }
 }
 
@@ -385,13 +400,19 @@ pub(crate) struct ByteWriter<E: Ends> {
   lending: Option<LendingRef>,
   /// The lease its writes from guest memory go through, made by the first.
   lease: StreamLease,
-  /// Whether the write being served is a guest's.
-  guest: bool,
+  /// Whether the writes are a guest's, once a write has said. A stream's
+  /// writer does not change: the guest that made it keeps its end, and a
+  /// stream the host produces stays the host's. So [`Origin`] is asked
+  /// once, not before every write.
+  guest: Option<bool>,
   /// Whether writes here have been finishing as soon as they are
   /// submitted.
   guess: Guess,
   /// The write in flight was submitted as it started.
   tried: bool,
+  /// A file's small writes, gathered into one system call
+  /// ([`crate::gather`]). Made by the first.
+  gathered: Option<GatheredRef>,
 }
 
 impl<E: Ends> ByteWriter<E> {
@@ -405,9 +426,10 @@ impl<E: Ends> ByteWriter<E> {
     let writer = Self {
       lending,
       lease: StreamLease::default(),
-      guest: false,
+      guest: None,
       guess: Guess::default(),
       tried: false,
+      gathered: None,
       to,
       buf: Vec::new(),
       writing: None,
@@ -453,7 +475,20 @@ impl<E: Ends> Drop for ByteWriter<E> {
     {
       lease.cancel();
     }
-    self.end(Ok(()));
+    // What was gathered is written first. The stream's status says how
+    // that went, once it has.
+    match (self.gathered.take(), self.status.take()) {
+      (Some(gathered), Some(status)) => {
+        let error = self.error;
+        gathered.end(Box::new(move |failed| {
+          status.send(failed.map_or(Ok(()), |failed| Err(error(&failed))));
+        }));
+      }
+      // It failed already, and said so.
+      (Some(gathered), None) => gathered.end(Box::new(|_| {})),
+      (None, Some(status)) => status.send(Ok(())),
+      (None, None) => {}
+    }
     (self.on_drop)(self.resource());
   }
 }
@@ -465,7 +500,7 @@ impl<E: Ends> ByteWriter<E> {
     let data = &data[..data.len().min(MAX_IO)];
     let likely = self.guess.likely();
     self.tried = false;
-    if let (true, Some(lending)) = (self.guest, &self.lending) {
+    if let (Some(true), Some(lending)) = (self.guest, &self.lending) {
       let stream = &mut self.lease;
       // Only the range's address is kept, as for a read.
       let (data, len) = (data.as_ptr(), data.len());
@@ -533,15 +568,21 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
     cx: &mut Context<'_>,
     mut store: StoreContextMut<D>,
     mut src: Source<Self::Item>,
-    _finish: bool,
+    finish: bool,
   ) -> Poll<wasmtime::Result<StreamResult>> {
     let me = self.get_mut();
     if me.status.is_none() {
       return Poll::Ready(Ok(StreamResult::Dropped));
     }
-    if me.writing.is_none() {
-      me.guest =
-        me.lending.is_some() && Origin::is_guest(&mut src, &mut store)?;
+    // A gathered write that failed is reported on the next write.
+    if let Some(error) = me.gathered.as_ref().and_then(|g| g.take_error()) {
+      return me.fail(&error);
+    }
+    if me.writing.is_none() && me.guest.is_none() {
+      me.guest = match me.lending {
+        Some(_) => Origin::of(&mut src, &mut store)?,
+        None => Some(false),
+      };
     }
     let mut src = src.as_direct(store);
 
@@ -550,6 +591,42 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
       // A write of nothing asks whether the stream is writable.
       if data.is_empty() {
         return Poll::Ready(Ok(StreamResult::Completed));
+      }
+      if let WriteTo::File(file, offset) = &mut me.to {
+        if data.len() < GATHER {
+          let gathered = me
+            .gathered
+            .get_or_insert_with(|| Gathered::new(file.clone(), *offset));
+          // The guest's write is over once its bytes are copied.
+          if gathered.is_full(cx) {
+            return if finish {
+              Poll::Ready(Ok(StreamResult::Cancelled))
+            } else {
+              Poll::Pending
+            };
+          }
+          let len = data.len();
+          gathered.push(*offset, data);
+          *offset += len as u64;
+          src.mark_read(len);
+          return Poll::Ready(Ok(StreamResult::Completed));
+        }
+        // A large one goes straight from the guest, after what was
+        // gathered.
+        if let Some(gathered) = &me.gathered {
+          gathered.flush();
+        }
+      }
+      // An append finds the end of the file, with every gathered write in
+      // it.
+      if matches!(me.to, WriteTo::Append(_))
+        && crate::gather::poll_settled(cx).is_pending()
+      {
+        return if finish {
+          Poll::Ready(Ok(StreamResult::Cancelled))
+        } else {
+          Poll::Pending
+        };
       }
       me.writing = Some(me.start(data, None));
       if let (true, Some(Writing::Lent), Some(lease)) =
