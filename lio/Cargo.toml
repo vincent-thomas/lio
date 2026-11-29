@@ -43,6 +43,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_Storage_FileSystem",    # ReadFile, WriteFile, CreateFileW
   "Win32_Networking_WinSock",    # WSARecv, WSASend, AcceptEx, ConnectEx
   "Win32_Security",              # Security attributes for file operations
+  "Win32_Media",                 # timeBeginPeriod, timeEndPeriod
 ] }
 
 [build-dependencies]
