@@ -1,13 +1,11 @@
 use std::cell::RefCell;
 use std::marker::PhantomData;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
-use std::{
-  collections::HashMap,
-  os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-};
 use std::{io, ptr};
 
 use crate::backend::impls::pollingv2::ReadinessPoll;
+use crate::backend::impls::pollingv2::fd_map::FdMap;
 use crate::backend::impls::pollingv2::interest::Interest;
 
 /// Helper to create a kevent struct that works across BSD variants.
@@ -59,7 +57,7 @@ pub struct OsPoller {
   kq_fd: OwnedFd,
   /// The registered descriptors, to match epoll's strict add semantics,
   /// each with the filters it is watched with.
-  registered_fds: RefCell<HashMap<RawFd, Armed>>,
+  registered_fds: RefCell<FdMap<Armed>>,
   /// Registrations that have not reached the kernel. `kevent` takes changes
   /// and gives events in one call, so they go with the next wait: however
   /// many descriptors gained a waiter since the last one, that is one
@@ -85,7 +83,7 @@ impl OsPoller {
 
     let kqueue = Self {
       kq_fd: kqueue_fd,
-      registered_fds: RefCell::new(HashMap::new()),
+      registered_fds: RefCell::new(FdMap::default()),
       pending: RefCell::new(Vec::new()),
       refused: RefCell::new(Vec::new()),
       notify: notify::Notify::new()?,
@@ -238,7 +236,7 @@ impl OsPoller {
 
   /// Records that the kernel does not hold the filter `event` names: it
   /// refused it.
-  fn disarm(registered: &mut HashMap<RawFd, Armed>, event: &libc::kevent) {
+  fn disarm(registered: &mut FdMap<Armed>, event: &libc::kevent) {
     let Ok(fd) = RawFd::try_from(event.ident) else { return };
     let Some(armed) = registered.get_mut(&fd) else { return };
     match event.filter {
@@ -442,6 +440,15 @@ impl ReadinessPoll for OsPoller {
   fn event_error(event: &Self::NativeEvent) -> Option<i32> {
     (event.flags & libc::EV_ERROR != 0 && event.data != 0)
       .then_some(event.data as i32)
+  }
+
+  fn event_bytes(event: &Self::NativeEvent) -> Option<usize> {
+    // For a socket or a pipe, `data` is all it holds to be read: every
+    // datagram, not only the first. An end or an error stays for every
+    // read to find, and is not counted.
+    let readable = event.filter == libc::EVFILT_READ
+      && event.flags & (libc::EV_EOF | libc::EV_ERROR) == 0;
+    readable.then(|| usize::try_from(event.data).ok()).flatten()
   }
 
   fn event_interest(event: &Self::NativeEvent) -> Interest {

@@ -23,7 +23,7 @@ use os::kqueue as sys;
 pub(crate) mod tests;
 
 use std::{
-  collections::{HashMap, VecDeque, hash_map::Entry},
+  collections::{VecDeque, hash_map::Entry},
   io,
   os::fd::{AsRawFd, RawFd},
   time::Duration,
@@ -38,10 +38,11 @@ use crate::backend::{
   impls::pollingv2::interest::Interest,
   impls::unix_stat::{file_stat_from_raw, file_type_from_dirent_dtype},
   op::{
-    DirEntryRef, MsgRecv, MsgSend, Op, ReadDirResult, WriteFlags,
+    DirEntryRef, MsgRecv, MsgSend, Op, ReadDirResult, RecvFlags, WriteFlags,
     is_valid_file_offset,
   },
 };
+mod fd_map;
 mod interest;
 
 /// Trait for OS-specific readiness polling implementations
@@ -111,6 +112,17 @@ pub(crate) trait ReadinessPoll {
   /// Interest the kernel reported for this event: which of a descriptor's
   /// waiting operations to try.
   fn event_interest(event: &Self::NativeEvent) -> Interest;
+
+  /// How many bytes this event says can be read, when it says: what the
+  /// descriptor held as the event was taken. Reading that many leaves it
+  /// empty, unless more came after, which is another event.
+  ///
+  /// `None` for a poller that does not count, and for an event that
+  /// reports an end or an error: those stay for every read to find, with
+  /// no event to say so again.
+  fn event_bytes(_event: &Self::NativeEvent) -> Option<usize> {
+    None
+  }
 }
 
 type LoweredMsg = (
@@ -164,14 +176,25 @@ impl Events {
   }
 
   /// The next event: its key, and what the kernel says is ready.
-  fn pop_event(&mut self) -> Option<(u64, Interest, Option<i32>)> {
+  fn pop_event(&mut self) -> Option<PoppedEvent> {
     let native_event = self.events.pop()?;
-    Some((
-      sys::OsPoller::event_key(&native_event),
-      sys::OsPoller::event_interest(&native_event),
-      sys::OsPoller::event_error(&native_event),
-    ))
+    Some(PoppedEvent {
+      key: sys::OsPoller::event_key(&native_event),
+      ready: sys::OsPoller::event_interest(&native_event),
+      refused: sys::OsPoller::event_error(&native_event),
+      bytes: sys::OsPoller::event_bytes(&native_event),
+    })
   }
+}
+
+/// One event, as the poller reads it.
+struct PoppedEvent {
+  key: u64,
+  ready: Interest,
+  /// The errno the OS refused the registration with.
+  refused: Option<i32>,
+  /// What [`ReadinessPoll::event_bytes`] says can be read.
+  bytes: Option<usize>,
 }
 
 /// What the poller knows of one descriptor: what the OS watches it for, and
@@ -187,7 +210,8 @@ impl Events {
 /// is either on its way as an event or recorded in `unreported`. So an
 /// operation waits without asking the OS anything, unless its direction is
 /// unreported: if the descriptor is ready, an event is on its way, and if
-/// it is not, one comes when it is.
+/// it is not, one comes when it is. Nor does it try the descriptor first:
+/// that would find it not ready, or take what the event will report.
 struct Registration {
   /// The resource the OS watches the descriptor for. When an operation
   /// waits on another resource with the same number, this one was closed
@@ -270,10 +294,64 @@ pub struct Poller {
   /// calls. That is what lets it report one at any time.
   parked: PerOp<Op>,
   /// The descriptors operations have waited on, by number.
-  registrations: HashMap<RawFd, Registration>,
+  registrations: fd_map::FdMap<Registration>,
   /// How many registrations have been made: it tells apart the ones made
   /// for one number.
   generation: u32,
+  /// How long a wait that may sleep first looks for events without
+  /// sleeping. See [`look_then_sleep`].
+  spin: Duration,
+}
+
+/// The longest a wait looks for events before it sleeps: about the time a
+/// reply takes to come back over loopback, with room to spare.
+const MAX_SPIN: Duration = Duration::from_micros(50);
+
+/// Waits for events into `events`, for at most `timeout`.
+///
+/// Falling asleep and being woken costs more than a reply that is about to
+/// come takes to arrive. So a wait that may sleep first looks without
+/// sleeping, for up to `spin`, and sleeps only if nothing came. `spin`
+/// follows what the waits find: a wait that had events within [`MAX_SPIN`]
+/// has the next one look for half as long again as this one took, and one
+/// that did not has the next sleep at once. An idle descriptor set never
+/// spins, and no wait outlasts its timeout.
+fn look_then_sleep(
+  sys: &sys::OsPoller,
+  events: &mut Events,
+  spin: &mut Duration,
+  timeout: Option<Duration>,
+) -> io::Result<()> {
+  if timeout == Some(Duration::ZERO) {
+    let count = sys.wait(events.as_buf(), timeout)?;
+    // SAFETY: `wait()` initialized exactly `count` events in the buffer.
+    unsafe { events.set_len(count) };
+    return Ok(());
+  }
+  let started = std::time::Instant::now();
+  let look = timeout.map_or(*spin, |timeout| timeout.min(*spin));
+  let mut count = 0;
+  if !look.is_zero() {
+    loop {
+      count = sys.wait(events.as_buf(), Some(Duration::ZERO))?;
+      if count > 0 || started.elapsed() >= look {
+        break;
+      }
+    }
+  }
+  if count == 0 {
+    let left = timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
+    count = sys.wait(events.as_buf(), left)?;
+  }
+  let took = started.elapsed();
+  *spin = if count > 0 && took <= MAX_SPIN {
+    (took + took / 2).min(MAX_SPIN)
+  } else {
+    Duration::ZERO
+  };
+  // SAFETY: `wait()` initialized exactly `count` events in the buffer.
+  unsafe { events.set_len(count) };
+  Ok(())
 }
 
 /// Reports an operation. `result` is what [`Poller::exec_op`] returned for
@@ -340,15 +418,18 @@ impl Poller {
 
   /// Runs the operations at the front of `interest`'s queue until one would
   /// have to wait. The rest stay queued behind it, in order. When none is
-  /// left to wait, the descriptor may be ready still, with no event to come.
+  /// left to wait, the descriptor may be ready still, with no event to come,
+  /// unless they read all of the `bytes` the event said were there.
   fn serve(
     registration: &mut Registration,
     interest: Interest,
+    bytes: Option<usize>,
     parked: &mut PerOp<Op>,
     done: &mut Done<'_>,
   ) {
     let Registration { readers, writers, unreported, .. } = registration;
     let queue = if interest.is_writable() { writers } else { readers };
+    let mut left = bytes.filter(|_| interest.is_readable());
     while let Some(&key) = queue.front() {
       let Some(op) = parked.get(key) else {
         queue.pop_front();
@@ -359,11 +440,57 @@ impl Poller {
         *unreported = unreported.without(interest);
         return;
       }
+      left = match (left, Self::consumed(op, result)) {
+        (Some(left), Some(read)) => Some(left.saturating_sub(read)),
+        _ => None,
+      };
       queue.pop_front();
       parked.take(key);
       report(done, key, result);
     }
-    *unreported |= interest;
+    // What was there was read, and what came after is another event.
+    if left != Some(0) {
+      *unreported |= interest;
+    }
+  }
+
+  /// How many of the bytes waiting on its descriptor `op` took out, given
+  /// its `result`, when it is a read that takes them. A datagram cut short
+  /// takes all of itself and counts what fit: the count errs high.
+  fn consumed(op: &Op, result: isize) -> Option<usize> {
+    let read = usize::try_from(result).ok()?;
+    match op {
+      Op::Read { offset: None, .. } => Some(read),
+      Op::Recv { flags, .. } if !flags.contains(RecvFlags::PEEK) => Some(read),
+      _ => None,
+    }
+  }
+
+  /// Whether `op`, a read, would find its descriptor not ready, or an event
+  /// is on its way to say it is: trying it first would only cost a system
+  /// call. Anything else is tried.
+  fn event_due(&self, op: &Op) -> bool {
+    // An offset is for a file, which never waits: it is tried, and fails
+    // there on anything else.
+    if matches!(
+      op,
+      Op::Read { offset: Some(_), .. } | Op::Write { offset: Some(_), .. }
+    ) {
+      return false;
+    }
+    let Some((resource, interest)) = Self::waits_on(op) else {
+      return false;
+    };
+    // A read is what finds an empty descriptor: a send almost always has
+    // room, and looking its descriptor up would cost every send.
+    if !interest.is_readable() {
+      return false;
+    }
+    self.registrations.get(&resource.as_raw_fd()).is_some_and(|registration| {
+      registration.is_for(resource)
+        && registration.watched.contains(interest)
+        && !registration.unreported.contains(interest)
+    })
   }
 
   /// Records that `op` found its descriptor not ready: if it becomes ready,
@@ -1512,7 +1639,7 @@ impl IoBackend for Poller {
   fn attempt(&mut self, offered: Offered<'_>) -> Attempted {
     let op = offered.as_op();
     // One that is not valid is left for `start` to refuse.
-    if Self::validate_op(op).is_some() {
+    if Self::validate_op(op).is_some() || self.event_due(op) {
       return offered.decline();
     }
     match Self::perform_now(op) {
@@ -1541,7 +1668,7 @@ impl IoBackend for Poller {
     // declined because it has to wait.
     let attempted = queued.was_attempted();
     let (started, key, op) = queued.begin();
-    if !attempted {
+    if !attempted && !self.event_due(op) {
       match Self::perform_now(op) {
         Now::Done(result) => {
           report(done, key, result);
@@ -1615,13 +1742,11 @@ impl IoBackend for Poller {
       panic!("Poller not initialized: the driver calls init first");
     };
 
-    {
-      let event_count = sys.wait(self.events.as_buf(), timeout)?;
-      // SAFETY: `wait()` initialized exactly `event_count` events in the buffer.
-      unsafe { self.events.set_len(event_count) };
-    }
+    look_then_sleep(sys, &mut self.events, &mut self.spin, timeout)?;
 
-    while let Some((key, ready, refused)) = self.events.pop_event() {
+    while let Some(PoppedEvent { key, ready, refused, bytes }) =
+      self.events.pop_event()
+    {
       let Some(fd) = key_fd(key) else {
         continue; // Not a descriptor's key.
       };
@@ -1660,11 +1785,25 @@ impl IoBackend for Poller {
       let writers = ready.is_writable()
         || (registration.readers.is_empty()
           && !registration.writers.is_empty());
+      // A count is of what this event reports as readable.
+      let bytes = bytes.filter(|_| ready.is_readable());
       if readers {
-        Self::serve(registration, Interest::READ, &mut self.parked, done);
+        Self::serve(
+          registration,
+          Interest::READ,
+          bytes,
+          &mut self.parked,
+          done,
+        );
       }
       if writers {
-        Self::serve(registration, Interest::WRITE, &mut self.parked, done);
+        Self::serve(
+          registration,
+          Interest::WRITE,
+          None,
+          &mut self.parked,
+          done,
+        );
       }
     }
 
