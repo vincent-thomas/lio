@@ -849,7 +849,8 @@ impl OpModel for ReadToString {
           }
         }
         ReadToStringState::Sizing { fd, stat, bytes } => {
-          // Without a size, the reads go on without one.
+          // Without a size, or with one there is no room for, the reads go
+          // on without it: a size a file system made up does not fail them.
           let size = ready!(stat.poll(cx))
             .ok()
             .and_then(|stat| usize::try_from(stat.size).ok());
@@ -857,7 +858,9 @@ impl OpModel for ReadToString {
           if let Some(size) = size
             && size > bytes.len()
           {
-            bytes.reserve_exact(size - bytes.len() + READ_TO_STRING_END_BYTES);
+            let rest = size - bytes.len();
+            let _ = bytes
+              .try_reserve_exact(rest.saturating_add(READ_TO_STRING_END_BYTES));
           }
           (fd.clone(), bytes)
         }
