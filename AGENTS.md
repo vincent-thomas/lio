@@ -64,6 +64,9 @@ contract (`backend::op`) stays pure data.
   because a WASI resource is not a descriptor std can make or inspect. That target does not unwind, so a test
   that catches a panic carries
   `#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic")]`.
+  It has no threads either: a test that spawns one, or blocks waiting to
+  be woken, carries
+  `#[cfg_attr(target_family = "wasm", ignore = "blocks a thread")]`.
 - Search sizes: `PROPTEST_CASES` (model tests) and `LIO_LIFECYCLE_DEPTH`
   (lifecycle enumeration). CI runs them small on PRs (`mise run test`) and
   large nightly (`mise run search` in `.github/workflows/deep.yaml`), along
