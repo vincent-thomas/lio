@@ -13,7 +13,7 @@ use bumpalo::Bump;
 #[cfg(test)]
 use crate::api::op::Action;
 use crate::backend::Keep;
-use crate::registration::Registration;
+use crate::registration::{Registration, Task};
 use crate::slab::{SlabKey, SlotPool};
 
 struct StoreSlot {
@@ -201,21 +201,21 @@ impl OpStore {
   /// Gives slot `id`, which holds an operation and runs no model, the
   /// model `make` builds in its arena. Returns whether the slot is taken.
   ///
-  /// The arena is reset first: the slot's last model is long gone.
+  /// The arena is not reset: it was when the slot was taken, and a slot
+  /// that runs no model puts nothing there.
   #[inline]
   pub fn adopt(
     &mut self,
     id: u64,
-    make: impl FnOnce(&mut Bump) -> Registration,
+    make: impl FnOnce(&mut Bump) -> Task,
   ) -> bool {
     let key = SlabKey::from_u64(id);
     let Some(slot) = self.slots.get_mut(key) else {
       return false;
     };
-    slot.model_bump.reset();
-    let made = make(&mut slot.model_bump);
+    let task = make(&mut slot.model_bump);
     // SAFETY: an occupied slot's registration is initialized.
-    unsafe { slot.registration.assume_init_mut() }.adopt(made);
+    unsafe { slot.registration.assume_init_mut() }.adopt(task);
     true
   }
 

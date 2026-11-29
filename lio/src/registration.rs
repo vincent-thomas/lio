@@ -163,7 +163,7 @@ pub(crate) enum Mail<T> {
   Waiting(Option<Waker>),
 }
 
-struct Task {
+pub(crate) struct Task {
   payload: *mut (),
   poll_fn: fn(*mut (), &mut Cx<'_>) -> bool,
   drop_fn: fn(*mut ()),
@@ -364,10 +364,21 @@ impl Registration {
     M: Drive + 'static,
     F: FnMut(M::Item) -> bool + 'static,
   {
+    let mut registration = Self::vacant();
+    registration.task = Some(Self::running_task(arena, model, sink));
+    registration
+  }
+
+  /// The model of [`running`](Self::running), for a slot that has one
+  /// already: see [`adopt`](Self::adopt).
+  pub(crate) fn running_task<M, F>(arena: &mut Bump, model: M, sink: F) -> Task
+  where
+    M: Drive + 'static,
+    F: FnMut(M::Item) -> bool + 'static,
+  {
     let payload: &mut TaskPayload<M, F> =
       arena.alloc(TaskPayload { model: Some(model), sink: Some(sink) });
-    let mut registration = Self::vacant();
-    registration.task = Some(Task {
+    Task {
       payload: (payload as *mut TaskPayload<M, F>).cast(),
       poll_fn: Self::poll_impl::<M, F>,
       drop_fn: Self::drop_task_impl::<M, F>,
@@ -377,8 +388,7 @@ impl Registration {
       cancelled: false,
       finished: false,
       held: false,
-    });
-    registration
+    }
   }
 
   /// A slot that runs `model` for a future: the model's item waits in the
@@ -391,12 +401,22 @@ impl Registration {
   where
     M: Drive + 'static,
   {
+    let mut registration = Self::vacant();
+    registration.task = Some(Self::awaited_task(arena, model));
+    registration
+  }
+
+  /// The model of [`awaited`](Self::awaited), for a slot that has one
+  /// already: see [`adopt`](Self::adopt).
+  pub(crate) fn awaited_task<M>(arena: &mut Bump, model: M) -> Task
+  where
+    M: Drive + 'static,
+  {
     let payload: &mut AwaitedPayload<M> = arena.alloc(AwaitedPayload {
       mailbox: Mailbox { item: None, waker: None },
       model: Some(model),
     });
-    let mut registration = Self::vacant();
-    registration.task = Some(Task {
+    Task {
       payload: (payload as *mut AwaitedPayload<M>).cast(),
       poll_fn: Self::poll_awaited_impl::<M>,
       drop_fn: Self::drop_awaited_impl::<M>,
@@ -406,8 +426,7 @@ impl Registration {
       cancelled: false,
       finished: false,
       held: true,
-    });
-    registration
+    }
   }
 
   fn poll_awaited_impl<M: Drive>(payload: *mut (), cx: &mut Cx<'_>) -> bool {
@@ -454,14 +473,14 @@ impl Registration {
     }
   }
 
-  /// Takes over the model of `made`, a registration that holds nothing
-  /// else, for a slot that held an operation and ran no model.
-  pub(crate) fn adopt(&mut self, mut made: Registration) {
+  /// Runs `task`'s model, in a slot that held an operation and ran no
+  /// model.
+  pub(crate) fn adopt(&mut self, task: Task) {
     assert!(
-      self.task.is_none() && made.cell.stage == Stage::Free,
+      self.task.is_none(),
       "driver: a slot that runs a model was given another"
     );
-    self.task = made.task.take();
+    self.task = Some(task);
   }
 
   /// Names what wakes the future this slot's model runs for, when its item

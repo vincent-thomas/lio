@@ -644,9 +644,9 @@ where
   // what it started never needs a slot.
   let spawned = match lio.trial(model, &mut on_item) {
     Trial::Finished => Spawned::Done,
-    Trial::Waiting(model, Some(home)) => lio.adopt(
+    Trial::Waiting(model, Some(home)) => Lio::adopt(
       home,
-      move |arena| Registration::running(arena, model, on_item),
+      move |arena| Registration::running_task(arena, model, on_item),
       None,
     ),
     Trial::Waiting(model, None) | Trial::Skipped(model) => {
@@ -719,9 +719,9 @@ where
           };
         }
         Trial::Waiting(model, Some(home)) => {
-          let spawned = lio.adopt(
+          let spawned = Lio::adopt(
             home,
-            move |arena| Registration::awaited(arena, model),
+            move |arena| Registration::awaited_task(arena, model),
             Some(cx.waker()),
           );
           this.state =
