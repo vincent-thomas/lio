@@ -320,17 +320,12 @@ impl<'a> Cx<'a> {
         if let OpRef::Unplaced(place) = &mut ticket.op
           && let Some(place) = place.take()
         {
-          ticket.op = self.lio.submit_op(task, place, false);
+          // Taken below, if the backend finished it as it started.
+          (ticket.op, _) = self.lio.submit_op(task, place, false);
         }
         task
       }
-      // The model gets the slot of its first operation, which for that
-      // operation is its own.
-      At::Nowhere(home) => match (&ticket.op, home) {
-        (_, Some(home)) => home,
-        (OpRef::At { id, .. }, None) => *id,
-        (_, None) => return None,
-      },
+      At::Nowhere(_) => self.waiter(&ticket.op)?,
     };
     // SAFETY: only `submit` makes a ticket, from the `OpRef` of an
     // operation whose result is `T`, and it was made on this driver.
@@ -483,16 +478,42 @@ impl<'a> Cx<'a> {
     )
   }
 
+  /// The model to poll when `op` is over: the one being polled. One that
+  /// has no slot yet gets the slot of its first operation, which for that
+  /// operation is its own.
+  fn waiter(&self, op: &OpRef) -> Option<u64> {
+    match (self.at, op) {
+      (At::Slot(task), _) => Some(task),
+      (At::Nowhere(Some(home)), _) => Some(home),
+      (At::Nowhere(None), OpRef::At { id, .. }) => Some(*id),
+      (At::Nowhere(None), _) => None,
+    }
+  }
+
+  /// A ticket for what `place` starts. A result the backend produced as it
+  /// started is taken here, so the ticket of an operation that is not over
+  /// has nothing to look for until its model is polled again.
   #[inline]
   fn ticket<Out>(
     &mut self,
     place: impl PlaceOp,
     attempted: bool,
   ) -> Ticket<Out> {
-    let op = match &mut self.at {
+    let (op, delivered) = match &mut self.at {
       At::Slot(task) => self.lio.submit_op(*task, place, attempted),
       At::Nowhere(home) => self.lio.submit_detached(home, place, attempted),
     };
+    if delivered {
+      let Some(waiter) = self.waiter(&op) else {
+        unreachable!("driver: an operation was finished in no slot");
+      };
+      // SAFETY: `op` was just made by a submit on this driver of what
+      // `place` starts, whose result is `Out`.
+      let Some(out) = (unsafe { self.lio.take_op::<Out>(&op, waiter) }) else {
+        unreachable!("driver: a result delivered at its submit is not there");
+      };
+      return Ticket::done(out);
+    }
     Ticket {
       op,
       lio: self.lio.downgrade(),
@@ -775,8 +796,19 @@ impl<Req, Out> Leaf<Req, Out> {
     submit: impl FnOnce(&mut Cx<'_>, Req) -> Ticket<Out>,
   ) -> Step<Out> {
     let mut ticket = match std::mem::replace(self, Leaf::Done) {
-      // The backend may have finished it as it was submitted.
-      Leaf::Idle(request) => submit(cx, request),
+      // A result the backend produced as it was submitted comes with the
+      // ticket. Otherwise it is in flight, and this is polled again when it
+      // is not.
+      Leaf::Idle(request) => {
+        let mut ticket = submit(cx, request);
+        return match ticket.done.take() {
+          Some(out) => Step::Done(out),
+          None => {
+            *self = Leaf::InFlight(ticket);
+            Step::Pending
+          }
+        };
+      }
       Leaf::InFlight(ticket) => ticket,
       Leaf::Done => panic!("operation polled after it was done"),
     };

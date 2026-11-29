@@ -960,12 +960,16 @@ impl Lio {
   ///
   /// The operation goes into the model's own slot when that holds none, and
   /// otherwise into a slot of its own, waiting for one over capacity.
+  ///
+  /// Also returns whether the backend finished it as it started, and its
+  /// result is in its slot to be taken now. Otherwise it is in flight or
+  /// queued, and the model is polled once there is a result.
   pub(crate) fn submit_op(
     &self,
     task: u64,
     place: impl PlaceOp,
     attempted: bool,
-  ) -> OpRef {
+  ) -> (OpRef, bool) {
     let inner = self.inner.borrow_mut();
     self.submit_at(inner, task, place, attempted)
   }
@@ -978,7 +982,7 @@ impl Lio {
     home: &mut Option<u64>,
     place: impl PlaceOp,
     attempted: bool,
-  ) -> OpRef {
+  ) -> (OpRef, bool) {
     let mut inner = self.inner.borrow_mut();
     // Its operation there may be over, and the slot given back.
     if home.is_some_and(|home| inner.store.get_mut(home).is_none()) {
@@ -989,14 +993,14 @@ impl Lio {
     }
     if !inner.overflow.is_empty() || inner.store.is_full() {
       // Queued, it could get the slot its model then waits for.
-      return OpRef::Unplaced(Some(Box::new(place)));
+      return (OpRef::Unplaced(Some(Box::new(place))), false);
     }
     // The operation's slot is the model's, so the model is the one polled
     // when it is over.
     let id = Self::insert_op(&mut inner, None, place, attempted);
     *home = Some(id);
-    self.finish_started(inner, id);
-    OpRef::At { id, seq: FIRST_OP }
+    let delivered = self.finish_started(inner, id);
+    (OpRef::At { id, seq: FIRST_OP }, delivered)
   }
 
   /// Polls `model` for the first time, here, before it has a slot. What
@@ -1080,11 +1084,11 @@ impl Lio {
     task: u64,
     place: impl PlaceOp,
     attempted: bool,
-  ) -> OpRef {
+  ) -> (OpRef, bool) {
     let place = match Self::start_in_slot(&mut inner, task, place, attempted) {
       Ok(seq) => {
-        self.finish_started(inner, task);
-        return OpRef::At { id: task, seq };
+        let delivered = self.finish_started(inner, task);
+        return (OpRef::At { id: task, seq }, delivered);
       }
       Err(place) => place,
     };
@@ -1103,11 +1107,11 @@ impl Lio {
         }
       };
       Self::enqueue(&mut inner, start, Some(Rc::clone(&token)), Some(task));
-      return OpRef::Queued(token);
+      return (OpRef::Queued(token), false);
     }
     let id = Self::insert_op(&mut inner, Some(task), place, attempted);
-    self.finish_started(inner, id);
-    OpRef::At { id, seq: FIRST_OP }
+    let delivered = self.finish_started(inner, id);
+    (OpRef::At { id, seq: FIRST_OP }, delivered)
   }
 
   /// Offers the backend `op` before it has a slot or a place in the table.
@@ -1132,17 +1136,18 @@ impl Lio {
 
   /// Reads the result of operation `id`, which was just started, into its
   /// slot, if the backend finished it there and then. The model that
-  /// submitted it is being polled, and takes the result next.
+  /// submitted it is being polled, and takes the result next. Returns
+  /// whether there is one.
   ///
   /// One poll of a model gets [`STARTED_PER_POLL`] results this way. After
   /// that they wait for the next run like any other, so a model whose
   /// operations never wait still lets the rest of the program run.
-  fn finish_started(&self, mut inner: RefMut<'_, LioInner>, id: u64) {
+  fn finish_started(&self, mut inner: RefMut<'_, LioInner>, id: u64) -> bool {
     if inner.started_left == 0 {
-      return;
+      return false;
     }
     let Some(done) = inner.io.take_started(id) else {
-      return;
+      return false;
     };
     inner.started_left -= 1;
     let completion =
@@ -1165,6 +1170,7 @@ impl Lio {
     };
     // Its ticket is still being made: the result waits for it.
     let _waiter = reg.end_completion();
+    true
   }
 
   /// Starts an operation in slot `id`, which is taken already. Gives
