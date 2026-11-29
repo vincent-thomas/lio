@@ -74,7 +74,7 @@ impl<T> Slot<T> {
 }
 
 /// Generic generational slot pool with stable per-slot state.
-pub(crate) struct SlotPool<T, const TRACK_LEN: bool = true> {
+pub(crate) struct SlotPool<T> {
   slots: Vec<Slot<T>>,
   /// Slots replacing spent ones, at the indices after `slots`. Boxed: this
   /// grows, and a slot must not move while its state is in use.
@@ -87,13 +87,11 @@ pub(crate) struct SlotPool<T, const TRACK_LEN: bool = true> {
   next_slot: u32,
   /// Maximum capacity
   capacity: u32,
-  /// Number of occupied slots
-  len: u32,
   /// Number of retired slots
   retired: u32,
 }
 
-impl<T, const TRACK_LEN: bool> SlotPool<T, TRACK_LEN> {
+impl<T> SlotPool<T> {
   pub(crate) fn with_capacity(capacity: usize, init_slot: fn() -> T) -> Self {
     let capacity = capacity.min(u32::MAX as usize) as u32;
     let mut slots = Vec::with_capacity(capacity as usize);
@@ -112,7 +110,6 @@ impl<T, const TRACK_LEN: bool> SlotPool<T, TRACK_LEN> {
       free_head: u32::MAX,
       next_slot: 0,
       capacity,
-      len: 0,
       retired: 0,
     }
   }
@@ -165,9 +162,6 @@ impl<T, const TRACK_LEN: bool> SlotPool<T, TRACK_LEN> {
       self.free_head = self.at(slot_idx).next_free;
     } else {
       self.next_slot += 1;
-    }
-    if TRACK_LEN {
-      self.len += 1;
     }
     let slot = self.at(slot_idx);
     slot.status = Status::Occupied;
@@ -256,24 +250,6 @@ impl<T, const TRACK_LEN: bool> SlotPool<T, TRACK_LEN> {
     if slot.generation != key.generation() || !slot.occupied() {
       return None;
     }
-    Some(self.retire_known_with(key, on_remove))
-  }
-
-  /// [`retire_with`](Self::retire_with) for a key already validated under
-  /// the same exclusive pool borrow. `on_remove` must not panic.
-  #[inline]
-  pub(crate) fn retire_known_with<R>(
-    &mut self,
-    key: SlabKey,
-    on_remove: impl FnOnce(&mut T) -> R,
-  ) -> R {
-    let slot = self.at(key.slot());
-    assert!(
-      slot.generation == key.generation() && slot.occupied(),
-      "slot pool: retired slot {}, which its key does not occupy",
-      key.slot()
-    );
-
     let removed = on_remove(&mut slot.state);
     // A wrapped generation would let a key from 2^32 reuses ago resolve to
     // whatever occupies the slot next, so a slot is used up instead.
@@ -285,10 +261,7 @@ impl<T, const TRACK_LEN: bool> SlotPool<T, TRACK_LEN> {
       None => slot.status = Status::Exhausted,
     }
     self.retired += 1;
-    if TRACK_LEN {
-      self.len -= 1;
-    }
-    removed
+    Some(removed)
   }
 
   /// Makes a slot retired by [`retire_with`](Self::retire_with) available
@@ -397,7 +370,7 @@ impl<T, const TRACK_LEN: bool> SlotPool<T, TRACK_LEN> {
   #[cfg(test)]
   #[inline]
   pub(crate) fn len(&self) -> usize {
-    self.len as usize
+    self.used().filter(|(_, slot)| slot.occupied()).count()
   }
 
   /// Calls `f` on the state of every occupied slot.
