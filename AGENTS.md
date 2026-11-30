@@ -43,6 +43,44 @@ contract (`backend::op`) stays pure data.
   (document it under `# Panics`). Don't silence the lints with `#[allow]` or
   `#[expect]`.
 
+## Tiger Style
+
+`lio` follows a subset of TigerBeetle's
+[Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md).
+CI enforces what it can; the rest is for review.
+
+- **Functions stay under 70 lines.** `clippy::too_many_lines` is denied in
+  `lio` with the threshold at 70 (`clippy.toml`). Split long functions by
+  pushing `if`s up and `for`s down: the parent keeps the branching and the
+  state changes; helpers do branch-free work and return what they computed.
+  A helper that serves one function is named after it
+  (`submit` -> `submit_read`).
+- **Assert, and assert often.** Arguments, return values, preconditions,
+  postconditions and invariants. Pair them: check a property where it is
+  written and again where it is read. Assert the negative space too (a stale
+  key does not resolve). Assertions are for programmer errors only; anything
+  the OS, the user or a peer can cause is a handled error. Keep them O(1) on
+  hot paths. Relations between constants go in `const _: () = assert!(..);`.
+- **One condition per assertion.** `assert!(a); assert!(b);`, never
+  `assert!(a && b)` or `assert!(a || b)`: a failure must say which half
+  broke. Write an implication as `if a { assert!(b) }`.
+  `scripts/no-compound-assert.sh` (`mise run no-compound-assert`) rejects
+  compound assertions in `lio/`.
+- **Every loop is bounded.** Where a real bound exists (a capacity, a queue
+  depth, the number of states in a state machine), iterate to it and treat
+  running past it as `unreachable!`. Where the bound is outside lio (the
+  kernel, the caller, the length of a file), say so in a comment and, where
+  it means something, assert that each pass makes progress. Never invent a
+  cap that a legitimate workload could hit.
+- **Qualifiers go last in names**, most significant first: `IOV_COUNT_MAX`,
+  `FILE_OFFSET_MAX`, `deadline_ms`, not `MAX_IOV_COUNT`. No new
+  abbreviations: `count`, `index`, `length`, `source`, `target`.
+
+Not adopted, deliberately: Tiger's formatting (rustfmt stays at 2 spaces and
+80 columns), replacing `usize` (Rust indexes with it), static allocation
+(allocation is to become a pluggable interface instead, see above), zero
+dependencies, and scripts in the project's own language.
+
 ## Testing contract
 
 - When changing `lio::backend::op::Op` fields or semantic wrapper types, update the
