@@ -6,7 +6,8 @@
   clippy::not_unsafe_ptr_arg_deref,
   clippy::undocumented_unsafe_blocks,
   clippy::unwrap_used,
-  clippy::expect_used
+  clippy::expect_used,
+  clippy::too_many_lines
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc = include_str!("crate.md")]
