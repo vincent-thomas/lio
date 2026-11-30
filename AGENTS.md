@@ -45,9 +45,13 @@ contract (`backend::op`) stays pure data.
 
 ## Tiger Style
 
-`lio` follows a subset of TigerBeetle's
-[Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md).
-CI enforces what it can; the rest is for review.
+`lio` follows a subset of TigerBeetle's Tiger Style. Read
+[docs/TIGER_STYLE.md](docs/TIGER_STYLE.md) before writing code here: it is
+the original, unedited, copied from TigerBeetle at commit
+`0aeb306561365e21b97775c729bfc439f6c16d72` under the Apache License 2.0
+([docs/TIGER_STYLE.LICENSE](docs/TIGER_STYLE.LICENSE)). Do not edit it;
+where lio departs from it, this section says so. CI enforces what it can;
+the rest is for review.
 
 - **Functions stay under 70 lines.** `clippy::too_many_lines` is denied in
   `lio` with the threshold at 70 (`clippy.toml`). Split long functions by
