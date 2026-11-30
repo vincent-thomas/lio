@@ -674,6 +674,51 @@ fn dropping_the_backend_stops_what_is_in_flight() {
 }
 
 #[test]
+fn a_cancel_sticks_when_the_write_step_has_already_ended() {
+  let mut backend = backend();
+  let root = scratch("cancel-ended");
+  let raw = open(
+    &mut backend,
+    &format!("{root}/out"),
+    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+  );
+  let file = own(&backend, raw);
+  let parts = [RawBuf::new(b"wxyz")];
+  push(
+    &mut backend,
+    7,
+    BorrowedOp::write(file.clone(), &parts, None, WriteFlags::empty()),
+  );
+
+  // The bytes are already in the stream. The status step has not started:
+  // the data step sits in `ended`, not in flight. A cancel has to follow
+  // that step. Otherwise the next wait starts the status and leaves it
+  // running.
+  let steps = &backend.backend().steps;
+  assert!(
+    steps.waiting.is_empty() && steps.ended.len() == 1,
+    "the data step should have finished before the wait"
+  );
+  backend.cancel(7);
+  assert!(
+    backend.backend().ops.is_empty(),
+    "the cancel left a step for the next wait to continue"
+  );
+  assert_eq!(backend.backend().steps.outstanding(), 0);
+  // The write had already finished by the time the cancel reached it.
+  assert_eq!(poll(&mut backend), [(7, 4)]);
+  assert!(poll(&mut backend).is_empty(), "the write is reported once");
+
+  // The lane is free, so a later write still runs.
+  let parts = [RawBuf::new(b"ok")];
+  let written = run(
+    &mut backend,
+    BorrowedOp::write(file, &parts, None, WriteFlags::empty()),
+  );
+  assert_eq!(written, 2);
+}
+
+#[test]
 fn cancelling_follows_operations_through_their_later_steps() {
   let mut backend = backend();
   let root = scratch("drain-steps");
