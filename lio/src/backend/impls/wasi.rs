@@ -1156,9 +1156,13 @@ impl Steps {
 
   /// Stops the step operation `id` has in flight, if it has one. Its end
   /// is then among those [`poll`](Self::poll) returns.
-  fn cancel(&mut self, id: u64) {
+  ///
+  /// Returns `true` when that step has already ended and is waiting to be
+  /// handled. A cancel cannot reach it: handling it is what starts the
+  /// operation's next step. The ended step stays queued.
+  fn cancel(&mut self, id: u64) -> bool {
     let Some(waiting) = self.waiting.remove(&id) else {
-      return;
+      return self.ended.iter().any(|(ended, _)| *ended == id);
     };
     self.owner.remove(&waiting);
     let outcome = match waiting {
@@ -1181,6 +1185,22 @@ impl Steps {
       unreachable!("a tracked step is in flight in the set")
     };
     self.ended.push_back((id, outcome));
+    false
+  }
+
+  /// The end of operation `id`, if it is waiting to be handled.
+  fn outcome(&self, id: u64) -> Option<Outcome> {
+    self
+      .ended
+      .iter()
+      .find(|(ended, _)| *ended == id)
+      .map(|(_, outcome)| *outcome)
+  }
+
+  /// Takes the end of operation `id`, if it is waiting to be handled.
+  fn take_ended(&mut self, id: u64) -> Option<(u64, Outcome)> {
+    let at = self.ended.iter().position(|(ended, _)| *ended == id)?;
+    self.ended.remove(at)
   }
 
   /// Records the end of a step that closing its stream cancelled.
@@ -2651,8 +2671,31 @@ impl IoBackend for Wasi {
     }
     // The cancelled step's end is handled by the next `wait`. If no step
     // was in flight, the end of the operation's last one is already waiting
-    // there.
-    self.steps.cancel(id);
+    // there. A cancel only finds a step that is still in flight, as in
+    // `stop`, and a step that finished first comes back as its own result.
+    // Handling that result starts the next step of a multi-step read or
+    // write, which the host then holds. Handle it and cancel the step it
+    // starts, until a cancel stops a step or the operation is finished.
+    // An operation has finitely many steps.
+    loop {
+      let already_ended = self.steps.cancel(id);
+      match (already_ended, self.steps.outcome(id)) {
+        // Nothing is waiting, or this pass stopped a step that was in
+        // flight. Stopping one does not start another.
+        (_, None) | (false, Some(Outcome::Cancelled(_))) => break,
+        // The step had already ended, or it finished as the cancel
+        // reached it. Either result is what starts the next step.
+        (_, Some(_)) => {
+          let Some(ended) = self.steps.take_ended(id) else {
+            unreachable!("a step that already ended is waiting to be handled")
+          };
+          self.on_step(ended);
+          if !self.ops.contains_key(&id) {
+            break;
+          }
+        }
+      }
+    }
   }
 
   fn wait(
