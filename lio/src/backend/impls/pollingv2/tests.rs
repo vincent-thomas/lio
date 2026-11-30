@@ -695,7 +695,8 @@ mod persistent_registrations {
     // It was there at once: the next wait looks for a while before it
     // sleeps, never longer than the limit.
     let spin = backend.backend().spin;
-    assert!(!spin.is_zero() && spin <= SPIN_MAX, "{spin:?}");
+    assert!(!spin.is_zero(), "{spin:?}");
+    assert!(spin <= SPIN_MAX, "{spin:?}");
   }
 
   #[test]
@@ -1140,10 +1141,9 @@ pub fn test_simultaneous_read_write<P: ReadinessPoll>(
 
   // Check that we got both interests signaled
   let interest = P::event_interest(&events[0]);
-  assert!(
-    interest.is_readable() || interest.is_writable(),
-    "Should have at least one interest"
-  );
+  if !interest.is_readable() {
+    assert!(interest.is_writable(), "Should have at least one interest");
+  }
 
   Ok(())
 }
@@ -1169,10 +1169,12 @@ pub fn test_peer_closed<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let interest = P::event_interest(&events[0]);
   // Different platforms may report this differently (readable, error, or hangup)
   // At minimum we should get some event
-  assert!(
-    interest.is_readable() || interest.is_writable(),
-    "Should get some interest signaled on peer close"
-  );
+  if !interest.is_readable() {
+    assert!(
+      interest.is_writable(),
+      "Should get some interest signaled on peer close"
+    );
+  }
 
   Ok(())
 }

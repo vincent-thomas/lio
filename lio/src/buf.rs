@@ -73,8 +73,12 @@ impl<'a> Initialized<'a> {
   /// buffer cannot resize another.
   pub fn apply_to_vec(self, vec: &mut Vec<u8>) {
     assert!(
-      vec.as_mut_ptr() == self.ptr && self.len <= vec.capacity(),
+      vec.as_mut_ptr() == self.ptr,
       "initialized proof does not match this Vec"
+    );
+    assert!(
+      self.len <= vec.capacity(),
+      "initialized proof is longer than this Vec's capacity"
     );
     // SAFETY: this proof was minted for this allocation after `len` bytes
     // were initialized, and `len` is within capacity. The exclusive borrow

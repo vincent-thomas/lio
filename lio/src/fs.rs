@@ -776,8 +776,12 @@ unsafe impl IoBufMutVec for Tail {
     let len = self.0.len();
     let spare = self.0.spare_capacity_mut();
     assert!(
-      initialized.as_ptr() == spare.as_mut_ptr().cast::<u8>()
-        && initialized.region_len() == spare.len(),
+      initialized.as_ptr() == spare.as_mut_ptr().cast::<u8>(),
+      "initialized proof does not match this buffer's spare capacity"
+    );
+    assert_eq!(
+      initialized.region_len(),
+      spare.len(),
       "initialized proof does not match this buffer's spare capacity"
     );
     // SAFETY: the proof names the spare capacity, and says its first

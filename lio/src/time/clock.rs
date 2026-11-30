@@ -547,10 +547,12 @@ impl Clock {
       self.pending_index = index + 1;
       let live = self.pending_is_live(index);
       // Without the flag no entry is stale: check that it was right.
-      assert!(
-        live || self.pending_has_stale,
-        "clock: delivering stale timer {id}, which is not marked stale",
-      );
+      if !live {
+        assert!(
+          self.pending_has_stale,
+          "clock: delivering stale timer {id}, which is not marked stale"
+        );
+      }
       if live {
         return Some(id);
       }
@@ -1297,10 +1299,8 @@ mod tests {
         if exact {
           assert_eq!(bound, earliest);
         } else if let (Some(bound), Some(earliest)) = (bound, earliest) {
-          assert!(
-            now < bound && bound <= earliest,
-            "{bound} for {earliest} at {now}"
-          );
+          assert!(now < bound, "{bound} for {earliest} at {now}");
+          assert!(bound <= earliest, "{bound} for {earliest} at {now}");
         }
         if timers.values().any(|t| t.deadline <= now && !t.delivered) {
           assert!(clock.has_expired(), "an undelivered timer is due");

@@ -53,10 +53,9 @@ fn test_shutdown_write() {
   let (result, _) = poll_recv(&mut lio, &mut send_recv);
 
   // Send after SHUT_WR should fail
-  assert!(
-    result.is_err() || result.unwrap() == 0,
-    "Send should fail after SHUT_WR"
-  );
+  if let Ok(sent) = result {
+    assert_eq!(sent, 0, "Send should fail after SHUT_WR");
+  }
 
   // Server should be able to read EOF
   let buf = vec![0u8; 100];
@@ -180,10 +179,9 @@ fn test_shutdown_both() {
     api::send(&client_sock, data, None).with_lio(&mut lio).send();
 
   let (result, _) = poll_recv(&mut lio, &mut send_recv);
-  assert!(
-    result.is_err() || result.unwrap() == 0,
-    "Send should fail after SHUT_RDWR"
-  );
+  if let Ok(sent) = result {
+    assert_eq!(sent, 0, "Send should fail after SHUT_RDWR");
+  }
 
   // Server should receive EOF
   let buf = vec![0u8; 100];

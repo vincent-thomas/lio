@@ -19,7 +19,8 @@ fn test_bind_ipv4_any_port() {
 
   // Verify binding by getting the socket name
   let bound = common::get_bound_addr(&sock);
-  assert!(bound.is_ipv4() && bound.port() != 0);
+  assert!(bound.is_ipv4());
+  assert_ne!(bound.port(), 0);
 }
 
 #[test]

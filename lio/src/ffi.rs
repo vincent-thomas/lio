@@ -2170,11 +2170,12 @@ mod header_tests {
         None
       };
       let Some(name) = name else { continue };
-      assert!(
-        name.starts_with("lio_")
-          || matches!(name, "LIO_H" | "sockaddr" | "sockaddr_storage"),
-        "lio.h defines `{name}`, which is not part of the C API"
-      );
+      if !name.starts_with("lio_") {
+        assert!(
+          matches!(name, "LIO_H" | "sockaddr" | "sockaddr_storage"),
+          "lio.h defines `{name}`, which is not part of the C API"
+        );
+      }
     }
   }
 }

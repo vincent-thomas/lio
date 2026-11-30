@@ -3278,7 +3278,8 @@ mod tests {
       Sleep::new(Duration::from_millis(2)),
     ));
     lio.spawn(both, move |(first, second)| {
-      assert!(first.is_ok() && second.is_ok());
+      assert!(first.is_ok());
+      assert!(second.is_ok());
       count.set(count.get() + 1);
       true
     });

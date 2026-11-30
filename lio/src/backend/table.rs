@@ -1109,7 +1109,8 @@ mod tests {
     assert!(state.is_empty());
     assert_eq!(state.insert(first, 'a'), None);
     assert_eq!((state.len(), state.contains(first)), (1, true));
-    assert!(!state.is_empty() && !state.contains(next));
+    assert!(!state.is_empty());
+    assert!(!state.contains(next));
     assert_eq!(state.get(next), None, "a stale key finds nothing");
     assert_eq!(state.get_mut(next), None);
     assert_eq!(state.take(next), None);

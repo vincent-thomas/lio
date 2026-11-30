@@ -388,7 +388,8 @@ mod tests {
     let third = store.insert_with(dummy_stored_op);
     let mut held = Vec::new();
     store.leases_held(&mut held);
-    assert!(held.is_empty() && !store.any_lease_held());
+    assert!(held.is_empty());
+    assert!(!store.any_lease_held());
 
     let share = |store: &mut OpStore, id| {
       store.with_slot(id, |_, lease| lease.clone()).unwrap()
@@ -398,7 +399,8 @@ mod tests {
     store.leases_held(&mut held);
     assert_eq!(held, [first, second]);
     assert!(store.any_lease_held());
-    assert!(store.lease_held(second) && !store.lease_held(third));
+    assert!(store.lease_held(second));
+    assert!(!store.lease_held(third));
 
     // Detached, `second` stops resolving, and its lease still counts.
     let detached = store.detach(second).unwrap();
@@ -414,7 +416,8 @@ mod tests {
     drop(second_share);
     held.clear();
     store.leases_held(&mut held);
-    assert!(held.is_empty() && !store.any_lease_held());
+    assert!(held.is_empty());
+    assert!(!store.any_lease_held());
 
     store.release(detached.slot);
     drop(detached.registration);
