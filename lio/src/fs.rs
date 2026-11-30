@@ -339,6 +339,8 @@ impl OpModel for OpenReadDir {
   type Item = io::Result<ReadDir>;
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+    // Bounded by the directory: every pass past the first reads at least one
+    // entry (zero before EOF panics below) or returns.
     loop {
       let (fd, buf) = match &mut self.state {
         OpenReadDirState::InvalidPath(nop) => {
@@ -600,6 +602,8 @@ impl OpModel for RemoveDirAll {
   type Item = io::Result<()>;
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+    // Bounded by the tree: every pass finishes an operation (open, read,
+    // clear or remove), each of which the tree's entries bound, or returns.
     loop {
       let next = match &mut self.state {
         RemoveDirAllState::Opening { parent, name, open } => {
@@ -633,6 +637,8 @@ impl OpModel for RemoveDirAll {
           let Some(frame) = self.stack.last_mut() else {
             unreachable!("remove_dir_all missing frame for its entries");
           };
+          // Bounded by the frame's entries: a pass that neither starts nor
+          // finishes a removal returns.
           loop {
             let started = frame.start_clearing(in_flight);
             let progressed = match frame.poll_clearing(in_flight, cx) {
@@ -707,6 +713,9 @@ impl OpModel for ReadLink {
           // The target may have been cut off: try again with more room.
           (Ok(n), buf) if n == buf.capacity() => {
             let next_len = buf.capacity().saturating_mul(2).max(1);
+            // Each pass doubles the room, so the target's length bounds the
+            // passes; a length that stopped growing would spin forever.
+            assert!(next_len > buf.capacity(), "read_link buffer cannot grow");
             self.state = ReadLinkState::reading(&self.path, next_len);
           }
           (Ok(_), buf) => {
@@ -809,6 +818,7 @@ impl OpModel for ReadToString {
   type Item = io::Result<String>;
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+    // Bounded by the file: each pass finishes an operation, or returns.
     loop {
       let (fd, mut bytes) = match &mut self.state {
         ReadToStringState::InvalidPath(nop) => {

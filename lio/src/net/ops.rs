@@ -179,7 +179,9 @@ impl<T: FromResource + 'static> OpModel for BindListener<T> {
   type Item = io::Result<T>;
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    loop {
+    // Each pass finishes one step and moves to the next: socket, bind, then
+    // listen. The last step returns, so no poll takes more than three.
+    for _ in 0..3 {
       self.state = match &mut self.state {
         BindListenerState::Socket(socket) => match ready!(socket.poll(cx)) {
           Ok(resource) => BindListenerState::Bind {
@@ -208,6 +210,7 @@ impl<T: FromResource + 'static> OpModel for BindListener<T> {
         }
       };
     }
+    unreachable!("BindListener went past its listen step");
   }
 }
 
@@ -281,7 +284,9 @@ impl<T: FromResource + 'static> OpModel for StreamConnect<T> {
   type Item = io::Result<T>;
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    loop {
+    // Each pass finishes one step and moves to the next: socket, then
+    // connect. The last step returns, so no poll takes more than two.
+    for _ in 0..2 {
       match &mut self.state {
         ConnectingState::Socket(socket) => match ready!(socket.poll(cx)) {
           Ok(resource) => {
@@ -300,6 +305,7 @@ impl<T: FromResource + 'static> OpModel for StreamConnect<T> {
         }
       }
     }
+    unreachable!("StreamConnect went past its connect step");
   }
 }
 
