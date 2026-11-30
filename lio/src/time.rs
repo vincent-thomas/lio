@@ -32,14 +32,9 @@ enum TimeState {
   Paused,
 }
 
-impl Default for TimeManager {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
 impl TimeManager {
   /// Creates a new time manager.
+  #[cfg(test)]
   pub fn new() -> Self {
     Self::with_capacity(64)
   }
@@ -151,13 +146,13 @@ impl TimeManager {
     Completion::with_flags(0, CompletionFlags::TIMER)
   }
 
-  /// Removes a timer from tracking.
   /// Whether timer `id` is still tracked: scheduled, or fired and not
   /// removed yet.
   pub fn contains(&self, id: TimerId) -> bool {
     self.clock.contains(id)
   }
 
+  /// Removes a timer from tracking.
   pub fn remove(&mut self, id: TimerId) -> bool {
     self.clock.remove(id)
   }

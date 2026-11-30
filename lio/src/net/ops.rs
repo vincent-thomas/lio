@@ -105,11 +105,16 @@ impl OpModel for SocketNew {
 pub struct BindListener<T> {
   state: BindListenerState,
   addr: SocketAddrBuf,
+  /// Whether the bound socket goes on to listen.
+  listens: bool,
   _listener: PhantomData<fn() -> T>,
 }
 
 /// Socket-create/bind/listen operation that returns a [`TcpListener`].
 pub type TcpBindListener = BindListener<TcpListener>;
+
+/// Socket-create/bind operation that returns a [`UdpSocket`].
+pub type UdpBindSocket = BindListener<UdpSocket>;
 
 enum BindListenerState {
   Socket(ops::Socket),
@@ -120,16 +125,15 @@ enum BindListenerState {
 impl<T> BindListener<T> {
   fn with_addr(
     domain: SockDomain,
+    ty: SockType,
     proto: SockProto,
     addr: SocketAddrBuf,
+    listens: bool,
   ) -> Self {
     Self {
-      state: BindListenerState::Socket(ops::Socket::new(
-        domain,
-        SockType::STREAM,
-        proto,
-      )),
+      state: BindListenerState::Socket(ops::Socket::new(domain, ty, proto)),
       addr,
+      listens,
       _listener: PhantomData,
     }
   }
@@ -139,15 +143,35 @@ impl TcpBindListener {
   pub(crate) fn new(addr: SocketAddr) -> Self {
     Self::with_addr(
       ip_domain(&addr),
+      SockType::STREAM,
       SockProto::TCP,
       socket_addr_into_buf(addr),
+      true,
     )
   }
 }
 
 impl BindListener<UnixListener> {
   pub(crate) fn unix(addr: SocketAddrBuf) -> Self {
-    Self::with_addr(SockDomain::UNIX, SockProto::DEFAULT, addr)
+    Self::with_addr(
+      SockDomain::UNIX,
+      SockType::STREAM,
+      SockProto::DEFAULT,
+      addr,
+      true,
+    )
+  }
+}
+
+impl UdpBindSocket {
+  pub(crate) fn new(addr: SocketAddr) -> Self {
+    Self::with_addr(
+      ip_domain(&addr),
+      SockType::DGRAM,
+      SockProto::DEFAULT,
+      socket_addr_into_buf(addr),
+      false,
+    )
   }
 }
 
@@ -166,6 +190,9 @@ impl<T: FromResource + 'static> OpModel for BindListener<T> {
         },
         BindListenerState::Bind { resource, bind } => {
           match ready!(bind.poll(cx)) {
+            Ok(()) if !self.listens => {
+              return Step::Done(Ok(T::from_resource(resource.clone())));
+            }
             Ok(()) => BindListenerState::Listen {
               listen: ops::Listen::new(resource.clone(), 128),
               resource: resource.clone(),
@@ -184,12 +211,11 @@ impl<T: FromResource + 'static> OpModel for BindListener<T> {
   }
 }
 
-/// A socket created and then connected to an address.
-///
-/// The step [`StreamConnect`] and [`UdpConnectSocket`] share.
-struct Connecting {
+/// Socket-create/connect operation that returns a stream of type `T`.
+pub struct StreamConnect<T> {
   state: ConnectingState,
   addr: SocketAddrBuf,
+  _stream: PhantomData<fn() -> T>,
 }
 
 enum ConnectingState {
@@ -197,8 +223,14 @@ enum ConnectingState {
   Connect { resource: Resource, connect: ops::Connect },
 }
 
-impl Connecting {
-  fn new(
+/// Socket-create/connect operation that returns a [`TcpStream`].
+pub type TcpStreamConnect = StreamConnect<TcpStream>;
+
+/// Socket-create/connect operation that returns a [`UdpSocket`].
+pub type UdpConnectSocket = StreamConnect<UdpSocket>;
+
+impl<T> StreamConnect<T> {
+  fn with_addr(
     domain: SockDomain,
     ty: SockType,
     proto: SockProto,
@@ -207,12 +239,46 @@ impl Connecting {
     Self {
       state: ConnectingState::Socket(ops::Socket::new(domain, ty, proto)),
       addr,
+      _stream: PhantomData,
     }
   }
 }
 
-impl OpModel for Connecting {
-  type Item = io::Result<Resource>;
+impl TcpStreamConnect {
+  pub(crate) fn new(addr: SocketAddr) -> Self {
+    Self::with_addr(
+      ip_domain(&addr),
+      SockType::STREAM,
+      SockProto::TCP,
+      socket_addr_into_buf(addr),
+    )
+  }
+}
+
+impl StreamConnect<UnixStream> {
+  pub(crate) fn unix(addr: SocketAddrBuf) -> Self {
+    Self::with_addr(
+      SockDomain::UNIX,
+      SockType::STREAM,
+      SockProto::DEFAULT,
+      addr,
+    )
+  }
+}
+
+impl UdpConnectSocket {
+  pub(crate) fn new(addr: SocketAddr) -> Self {
+    Self::with_addr(
+      ip_domain(&addr),
+      SockType::DGRAM,
+      SockProto::DEFAULT,
+      socket_addr_into_buf(addr),
+    )
+  }
+}
+
+impl<T: FromResource + 'static> OpModel for StreamConnect<T> {
+  type Item = io::Result<T>;
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
     loop {
@@ -228,72 +294,12 @@ impl OpModel for Connecting {
         },
         ConnectingState::Connect { resource, connect } => {
           let connected = ready!(connect.poll(cx));
-          return Step::Done(connected.map(|()| resource.clone()));
+          return Step::Done(
+            connected.map(|()| T::from_resource(resource.clone())),
+          );
         }
       }
     }
-  }
-}
-
-/// Socket-create/connect operation that returns a stream of type `T`.
-pub struct StreamConnect<T> {
-  inner: Connecting,
-  _stream: PhantomData<fn() -> T>,
-}
-
-/// Socket-create/connect operation that returns a [`TcpStream`].
-pub type TcpStreamConnect = StreamConnect<TcpStream>;
-
-/// Socket-create/connect operation that returns a [`UdpSocket`].
-pub type UdpConnectSocket = StreamConnect<UdpSocket>;
-
-impl TcpStreamConnect {
-  pub(crate) fn new(addr: SocketAddr) -> Self {
-    Self {
-      inner: Connecting::new(
-        ip_domain(&addr),
-        SockType::STREAM,
-        SockProto::TCP,
-        socket_addr_into_buf(addr),
-      ),
-      _stream: PhantomData,
-    }
-  }
-}
-
-impl StreamConnect<UnixStream> {
-  pub(crate) fn unix(addr: SocketAddrBuf) -> Self {
-    Self {
-      inner: Connecting::new(
-        SockDomain::UNIX,
-        SockType::STREAM,
-        SockProto::DEFAULT,
-        addr,
-      ),
-      _stream: PhantomData,
-    }
-  }
-}
-
-impl UdpConnectSocket {
-  pub(crate) fn new(addr: SocketAddr) -> Self {
-    Self {
-      inner: Connecting::new(
-        ip_domain(&addr),
-        SockType::DGRAM,
-        SockProto::DEFAULT,
-        socket_addr_into_buf(addr),
-      ),
-      _stream: PhantomData,
-    }
-  }
-}
-
-impl<T: FromResource + 'static> OpModel for StreamConnect<T> {
-  type Item = io::Result<T>;
-
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    Step::Done(ready!(self.inner.poll(cx)).map(T::from_resource))
   }
 }
 
@@ -318,57 +324,5 @@ impl OpModel for UnixAccept {
       ready!(self.inner.poll(cx))
         .map(|(resource, _peer)| UnixStream::from_resource(resource)),
     )
-  }
-}
-
-pub struct UdpBindSocket {
-  state: UdpBindState,
-  addr: SocketAddr,
-}
-
-enum UdpBindState {
-  Socket(ops::Socket),
-  Bind { resource: Resource, bind: ops::Bind },
-}
-
-impl UdpBindSocket {
-  pub(crate) fn new(addr: SocketAddr) -> Self {
-    Self {
-      state: UdpBindState::Socket(ops::Socket::new(
-        ip_domain(&addr),
-        SockType::DGRAM,
-        SockProto::DEFAULT,
-      )),
-      addr,
-    }
-  }
-}
-
-impl OpModel for UdpBindSocket {
-  type Item = io::Result<UdpSocket>;
-
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    loop {
-      match &mut self.state {
-        UdpBindState::Socket(socket) => match ready!(socket.poll(cx)) {
-          Ok(resource) => {
-            self.state = UdpBindState::Bind {
-              bind: ops::Bind::new(
-                resource.clone(),
-                crate::backend::op::socket_addr_into_buf(self.addr),
-              ),
-              resource,
-            };
-          }
-          Err(err) => return Step::Done(Err(err)),
-        },
-        UdpBindState::Bind { resource, bind } => {
-          let bound = ready!(bind.poll(cx));
-          return Step::Done(
-            bound.map(|()| UdpSocket::from_resource(resource.clone())),
-          );
-        }
-      }
-    }
   }
 }

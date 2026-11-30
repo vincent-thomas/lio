@@ -385,7 +385,6 @@ impl OpModel for OpenReadDir {
   }
 }
 
-#[derive(Clone)]
 struct PendingDirEntry {
   name: CString,
   file_type: Option<FileType>,
@@ -427,16 +426,12 @@ impl RemoveDirFrame {
   }
 
   fn push_entries(&mut self, buf: ReadDirBuf) {
-    let entries = buf
-      .iter()
-      .map(|entry| {
-        let Ok(name) = CString::new(entry.name) else {
-          unreachable!("directory entry names never contain NUL bytes");
-        };
-        PendingDirEntry { name, file_type: entry.file_type }
-      })
-      .collect::<Vec<_>>();
-    self.entries.extend(entries);
+    self.entries.extend(buf.iter().map(|entry| {
+      let Ok(name) = CString::new(entry.name) else {
+        unreachable!("directory entry names never contain NUL bytes");
+      };
+      PendingDirEntry { name, file_type: entry.file_type }
+    }));
     self.buf = Some(buf);
   }
 }
@@ -810,18 +805,19 @@ pub fn read_dir<P: AsRef<Path>>(path: P) -> Io<OpenReadDir> {
 ///
 /// A path containing a NUL byte fails with [`io::ErrorKind::InvalidInput`].
 pub fn metadata<P: AsRef<Path>>(path: P) -> Io<ops::Stat> {
-  match path_to_cstring(path.as_ref()) {
-    Some(path) => metadata_cstring(path, true),
-    None => Io::from_op(ops::Stat::new(ops::StatOf::InvalidPath)),
-  }
+  stat_path(path.as_ref(), true)
 }
 
 /// Reads metadata for a path relative to the current working directory, without following symlinks.
 ///
 /// A path containing a NUL byte fails with [`io::ErrorKind::InvalidInput`].
 pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> Io<ops::Stat> {
-  match path_to_cstring(path.as_ref()) {
-    Some(path) => metadata_cstring(path, false),
+  stat_path(path.as_ref(), false)
+}
+
+fn stat_path(path: &Path, follow_symlinks: bool) -> Io<ops::Stat> {
+  match path_to_cstring(path) {
+    Some(path) => metadata_cstring(path, follow_symlinks),
     None => Io::from_op(ops::Stat::new(ops::StatOf::InvalidPath)),
   }
 }
