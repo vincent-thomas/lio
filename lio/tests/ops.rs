@@ -1,8 +1,10 @@
 #![cfg(feature = "backend_impls")]
+#![allow(clippy::unnecessary_mut_passed, clippy::expect_fun_call)]
 
 mod ops {
   mod accept;
   mod bind;
+  #[path = "../common.rs"]
   mod common;
   mod connect;
   mod getcwd;

@@ -1,11 +1,4 @@
-#![allow(
-  clippy::duplicate_mod,
-  clippy::unnecessary_mut_passed,
-  clippy::expect_fun_call
-)]
-
-#[path = "../common.rs"]
-mod common;
+use super::common;
 
 use common::{file_resource, open_dir, poll_until_recv};
 use lio::{Lio, api};

@@ -1,12 +1,15 @@
 //! Test helpers shared by the integration tests.
 //!
 //! Platform differences live here so the tests themselves stay portable.
+//! Each test binary uses only some of them.
+
+#![allow(dead_code)]
 
 use std::{
   ffi::CString,
   fs::File,
   mem::ManuallyDrop,
-  net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+  net::{SocketAddr, TcpListener, TcpStream},
   path::PathBuf,
   sync::mpsc,
   time::Duration,
@@ -20,7 +23,6 @@ use lio::{Lio, api::io::Receiver, api::resource::Resource};
 
 /// Transfers ownership of a std socket to a `Resource`.
 #[cfg(unix)]
-#[allow(dead_code)]
 pub fn socket_resource(socket: impl std::os::fd::IntoRawFd) -> Resource {
   use std::os::fd::{FromRawFd, OwnedFd};
   // SAFETY: the socket hands its owned descriptor to exactly one Resource.
@@ -29,7 +31,6 @@ pub fn socket_resource(socket: impl std::os::fd::IntoRawFd) -> Resource {
 
 /// Transfers ownership of a std socket to a `Resource`.
 #[cfg(windows)]
-#[allow(dead_code)]
 pub fn socket_resource(
   socket: impl std::os::windows::io::IntoRawSocket,
 ) -> Resource {
@@ -41,7 +42,6 @@ pub fn socket_resource(
 }
 
 /// Transfers ownership of a file to a `Resource`.
-#[allow(dead_code)]
 pub fn file_resource(file: File) -> Resource {
   #[cfg(unix)]
   {
@@ -60,13 +60,11 @@ pub fn file_resource(file: File) -> Resource {
 }
 
 /// A [`FileMode`](lio::api::FileMode) written in octal, such as `0o644`.
-#[allow(dead_code)]
 pub fn file_mode(octal: u32) -> lio::api::FileMode {
   lio::api::FileMode::from_octal(octal).expect("mode sets only permission bits")
 }
 
 /// Opens a directory as a `Resource` (for `readdir` and `*at` operations).
-#[allow(dead_code)]
 pub fn open_dir(path: &std::path::Path) -> Resource {
   #[cfg(unix)]
   let dir = File::open(path);
@@ -81,14 +79,12 @@ pub fn open_dir(path: &std::path::Path) -> Resource {
 
 /// A resource that is never a valid descriptor/handle. It is borrowed, so
 /// dropping it never closes anything.
-#[allow(dead_code)]
 pub fn invalid_resource() -> Resource {
   Resource::invalid()
 }
 
 /// Borrows a socket `Resource` as a std `TcpStream`, for inspecting it or for
 /// synchronous I/O in tests. The resource stays owned by `res`.
-#[allow(dead_code)]
 pub fn as_tcp_stream(res: &Resource) -> ManuallyDrop<TcpStream> {
   #[cfg(unix)]
   {
@@ -106,44 +102,7 @@ pub fn as_tcp_stream(res: &Resource) -> ManuallyDrop<TcpStream> {
   }
 }
 
-/// Borrows a socket `Resource` as a std `UdpSocket`.
-#[allow(dead_code)]
-pub fn as_udp_socket(res: &Resource) -> ManuallyDrop<UdpSocket> {
-  #[cfg(unix)]
-  {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    // SAFETY: `ManuallyDrop` never closes the borrowed descriptor.
-    ManuallyDrop::new(unsafe { UdpSocket::from_raw_fd(res.as_raw_fd()) })
-  }
-  #[cfg(windows)]
-  {
-    use std::os::windows::io::{AsRawHandle, FromRawSocket};
-    // SAFETY: `ManuallyDrop` never closes the borrowed socket.
-    ManuallyDrop::new(unsafe {
-      UdpSocket::from_raw_socket(res.as_raw_handle() as u64)
-    })
-  }
-}
-
-/// Borrows a file `Resource` as a std `File`.
-#[allow(dead_code)]
-pub fn as_file(res: &Resource) -> ManuallyDrop<File> {
-  #[cfg(unix)]
-  {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    // SAFETY: `ManuallyDrop` never closes the borrowed descriptor.
-    ManuallyDrop::new(unsafe { File::from_raw_fd(res.as_raw_fd()) })
-  }
-  #[cfg(windows)]
-  {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    // SAFETY: `ManuallyDrop` never closes the borrowed handle.
-    ManuallyDrop::new(unsafe { File::from_raw_handle(res.as_raw_handle()) })
-  }
-}
-
 /// The raw descriptor/handle value, for identity comparisons.
-#[allow(dead_code)]
 pub fn raw_id(res: &Resource) -> u64 {
   #[cfg(unix)]
   {
@@ -162,14 +121,12 @@ pub fn raw_id(res: &Resource) -> u64 {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum SocketKind {
   Stream,
   Datagram,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 enum Family {
   Ipv4,
   Ipv6,
@@ -200,7 +157,7 @@ fn create_socket(family: Family, kind: SocketKind) -> Resource {
   use std::os::windows::io::{FromRawHandle, OwnedHandle};
   use windows_sys::Win32::Networking::WinSock as ws;
   // std initializes Winsock on first use.
-  drop(UdpSocket::bind("127.0.0.1:0"));
+  drop(std::net::UdpSocket::bind("127.0.0.1:0"));
   let domain = match family {
     Family::Ipv4 => ws::AF_INET,
     Family::Ipv6 => ws::AF_INET6,
@@ -232,45 +189,26 @@ fn create_socket(family: Family, kind: SocketKind) -> Resource {
 }
 
 /// Creates a Unix stream socket resource.
-#[allow(dead_code)]
 pub fn unix_stream_socket() -> Resource {
   create_socket(Family::Unix, SocketKind::Stream)
 }
 
-/// Creates a Unix datagram socket resource (Windows has no `AF_UNIX`
-/// datagrams).
-#[cfg(unix)]
-#[allow(dead_code)]
-pub fn unix_dgram_socket() -> Resource {
-  create_socket(Family::Unix, SocketKind::Datagram)
-}
-
 /// Creates a TCP IPv4 socket resource.
-#[allow(dead_code)]
 pub fn tcp_socket() -> Resource {
   create_socket(Family::Ipv4, SocketKind::Stream)
 }
 
 /// Creates a TCP IPv6 socket resource.
-#[allow(dead_code)]
 pub fn tcp6_socket() -> Resource {
   create_socket(Family::Ipv6, SocketKind::Stream)
 }
 
 /// Creates a UDP IPv4 socket resource.
-#[allow(dead_code)]
 pub fn udp_socket() -> Resource {
   create_socket(Family::Ipv4, SocketKind::Datagram)
 }
 
-/// Creates a UDP IPv6 socket resource.
-#[allow(dead_code)]
-pub fn udp6_socket() -> Resource {
-  create_socket(Family::Ipv6, SocketKind::Datagram)
-}
-
 /// Reports whether a socket is a stream or datagram socket (`SO_TYPE`).
-#[allow(dead_code)]
 pub fn socket_kind(res: &Resource) -> SocketKind {
   let mut ty: i32 = 0;
   #[cfg(unix)]
@@ -319,7 +257,6 @@ pub fn socket_kind(res: &Resource) -> SocketKind {
 }
 
 /// Sets `SO_REUSEADDR` on a socket.
-#[allow(dead_code)]
 pub fn set_reuse_addr(res: &Resource) {
   let on: i32 = 1;
   #[cfg(unix)]
@@ -353,10 +290,8 @@ pub fn set_reuse_addr(res: &Resource) {
 /// The error code for "the caller's buffer is too small" (`getcwd`):
 /// `ERANGE` on Unix, `ERROR_INSUFFICIENT_BUFFER` on Windows.
 #[cfg(unix)]
-#[allow(dead_code)]
 pub const BUFFER_TOO_SMALL: i32 = libc::ERANGE;
 #[cfg(windows)]
-#[allow(dead_code)]
 pub const BUFFER_TOO_SMALL: i32 = 122;
 
 // ============================================================================
@@ -364,7 +299,6 @@ pub const BUFFER_TOO_SMALL: i32 = 122;
 // ============================================================================
 
 /// Creates a symlink to a file.
-#[allow(dead_code)]
 pub fn symlink_file(target: &std::path::Path, link: &std::path::Path) {
   #[cfg(unix)]
   std::os::unix::fs::symlink(target, link).expect("symlink failed");
@@ -373,25 +307,21 @@ pub fn symlink_file(target: &std::path::Path, link: &std::path::Path) {
 }
 
 /// A path in the system temp directory, unique to this process and `name`.
-#[allow(dead_code)]
 pub fn temp_path(name: &str) -> PathBuf {
   std::env::temp_dir().join(format!("lio_test_{}_{}", name, std::process::id()))
 }
 
 /// Like [`temp_path`], as the `CString` the path-based APIs take.
-#[allow(dead_code)]
 pub fn temp_cpath(name: &str) -> CString {
   path_to_cstring(&temp_path(name))
 }
 
-#[allow(dead_code)]
 pub fn path_to_cstring(path: &std::path::Path) -> CString {
   CString::new(path.to_str().expect("test paths are UTF-8"))
     .expect("test paths have no NUL bytes")
 }
 
 /// A connected TCP client-server pair.
-#[allow(dead_code)]
 pub struct TcpPair {
   pub server_sock: Resource,
   pub client_sock: Resource,
@@ -401,7 +331,6 @@ pub struct TcpPair {
 /// Setup a connected TCP client-server pair.
 /// Returns a `TcpPair` with the listening socket, the connected client socket,
 /// and the accepted server-side connection.
-#[allow(dead_code)]
 pub fn setup_tcp_pair(_lio: &mut Lio) -> TcpPair {
   let listener =
     TcpListener::bind("127.0.0.1:0").expect("Failed to bind server socket");
@@ -420,19 +349,16 @@ pub fn setup_tcp_pair(_lio: &mut Lio) -> TcpPair {
 }
 
 /// Get the bound address of a socket.
-#[allow(dead_code)]
 pub fn get_bound_addr(sock: &Resource) -> SocketAddr {
   as_tcp_stream(sock).local_addr().expect("getsockname failed")
 }
 
 /// RAII temporary file that cleans up on drop.
-#[allow(dead_code)]
 pub struct TempFile {
   pub path: CString,
 }
 
 impl TempFile {
-  #[allow(dead_code)]
   pub fn new(name: &str) -> Self {
     Self { path: temp_cpath(&format!("{name}.txt")) }
   }
@@ -446,7 +372,6 @@ impl Drop for TempFile {
 
 /// Poll the lio event loop until a result is received on the channel.
 /// Blocks in kqueue/epoll for up to 5ms per iteration — no busy-spin, no attempt cap.
-#[allow(dead_code)]
 pub fn poll_until_recv<T>(lio: &mut Lio, receiver: &mpsc::Receiver<T>) -> T {
   {
     for _ in 0..1_000 {
@@ -479,7 +404,6 @@ pub fn poll_until_recv<T>(lio: &mut Lio, receiver: &mpsc::Receiver<T>) -> T {
 ///
 /// - Panics if the operation doesn't complete within 5 seconds.
 /// - Panics if the sender is dropped without sending (internal lio error).
-#[allow(dead_code)]
 pub fn poll_recv<T>(lio: &mut Lio, receiver: &mut Receiver<T>) -> T {
   #[cfg(miri)]
   {

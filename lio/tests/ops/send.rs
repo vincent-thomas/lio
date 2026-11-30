@@ -1,9 +1,3 @@
-#![allow(
-  clippy::duplicate_mod,
-  clippy::unnecessary_mut_passed,
-  clippy::expect_fun_call
-)]
-
 //! Tests for send operations.
 
 use super::common;
