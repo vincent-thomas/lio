@@ -7,16 +7,17 @@
 //!   is pushed and completes through the port. Each in-flight operation owns
 //!   a boxed [`Overlapped`] whose first field is the `OVERLAPPED` handed to
 //!   the kernel, so the completion entry leads straight back to its state.
-//! - Everything else (files, path operations, socket setup) runs
-//!   synchronously as it is pushed; its completion is surfaced on the next
-//!   `wait()`, matching the readiness backends.
+//! - File, pipe, and console transfers, path operations, and spawning run
+//!   on a blocking pool. `cancel` stops that job's synchronous call, and
+//!   the result is posted through the port. Socket setup runs on the
+//!   calling thread and completes inside `start`.
 //!
 //! # Errors
 //!
 //! Failures complete with the negated Win32/Winsock error code, which is what
 //! `io::Error::from_raw_os_error` expects on Windows.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -35,8 +36,8 @@ use bumpalo::Bump;
 use windows_sys::Win32::Foundation::{
   CloseHandle, ERROR_BROKEN_PIPE, ERROR_DIRECTORY, ERROR_HANDLE_EOF,
   ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NO_UNICODE_TRANSLATION,
-  ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, FALSE, GetLastError, HANDLE,
-  INVALID_HANDLE_VALUE, NO_ERROR, TRUE, WAIT_TIMEOUT,
+  ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, FALSE,
+  GetLastError, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, TRUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Media::{
   TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod,
@@ -95,6 +96,11 @@ type ConnectExFn = unsafe extern "system" fn(
 /// Cancelled socket operations report back at once; this only bounds I/O
 /// the kernel is still busy with.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// How many times one `cancel` retries `CancelSynchronousIo` when the worker
+/// has published its thread but the call has not entered the kernel yet.
+/// Each miss waits a millisecond. The driver asks again while it shuts down.
+const BLOCKING_CANCEL_TRIES: u32 = 8;
 
 /// State for one in-flight overlapped operation.
 ///
@@ -201,17 +207,33 @@ struct BlockingDone {
   key: OpKey,
 }
 
-/// Threads that run blocking operations (files, pipes, path operations,
-/// process spawning) so they never stall the event loop. Results come back
-/// through the completion port like any other completion.
+/// What the backend and the pool workers share about blocking jobs.
+struct BlockingShared {
+  /// Keys `cancel` has asked to stop. Stays until the completion is reaped,
+  /// so the report can say the job was cancelled.
+  cancel: HashSet<OpKey>,
+  /// Worker index currently inside `run_blocking` for that key.
+  running: HashMap<OpKey, usize>,
+}
+
+/// Threads that run blocking operations (files, pipes, consoles, path
+/// operations, process spawning) so they never stall the event loop.
+/// Results come back through the completion port like any other completion.
+///
+/// `cancel` records the key and, when a worker is inside the call, stops
+/// that thread with `CancelSynchronousIo`. The worker posts
+/// `ERROR_OPERATION_ABORTED`, or the real result if the call finished
+/// first. A dropped driver can then reap the job instead of leaking the
+/// backend while the call is still running.
 struct BlockingPool {
   jobs: Option<mpsc::Sender<BlockingJob>>,
   workers: Vec<thread::JoinHandle<()>>,
   shutting_down: Arc<AtomicBool>,
+  shared: Arc<Mutex<BlockingShared>>,
 }
 
 impl BlockingPool {
-  fn new(port: HANDLE) -> io::Result<Self> {
+  fn new(port: HANDLE, shared: Arc<Mutex<BlockingShared>>) -> io::Result<Self> {
     let (tx, rx) = mpsc::channel::<BlockingJob>();
     let rx = Arc::new(Mutex::new(rx));
     let shutting_down = Arc::new(AtomicBool::new(false));
@@ -222,12 +244,50 @@ impl BlockingPool {
       .map(|i| {
         let rx = Arc::clone(&rx);
         let shutting_down = Arc::clone(&shutting_down);
-        thread::Builder::new()
-          .name(format!("lio-iocp-blocking-{i}"))
-          .spawn(move || worker_loop(port as HANDLE, &rx, &shutting_down))
+        let shared = Arc::clone(&shared);
+        thread::Builder::new().name(format!("lio-iocp-blocking-{i}")).spawn(
+          move || worker_loop(port as HANDLE, &rx, &shutting_down, &shared, i),
+        )
       })
       .collect::<io::Result<Vec<_>>>()?;
-    Ok(Self { jobs: Some(tx), workers, shutting_down })
+    Ok(Self { jobs: Some(tx), workers, shutting_down, shared })
+  }
+
+  /// Asks the worker that has `key`, or the one that will take it, to stop.
+  ///
+  /// A job that has not started posts `ERROR_OPERATION_ABORTED` instead of
+  /// running. A job inside a synchronous call is cancelled on that thread.
+  /// The completion still arrives through the port: nothing is reported here,
+  /// because the worker may still be using the operation's memory.
+  fn cancel_job(&self, key: OpKey) {
+    lock_shared(&self.shared).cancel.insert(key);
+    for _ in 0..BLOCKING_CANCEL_TRIES {
+      let shared = lock_shared(&self.shared);
+      let Some(&index) = shared.running.get(&key) else {
+        return;
+      };
+      let Some(worker) = self.workers.get(index) else {
+        unreachable!("blocking pool: worker {index} is not in the pool");
+      };
+      if worker.is_finished() {
+        return;
+      }
+      // SAFETY: the handle is this worker's thread and stays open while its
+      // `JoinHandle` is held. The lock keeps the worker from leaving
+      // `running` and starting another job before these calls return, so
+      // the cancel cannot land on a later job. `GetLastError` reads this
+      // thread's last error. No synchronous call yet makes
+      // `CancelSynchronousIo` fail with `ERROR_NOT_FOUND`.
+      let missed = unsafe {
+        let ok = CancelSynchronousIo(worker.as_raw_handle());
+        ok == FALSE && GetLastError() == ERROR_NOT_FOUND
+      };
+      drop(shared);
+      if !missed {
+        return;
+      }
+      thread::sleep(Duration::from_millis(1));
+    }
   }
 
   /// Stops the workers, cancelling any blocked synchronous I/O, and waits
@@ -251,10 +311,30 @@ impl BlockingPool {
   }
 }
 
+fn lock_shared(
+  shared: &Mutex<BlockingShared>,
+) -> std::sync::MutexGuard<'_, BlockingShared> {
+  shared.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Clears `running` when the worker leaves the call, including on panic.
+struct RunningJob<'a> {
+  shared: &'a Mutex<BlockingShared>,
+  key: OpKey,
+}
+
+impl Drop for RunningJob<'_> {
+  fn drop(&mut self) {
+    lock_shared(self.shared).running.remove(&self.key);
+  }
+}
+
 fn worker_loop(
   port: HANDLE,
   rx: &Mutex<mpsc::Receiver<BlockingJob>>,
   shutting_down: &AtomicBool,
+  shared: &Mutex<BlockingShared>,
+  index: usize,
 ) {
   loop {
     let job = match rx.lock() {
@@ -268,17 +348,37 @@ fn worker_loop(
       // still queued is run.
       continue;
     }
-    let result = run_blocking(op);
-    // Only the key travels with the result: whoever reaps it reports it.
-    let done = Box::into_raw(Box::new(BlockingDone { result, key }));
-    // SAFETY: the pointer is only passed through the port and turned back
-    // into a `Box` by `reap`.
-    let posted =
-      unsafe { PostQueuedCompletionStatus(port, 0, BLOCKING_KEY, done.cast()) };
-    if posted == FALSE {
-      // SAFETY: the packet was not queued, so we still own `done`.
-      drop(unsafe { Box::from_raw(done) });
-    }
+    let run = {
+      let mut state = lock_shared(shared);
+      if state.cancel.contains(&key) {
+        false
+      } else {
+        state.running.insert(key, index);
+        true
+      }
+    };
+    let result = if run {
+      let _running = RunningJob { shared, key };
+      run_blocking(op)
+    } else {
+      // `cancel` won before the call. Drop the op without touching the
+      // caller's buffers, and report the same status the kernel uses.
+      drop(op);
+      neg(ERROR_OPERATION_ABORTED)
+    };
+    post_blocking(port, BlockingDone { result, key });
+  }
+}
+
+fn post_blocking(port: HANDLE, done: BlockingDone) {
+  let done = Box::into_raw(Box::new(done));
+  // SAFETY: the pointer is only passed through the port and turned back
+  // into a `Box` by `reap`.
+  let posted =
+    unsafe { PostQueuedCompletionStatus(port, 0, BLOCKING_KEY, done.cast()) };
+  if posted == FALSE {
+    // SAFETY: the packet was not queued, so we still own `done`.
+    drop(unsafe { Box::from_raw(done) });
   }
 }
 
@@ -295,6 +395,11 @@ pub struct Iocp {
   pool: Option<BlockingPool>,
   /// Jobs handed to the pool whose results have not been reaped yet.
   blocking_in_flight: usize,
+  /// Those jobs, by key, so `cancel` can tell them from overlapped ones.
+  blocking_keys: HashSet<OpKey>,
+  /// Shared with the pool workers. Lives here so a completion can still be
+  /// reaped after the pool has shut down.
+  blocking_shared: Arc<Mutex<BlockingShared>>,
   /// Whether `init` raised the process's timer resolution, which `drop`
   /// then lowers again.
   fine_timer: bool,
@@ -310,6 +415,11 @@ impl Default for Iocp {
       connect_ex: None,
       pool: None,
       blocking_in_flight: 0,
+      blocking_keys: HashSet::new(),
+      blocking_shared: Arc::new(Mutex::new(BlockingShared {
+        cancel: HashSet::new(),
+        running: HashMap::new(),
+      })),
       fine_timer: false,
     }
   }
@@ -548,7 +658,7 @@ impl Iocp {
   /// port.
   fn offload(&mut self, key: OpKey, op: Op) -> Option<isize> {
     if self.pool.is_none() {
-      match BlockingPool::new(self.port) {
+      match BlockingPool::new(self.port, Arc::clone(&self.blocking_shared)) {
         Ok(pool) => self.pool = Some(pool),
         Err(err) => return Some(io_error(err)),
       }
@@ -557,7 +667,11 @@ impl Iocp {
     else {
       return Some(neg(ERROR_NOT_SUPPORTED));
     };
+    // Recorded before the send: a worker can finish the job before `send`
+    // returns, and `cancel` must already know the key.
+    self.blocking_keys.insert(key);
     if jobs.send(BlockingJob { op, key }).is_err() {
+      self.blocking_keys.remove(&key);
       // Nobody will run it: the caller reports it.
       return Some(neg(ERROR_NOT_SUPPORTED));
     }
@@ -939,10 +1053,20 @@ impl Iocp {
           unsafe { Box::from_raw(entry.lpOverlapped.cast::<BlockingDone>()) };
         self.blocking_in_flight -= 1;
         let BlockingDone { result, key } = *posted;
+        self.blocking_keys.remove(&key);
+        let asked = lock_shared(&self.blocking_shared).cancel.remove(&key);
         if let Some(done) = done.as_deref_mut() {
-          // SAFETY: the worker finished the job before it posted this, so
-          // nothing uses the operation's addresses. The result is the job's.
-          unsafe { done.complete(key, result) };
+          // SAFETY: the worker finished the job, or never started it, before
+          // it posted this, so nothing uses the operation's addresses. A
+          // cancel that aborted the call reports that; any other result is
+          // the job's own.
+          unsafe {
+            if asked && result == neg(ERROR_OPERATION_ABORTED) {
+              done.cancelled(key, result)
+            } else {
+              done.complete(key, result)
+            }
+          }
         }
         continue;
       }
@@ -1061,6 +1185,12 @@ impl IoBackend for Iocp {
       pool.shutdown();
     }
     self.blocking_in_flight = 0;
+    self.blocking_keys.clear();
+    {
+      let mut shared = lock_shared(&self.blocking_shared);
+      shared.cancel.clear();
+      shared.running.clear();
+    }
     if !self.port.is_null() {
       // SAFETY: the previous port is owned by this backend.
       unsafe { CloseHandle(self.port) };
@@ -1098,7 +1228,14 @@ impl IoBackend for Iocp {
   }
 
   fn cancel(&mut self, key: OpKey, _done: &mut Done<'_>) {
-    // A job on the blocking pool is not found here; it runs to completion.
+    if self.blocking_keys.contains(&key) {
+      if let Some(pool) = self.pool.as_ref() {
+        pool.cancel_job(key);
+      }
+      // The worker posts the outcome. Reporting here would free the
+      // operation's memory while that call may still be using it.
+      return;
+    }
     let Some(&ptr) = self.by_key.get(key) else {
       return;
     };
