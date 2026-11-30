@@ -338,10 +338,7 @@ pub fn socket_addr_into_buf(addr: SocketAddr) -> SocketAddrBuf {
         family: SocketAddrFamily::Ipv4,
         port_be: addr.port().to_be(),
         ip,
-        flowinfo: 0,
-        scope_id: 0,
-        unix_path_len: 0,
-        unix_path: [0; 108],
+        ..SocketAddrBuf::unspecified()
       }
     }
     SocketAddr::V6(addr) => SocketAddrBuf {
@@ -350,8 +347,7 @@ pub fn socket_addr_into_buf(addr: SocketAddr) -> SocketAddrBuf {
       ip: addr.ip().octets(),
       flowinfo: addr.flowinfo(),
       scope_id: addr.scope_id(),
-      unix_path_len: 0,
-      unix_path: [0; 108],
+      ..SocketAddrBuf::unspecified()
     },
   }
 }
@@ -827,8 +823,6 @@ impl Drop for ReadDirBuf {
         drop_fn.call(self.opaque);
       }
     }
-    self.opaque = std::ptr::null_mut();
-    self.opaque_drop = None;
   }
 }
 

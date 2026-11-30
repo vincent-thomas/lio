@@ -88,54 +88,6 @@
 use std::io;
 use std::sync::Arc;
 
-macro_rules! impl_native_convervions {
-  ($nice:ident) => {
-    #[cfg(any(unix, target_os = "wasi"))]
-    impl std::os::fd::AsFd for $nice {
-      fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        // SAFETY: Owned guarrantees it's valid.
-        assert!(
-          crate::backend::native::is_os_descriptor(self.0.inner),
-          "resource is not an open descriptor"
-        );
-        // SAFETY: public constructors only produce a non-negative descriptor
-        // when it is owned and open (or a duplicate of one). Sentinels fail
-        // the assert above.
-        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.0.inner) }
-      }
-    }
-
-    #[cfg(any(unix, target_os = "wasi"))]
-    impl std::os::fd::AsRawFd for $nice {
-      fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.0.inner
-      }
-    }
-
-    #[cfg(windows)]
-    impl std::os::windows::io::AsHandle for $nice {
-      fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
-        assert!(
-          crate::backend::native::is_os_descriptor(self.0.inner),
-          "resource is not an open handle"
-        );
-        // SAFETY: as the Unix `AsFd` impl. The assert rejects null and the
-        // cwd sentinel, which `BorrowedHandle` cannot represent.
-        unsafe {
-          std::os::windows::io::BorrowedHandle::borrow_raw(self.0.inner)
-        }
-      }
-    }
-
-    #[cfg(windows)]
-    impl std::os::windows::io::AsRawHandle for $nice {
-      fn as_raw_handle(&self) -> RawHandle {
-        self.0.inner
-      }
-    }
-  };
-}
-
 /// The native value behind a [`Resource`]: a file descriptor on Unix, a
 /// handle (or socket) on Windows.
 #[cfg(any(unix, target_os = "wasi"))]
@@ -148,8 +100,6 @@ pub type RawResource = std::os::windows::io::RawHandle;
 
 #[cfg(windows)]
 use std::os::windows::io::RawHandle;
-
-type Inner = RawResource;
 
 /// Converts a successful completion result into the descriptor it carries,
 /// rejecting values that are negative or out of range.
@@ -241,19 +191,19 @@ unsafe impl Sync for InnerResource {}
 /// Internal resource with automatic cleanup support.
 struct InnerResource {
   /// The platform-specific resource (RawFd on Unix, RawHandle on Windows)
-  inner: Inner,
+  inner: RawResource,
   /// How to close `inner` on drop; `None` for borrowed resources.
   close: Option<ResourceClose>,
 }
 
 impl InnerResource {
   /// Creates a new owned resource that `close` releases on drop.
-  fn new(inner: Inner, close: ResourceClose) -> Self {
+  fn new(inner: RawResource, close: ResourceClose) -> Self {
     Self { inner, close: Some(close) }
   }
 
   /// Creates a new borrowed resource that will NOT be closed on drop.
-  fn new_borrowed(inner: Inner) -> Self {
+  fn new_borrowed(inner: RawResource) -> Self {
     Self { inner, close: None }
   }
 }
@@ -286,12 +236,6 @@ impl Resource {
     // SAFETY: a bitwise copy of the handle. The caller never drops it, so
     // the count it did not take is never given back.
     unsafe { std::ptr::read(self) }
-  }
-
-  /// How many counted handles the resource has.
-  #[cfg(test)]
-  pub(crate) fn handles(&self) -> usize {
-    Arc::strong_count(&self.0)
   }
 
   /// Names this resource without keeping it open.
@@ -426,7 +370,46 @@ pub trait FromResource {
   fn from_resource(resource: Resource) -> Self;
 }
 
-impl_native_convervions!(Resource);
+#[cfg(any(unix, target_os = "wasi"))]
+impl std::os::fd::AsFd for Resource {
+  fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+    assert!(
+      crate::backend::native::is_os_descriptor(self.0.inner),
+      "resource is not an open descriptor"
+    );
+    // SAFETY: public constructors only produce a non-negative descriptor
+    // when it is owned and open (or a duplicate of one). Sentinels fail
+    // the assert above.
+    unsafe { std::os::fd::BorrowedFd::borrow_raw(self.0.inner) }
+  }
+}
+
+#[cfg(any(unix, target_os = "wasi"))]
+impl std::os::fd::AsRawFd for Resource {
+  fn as_raw_fd(&self) -> std::os::fd::RawFd {
+    self.0.inner
+  }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::AsHandle for Resource {
+  fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+    assert!(
+      crate::backend::native::is_os_descriptor(self.0.inner),
+      "resource is not an open handle"
+    );
+    // SAFETY: as the Unix `AsFd` impl. The assert rejects null and the
+    // cwd sentinel, which `BorrowedHandle` cannot represent.
+    unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.0.inner) }
+  }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::AsRawHandle for Resource {
+  fn as_raw_handle(&self) -> RawHandle {
+    self.0.inner
+  }
+}
 
 #[cfg(any(unix, target_os = "wasi"))]
 impl From<std::os::fd::OwnedFd> for Resource {

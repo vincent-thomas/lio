@@ -54,9 +54,10 @@ const DEFAULT_BUF_SIZE: usize = 64 * 1024;
 /// }
 /// ```
 pub fn copy(reader: &impl AsResource, writer: &impl AsResource) -> Io<Copy> {
-  Io::from_op(Copy::new_without_limit(
+  Io::from_op(Copy::new_with_limit(
     reader.as_resource().clone(),
     writer.as_resource().clone(),
+    u64::MAX,
   ))
 }
 
@@ -112,10 +113,6 @@ pub struct Copy {
 }
 
 impl Copy {
-  fn new_without_limit(reader: Resource, writer: Resource) -> Self {
-    Self::new_with_limit(reader, writer, u64::MAX)
-  }
-
   fn new_with_limit(reader: Resource, writer: Resource, limit: u64) -> Self {
     Self {
       reader,
