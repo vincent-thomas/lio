@@ -1,9 +1,3 @@
-#![allow(
-  clippy::duplicate_mod,
-  clippy::unnecessary_mut_passed,
-  clippy::expect_fun_call
-)]
-
 use super::common::{self, poll_until_recv};
 use lio::Lio;
 use lio::api::bind;

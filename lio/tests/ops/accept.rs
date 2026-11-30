@@ -1,9 +1,3 @@
-#![allow(
-  clippy::duplicate_mod,
-  clippy::unnecessary_mut_passed,
-  clippy::expect_fun_call
-)]
-
 use super::common::{poll_until_recv, raw_id, socket_resource};
 use lio::api::resource::Resource;
 use lio::{Lio, api};

@@ -1,9 +1,3 @@
-#![allow(
-  clippy::duplicate_mod,
-  clippy::unnecessary_mut_passed,
-  clippy::expect_fun_call
-)]
-
 use super::common::{SocketKind, as_tcp_stream, raw_id, socket_kind};
 use lio::{Lio, api};
 use std::{sync::mpsc, thread, time::Duration};
