@@ -67,10 +67,10 @@ impl TimeManager {
           .min(u64::MAX as u128) as u64;
         deadline_ticks.max(self.clock.current_tick().saturating_add(1))
       }
-      TimeState::Paused => self.clock.current_tick().saturating_add(
-        duration.as_nanos().div_ceil(TICK_NS).max(1).min(u64::MAX as u128)
-          as u64,
-      ),
+      TimeState::Paused => self
+        .clock
+        .current_tick()
+        .saturating_add(Clock::duration_to_ticks(duration)),
     }
   }
 

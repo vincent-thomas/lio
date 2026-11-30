@@ -135,11 +135,6 @@ impl TimerSlot {
   }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PendingTimer {
-  id: TimerId,
-}
-
 /// Pure timer-wheel clock with deterministic, manually-advanced time.
 ///
 /// Scheduling, removing and firing a timer take constant time, and nothing
@@ -151,7 +146,8 @@ pub struct Clock {
   current_tick: u64,
   timers: Vec<TimerSlot>,
   timer_count: usize,
-  pending_fire: Vec<PendingTimer>,
+  /// Fired timers, in firing order, until they are delivered.
+  pending_fire: Vec<TimerId>,
   pending_index: usize,
   pending_has_stale: bool,
 }
@@ -185,8 +181,9 @@ impl Clock {
     }
   }
 
+  /// How many ticks `duration` is, rounded up: at least one.
   #[inline]
-  fn duration_to_ticks(duration: Duration) -> u64 {
+  pub(crate) fn duration_to_ticks(duration: Duration) -> u64 {
     let nanos = duration.as_nanos();
     if nanos <= TICK_NS {
       return 1;
@@ -202,9 +199,10 @@ impl Clock {
 
   #[inline]
   pub fn schedule(&mut self, id: TimerId, duration: Duration) {
-    let duration_ticks = Self::duration_to_ticks(duration);
-    let deadline_ticks = self.current_tick + duration_ticks.max(1);
-
+    // Saturating: a timer too far out to say waits forever, and does not
+    // wrap around to fire at once.
+    let deadline_ticks =
+      self.current_tick.saturating_add(Self::duration_to_ticks(duration));
     self.schedule_at(id, deadline_ticks);
   }
 
@@ -517,7 +515,7 @@ impl Clock {
       let deadline = timer.entry.deadline_ticks;
       if deadline <= self.current_tick {
         timer.entry.pending_index = self.pending_fire.len();
-        self.pending_fire.push(PendingTimer { id: timer.id });
+        self.pending_fire.push(timer.id);
       } else {
         // A level-0 slot holds the timers due at the tick it is processed.
         assert!(level != 0, "clock: timer {} in level 0 not due", timer.id);
@@ -529,41 +527,32 @@ impl Clock {
 
   /// Whether fired entry `index` is still its timer's current delivery.
   fn pending_is_live(&self, index: usize) -> bool {
-    let pending = self.pending_fire[index];
-    self.timers.get(pending.id as u32 as usize).is_some_and(|timer| {
-      timer.id == pending.id && timer.entry.pending_index == index
-    })
+    let id = self.pending_fire[index];
+    self
+      .timers
+      .get(id as u32 as usize)
+      .is_some_and(|timer| timer.id == id && timer.entry.pending_index == index)
   }
 
   #[inline]
   fn pending_is_undelivered(&self, id: TimerId, index: usize) -> bool {
-    index >= self.pending_index
-      && self.pending_fire.get(index).is_some_and(|timer| timer.id == id)
+    index >= self.pending_index && self.pending_fire.get(index) == Some(&id)
   }
 
   #[inline]
   fn pop_expired(&mut self) -> Option<TimerId> {
     // A range, so the search ends whatever becomes of the cursor.
     for index in self.pending_index..self.pending_fire.len() {
-      let pending = self.pending_fire[index];
+      let id = self.pending_fire[index];
       self.pending_index = index + 1;
-
-      if !self.pending_has_stale {
-        // The flag lets delivery skip the stale check; verify it was right.
-        assert!(
-          self.pending_is_live(index),
-          "clock: delivering stale timer {}, which is not marked stale",
-          pending.id
-        );
-        return Some(pending.id);
-      }
-
-      let slot_index = pending.id as u32 as usize;
-      // SAFETY: pending entries are only created after their timer slot exists,
-      // and the timer-slot vector never shrinks.
-      let timer = unsafe { self.timers.get_unchecked(slot_index) };
-      if timer.id == pending.id && timer.entry.pending_index == index {
-        return Some(pending.id);
+      let live = self.pending_is_live(index);
+      // Without the flag no entry is stale: check that it was right.
+      assert!(
+        live || self.pending_has_stale,
+        "clock: delivering stale timer {id}, which is not marked stale",
+      );
+      if live {
+        return Some(id);
       }
     }
 
@@ -611,15 +600,14 @@ impl Iterator for ExpiredIterator<'_> {
     }
 
     while self.clock.pending_index < self.clock.pending_fire.len() {
-      let pending = self.clock.pending_fire[self.clock.pending_index];
+      let id = self.clock.pending_fire[self.clock.pending_index];
       assert!(
         self.clock.pending_is_live(self.clock.pending_index),
-        "clock: delivering stale timer {}, which is not marked stale",
-        pending.id
+        "clock: delivering stale timer {id}, which is not marked stale",
       );
       self.clock.pending_index += 1;
 
-      accum = f(accum, pending.id);
+      accum = f(accum, id);
     }
 
     self.clock.pending_fire.clear();
@@ -822,6 +810,27 @@ mod tests {
     assert!(collect_expired(&mut clock).is_empty());
     clock.advance_by(1);
     assert_eq!(collect_expired(&mut clock), vec![1]);
+  }
+
+  #[test]
+  fn sub_millisecond_duration_rounds_up() {
+    let mut clock = Clock::new();
+    clock.schedule(1, Duration::from_micros(1_500));
+
+    clock.advance_by(1);
+    assert!(collect_expired(&mut clock).is_empty());
+
+    clock.advance_by(1);
+    assert_eq!(collect_expired(&mut clock), vec![1]);
+  }
+
+  #[test]
+  fn a_timer_too_far_out_does_not_fire_at_once() {
+    let mut clock = Clock::new();
+    clock.advance_by(5);
+    clock.schedule(1, Duration::MAX);
+    clock.advance_by(1);
+    assert!(collect_expired(&mut clock).is_empty());
   }
 
   /// Every wheel level, and the boundaries between them, fire exactly on the
