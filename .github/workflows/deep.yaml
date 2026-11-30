@@ -20,17 +20,7 @@ jobs:
         with:
           submodules: true
 
-      # Checked downloads. The action does not restore an install tree.
-      # https://mise.jdx.dev/continuous-integration.html#trusted-cache
-      - uses: actions/cache@v6
-        with:
-          path: ~/.cache/mise/downloads-cas
-          key: mise-downloads-${{ runner.os }}-${{ hashFiles('mise.lock') }}
-
-      - uses: jdx/mise-action@v5
-        with:
-          version: "2026.11.12"
-          cache: false
+      - uses: ./.github/actions/mise
 
       - name: search
         run: mise run search
@@ -52,17 +42,7 @@ jobs:
         with:
           submodules: true
 
-      # Checked downloads. The action does not restore an install tree.
-      # https://mise.jdx.dev/continuous-integration.html#trusted-cache
-      - uses: actions/cache@v6
-        with:
-          path: ~/.cache/mise/downloads-cas
-          key: mise-downloads-${{ runner.os }}-${{ hashFiles('mise.lock') }}
-
-      - uses: jdx/mise-action@v5
-        with:
-          version: "2026.11.12"
-          cache: false
+      - uses: ./.github/actions/mise
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -91,17 +71,7 @@ jobs:
         with:
           submodules: true
 
-      # Checked downloads. The action does not restore an install tree.
-      # https://mise.jdx.dev/continuous-integration.html#trusted-cache
-      - uses: actions/cache@v6
-        with:
-          path: ~/.cache/mise/downloads-cas
-          key: mise-downloads-${{ runner.os }}-${{ hashFiles('mise.lock') }}
-
-      - uses: jdx/mise-action@v5
-        with:
-          version: "2026.11.12"
-          cache: false
+      - uses: ./.github/actions/mise
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -124,17 +94,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Checked downloads. The action does not restore an install tree.
-      # https://mise.jdx.dev/continuous-integration.html#trusted-cache
-      - uses: actions/cache@v6
-        with:
-          path: ~/.cache/mise/downloads-cas
-          key: mise-downloads-${{ runner.os }}-${{ hashFiles('mise.lock') }}
-
-      - uses: jdx/mise-action@v5
-        with:
-          version: "2026.11.12"
-          cache: false
+      - uses: ./.github/actions/mise
 
       - name: advisories
         run: mise run advisories
