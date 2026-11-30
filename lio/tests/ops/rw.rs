@@ -531,3 +531,51 @@ fn prop_test_write_arbitrary_data_and_offsets_run(
   unlink_file(&mut lio, path);
   Ok(())
 }
+
+/// A read of an empty pipe waits for data without holding the driver up:
+/// an operation started after it finishes first. (On Apple's systems a
+/// FIFO opened from a path is read at once, as kqueue never reports its
+/// end; a pipe must not be.)
+#[cfg(unix)]
+#[test]
+fn read_of_an_empty_pipe_leaves_the_driver_free() {
+  pipe_read_leaves_the_driver_free(Lio::new(8).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn read_of_an_empty_pipe_leaves_the_polling_driver_free() {
+  let lio = Lio::new_with_backend(lio::backend::impls::Poller::new(), 8);
+  pipe_read_leaves_the_driver_free(lio.unwrap());
+}
+
+#[cfg(unix)]
+fn pipe_read_leaves_the_driver_free(mut lio: Lio) {
+  use std::io::Write;
+  use std::os::fd::{FromRawFd, OwnedFd};
+  use std::time::{Duration, Instant};
+
+  let mut fds = [0; 2];
+  // SAFETY: `fds` has room for the two descriptors.
+  assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+  // SAFETY: `pipe` just created both, and nothing else owns them.
+  let (reader, writer) =
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+  let reader = Resource::from(reader);
+  let start = Instant::now();
+  // The pipe gets its byte only after a while: a read that held the
+  // driver up would keep the nop waiting until then.
+  let feeder = std::thread::spawn(move || {
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::File::from(writer).write_all(b"x")
+  });
+  let mut read =
+    api::read(&reader, Vec::<u8>::with_capacity(8)).with_lio(&lio).send();
+  let mut nop = api::nop().with_lio(&lio).send();
+  common::poll_recv(&mut lio, &mut nop).unwrap();
+  let waited = start.elapsed();
+  let (n, _) = common::poll_recv(&mut lio, &mut read);
+  feeder.join().unwrap().unwrap();
+  assert!(waited < Duration::from_millis(500), "the nop waited {waited:?}");
+  assert_eq!(n.unwrap(), 1);
+}
