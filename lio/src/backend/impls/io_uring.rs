@@ -21,9 +21,10 @@ use crate::backend::{
   Attempted, Done, IoBackend, Offered, OpKey, PerOp, Queued, Started,
   impls::{
     iovec::fill_iovecs,
+    unix_ops,
     unix_stat::{file_type_from_dirent_dtype, file_type_from_mode},
   },
-  op::{DirEntryRef, LinkKind, Op, ReadDirResult, is_valid_file_offset},
+  op::{DirEntryRef, Op, ReadDirResult, is_valid_file_offset},
 };
 
 const STATX_BASIC_STATS: u32 = 0x0000_07ff;
@@ -65,7 +66,6 @@ struct NativeMsgState {
 #[derive(Debug)]
 struct NativePathState {
   path1: CPath,
-  path2: Option<CPath>,
 }
 
 impl NativeMsgState {
@@ -333,17 +333,11 @@ impl LoweredState {
       }
       Op::OpenAt { path, .. }
       | Op::UnlinkAt { path, .. }
-      | Op::MkdirAt { path, .. } => {
+      | Op::MkdirAt { path, .. }
+      | Op::RenameAt { old_path: path, .. }
+      | Op::LinkAt { source_path: path, .. } => {
         let path1 = Self::c_path(path);
-        Self::Path(NonNull::from(
-          arena.alloc(NativePathState { path1, path2: None }),
-        ))
-      }
-      Op::RenameAt { old_path, new_path, .. }
-      | Op::LinkAt { source_path: old_path, new_path, .. } => {
-        let path1 = Self::c_path(old_path);
-        let path2 = Some(Self::c_path(new_path));
-        Self::Path(NonNull::from(arena.alloc(NativePathState { path1, path2 })))
+        Self::Path(NonNull::from(arena.alloc(NativePathState { path1 })))
       }
       _ => Self::Plain,
     })
@@ -1217,10 +1211,7 @@ impl IoUring {
   /// thread when the file system has to. `None` is an open of something
   /// that exists, which `try_here` asks for without waiting.
   fn path_here(op: &Op, state: &NativePathState) -> Option<isize> {
-    let path1 = state.path1.as_ptr();
-    // Each call below is given NUL-terminated paths from the arena `state`
-    // is in, which outlives it.
-    let result = match op {
+    Some(match op {
       Op::OpenAt { dir_fd, flags, mode, .. } => {
         // Invalid flags were rejected by `validate_op`.
         let flags = crate::backend::native::open_flags(*flags).ok()?;
@@ -1228,63 +1219,29 @@ impl IoUring {
           return None;
         }
         let mode = libc::c_uint::from(crate::backend::native::file_mode(*mode));
-        // SAFETY: the path is NUL-terminated and outlives the call.
-        unsafe { libc::openat(dir_fd.as_raw_fd(), path1, flags, mode) }
+        // The path is NUL-terminated, from the arena `state` is in, which
+        // outlives the call.
+        syscall!(raw openat(dir_fd.as_raw_fd(), state.path1.as_ptr(), flags, mode))
       }
-      Op::UnlinkAt { dir_fd, kind, .. } => {
-        let flags = match kind {
-          crate::backend::op::UnlinkKind::File => 0,
-          crate::backend::op::UnlinkKind::Directory => libc::AT_REMOVEDIR,
-        };
-        // SAFETY: the path is NUL-terminated and outlives the call.
-        unsafe { libc::unlinkat(dir_fd.as_raw_fd(), path1, flags) }
+      Op::UnlinkAt { dir_fd, path, kind } => {
+        unix_ops::unlinkat(dir_fd, path, *kind)
       }
-      Op::MkdirAt { dir_fd, mode, .. } => {
-        let mode = crate::backend::native::file_mode(*mode);
-        // SAFETY: the path is NUL-terminated and outlives the call.
-        unsafe { libc::mkdirat(dir_fd.as_raw_fd(), path1, mode) }
+      Op::MkdirAt { dir_fd, path, mode } => {
+        unix_ops::mkdirat(dir_fd, path, *mode)
       }
-      Op::RenameAt { old_dir_fd, new_dir_fd, .. } => {
-        let Some(path2) = state.path2.as_ref() else {
-          unreachable!("RenameAt must have path2");
-        };
-        // SAFETY: both paths are NUL-terminated and outlive the call.
-        unsafe {
-          libc::renameat(
-            old_dir_fd.as_raw_fd(),
-            path1,
-            new_dir_fd.as_raw_fd(),
-            path2.as_ptr(),
-          )
-        }
+      Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path } => {
+        unix_ops::renameat(old_dir_fd, old_path, new_dir_fd, new_path)
       }
-      Op::LinkAt { kind, source_dir_fd, new_dir_fd, .. } => {
-        let Some(path2) = state.path2.as_ref() else {
-          unreachable!("LinkAt must have path2");
-        };
-        match kind {
-          // SAFETY: both paths are NUL-terminated and outlive the call.
-          LinkKind::Hard => unsafe {
-            libc::linkat(
-              source_dir_fd.as_raw_fd(),
-              path1,
-              new_dir_fd.as_raw_fd(),
-              path2.as_ptr(),
-              0,
-            )
-          },
-          // SAFETY: both paths are NUL-terminated and outlive the call.
-          LinkKind::Soft => unsafe {
-            libc::symlinkat(path1, new_dir_fd.as_raw_fd(), path2.as_ptr())
-          },
-        }
+      Op::LinkAt { kind, source_dir_fd, source_path, new_dir_fd, new_path } => {
+        unix_ops::linkat(
+          *kind,
+          source_dir_fd,
+          source_path,
+          new_dir_fd,
+          new_path,
+        )
       }
       _ => return None,
-    };
-    Some(if result < 0 {
-      -(crate::backend::impls::syscall::last_os_error_code() as isize)
-    } else {
-      result as isize
     })
   }
 
@@ -1474,130 +1431,17 @@ impl IoUring {
     usize::try_from(moved).ok()
   }
 
-  fn execute_immediate(op: &Op) -> Option<io::Result<isize>> {
-    match op {
+  /// Makes the system call of an operation that never goes on the ring.
+  fn execute_immediate(op: &Op) -> Option<isize> {
+    Some(match op {
       Op::ReadlinkAt { dir_fd, path, buf, buf_len } => {
-        let path_cstr = path;
-        // SAFETY: pointers come directly from validated op arguments and remain
-        // valid for the duration of this synchronous syscall.
-        let result = unsafe {
-          libc::readlinkat(
-            dir_fd.as_raw_fd(),
-            path_cstr.as_ptr(),
-            buf.as_ptr().cast::<libc::c_char>(),
-            *buf_len,
-          )
-        };
-        Some(if result < 0 {
-          Err(io::Error::last_os_error())
-        } else {
-          Ok(result as isize)
-        })
+        unix_ops::readlinkat(dir_fd, path, *buf, *buf_len)
       }
-      Op::GetCwd { out } => Some(match std::env::current_dir() {
-        Ok(cwd) => {
-          // SAFETY: `out` points to operation-owned output storage.
-          unsafe { out.as_ptr().write(cwd.into_os_string()) };
-          Ok(0)
-        }
-        Err(err) => Err(err),
-      }),
-      Op::ReadDir {
-        fd,
-        raw_buf,
-        raw_cap,
-        entries,
-        entries_cap,
-        opaque,
-        opaque_drop,
-        out,
-      } => {
-        // SAFETY: `raw_buf` points to `raw_cap` writable bytes owned by the
-        // caller for the duration of this synchronous immediate operation.
-        let raw =
-          unsafe { std::slice::from_raw_parts_mut(raw_buf.as_ptr(), *raw_cap) };
-        // SAFETY: `entries` points to `entries_cap` writable `DirEntryRef`
-        // slots owned by the caller for the duration of this call.
-        let entries = unsafe {
-          std::slice::from_raw_parts_mut(entries.as_ptr(), *entries_cap)
-        };
-        // SAFETY: `opaque` is an out-parameter pointing to caller-owned state
-        // storage used to persist `ReadDirState` across calls.
-        let opaque = unsafe { &mut *opaque.as_ptr() };
-        // SAFETY: `opaque_drop` is an out-parameter paired with `opaque` and
-        // points to caller-owned storage for the drop hook.
-        let opaque_drop = unsafe { &mut *opaque_drop.as_ptr() };
-        Some(
-          match Self::read_dir_entries(
-            fd.as_raw_fd(),
-            opaque,
-            opaque_drop,
-            raw,
-            entries,
-          ) {
-            Ok(result) => {
-              // SAFETY: `out` points to caller-provided writable output
-              // storage for the immediate result.
-              unsafe {
-                *out.as_ptr() = result;
-              }
-              Ok(0)
-            }
-            Err(err) => Err(err),
-          },
-        )
-      }
-      #[cfg(unix)]
-      Op::Spawn { spec } => {
-        unsafe extern "C" {
-          static mut environ: *mut *mut libc::c_char;
-        }
-
-        let path = &spec.program;
-        let mut argv_ptrs: Vec<*mut libc::c_char> = spec
-          .args
-          .iter()
-          .map(|arg| arg.as_ptr().cast_mut())
-          .chain(std::iter::once(std::ptr::null_mut()))
-          .collect();
-        let mut env_ptrs = spec.env.as_ref().map(|env| {
-          env
-            .iter()
-            .map(|var| var.as_ptr().cast_mut())
-            .chain(std::iter::once(std::ptr::null_mut()))
-            .collect::<Vec<_>>()
-        });
-
-        let mut pid: libc::pid_t = 0;
-        let envp = env_ptrs
-          .as_mut()
-          .map(|vars| vars.as_mut_ptr().cast_const())
-          .unwrap_or_else(|| {
-            // SAFETY: `environ` is libc's process-global environment vector.
-            // Mutating it while another thread reads it is ruled out by the
-            // contract of `std::env::set_var`/`remove_var`, which are
-            // `unsafe` in Rust 2024 for exactly this reason.
-            unsafe { environ as *const *mut libc::c_char }
-          });
-        // SAFETY: native C strings and pointer arrays remain alive for this call.
-        let result = unsafe {
-          libc::posix_spawn(
-            &mut pid,
-            path.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            argv_ptrs.as_mut_ptr().cast_const(),
-            envp,
-          )
-        };
-        Some(if result != 0 {
-          Err(io::Error::from_raw_os_error(result))
-        } else {
-          Ok(pid as isize)
-        })
-      }
-      _ => None,
-    }
+      Op::GetCwd { out } => unix_ops::getcwd(*out),
+      Op::ReadDir { .. } => unix_ops::read_dir(op, Self::read_dir_entries),
+      Op::Spawn { spec } => unix_ops::spawn(spec),
+      _ => return None,
+    })
   }
 }
 
@@ -1681,10 +1525,7 @@ impl IoBackend for IoUring {
       // What `start` performs with a system call of its own, which never
       // goes on the ring.
       Op::ReadDir { .. } | Op::ReadlinkAt { .. } | Op::GetCwd { .. } => {
-        Self::execute_immediate(op).map(|result| match result {
-          Ok(value) => value,
-          Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
-        })
+        Self::execute_immediate(op)
       }
       _ => None,
     };
@@ -1749,10 +1590,6 @@ impl IoBackend for IoUring {
     }
 
     if let Some(result) = Self::execute_immediate(op) {
-      let result = match result {
-        Ok(value) => value,
-        Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
-      };
       Self::finish_here(done, key, result);
       return started;
     }
