@@ -24,7 +24,7 @@ use std::task::{Context, Poll, Waker};
 use lio::api;
 use lio::api::resource::Resource;
 
-use crate::lend::count;
+use crate::lend::{Stat, bump};
 use crate::local::Local;
 
 /// Writes smaller than this are gathered. A larger one goes to the kernel
@@ -36,12 +36,34 @@ pub(crate) const GATHER: usize = 128 * 1024;
 /// memory (`bench-guest write`, 31 against 45 ms for 256 MiB).
 const FLUSH: usize = 1024 * 1024;
 
+/// How many buffers wait across streams on this thread.
+const SPARE_BUFS: usize = 8;
+
 thread_local! {
   /// Every buffer on this thread, for [`settled`] to flush.
   static ALL: RefCell<Vec<Weak<Gathered>>> = const { RefCell::new(Vec::new()) };
   /// How many of them are alive: with none, there is nothing to settle,
   /// and a filesystem call asks no more than this.
   static LIVE: Cell<usize> = const { Cell::new(0) };
+  /// Buffers left behind by ended file streams, for the next ones.
+  static BUFS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_buf() -> Vec<u8> {
+  BUFS.with(|bufs| bufs.borrow_mut().pop()).unwrap_or_default()
+}
+
+fn return_buf(mut buf: Vec<u8>) {
+  if buf.capacity() == 0 || buf.capacity() > 2 * FLUSH {
+    return;
+  }
+  buf.clear();
+  BUFS.with(|bufs| {
+    let mut bufs = bufs.borrow_mut();
+    if bufs.len() < SPARE_BUFS {
+      bufs.push(buf);
+    }
+  });
 }
 
 /// Whether any buffer is alive on this thread.
@@ -53,6 +75,11 @@ pub(crate) fn any() -> bool {
 impl Drop for Gathered {
   fn drop(&mut self) {
     LIVE.with(|live| live.set(live.get() - 1));
+    return_buf(std::mem::take(self.spare.get_mut()));
+    let buf = std::mem::take(self.buf.get_mut());
+    if buf.is_empty() {
+      return_buf(buf);
+    }
   }
 }
 
@@ -125,13 +152,14 @@ impl Gathered {
   /// then waits for it ([`is_full`](Self::is_full) holds the next write
   /// back), so a stream holds at most two buffers.
   pub(crate) fn push(self: &Rc<Self>, at: u64, data: &[u8]) {
-    count(|stats| stats.writes_gathered += 1);
+    bump(Stat::WritesGathered);
     let full = {
       let mut buf = self.buf.borrow_mut();
       if buf.is_empty() {
         self.offset.set(at);
         if buf.capacity() == 0 {
-          *buf = std::mem::take(&mut *self.spare.borrow_mut());
+          let spare = std::mem::take(&mut *self.spare.borrow_mut());
+          *buf = if spare.capacity() > 0 { spare } else { take_buf() };
         }
       }
       buf.extend_from_slice(data);
@@ -144,11 +172,13 @@ impl Gathered {
 
   /// Gives the kernel what the buffer holds.
   pub(crate) fn flush(self: &Rc<Self>) {
-    let buf = std::mem::take(&mut *self.buf.borrow_mut());
-    if buf.is_empty() {
-      *self.buf.borrow_mut() = buf;
-      return;
-    }
+    let buf = {
+      let mut slot = self.buf.borrow_mut();
+      if slot.is_empty() {
+        return;
+      }
+      std::mem::take(&mut *slot)
+    };
     let at = self.offset.get();
     self.offset.set(at + buf.len() as u64);
     self.in_flight.set(self.in_flight.get() + 1);
@@ -158,7 +188,7 @@ impl Gathered {
   /// Writes `buf` at `at`, and all of it: what a short write leaves is
   /// written again.
   fn write(self: &Rc<Self>, at: u64, buf: Vec<u8>) {
-    count(|stats| stats.flushes += 1);
+    bump(Stat::Flushes);
     let me = Rc::clone(self);
     // The task runs whether or not its handle is kept.
     let _task = api::write_at(&self.file, buf, at).when_done(
@@ -209,12 +239,15 @@ impl Gathered {
 
   /// The stream has ended: flushes, and runs `ended` once every write has
   /// come back.
-  pub(crate) fn end(self: &Rc<Self>, ended: Ended) {
+  pub(crate) fn end(
+    self: &Rc<Self>,
+    ended: impl FnOnce(Option<io::Error>) + 'static,
+  ) {
     self.flush();
     if self.in_flight.get() == 0 {
       ended(self.error.take());
     } else {
-      self.ended.set(Some(ended));
+      self.ended.set(Some(Box::new(ended)));
     }
   }
 
