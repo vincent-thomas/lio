@@ -8,6 +8,10 @@
 //! A slot whose generation would wrap is retired for good and replaced by a
 //! fresh one, so stale keys never resolve and the capacity stays the same.
 
+// A key packs its slot and its generation into the 64 bits of a kernel's
+// `user_data`, with nothing to spare.
+const _: () = assert!(size_of::<SlabKey>() == size_of::<u64>());
+
 /// A generational index into a slab.
 ///
 /// Combines a slot index with a generation counter to detect stale references.
@@ -27,7 +31,9 @@ impl SlabKey {
   /// Unpack from a u64.
   #[inline]
   pub fn from_u64(packed: u64) -> Self {
-    Self { slot: packed as u32, generation: (packed >> 32) as u32 }
+    let key = Self { slot: packed as u32, generation: (packed >> 32) as u32 };
+    assert_eq!(key.as_u64(), packed, "a key unpacks to what was packed");
+    key
   }
 
   /// Returns the slot index.
@@ -138,6 +144,11 @@ impl<T> SlotPool<T> {
   #[inline]
   pub(crate) fn peek_free(&self) -> Option<u32> {
     if self.free_head != u32::MAX {
+      assert!(
+        (self.free_head as usize) < self.slots.len() + self.spares.len(),
+        "slot pool: the free list names slot {}, which does not exist",
+        self.free_head
+      );
       Some(self.free_head)
     } else if self.next_slot < self.capacity {
       Some(self.next_slot)
@@ -157,8 +168,16 @@ impl<T> SlotPool<T> {
     if self.free_head == slot_idx {
       self.free_head = self.at(slot_idx).next_free;
     } else {
+      // `peek_free` offers a fresh slot only once the free list is empty.
+      assert_eq!(
+        slot_idx, self.next_slot,
+        "slot pool: committed slot {slot_idx}, which peek_free did not offer"
+      );
+      assert_eq!(self.free_head, u32::MAX);
+      assert!(self.next_slot < self.capacity);
       self.next_slot += 1;
     }
+    assert_ne!(self.free_head, slot_idx, "slot pool: the free list loops");
     let slot = self.at(slot_idx);
     slot.status = Status::Occupied;
     SlabKey { slot: slot_idx, generation: slot.generation }
@@ -173,7 +192,13 @@ impl<T> SlotPool<T> {
   /// The key a free slot will have once [`commit`](Self::commit)ted.
   #[inline]
   pub(crate) fn pending_key(&mut self, slot_idx: u32) -> SlabKey {
-    SlabKey { slot: slot_idx, generation: self.at(slot_idx).generation }
+    let slot = self.at(slot_idx);
+    assert_eq!(
+      slot.status,
+      Status::Free,
+      "slot pool: slot {slot_idx} is taken"
+    );
+    SlabKey { slot: slot_idx, generation: slot.generation }
   }
 
   /// Allocates a slot after `init` has prepared its state.
@@ -245,6 +270,11 @@ impl<T> SlotPool<T> {
       None => slot.status = Status::Exhausted,
     }
     self.retired += 1;
+    // Each retired slot is one allocated so far.
+    assert!(
+      self.retired as usize <= self.next_slot as usize + self.spares.len()
+    );
+    assert!(self.get_mut(key).is_none(), "a retired key stops resolving");
     Some(removed)
   }
 
@@ -271,8 +301,11 @@ impl<T> SlotPool<T> {
          twice, or while in use)"
       ),
     };
+    // Paired with the count `retire_with` keeps: the slot was retired.
+    assert!(self.retired > 0, "slot pool: released more slots than retired");
     self.retired -= 1;
     if let Some(free) = free {
+      assert_eq!(self.at(free).status, Status::Free);
       self.at(free).next_free = self.free_head;
       self.free_head = free;
     }
@@ -292,6 +325,9 @@ impl<T> SlotPool<T> {
       state,
       status: Status::Free,
     }));
+    // Past the slots: the index reaches the spare just added.
+    assert!(index as usize >= self.slots.len());
+    assert_eq!(self.at(index).status, Status::Free);
     Some(index)
   }
 
@@ -359,6 +395,7 @@ impl<T> SlotPool<T> {
 
   /// Calls `f` on the state of every occupied slot.
   pub(crate) fn for_each_occupied(&mut self, mut f: impl FnMut(&mut T)) {
+    assert!(self.next_slot <= self.capacity);
     let spares = self.spares.iter_mut().map(|spare| &mut **spare);
     for slot in self.slots[..self.next_slot as usize].iter_mut().chain(spares) {
       if slot.occupied() {
@@ -378,15 +415,29 @@ impl<T> SlotPool<T> {
     let slots = self.slots[..self.next_slot as usize].iter_mut().zip(0..);
     let spares = self.spares.iter_mut().map(|spare| &mut **spare);
     let spares = spares.zip(first_spare..);
+    // The slots retired and not released, to check against `retired`.
+    let mut retired_count: u32 = 0;
     for (slot, index) in slots.chain(spares) {
       let generation = match slot.status {
-        Status::Occupied | Status::Exhausted => slot.generation,
-        // Retiring moved the slot on to its next generation.
-        Status::Retired => slot.generation - 1,
+        Status::Occupied => slot.generation,
+        Status::Exhausted => {
+          retired_count += 1;
+          slot.generation
+        }
+        Status::Retired => {
+          retired_count += 1;
+          // Retiring moved the slot on to its next generation.
+          assert!(slot.generation > 0, "a retired slot has moved on");
+          slot.generation - 1
+        }
         Status::Free | Status::Spent => continue,
       };
       f(SlabKey { slot: index, generation }, &mut slot.state);
     }
+    assert_eq!(
+      retired_count, self.retired,
+      "slot pool: miscounted retirements"
+    );
   }
 }
 

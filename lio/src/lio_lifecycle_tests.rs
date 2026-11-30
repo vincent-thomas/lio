@@ -33,6 +33,9 @@ use crate::model::{Cx, Next, OpModel, OpStream, Ticket};
 
 /// A stream ends after this many items, or at its first error.
 const STREAM_ITEMS: u32 = 3;
+/// How many rounds `finish` drives a run before it calls it stuck. A round
+/// finishes a step of every op, and no op takes more than a few.
+const ROUNDS_MAX: usize = 16;
 const EIO: isize = -5;
 
 /// Logs its tag when dropped.
@@ -360,6 +363,31 @@ impl Harness {
     }
   }
 
+  /// Completes what is in flight, runs the driver, lets time pass and polls
+  /// every consumer, round after round, until nothing is in flight and
+  /// every consumer is done.
+  fn drive_to_idle(&mut self) {
+    for _ in 0..ROUNDS_MAX {
+      for index in 0..self.ops.len() {
+        for id in self.in_flight(index) {
+          self.ops[index].results.push(0);
+          self.backend.complete(id, 0);
+        }
+      }
+      self.lio().try_run().unwrap();
+      self.lio().advance_time_by_ticks(1_000);
+      self.poll();
+      self.observe();
+      self.check_deliveries();
+      let idle = self.backend.in_flight().is_empty()
+        && self.ops.iter().all(|op| op.consumer.is_none());
+      if idle {
+        return;
+      }
+    }
+    panic!("still running after {ROUNDS_MAX} rounds");
+  }
+
   /// Drives everything still running to the end, then checks what each
   /// op delivered, that every op model was dropped exactly once, that the
   /// backend was asked to cancel what was dropped mid-flight, and that
@@ -369,24 +397,7 @@ impl Harness {
     // was delivered before, and the drops, can be checked.
     let driver_dropped = self.lio.is_none();
     if !driver_dropped {
-      for _ in 0..16 {
-        for index in 0..self.ops.len() {
-          for id in self.in_flight(index) {
-            self.ops[index].results.push(0);
-            self.backend.complete(id, 0);
-          }
-        }
-        self.lio().try_run().unwrap();
-        self.lio().advance_time_by_ticks(1_000);
-        self.poll();
-        self.observe();
-        self.check_deliveries();
-        let idle = self.backend.in_flight().is_empty()
-          && self.ops.iter().all(|op| op.consumer.is_none());
-        if idle {
-          break;
-        }
-      }
+      self.drive_to_idle();
       let lio = self.lio.take().unwrap();
       lio.try_run().unwrap();
       assert!(!lio.is_full(), "every slot is free again");

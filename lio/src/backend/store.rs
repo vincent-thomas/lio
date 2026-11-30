@@ -41,13 +41,15 @@ impl OpStore {
 
   /// Creates a new OpStore with the specified capacity.
   pub fn with_capacity(cap: usize) -> OpStore {
-    OpStore {
+    let store = OpStore {
       slots: SlotPool::with_capacity(cap, || StoreSlot {
         registration: MaybeUninit::uninit(),
         model_bump: Bump::new(),
         lease: Keep::new(),
       }),
-    }
+    };
+    assert_eq!(store.is_full(), cap == 0, "a new store has all its slots free");
+    store
   }
 
   /// Inserts an operation built using the slot's model-lifetime bump arena.
@@ -264,6 +266,7 @@ impl OpStore {
         std::ptr::drop_in_place(
           (*slots).state_mut(slot_idx).registration.as_mut_ptr(),
         );
+        (*slots).assert_free(slot_idx);
       }
       return None;
     }
@@ -273,7 +276,9 @@ impl OpStore {
     std::mem::forget(guard);
     // SAFETY: `slots` still points at this store's pool, and the slot is the
     // free one `peek_free` returned.
-    unsafe { (*slots).commit(slot_idx) };
+    let committed = unsafe { (*slots).commit(slot_idx) };
+    // Paired with `pending_key`: `submit` was handed the id that resolves.
+    assert_eq!(committed, key, "the slot was committed under another key");
     Some(id)
   }
 
