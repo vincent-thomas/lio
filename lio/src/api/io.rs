@@ -135,7 +135,7 @@ impl Driver for Lio {
 /// use lio::model::Join;
 ///
 /// let lio = lio::Lio::new(8).unwrap();
-/// let _ = Join::new(api::nop().with_lio(&lio), api::nop());
+/// let _ = Join::new((api::nop().with_lio(&lio), api::nop()));
 /// ```
 impl<T: OpModel> OpModel for Io<T, Installed> {
   type Item = T::Item;

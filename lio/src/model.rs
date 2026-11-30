@@ -136,7 +136,7 @@ pub enum Step<T> {
 /// use std::time::Duration;
 ///
 /// // An interval never has "a result" for the join to wait for.
-/// let _ = Join::new(api::interval(Duration::from_secs(1)), api::nop());
+/// let _ = Join::new((api::interval(Duration::from_secs(1)), api::nop()));
 /// ```
 ///
 /// Starting a stream consumes it, so a running one cannot be started again
@@ -826,52 +826,124 @@ impl<Req, Out> Leaf<Req, Out> {
 // Composites
 // ============================================================================
 
-/// Runs two models at the same time and produces both items.
+/// Runs models at the same time and produces all their items, in order.
 ///
-/// Both are polled in the same call, so their operations are in flight
-/// together.
+/// `T` is a tuple of 2 to 12 [`OpModel`]s. They are all polled in the same
+/// call, so their operations are in flight together, and each is dropped
+/// as soon as it is done. [`join!`](crate::join!) makes one ready to run.
+///
+/// ```
+/// use lio::api;
+/// use lio::model::Join;
+///
+/// let _: Join<(_, _, _)> = Join::new((api::nop(), api::nop(), api::nop()));
+/// ```
 #[must_use = "an operation does nothing until it is run or polled"]
-pub struct Join<A: OpModel, B: OpModel> {
-  a: Side<A>,
-  b: Side<B>,
+pub struct Join<T: JoinModels> {
+  state: T::State,
 }
 
-enum Side<M: OpModel> {
-  Running(M),
-  Finished(M::Item),
-  Taken,
+/// The models a [`Join`] runs: a tuple of 2 to 12 [`OpModel`]s.
+///
+/// Implemented for those tuples only.
+pub trait JoinModels: JoinState {
+  /// One item per model, in the same order.
+  type Items;
 }
 
-impl<M: OpModel> Side<M> {
-  fn poll(&mut self, cx: &mut Cx<'_>) {
-    if let Side::Running(model) = self
-      && let Step::Done(item) = model.poll(cx)
-    {
-      *self = Side::Finished(item);
+/// What a [`Join`] keeps of its models while they run. Private, so only
+/// the tuples here are [`JoinModels`].
+trait JoinState {
+  /// Each model while it runs, and its item once it is done.
+  type State;
+
+  fn start(self) -> Self::State;
+}
+
+impl<T: JoinModels> Join<T> {
+  pub fn new(models: T) -> Self {
+    Self { state: models.start() }
+  }
+}
+
+/// Polls `model` if it is still running, and keeps its item once it is
+/// done, dropping the model.
+fn poll_side<M: OpModel>(
+  (model, item): &mut (Option<M>, Option<M::Item>),
+  cx: &mut Cx<'_>,
+) {
+  if let Some(running) = model
+    && let Step::Done(done) = running.poll(cx)
+  {
+    *item = Some(done);
+    *model = None;
+  }
+}
+
+macro_rules! join_models {
+  ($($model:ident $item:ident $i:tt),+) => {
+    impl<$($model: OpModel),+> JoinState for ($($model,)+) {
+      type State = ($((Option<$model>, Option<$model::Item>),)+);
+
+      fn start(self) -> Self::State {
+        ($((Some(self.$i), None),)+)
+      }
     }
-  }
-}
 
-impl<A: OpModel, B: OpModel> Join<A, B> {
-  pub fn new(a: A, b: B) -> Self {
-    Self { a: Side::Running(a), b: Side::Running(b) }
-  }
-}
-
-impl<A: OpModel, B: OpModel> OpModel for Join<A, B> {
-  type Item = (A::Item, B::Item);
-
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    self.a.poll(cx);
-    self.b.poll(cx);
-    if !matches!((&self.a, &self.b), (Side::Finished(_), Side::Finished(_))) {
-      return Step::Pending;
+    impl<$($model: OpModel),+> JoinModels for ($($model,)+) {
+      type Items = ($($model::Item,)+);
     }
-    let a = std::mem::replace(&mut self.a, Side::Taken);
-    let b = std::mem::replace(&mut self.b, Side::Taken);
-    let (Side::Finished(a), Side::Finished(b)) = (a, b) else {
-      unreachable!("both sides were finished above");
-    };
-    Step::Done((a, b))
-  }
+
+    impl<$($model: OpModel),+> OpModel for Join<($($model,)+)> {
+      type Item = ($($model::Item,)+);
+
+      fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+        $(poll_side(&mut self.state.$i, cx);)+
+        if !($(self.state.$i.1.is_some())&&+) {
+          return Step::Pending;
+        }
+        let ($(Some($item),)+) = ($(self.state.$i.1.take(),)+) else {
+          unreachable!("every model was done above");
+        };
+        Step::Done(($($item,)+))
+      }
+    }
+  };
+}
+
+join_models!(A a 0, B b 1);
+join_models!(A a 0, B b 1, C c 2);
+join_models!(A a 0, B b 1, C c 2, D d 3);
+join_models!(A a 0, B b 1, C c 2, D d 3, E e 4);
+join_models!(A a 0, B b 1, C c 2, D d 3, E e 4, F f 5);
+join_models!(A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6);
+join_models!(A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6, H h 7);
+join_models!(A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6, H h 7, I i 8);
+join_models!(A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6, H h 7, I i 8, J j 9);
+join_models!(A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6, H h 7, I i 8, J j 9, K k 10);
+join_models!(A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6, H h 7, I i 8, J j 9, K k 10, L l 11);
+
+/// Runs models at the same time and produces all their items, in order,
+/// as an [`Io`](crate::api::Io) of a [`Join`].
+///
+/// Takes 2 to 12 [`OpModel`]s: lio's operations, or models of your own.
+///
+/// ```
+/// use lio::api;
+///
+/// # let lio = lio::Lio::new_with_backend(lio::backend::testing::ScriptedBackend::auto(0), 4).unwrap();
+/// lio::join!(api::nop(), api::nop(), api::nop())
+///   .with_lio(&lio)
+///   .when_done(|(a, b, c)| {
+///     a.unwrap();
+///     b.unwrap();
+///     c.unwrap();
+///   });
+/// while lio.try_run().unwrap() > 0 {}
+/// ```
+#[macro_export]
+macro_rules! join {
+  ($first:expr, $($rest:expr),+ $(,)?) => {
+    $crate::api::run($crate::model::Join::new(($first, $($rest,)+)))
+  };
 }

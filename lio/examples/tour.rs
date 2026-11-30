@@ -201,9 +201,9 @@ fn sockets(lio: &Lio) -> io::Result<()> {
     let addr = listener.local_addr()?;
 
     // Accepting and connecting at the same time: every `Io` is a model,
-    // and `api::join` runs two models together until both are done.
+    // and `lio::join!` runs models together until all are done.
     let (accepted, client) =
-      api::join(listener.accept(), TcpStream::connect(addr)).await;
+      lio::join!(listener.accept(), TcpStream::connect(addr)).await;
     let ((server, peer), client) = (accepted?, client?);
     println!("accepted a connection from {peer}");
 
@@ -325,7 +325,7 @@ fn models(lio: &Lio, dir: &Path) -> io::Result<()> {
 
     // Models nest: lio's own `copy` is one, and so is a join of two.
     let (copied, stat) =
-      api::join(lio::io::copy(&source, &copy), api::fstat(&source)).await;
+      lio::join!(lio::io::copy(&source, &copy), api::fstat(&source)).await;
     assert_eq!((copied?, stat?.size), (10, 10));
 
     // Work that produces several items is an `OpStream`. Starting it
