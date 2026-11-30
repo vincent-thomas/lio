@@ -233,6 +233,15 @@ struct Registration {
   /// there has the OS look again. An operation that finds the descriptor
   /// not ready takes the direction out.
   unreported: Interest,
+  /// Directions where a non-blocking poll recently found a parked operation
+  /// ready immediately, so trying the syscall before parking is likely to
+  /// succeed without paying for a poller wait. Cleared on `EAGAIN`.
+  speculate: Interest,
+  /// Consecutive speculative reads that returned `EAGAIN`, used to back off
+  /// before probing again.
+  read_misses: u8,
+  /// Non-blocking ready polls left to skip before setting `speculate` again.
+  read_skip: u8,
   readers: VecDeque<OpKey>,
   writers: VecDeque<OpKey>,
 }
@@ -245,6 +254,9 @@ impl Registration {
       key,
       watched: Interest::NONE,
       unreported: Interest::NONE,
+      speculate: Interest::NONE,
+      read_misses: 0,
+      read_skip: 0,
       readers: VecDeque::new(),
       writers: VecDeque::new(),
     }
@@ -482,28 +494,45 @@ impl Poller {
   /// Whether `op`, a read, would find its descriptor not ready, or an event
   /// is on its way to say it is: trying it first would only cost a system
   /// call. Anything else is tried.
-  fn event_due(&self, op: &Op) -> bool {
+  ///
+  /// Also returns whether a speculative `Op::Recv` currently has non-zero miss
+  /// backoff that should be cleared if it succeeds.
+  fn check_event_due(&self, op: &Op) -> (bool, bool) {
     // An offset is for a file, which never waits: it is tried, and fails
     // there on anything else.
     if matches!(
       op,
       Op::Read { offset: Some(_), .. } | Op::Write { offset: Some(_), .. }
     ) {
-      return false;
+      return (false, false);
     }
     let Some((resource, interest)) = Self::waits_on(op) else {
-      return false;
+      return (false, false);
     };
     // A read is what finds an empty descriptor: a send almost always has
     // room, and looking its descriptor up would cost every send.
     if !interest.is_readable() {
-      return false;
+      return (false, false);
     }
-    self.registrations.get(&resource.as_raw_fd()).is_some_and(|registration| {
-      registration.is_for(resource)
-        && registration.watched.contains(interest)
-        && !registration.unreported.contains(interest)
-    })
+    let may_speculate = matches!(op, Op::Recv { .. });
+    match self.registrations.get(&resource.as_raw_fd()) {
+      Some(registration)
+        if registration.is_for(resource)
+          && registration.watched.contains(interest)
+          && !registration.unreported.contains(interest) =>
+      {
+        if may_speculate && registration.speculate.contains(interest) {
+          (false, registration.read_misses > 0)
+        } else {
+          (true, false)
+        }
+      }
+      _ => (false, false),
+    }
+  }
+
+  fn event_due(&self, op: &Op) -> bool {
+    self.check_event_due(op).0
   }
 
   /// Records that `op` found its descriptor not ready: if it becomes ready,
@@ -517,6 +546,21 @@ impl Poller {
       && registration.is_for(resource)
     {
       registration.unreported = registration.unreported.without(interest);
+      if interest.is_readable() && registration.speculate.contains(interest) {
+        registration.speculate = registration.speculate.without(interest);
+        registration.read_misses = (registration.read_misses + 1).min(6);
+        registration.read_skip = (1u8 << registration.read_misses) - 1;
+      }
+    }
+  }
+
+  /// Resets speculative read backoff once a probe succeeds.
+  fn reset_read_backoff(&mut self, op: &Op) {
+    if let Op::Recv { fd, .. } = op
+      && let Some(registration) = self.registrations.get_mut(&fd.as_raw_fd())
+      && registration.is_for(fd)
+    {
+      registration.read_misses = 0;
     }
   }
 
@@ -1129,18 +1173,24 @@ impl Poller {
       Op::Recv { .. } => {}
       // One buffer, the common case: sent without asking the descriptor
       // anything first.
-      Op::Send { fd, msg, flags }
-        if msg.buf_count.get() == 1 && msg.to.is_none() =>
-      {
+      Op::Send { fd, msg, flags } if msg.buf_count.get() == 1 => {
         // SAFETY: the message's one buffer stays live until this call
         // returns.
         let buf = unsafe { msg.bufs.as_ref() };
-        return match Self::send_one(
-          fd.as_raw_fd(),
-          buf.ptr.as_ptr(),
-          buf.len,
-          crate::backend::native::send_flags(*flags),
-        ) {
+        let os_flags = crate::backend::native::send_flags(*flags);
+        let result = match msg.to {
+          None => {
+            Self::send_one(fd.as_raw_fd(), buf.ptr.as_ptr(), buf.len, os_flags)
+          }
+          Some(to) => Self::sendto_one(
+            fd.as_raw_fd(),
+            buf.ptr.as_ptr(),
+            buf.len,
+            os_flags,
+            to,
+          ),
+        };
+        return match result {
           Some(result) => Now::Done(result),
           None => Now::NotReady,
         };
@@ -1206,6 +1256,49 @@ impl Poller {
     Some(done as isize)
   }
 
+  /// Sends one buffer to `to` without waiting, like [`send_one`](Self::send_one).
+  fn sendto_one(
+    fd: RawFd,
+    bytes: *const u8,
+    len: usize,
+    flags: i32,
+    to: std::net::SocketAddr,
+  ) -> Option<isize> {
+    let (storage, addrlen) =
+      crate::backend::impls::sockaddr::socket_addr_to_storage(to);
+    let addr = (&storage as *const libc::sockaddr_storage).cast();
+    let sent = syscall!(raw sendto(
+      fd,
+      bytes.cast(),
+      len,
+      flags | libc::MSG_DONTWAIT,
+      addr,
+      addrlen
+    ));
+    if sent == EAGAIN_NEG || sent == EWOULDBLOCK_NEG {
+      return None;
+    }
+    if sent < 0 || sent as usize >= len {
+      return Some(sent);
+    }
+    let mode = syscall!(raw fcntl(fd, libc::F_GETFL));
+    if mode < 0 || mode & libc::O_NONBLOCK as isize != 0 {
+      return Some(sent);
+    }
+    let mut done = sent as usize;
+    while done < len {
+      // SAFETY: `done` is within the buffer, which stays live for the call.
+      let rest = unsafe { bytes.add(done) };
+      let more =
+        syscall!(raw sendto(fd, rest.cast(), len - done, flags, addr, addrlen));
+      if more <= 0 {
+        break;
+      }
+      done += more as usize;
+    }
+    Some(done as isize)
+  }
+
   fn exec_op_with_socket_flags(op: &Op, socket_flags: i32) -> isize {
     use crate::backend::op::Op;
 
@@ -1264,20 +1357,46 @@ impl Poller {
         )
       }
 
-      // One buffer and no address to report, the common case, is a plain
-      // receive: no message header to build, and a cheaper call.
-      Op::Recv { fd, msg, flags }
-        if msg.buf_count.get() == 1 && msg.from.is_none() =>
-      {
+      // One buffer, the common case, is a plain `recv` or `recvfrom`: no
+      // message header or iovec array to build.
+      Op::Recv { fd, msg, flags } if msg.buf_count.get() == 1 => {
         // SAFETY: the message's one buffer stays live until this call
         // returns.
         let buf = unsafe { msg.bufs.as_ref() };
-        syscall!(raw recv(
-          fd.as_raw_fd(),
-          buf.ptr.as_ptr().cast(),
-          buf.len,
-          crate::backend::native::recv_flags(*flags) | socket_flags
-        ))
+        let os_flags =
+          crate::backend::native::recv_flags(*flags) | socket_flags;
+        match msg.from {
+          None => syscall!(raw recv(
+            fd.as_raw_fd(),
+            buf.ptr.as_ptr().cast(),
+            buf.len,
+            os_flags
+          )),
+          Some(out) => {
+            // SAFETY: `sockaddr_storage` is POD and may be zero-initialized.
+            let mut storage =
+              unsafe { std::mem::zeroed::<libc::sockaddr_storage>() };
+            let mut len =
+              std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let result = syscall!(raw recvfrom(
+              fd.as_raw_fd(),
+              buf.ptr.as_ptr().cast(),
+              buf.len,
+              os_flags,
+              (&mut storage as *mut libc::sockaddr_storage).cast(),
+              &mut len
+            ));
+            if result >= 0
+              && let Ok(addr) = Self::raise_socket_addr(&storage, len)
+            {
+              // SAFETY: `out` points to operation-owned output storage.
+              unsafe {
+                *out.as_ptr() = addr;
+              }
+            }
+            result
+          }
+        }
       }
 
       Op::Recv { fd, msg, flags } => {
@@ -1305,19 +1424,33 @@ impl Poller {
         result
       }
 
-      // As for a receive: one buffer and no address to send to.
-      Op::Send { fd, msg, flags }
-        if msg.buf_count.get() == 1 && msg.to.is_none() =>
-      {
+      // As for a receive: one buffer is a plain `send` or `sendto`.
+      Op::Send { fd, msg, flags } if msg.buf_count.get() == 1 => {
         // SAFETY: the message's one buffer stays live until this call
         // returns.
         let buf = unsafe { msg.bufs.as_ref() };
-        syscall!(raw send(
-          fd.as_raw_fd(),
-          buf.ptr.as_ptr().cast(),
-          buf.len,
-          crate::backend::native::send_flags(*flags) | socket_flags
-        ))
+        let os_flags =
+          crate::backend::native::send_flags(*flags) | socket_flags;
+        match msg.to {
+          None => syscall!(raw send(
+            fd.as_raw_fd(),
+            buf.ptr.as_ptr().cast(),
+            buf.len,
+            os_flags
+          )),
+          Some(to) => {
+            let (storage, addrlen) =
+              crate::backend::impls::sockaddr::socket_addr_to_storage(to);
+            syscall!(raw sendto(
+              fd.as_raw_fd(),
+              buf.ptr.as_ptr().cast(),
+              buf.len,
+              os_flags,
+              (&storage as *const libc::sockaddr_storage).cast(),
+              addrlen
+            ))
+          }
+        }
       }
 
       Op::Send { fd, msg, flags } => {
@@ -1520,14 +1653,23 @@ impl IoBackend for Poller {
       return unsafe { offered.finish(result) };
     }
     // One that is not valid is left for `start` to refuse.
-    if Self::validate_op(op).is_some() || self.event_due(op) {
+    if Self::validate_op(op).is_some() {
+      return offered.decline();
+    }
+    let (due, has_backoff) = self.check_event_due(op);
+    if due {
       return offered.decline();
     }
     match Self::perform_now(op) {
       // SAFETY: the call was made on this thread and has returned, so
       // nothing uses the operation's addresses any more, and the result is
       // the system call's own.
-      Now::Done(result) => unsafe { offered.finish(result) },
+      Now::Done(result) => {
+        if has_backoff {
+          self.reset_read_backoff(op);
+        }
+        unsafe { offered.finish(result) }
+      }
       Now::NotReady => {
         self.found_not_ready(op);
         offered.decline()
@@ -1614,6 +1756,7 @@ impl IoBackend for Poller {
       return Ok(());
     }
 
+    let nonblocking = timeout == Some(Duration::ZERO);
     // Immediate socket completions must not starve previously registered I/O.
     // Poll pending readiness too, without blocking delivery of ready results.
     let timeout = if reported { Some(Duration::ZERO) } else { timeout };
@@ -1670,6 +1813,7 @@ impl IoBackend for Poller {
       // A count is of what this event reports as readable.
       let bytes = bytes.filter(|_| ready.is_readable());
       if readers {
+        let had_readers = !registration.readers.is_empty();
         Self::serve(
           registration,
           Interest::READ,
@@ -1677,6 +1821,16 @@ impl IoBackend for Poller {
           &mut self.parked,
           done,
         );
+        // A non-blocking poll found a parked reader ready right away: data was
+        // already waiting, so let subsequent receives try once before parking,
+        // subject to backoff if recent probes hit `EAGAIN`.
+        if nonblocking && had_readers && registration.readers.is_empty() {
+          if registration.read_skip > 0 {
+            registration.read_skip -= 1;
+          } else {
+            registration.speculate |= Interest::READ;
+          }
+        }
       }
       if writers {
         Self::serve(

@@ -642,18 +642,20 @@ where
   let mut on_item = on_item;
   // Polled here first: a model that is done once the backend has performed
   // what it started never needs a slot.
-  let spawned = match lio.trial(model, &mut on_item) {
-    Trial::Finished => Spawned::Done,
-    Trial::Waiting(model, Some(home)) => Lio::adopt(
-      home,
-      move |arena| Registration::running_task(arena, model, on_item),
-      None,
-    ),
+  match lio.trial(model, &mut on_item) {
+    Trial::Finished => Task { lio: WeakLio::none(), spawned: Spawned::Done },
+    Trial::Waiting(model, Some(home)) => Task {
+      lio: lio.downgrade(),
+      spawned: Lio::adopt(
+        home,
+        move |arena| Registration::running_task(arena, model, on_item),
+        None,
+      ),
+    },
     Trial::Waiting(model, None) | Trial::Skipped(model) => {
-      lio.spawn(model, on_item)
+      Task { lio: lio.downgrade(), spawned: lio.spawn(model, on_item) }
     }
-  };
-  Task { lio: lio.downgrade(), spawned }
+  }
 }
 
 /// The future of a model: what an [`Io`](crate::api::Io) turns into. It
