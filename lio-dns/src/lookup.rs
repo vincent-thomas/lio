@@ -189,7 +189,7 @@ pub struct LookupIp {
 
 enum LookupIpState {
   Known(Option<Result<Vec<IpAddr>, Error>>),
-  Asking(Box<Join<Lookup, Lookup>>),
+  Asking(Box<Join<(Lookup, Lookup)>>),
 }
 
 impl LookupIp {
@@ -202,7 +202,7 @@ impl LookupIp {
     }
     let v4 = Lookup::new(Arc::clone(&config), host, RecordType::A);
     let v6 = Lookup::new(config, host, RecordType::AAAA);
-    Self { state: LookupIpState::Asking(Box::new(Join::new(v4, v6))) }
+    Self { state: LookupIpState::Asking(Box::new(Join::new((v4, v6)))) }
   }
 
   fn known(result: Result<Vec<IpAddr>, Error>) -> Self {

@@ -13,16 +13,16 @@ use crate::{Hosts, Resolver, ResolverConfig};
 /// Reads a `resolv.conf(5)` and a `hosts(5)` file into a [`Resolver`],
 /// from [`Resolver::system`] or [`Resolver::load`].
 pub struct LoadSystem {
-  files: Join<Io<ReadToString>, Io<ReadToString>>,
+  files: Join<(Io<ReadToString>, Io<ReadToString>)>,
 }
 
 impl LoadSystem {
   pub(crate) fn new(resolv_conf: &Path, hosts: &Path) -> Self {
     Self {
-      files: Join::new(
+      files: Join::new((
         fs::read_to_string(resolv_conf),
         fs::read_to_string(hosts),
-      ),
+      )),
     }
   }
 }

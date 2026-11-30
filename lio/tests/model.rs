@@ -193,10 +193,10 @@ fn copy_stops_at_the_first_error() {
 fn join_has_both_operations_in_flight_and_waits_for_both() {
   let (backend, lio) = scripted(4);
   let stdin = Resource::stdin();
-  let join = Join::new(
+  let join = Join::new((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
-  );
+  ));
   let (items, _task) = collect(&lio, join);
   lio.try_run().unwrap();
 
@@ -220,10 +220,10 @@ fn join_has_both_operations_in_flight_and_waits_for_both() {
 fn composites_nest() {
   let (backend, lio) = scripted(4);
   let (stdin, stdout) = (Resource::stdin(), Resource::stdout());
-  let model = Join::new(
+  let model = Join::new((
     lio::io::copy(&stdin, &stdout),
     api::write(&stdout, b"hi".to_vec()),
-  );
+  ));
   let (items, _task) = collect(&lio, model);
   lio.try_run().unwrap();
   assert_eq!(backend.in_flight().len(), 2);
@@ -242,10 +242,10 @@ fn composites_nest() {
 fn cancelling_a_task_cancels_what_it_has_in_flight() {
   let (backend, lio) = scripted(4);
   let stdin = Resource::stdin();
-  let join = Join::new(
+  let join = Join::new((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
-  );
+  ));
   let (items, task) = collect(&lio, join);
   lio.try_run().unwrap();
   let in_flight = backend.in_flight();
@@ -348,10 +348,10 @@ fn a_step_waiting_for_a_slot_is_never_submitted_once_its_model_is_dropped() {
   let (backend, lio) = scripted(1);
   let stdin = Resource::stdin();
   // One slot: the second read waits in the driver's queue.
-  let join = Join::new(
+  let join = Join::new((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
-  );
+  ));
   let (items, task) = collect(&lio, join);
   lio.try_run().unwrap();
   let first = backend.in_flight();
@@ -591,10 +591,10 @@ fn io_runs_a_model_of_your_own_like_one_of_lio_s() {
 fn a_model_doing_two_things_at_once_still_fits_one_slot() {
   let (backend, lio) = scripted(1);
   let stdin = Resource::stdin();
-  let join = Join::new(
+  let join = Join::new((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
-  );
+  ));
   let (items, _task) = collect(&lio, join);
 
   // The second read has no slot of its own to go to. It runs in the

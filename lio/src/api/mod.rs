@@ -28,7 +28,8 @@
 //! An [`Io`] is also an [`OpModel`](crate::model::OpModel): it goes
 //! straight into a [`Join`](crate::model::Join) or a model of your own,
 //! which polls it. [`run`] makes an `Io` of a model of your own, so it is run the
-//! same way, and [`run_stream`] does that for a stream.
+//! same way, and [`run_stream`] does that for a stream. [`join!`](crate::join!)
+//! runs several at once.
 //!
 //! # Buffer Ownership
 //!
@@ -113,17 +114,6 @@ pub fn run<M: crate::model::OpModel>(model: M) -> Io<M> {
 /// [`send`](IoStream::send) or [`send_with`](IoStream::send_with).
 pub fn run_stream<S: crate::model::OpStream>(stream: S) -> IoStream<S> {
   IoStream::from_op(stream)
-}
-
-/// Runs two models at the same time and produces both results.
-///
-/// [`Join`](crate::model::Join), ready to run.
-pub fn join<A, B>(a: A, b: B) -> Io<crate::model::Join<A, B>>
-where
-  A: crate::model::OpModel,
-  B: crate::model::OpModel,
-{
-  Io::from_op(crate::model::Join::new(a, b))
 }
 
 /// A no-op operation useful for driving and testing the runtime.

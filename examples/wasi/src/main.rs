@@ -252,7 +252,7 @@ async fn sockets() -> io::Result<()> {
 
   // Accepting and connecting at the same time.
   let (accepted, client) =
-    api::join(listener.accept(), TcpStream::connect(addr)).await;
+    lio::join!(listener.accept(), TcpStream::connect(addr)).await;
   let ((server, peer), client) = (accepted?, client?);
   assert!(peer.ip().is_loopback());
   assert_ne!(peer.port(), addr.port(), "the peer is the client's end");

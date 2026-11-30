@@ -3273,10 +3273,10 @@ mod tests {
     crate::time::pause(&lio);
     let done = Rc::new(Cell::new(0));
     let count = done.clone();
-    let both = Join::new(
+    let both = Join::new((
       Sleep::new(Duration::from_millis(1)),
       Sleep::new(Duration::from_millis(2)),
-    );
+    ));
     lio.spawn(both, move |(first, second)| {
       assert!(first.is_ok() && second.is_ok());
       count.set(count.get() + 1);
@@ -3485,7 +3485,7 @@ mod tests {
   fn a_slot_whose_result_could_not_be_read_goes_back_on_the_next_run() {
     let (backend, lio) = lio(2);
     // The nop takes the model's slot, and the failing one a slot of its own.
-    lio.spawn(Join::new(Nop::new(), Failing::new()), |_| true);
+    lio.spawn(Join::new((Nop::new(), Failing::new())), |_| true);
     backend.complete_all(0);
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       lio.try_run().unwrap();
