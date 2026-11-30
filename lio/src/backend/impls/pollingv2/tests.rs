@@ -3,6 +3,7 @@
 use super::{Interest, ReadinessPoll};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 // Helper utilities
@@ -802,61 +803,28 @@ mod persistent_registrations {
   }
 }
 
-/// RAII wrapper for a socket file descriptor
-pub struct OwnedSocket(RawFd);
-
-impl AsRawFd for OwnedSocket {
-  fn as_raw_fd(&self) -> RawFd {
-    self.0
-  }
+/// A connected pair of nonblocking Unix stream sockets.
+pub fn create_socket_pair() -> io::Result<(UnixStream, UnixStream)> {
+  let (a, b) = UnixStream::pair()?;
+  a.set_nonblocking(true)?;
+  b.set_nonblocking(true)?;
+  Ok((a, b))
 }
 
-impl Drop for OwnedSocket {
-  fn drop(&mut self) {
-    let _ = syscall!(close(self.0));
-  }
-}
-
-/// Create a pair of connected sockets (Unix domain socket pair)
-pub fn create_socket_pair() -> io::Result<(OwnedSocket, OwnedSocket)> {
-  let mut fds = [0i32; 2];
-
-  let _ = syscall!(socketpair(
-    libc::AF_UNIX,
-    libc::SOCK_STREAM,
-    0,
-    fds.as_mut_ptr()
-  ))?;
-
-  Ok((OwnedSocket(fds[0]), OwnedSocket(fds[1])))
-}
-
-/// Make a file descriptor non-blocking
-pub fn make_nonblocking(fd: RawFd) -> io::Result<()> {
-  let flags = syscall!(fcntl(fd, libc::F_GETFL))?;
-  syscall!(fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK))?;
-  Ok(())
-}
-
-fn zeroed_events<E: Clone>(len: usize) -> Vec<E> {
-  // SAFETY: these tests allocate OS event buffers exactly the same way the
-  // backend does; the native event structs are plain C event records that are
-  // valid when zero-initialized before the poller fills them in.
-  let zeroed_event = unsafe { std::mem::zeroed() };
-  vec![zeroed_event; len]
+fn zeroed_events<E>(len: usize) -> Vec<E> {
+  (0..len)
+    // SAFETY: the native event structs are plain C event records, valid
+    // when zero-initialized before the poller fills them in.
+    .map(|_| unsafe { std::mem::zeroed() })
+    .collect()
 }
 
 // Focused test functions
 
 /// Test that adding read interest and waiting returns no events when no data is available
-pub fn test_add_read_no_data<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_add_read_no_data<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  make_nonblocking(fd1)?;
 
   let mut events = zeroed_events(16);
 
@@ -869,16 +837,10 @@ where
 }
 
 /// Test that read interest triggers when data is written
-pub fn test_read_becomes_ready<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_read_becomes_ready<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
   let fd2 = sock2.as_raw_fd();
-  make_nonblocking(fd1)?;
-  make_nonblocking(fd2)?;
 
   let mut events = zeroed_events(16);
 
@@ -902,14 +864,11 @@ where
 }
 
 /// Test that write interest triggers immediately (sockets are usually writable)
-pub fn test_write_immediately_ready<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_write_immediately_ready<P: ReadinessPoll>(
+  poller: P,
+) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  make_nonblocking(fd1)?;
 
   let mut events = zeroed_events(16);
 
@@ -933,14 +892,9 @@ where
 }
 
 /// Test adding both read and write interest simultaneously
-pub fn test_add_both_interests<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_add_both_interests<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  make_nonblocking(fd1)?;
 
   let mut events = zeroed_events(16);
 
@@ -965,14 +919,9 @@ where
 }
 
 /// Test deleting interest prevents further events
-pub fn test_delete_interest<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_delete_interest<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  make_nonblocking(fd1)?;
 
   let mut events = zeroed_events(16);
 
@@ -990,17 +939,11 @@ where
 }
 
 /// Test monitoring multiple file descriptors simultaneously
-pub fn test_multiple_fds<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_multiple_fds<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _) = create_socket_pair()?;
   let (sock2, _) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
   let fd2 = sock2.as_raw_fd();
-  make_nonblocking(fd1)?;
-  make_nonblocking(fd2)?;
 
   let mut events = zeroed_events(16);
 
@@ -1028,11 +971,9 @@ where
 }
 
 /// Test that deleting non-existent fd returns ENOENT error
-pub fn test_delete_nonexistent_fd<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_delete_nonexistent_fd<P: ReadinessPoll>(
+  poller: P,
+) -> io::Result<()> {
   // Delete a fd that was never registered - should fail with ENOENT
   let result = poller.delete(999);
 
@@ -1046,39 +987,10 @@ where
   Ok(())
 }
 
-// /// Test edge case: modifying same fd with different keys
-// pub fn test_reregister_same_fd<P>(poller: P) -> io::Result<()>
-// where
-//   P: ReadinessPoll,
-//   P::NativeEvent: Clone,
-// {
-//   let (sock1, _sock2) = create_socket_pair()?;
-//   let fd1 = sock1.as_raw_fd();
-//   make_nonblocking(fd1)?;
-//
-//   let mut events = zeroed_events(16);
-//
-//   // Add with key 1
-//   poller.add(fd1, 1, Interest::WRITE)?;
-//
-//   // Use modify to change to key 2 (add again should error)
-//   poller.modify(fd1, 2, Interest::WRITE)?;
-//
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   assert!(n >= 1, "Should get at least one event");
-//
-//   Ok(())
-// }
-
 /// Test that timeout works correctly when no events are ready
-pub fn test_timeout_no_events<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_timeout_no_events<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  make_nonblocking(fd1)?;
 
   let mut events = zeroed_events(16);
 
@@ -1100,14 +1012,9 @@ where
 }
 
 /// Test that zero timeout returns immediately
-pub fn test_zero_timeout<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_zero_timeout<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  make_nonblocking(fd1)?;
 
   let mut events = zeroed_events(16);
 
@@ -1126,11 +1033,7 @@ where
 }
 
 /// Test handling many file descriptors
-pub fn test_many_fds<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_many_fds<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let mut events = zeroed_events(128);
   let mut sockets = Vec::new();
 
@@ -1138,7 +1041,6 @@ where
   for i in 0..20 {
     let (sock, _) = create_socket_pair()?;
     let fd = sock.as_raw_fd();
-    make_nonblocking(fd)?;
 
     poller.add(fd, i, Interest::WRITE)?;
     sockets.push(sock);
@@ -1150,54 +1052,10 @@ where
   Ok(())
 }
 
-// /// Test that reads work with partial data
-// pub fn test_partial_read<P>(poller: P) -> io::Result<()>
-// where
-//   P: ReadinessPoll,
-//   P::NativeEvent: Clone,
-// {
-//   let (sock1, sock2) = create_socket_pair()?;
-//   let fd1 = sock1.as_raw_fd();
-//   let fd2 = sock2.as_raw_fd();
-//   make_nonblocking(fd1)?;
-//   make_nonblocking(fd2)?;
-//
-//   let mut events = zeroed_events(16);
-//
-//   // Write some data
-//   let data = b"hello world";
-//   let _ =
-//     syscall!(write(fd2, data.as_ptr() as *const libc::c_void, data.len()));
-//
-//   poller.add(fd1, 1, Interest::READ)?;
-//
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   assert_eq!(n, 1, "Should get read event");
-//
-//   // Read only partial data
-//   let mut buf = [0u8; 5];
-//   let ret =
-//     syscall!(read(fd1, buf.as_mut_ptr() as *mut libc::c_void, buf.len()))?;
-//   assert_eq!(ret, 5, "Should read 5 bytes");
-//
-//   // Re-arm interest with modify (ONESHOT requires re-registration after event)
-//   poller.modify(fd1, 2, Interest::READ)?;
-//
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   assert_eq!(n, 1, "Should still have more data to read");
-//
-//   Ok(())
-// }
-
 /// Test rapid add/delete cycles
-pub fn test_rapid_add_delete<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_rapid_add_delete<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  make_nonblocking(fd1)?;
 
   let mut events = zeroed_events(16);
 
@@ -1215,49 +1073,10 @@ where
   Ok(())
 }
 
-// /// Test modifying from read to write interest
-// pub fn test_modify_read_to_write<P>(poller: P) -> io::Result<()>
-// where
-//   P: ReadinessPoll,
-//   P::NativeEvent: Clone,
-// {
-//   let (sock1, sock2) = create_socket_pair()?;
-//   let fd1 = sock1.as_raw_fd();
-//   let fd2 = sock2.as_raw_fd();
-//   make_nonblocking(fd1)?;
-//   make_nonblocking(fd2)?;
-//
-//   let mut events = zeroed_events(16);
-//
-//   // Start with read interest (no data, won't trigger)
-//   poller.add(fd1, 1, Interest::READ)?;
-//
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(10)))?;
-//   assert_eq!(n, 0, "Should have no read events");
-//
-//   // Modify to write interest (should trigger immediately)
-//   poller.modify(fd1, 1, Interest::WRITE)?;
-//
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   assert!(n >= 1, "Should get write event");
-//
-//   let key = P::event_key(&events[0]);
-//   let interest = P::event_interest(&events[0]);
-//   assert_eq!(key, 1);
-//   assert!(interest.is_writable(), "Event should be writable");
-//
-//   Ok(())
-// }
-
 /// Test that closing a registered fd doesn't crash
-pub fn test_close_registered_fd<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_close_registered_fd<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  make_nonblocking(fd1)?;
 
   let mut events = zeroed_events(16);
 
@@ -1273,78 +1092,10 @@ where
   Ok(())
 }
 
-// /// Test multiple notifies in quick succession (single-threaded)
-// pub fn test_multiple_notifies<P>(poller: P) -> io::Result<()>
-// where
-//   P: ReadinessPoll,
-//   P::NativeEvent: Clone,
-// {
-//   let mut events = zeroed_events(16);
-//
-//   // Send multiple notifies in quick succession from the same thread
-//   poller.notify()?;
-//   poller.notify()?;
-//   poller.notify()?;
-//
-//   // Should handle multiple notifies without issue
-//   let start = std::time::Instant::now();
-//   let _n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   let elapsed = start.elapsed();
-//
-//   assert!(
-//     elapsed < Duration::from_millis(200),
-//     "Multiple notifies should still work correctly"
-//   );
-//
-//   Ok(())
-// }
-
-// /// Test modifying from write to read interest (opposite direction)
-// pub fn test_modify_write_to_read<P>(poller: P) -> io::Result<()>
-// where
-//   P: ReadinessPoll,
-//   P::NativeEvent: Clone,
-// {
-//   let (sock1, sock2) = create_socket_pair()?;
-//   let fd1 = sock1.as_raw_fd();
-//   let fd2 = sock2.as_raw_fd();
-//   make_nonblocking(fd1)?;
-//   make_nonblocking(fd2)?;
-//
-//   let mut events = zeroed_events(16);
-//
-//   // Start with write interest (should trigger immediately)
-//   poller.add(fd1, 1, Interest::WRITE)?;
-//
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   assert!(n >= 1, "Should get write event");
-//
-//   // Modify to read interest (no data, won't trigger)
-//   poller.modify(fd1, 1, Interest::READ)?;
-//
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(10)))?;
-//   assert_eq!(n, 0, "Should have no read events without data");
-//
-//   // Now write data to trigger read
-//   let data = b"test";
-//   let _ =
-//     syscall!(write(fd2, data.as_ptr() as *const libc::c_void, data.len()));
-//
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   assert_eq!(n, 1, "Should get read event after data written");
-//
-//   Ok(())
-// }
-
 /// Test re-adding a file descriptor after deletion
-pub fn test_readd_after_delete<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_readd_after_delete<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  make_nonblocking(fd1)?;
 
   let mut events = zeroed_events(16);
 
@@ -1366,16 +1117,12 @@ where
 }
 
 /// Test simultaneous read and write events on the same fd
-pub fn test_simultaneous_read_write<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_simultaneous_read_write<P: ReadinessPoll>(
+  poller: P,
+) -> io::Result<()> {
   let (sock1, sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
   let fd2 = sock2.as_raw_fd();
-  make_nonblocking(fd1)?;
-  make_nonblocking(fd2)?;
 
   let mut events = zeroed_events(16);
 
@@ -1402,16 +1149,10 @@ where
 }
 
 /// Test handling socket peer close (HUP/ERR conditions)
-pub fn test_peer_closed<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_peer_closed<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
   let fd2 = sock2.as_raw_fd();
-  make_nonblocking(fd1)?;
-  make_nonblocking(fd2)?;
 
   let mut events = zeroed_events(16);
 
@@ -1436,44 +1177,15 @@ where
   Ok(())
 }
 
-// /// Test modifying interest to none (both false) - edge case
-// pub fn test_modify_to_no_interest<P>(poller: P) -> io::Result<()>
-// where
-//   P: ReadinessPoll,
-//   P::NativeEvent: Clone,
-// {
-//   let (sock1, _sock2) = create_socket_pair()?;
-//   let fd1 = sock1.as_raw_fd();
-//   make_nonblocking(fd1)?;
-//
-//   let mut events = zeroed_events(16);
-//
-//   // Add with write interest
-//   poller.add(fd1, 1, Interest::WRITE)?;
-//
-//   // Modify to no interest (edge case - shouldn't get events)
-//   let none = Interest::NONE;
-//   poller.modify(fd1, 1, none)?;
-//
-//   let _n = poller.wait(&mut events, Some(Duration::from_millis(10)))?;
-//   // Should get no events or possibly still get events depending on implementation
-//   // This is mostly to ensure it doesn't crash
-//
-//   Ok(())
-// }
-
 /// Test buffer too small for all ready events
-pub fn test_buffer_smaller_than_ready_events<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_buffer_smaller_than_ready_events<P: ReadinessPoll>(
+  poller: P,
+) -> io::Result<()> {
   // Create 10 sockets, all will be immediately writable
   let mut sockets = Vec::new();
   for i in 0..10 {
     let (sock, _) = create_socket_pair()?;
     let fd = sock.as_raw_fd();
-    make_nonblocking(fd)?;
     poller.add(fd, i as u64, Interest::WRITE)?;
     sockets.push(sock);
   }
@@ -1497,57 +1209,12 @@ where
   Ok(())
 }
 
-// /// Test ONESHOT behavior - events should not re-deliver without re-arm
-// pub fn test_oneshot_no_redelivery<P>(poller: P) -> io::Result<()>
-// where
-//   P: ReadinessPoll,
-//   P::NativeEvent: Clone,
-// {
-//   let (sock1, sock2) = create_socket_pair()?;
-//   let fd1 = sock1.as_raw_fd();
-//   let fd2 = sock2.as_raw_fd();
-//   make_nonblocking(fd1)?;
-//   make_nonblocking(fd2)?;
-//
-//   let mut events = zeroed_events(16);
-//
-//   // Write data to make sock1 readable
-//   let data = b"hello";
-//   let _ =
-//     syscall!(write(fd2, data.as_ptr() as *const libc::c_void, data.len()));
-//
-//   // Add read interest with ONESHOT semantics
-//   poller.add(fd1, 1, Interest::READ)?;
-//
-//   // First wait should get the event
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   assert_eq!(n, 1, "Should get 1 read event on first wait");
-//   assert_eq!(P::event_key(&events[0]), 1);
-//
-//   // Second wait should NOT get the event again (ONESHOT means one-time delivery)
-//   // Even though data is still available to read
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   assert_eq!(n, 0, "ONESHOT: should not re-deliver event without re-arm");
-//
-//   // Re-arm with modify
-//   poller.modify(fd1, 1, Interest::READ)?;
-//
-//   // Now should get event again
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   assert_eq!(n, 1, "Should get event after re-arm");
-//
-//   Ok(())
-// }
-
 /// Test infinite timeout (None) - should wait indefinitely until event or notify
-pub fn test_wait_infinite_timeout<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_wait_infinite_timeout<P: ReadinessPoll>(
+  poller: P,
+) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  make_nonblocking(fd1)?;
 
   let mut events = zeroed_events(16);
 
@@ -1571,16 +1238,10 @@ where
 /// A descriptor has one registration. A second `add` is refused with
 /// `EEXIST` and leaves the first as it was: whoever needs to watch for more
 /// modifies it.
-pub fn test_add_duplicate_fd<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_add_duplicate_fd<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
   let fd2 = sock2.as_raw_fd();
-  make_nonblocking(fd1)?;
-  make_nonblocking(fd2)?;
 
   let mut events = zeroed_events(16);
 
@@ -1609,17 +1270,13 @@ where
 }
 
 /// Test same key used for different fds - verify key collision handling
-pub fn test_same_key_different_fds<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_same_key_different_fds<P: ReadinessPoll>(
+  poller: P,
+) -> io::Result<()> {
   let (sock1, _) = create_socket_pair()?;
   let (sock2, _) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
   let fd2 = sock2.as_raw_fd();
-  make_nonblocking(fd1)?;
-  make_nonblocking(fd2)?;
 
   let mut events = zeroed_events(16);
 
@@ -1648,14 +1305,9 @@ where
 }
 
 /// Test wait with empty event buffer (zero length slice)
-pub fn test_wait_empty_buffer<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_wait_empty_buffer<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  make_nonblocking(fd1)?;
 
   // Add writable fd
   poller.add(fd1, 1, Interest::WRITE)?;
@@ -1684,11 +1336,7 @@ where
 }
 
 /// Test adding invalid file descriptor (should fail gracefully)
-pub fn test_add_invalid_fd<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_add_invalid_fd<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   // Try to add invalid file descriptor (-1)
   let result = poller.add(-1, 1, Interest::READ);
 
@@ -1709,11 +1357,7 @@ where
 }
 
 /// Test using already-closed file descriptor
-pub fn test_add_closed_fd<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_add_closed_fd<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
 
@@ -1737,20 +1381,13 @@ where
 }
 
 /// Test edge key values (0, 1 and MAX): no key is reserved.
-pub fn test_edge_key_values<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_edge_key_values<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _) = create_socket_pair()?;
   let (sock2, _) = create_socket_pair()?;
   let (sock3, _) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
   let fd2 = sock2.as_raw_fd();
   let fd3 = sock3.as_raw_fd();
-  make_nonblocking(fd1)?;
-  make_nonblocking(fd2)?;
-  make_nonblocking(fd3)?;
 
   let mut events = zeroed_events(16);
 
@@ -1794,16 +1431,12 @@ where
 }
 
 /// Test that READ interest never returns events for write-only readiness
-pub fn test_read_interest_filtering<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_read_interest_filtering<P: ReadinessPoll>(
+  poller: P,
+) -> io::Result<()> {
   let (sock1, sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
   let fd2 = sock2.as_raw_fd();
-  make_nonblocking(fd1)?;
-  make_nonblocking(fd2)?;
 
   let mut events = zeroed_events(16);
 
@@ -1844,100 +1477,13 @@ where
   Ok(())
 }
 
-// /// Test that WRITE interest correctly filters and reports writable events
-// pub fn test_write_interest_filtering<P>(poller: P) -> io::Result<()>
-// where
-//   P: ReadinessPoll,
-//   P::NativeEvent: Clone,
-// {
-//   let (sock1, sock2) = create_socket_pair()?;
-//   let fd1 = sock1.as_raw_fd();
-//   let fd2 = sock2.as_raw_fd();
-//   make_nonblocking(fd1)?;
-//   make_nonblocking(fd2)?;
-//
-//   let mut events = zeroed_events(16);
-//
-//   // Register fd1 with WRITE interest only
-//   poller.add(fd1, 1, Interest::WRITE)?;
-//
-//   // fd1 should be immediately writable (buffer available)
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   assert!(n > 0, "Should get write event when socket is writable");
-//
-//   let mut found_writable = false;
-//   for event in events.iter().take(n) {
-//     let key = P::event_key(event);
-//     let interest = P::event_interest(event);
-//
-//     if key == 1 {
-//       assert!(interest.is_writable(), "Event should be writable");
-//       found_writable = true;
-//     }
-//   }
-//   assert!(found_writable, "Should find writable event");
-//
-//   // Re-arm with WRITE interest (for ONESHOT semantics)
-//   poller.modify(fd1, 1, Interest::WRITE)?;
-//
-//   // Write data to fd2 so fd1 becomes readable too
-//   let data = b"test";
-//   // SAFETY: `fd2` is a live socket and `data` points to a stable buffer for
-//   // the duration of this synchronous write used to add readability.
-//   let _ = unsafe {
-//     libc::write(fd2, data.as_ptr() as *const libc::c_void, data.len())
-//   };
-//
-//   // Even though fd1 is now readable, we should only get WRITE event
-//   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-//   assert!(n > 0, "Should get write event");
-//
-//   let mut found_writable_only = false;
-//   for event in events.iter().take(n) {
-//     let key = P::event_key(event);
-//     let interest = P::event_interest(event);
-//
-//     if key == 1 {
-//       assert!(interest.is_writable(), "Event should be writable");
-//       // We registered WRITE only, so readable flag handling is platform-specific
-//       // Some platforms might include it, some might not - we just verify writable is set
-//       found_writable_only = true;
-//     }
-//   }
-//   assert!(found_writable_only, "Should find writable event");
-//
-//   Ok(())
-// }
-
-// /// Test that modifying a non-existent fd returns an error
-// pub fn test_modify_nonexistent_fd<P>(poller: P) -> io::Result<()>
-// where
-//   P: ReadinessPoll,
-//   P::NativeEvent: Clone,
-// {
-//   let (sock1, _sock2) = create_socket_pair()?;
-//   let fd1 = sock1.as_raw_fd();
-//   make_nonblocking(fd1)?;
-//
-//   // Try to modify an fd that was never added
-//   let result = poller.modify(fd1, 1, Interest::READ);
-//
-//   assert!(result.is_err(), "Modifying non-existent fd should return error");
-//
-//   Ok(())
-// }
-
 /// Test that deleted fd registrations don't interfere when fd number is reused
-pub fn test_fd_reuse_after_delete<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_fd_reuse_after_delete<P: ReadinessPoll>(
+  poller: P,
+) -> io::Result<()> {
   let (sock1, sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
   let fd2 = sock2.as_raw_fd();
-  make_nonblocking(fd1)?;
-  make_nonblocking(fd2)?;
 
   let mut events = zeroed_events(16);
 
@@ -1967,8 +1513,6 @@ where
   let (sock3, sock4) = create_socket_pair()?;
   let fd3 = sock3.as_raw_fd();
   let fd4 = sock4.as_raw_fd();
-  make_nonblocking(fd3)?;
-  make_nonblocking(fd4)?;
 
   // Register the new fd with a different key (2)
   poller.add(fd3, 2, Interest::READ)?;
@@ -2007,13 +1551,8 @@ fn send_bytes(fd: RawFd, data: &[u8]) -> io::Result<()> {
 
 /// A registration is edge-triggered: what was reported is not reported
 /// again, and more data is, without registering again.
-pub fn test_edge_triggered<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_edge_triggered<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, sock2) = create_socket_pair()?;
-  make_nonblocking(sock1.as_raw_fd())?;
   let mut events = zeroed_events(16);
   poller.add(sock1.as_raw_fd(), 1, Interest::READ)?;
 
@@ -2033,13 +1572,10 @@ where
 
 /// `modify` has the OS look again: what is ready is reported, though it
 /// was before, under the new key.
-pub fn test_modify_reports_again<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_modify_reports_again<P: ReadinessPoll>(
+  poller: P,
+) -> io::Result<()> {
   let (sock1, sock2) = create_socket_pair()?;
-  make_nonblocking(sock1.as_raw_fd())?;
   let mut events = zeroed_events(16);
   poller.add(sock1.as_raw_fd(), 1, Interest::READ)?;
   send_bytes(sock2.as_raw_fd(), b"hello")?;
@@ -2055,13 +1591,10 @@ where
 
 /// `modify` adds a direction to what a descriptor is watched for, and
 /// keeps the one it had.
-pub fn test_modify_adds_a_direction<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_modify_adds_a_direction<P: ReadinessPoll>(
+  poller: P,
+) -> io::Result<()> {
   let (sock1, sock2) = create_socket_pair()?;
-  make_nonblocking(sock1.as_raw_fd())?;
   let mut events = zeroed_events(16);
   poller.add(sock1.as_raw_fd(), 1, Interest::READ)?;
   let n = poller.wait(&mut events, Some(Duration::from_millis(20)))?;
@@ -2082,11 +1615,9 @@ where
 }
 
 /// `modify` of a descriptor that is not watched is refused.
-pub fn test_modify_unregistered_fd<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_modify_unregistered_fd<P: ReadinessPoll>(
+  poller: P,
+) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let refused = poller.modify(sock1.as_raw_fd(), 1, Interest::READ);
   assert_eq!(refused.err().and_then(|e| e.raw_os_error()), Some(libc::ENOENT));
@@ -2095,14 +1626,9 @@ where
 
 /// A descriptor closed while watched is forgotten, and its number can be
 /// watched again for the descriptor that has it now.
-pub fn test_forget_closed_fd<P>(poller: P) -> io::Result<()>
-where
-  P: ReadinessPoll,
-  P::NativeEvent: Clone,
-{
+pub fn test_forget_closed_fd<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let (sock3, sock4) = create_socket_pair()?;
-  make_nonblocking(sock3.as_raw_fd())?;
   let fd = sock1.as_raw_fd();
   let mut events = zeroed_events(16);
   poller.add(fd, 1, Interest::READ)?;
@@ -2137,339 +1663,50 @@ where
 /// Usage: `test_readiness_poll_contract!(PollerExpr);`
 ///
 /// The argument is an expression that creates a fresh poller instance for each
-/// generated test.
+/// generated test. Each test runs the function of the same name in this module.
 #[macro_export]
 macro_rules! test_readiness_poll_contract {
   ($poller:expr) => {
-    #[test]
-    fn test_add_read_no_data() {
-      println!("Running test: add read interest with no data available");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_add_read_no_data(poller)
-        .expect("test_add_read_no_data: failed to add read interest with no data");
-    }
-
-    #[test]
-    fn test_read_becomes_ready() {
-      println!("Running test: read interest triggers when data is written");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_read_becomes_ready(poller)
-        .expect("test_read_becomes_ready: failed when testing read interest triggers on data write");
-    }
-
-    #[test]
-    fn test_write_immediately_ready() {
-      println!("Running test: write interest triggers immediately");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_write_immediately_ready(poller)
-        .expect("test_write_immediately_ready: failed when testing immediate write readiness");
-    }
-
-    #[test]
-    fn test_add_both_interests() {
-      println!("Running test: adding both read and write interests simultaneously");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_add_both_interests(poller)
-        .expect("test_add_both_interests: failed when adding both read and write interests");
-    }
-
-    // #[test]
-    // fn test_modify_interest() {
-    //   println!("Running test: modifying interest on existing fd");
-    //   let poller = $poller;
-    //   $crate::backend::impls::pollingv2::tests::test_modify_interest(poller)
-    //     .expect("test_modify_interest: failed when modifying interest on existing fd");
-    // }
-
-    #[test]
-    fn test_delete_interest() {
-      println!("Running test: deleting interest prevents further events");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_delete_interest(poller)
-        .expect("test_delete_interest: failed when testing delete prevents events");
-    }
-
-    #[test]
-    fn test_multiple_fds() {
-      println!("Running test: monitoring multiple file descriptors simultaneously");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_multiple_fds(poller)
-        .expect("test_multiple_fds: failed when monitoring multiple file descriptors");
-    }
-
-    // #[test]
-    // fn test_notify_works() {
-    //   println!("Running test: notify() can be called without error");
-    //   let poller = $poller;
-    //   $crate::backend::impls::pollingv2::tests::test_notify_works(poller)
-    //     .expect("test_notify_works: failed when testing notify()");
-    // }
-
-    #[test]
-    fn test_delete_nonexistent_fd() {
-      println!("Running test: deleting non-existent fd returns ENOENT");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_delete_nonexistent_fd(poller)
-        .expect("test_delete_nonexistent_fd: failed when testing deletion of non-existent fd");
-    }
-
-    // #[test]
-    // fn test_reregister_same_fd() {
-    //   println!("Running test: modifying same fd with different keys");
-    //   let poller = $poller;
-    //   $crate::backend::impls::pollingv2::tests::test_reregister_same_fd(poller)
-    //     .expect("test_reregister_same_fd: failed when modifying same fd with different keys");
-    // }
-
-    #[test]
-    fn test_timeout_no_events() {
-      println!("Running test: timeout works correctly when no events are ready");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_timeout_no_events(poller)
-        .expect("test_timeout_no_events: failed when testing timeout with no events");
-    }
-
-    #[test]
-    fn test_zero_timeout() {
-      println!("Running test: zero timeout returns immediately");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_zero_timeout(poller)
-        .expect("test_zero_timeout: failed when testing zero timeout immediate return");
-    }
-
-    #[test]
-    fn test_many_fds() {
-      println!("Running test: handling many file descriptors");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_many_fds(poller)
-        .expect("test_many_fds: failed when handling many file descriptors");
-    }
-
-    // #[test]
-    // fn test_partial_read() {
-    //   println!("Running test: reads work with partial data");
-    //   let poller = $poller;
-    //   $crate::backend::impls::pollingv2::tests::test_partial_read(poller)
-    //     .expect("test_partial_read: failed when testing partial read handling");
-    // }
-
-    #[test]
-    fn test_rapid_add_delete() {
-      println!("Running test: rapid add/delete cycles");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_rapid_add_delete(poller)
-        .expect("test_rapid_add_delete: failed when testing rapid add/delete cycles");
-    }
-
-    // #[test]
-    // fn test_modify_read_to_write() {
-    //   println!("Running test: modifying from read to write interest");
-    //   let poller = $poller;
-    //   $crate::backend::impls::pollingv2::tests::test_modify_read_to_write(poller)
-    //     .expect("test_modify_read_to_write: failed when modifying from read to write interest");
-    // }
-
-    #[test]
-    fn test_close_registered_fd() {
-      println!("Running test: closing a registered fd doesn't crash");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_close_registered_fd(poller)
-        .expect("test_close_registered_fd: failed when testing closing registered fd");
-    }
-
-    // #[test]
-    // fn test_multiple_notifies() {
-    //   println!("Running test: multiple notifies in quick succession");
-    //   let poller = $poller;
-    //   $crate::backend::impls::pollingv2::tests::test_multiple_notifies(poller)
-    //     .expect("test_multiple_notifies: failed when testing multiple notifies in succession");
-    // }
-
-    // #[test]
-    // fn test_modify_write_to_read() {
-    //   println!("Running test: modifying from write to read interest");
-    //   let poller = $poller;
-    //   $crate::backend::impls::pollingv2::tests::test_modify_write_to_read(poller)
-    //     .expect("test_modify_write_to_read: failed when modifying from write to read interest");
-    // }
-
-    #[test]
-    fn test_readd_after_delete() {
-      println!("Running test: re-adding file descriptor after deletion");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_readd_after_delete(poller)
-        .expect("test_readd_after_delete: failed when re-adding fd after deletion");
-    }
-
-    #[test]
-    fn test_simultaneous_read_write() {
-      println!("Running test: simultaneous read and write events on same fd");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_simultaneous_read_write(poller)
-        .expect("test_simultaneous_read_write: failed when testing simultaneous read/write events");
-    }
-
-    #[test]
-    fn test_peer_closed() {
-      println!("Running test: handling socket peer close (HUP/ERR conditions)");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_peer_closed(poller)
-        .expect("test_peer_closed: failed when testing socket peer close handling");
-    }
-
-    // #[test]
-    // fn test_modify_to_no_interest() {
-    //   println!("Running test: modifying interest to none (edge case)");
-    //   let poller = $poller;
-    //   $crate::backend::impls::pollingv2::tests::test_modify_to_no_interest(poller)
-    //     .expect("test_modify_to_no_interest: failed when modifying interest to none");
-    // }
-
-    #[test]
-    fn test_buffer_smaller_than_ready_events() {
-      println!("Running test: buffer too small for all ready events");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_buffer_smaller_than_ready_events(poller)
-        .expect("test_buffer_smaller_than_ready_events: failed when testing small buffer with many ready events");
-    }
-
-    // #[test]
-    // fn test_oneshot_no_redelivery() {
-    //   println!("Running test: ONESHOT events should not re-deliver without re-arm");
-    //   let poller = $poller;
-    //   $crate::backend::impls::pollingv2::tests::test_oneshot_no_redelivery(poller)
-    //     .expect("test_oneshot_no_redelivery: failed when verifying ONESHOT semantics");
-    // }
-
-    #[test]
-    fn test_wait_infinite_timeout() {
-      println!("Running test: infinite timeout (None) should wait indefinitely");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_wait_infinite_timeout(poller)
-        .expect("test_wait_infinite_timeout: failed when testing None timeout");
-    }
-
-    #[test]
-    fn test_add_duplicate_fd() {
-      println!("Running test: adding already-registered fd");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_add_duplicate_fd(poller)
-        .expect("test_add_duplicate_fd: failed when testing duplicate fd registration");
-    }
-
-    #[test]
-    fn test_same_key_different_fds() {
-      println!("Running test: same key used for different fds");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_same_key_different_fds(poller)
-        .expect("test_same_key_different_fds: failed when testing key collision");
-    }
-
-    #[test]
-    fn test_wait_empty_buffer() {
-      println!("Running test: wait with empty event buffer");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_wait_empty_buffer(poller)
-        .expect("test_wait_empty_buffer: failed when testing empty buffer");
-    }
-
-    #[test]
-    fn test_add_invalid_fd() {
-      println!("Running test: adding invalid file descriptor (-1)");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_add_invalid_fd(poller)
-        .expect("test_add_invalid_fd: failed when testing invalid fd");
-    }
-
-    #[test]
-    fn test_add_closed_fd() {
-      println!("Running test: adding already-closed file descriptor");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_add_closed_fd(poller)
-        .expect("test_add_closed_fd: failed when testing closed fd");
-    }
-
-    #[test]
-    fn test_edge_key_values() {
-      println!("Running test: edge key values (0, MAX, MAX-1)");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_edge_key_values(poller)
-        .expect("test_edge_key_values: failed when testing edge key values");
-    }
-
-    #[test]
-    fn test_read_interest_filtering() {
-      println!("Running test: READ interest filtering");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_read_interest_filtering(poller)
-        .expect("test_read_interest_filtering: failed when testing READ interest filtering");
-    }
-
-    // #[test]
-    // fn test_write_interest_filtering() {
-    //   println!("Running test: WRITE interest filtering");
-    //   let poller = $poller;
-    //   $crate::backend::impls::pollingv2::tests::test_write_interest_filtering(poller)
-    //     .expect("test_write_interest_filtering: failed when testing WRITE interest filtering");
-    // }
-
-    // #[test]
-    // fn test_modify_nonexistent_fd() {
-    //   println!("Running test: modifying non-existent fd");
-    //   let poller = $poller;
-    //   $crate::backend::impls::pollingv2::tests::test_modify_nonexistent_fd(poller)
-    //     .expect("test_modify_nonexistent_fd: failed when testing modify on non-existent fd");
-    // }
-
-    #[test]
-    fn test_fd_reuse_after_delete() {
-      println!("Running test: fd reuse after delete");
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_fd_reuse_after_delete(poller)
-        .expect("test_fd_reuse_after_delete: failed when testing fd reuse after delete");
-    }
-
-    #[test]
-    fn test_edge_triggered() {
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_edge_triggered(poller)
-        .expect("test_edge_triggered");
-    }
-
-    #[test]
-    fn test_modify_reports_again() {
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_modify_reports_again(poller)
-        .expect("test_modify_reports_again");
-    }
-
-    #[test]
-    fn test_modify_adds_a_direction() {
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_modify_adds_a_direction(poller)
-        .expect("test_modify_adds_a_direction");
-    }
-
-    #[test]
-    fn test_modify_unregistered_fd() {
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_modify_unregistered_fd(poller)
-        .expect("test_modify_unregistered_fd");
-    }
-
-    #[test]
-    fn test_forget_closed_fd() {
-      let poller = $poller;
-      $crate::backend::impls::pollingv2::tests::test_forget_closed_fd(poller)
-        .expect("test_forget_closed_fd");
-    }
-
+    $crate::test_readiness_poll_contract!(@each $poller;
+      test_add_read_no_data,
+      test_read_becomes_ready,
+      test_write_immediately_ready,
+      test_add_both_interests,
+      test_delete_interest,
+      test_multiple_fds,
+      test_delete_nonexistent_fd,
+      test_timeout_no_events,
+      test_zero_timeout,
+      test_many_fds,
+      test_rapid_add_delete,
+      test_close_registered_fd,
+      test_readd_after_delete,
+      test_simultaneous_read_write,
+      test_peer_closed,
+      test_buffer_smaller_than_ready_events,
+      test_wait_infinite_timeout,
+      test_add_duplicate_fd,
+      test_same_key_different_fds,
+      test_wait_empty_buffer,
+      test_add_invalid_fd,
+      test_add_closed_fd,
+      test_edge_key_values,
+      test_read_interest_filtering,
+      test_fd_reuse_after_delete,
+      test_edge_triggered,
+      test_modify_reports_again,
+      test_modify_adds_a_direction,
+      test_modify_unregistered_fd,
+      test_forget_closed_fd,
+    );
   };
-}
-
-#[macro_export]
-macro_rules! generate_tests {
-  ($poller:expr) => {
-    $crate::test_readiness_poll_contract!($poller);
+  (@each $poller:expr; $($name:ident,)*) => {
+    $(
+      #[test]
+      fn $name() {
+        $crate::backend::impls::pollingv2::tests::$name($poller)
+          .expect(stringify!($name));
+      }
+    )*
   };
 }
