@@ -224,6 +224,7 @@ mod immediate_sockets {
     socket.set_nonblocking(true).unwrap();
     peer.set_nonblocking(true).unwrap();
     let fill = [1u8; 4096];
+    // The socket's buffer bounds it: each write fills more of it.
     loop {
       match socket.write(&fill) {
         Ok(n) => assert!(n > 0),
@@ -241,6 +242,7 @@ mod immediate_sockets {
     assert_eq!(backend.backend().parked.len(), 1);
     assert_eq!(backend.in_flight(), 1, "nothing was reported");
     let mut drain = [0u8; 8192];
+    // What was written bounds it: each read takes more of it.
     loop {
       match peer.read(&mut drain) {
         Ok(n) => assert!(n > 0),

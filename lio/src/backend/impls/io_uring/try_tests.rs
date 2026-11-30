@@ -37,8 +37,10 @@ fn failures_in_a_row_double_the_run_sent_to_the_ring() {
 fn a_success_ends_the_backoff() {
   let mut gate = TryGate::default();
   admitted_while_failing(&mut gate, 300);
-  // Skipped until the next try is admitted, which then succeeds.
-  while !gate.admit() {}
+  // Skipped until the next try is admitted, which then succeeds. No more
+  // than the longest backoff is skipped.
+  let skipped = (0..=TRY_BACKOFF_MAX).take_while(|_| !gate.admit()).count();
+  assert!(skipped <= usize::from(TRY_BACKOFF_MAX), "never admitted");
   gate.record(true);
   assert!(gate.admit());
   // A failure after it backs off as if it were the first.

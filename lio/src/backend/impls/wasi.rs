@@ -38,6 +38,7 @@ use std::ffi::{CString, OsString};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
+use std::ptr::NonNull;
 use std::time::Duration;
 
 use bumpalo::Bump;
@@ -60,9 +61,9 @@ use crate::api::resource::{RawResource, ResourceClose};
 use crate::backend::native;
 use crate::backend::op::{
   ByteSpan, DirEntryRef, FileStat, FileType, LinkKind, Op, OpenFlags,
-  ReadDirResult, ShutdownHow, SockDomain, SockType, SocketAddrBuf, StatTarget,
-  UnlinkKind, WriteFlags, is_supported_socket, is_valid_file_offset,
-  socket_addr_from_buf, socket_addr_into_buf,
+  ReadDirResult, ShutdownHow, SockDomain, SockProto, SockType, SocketAddrBuf,
+  StatTarget, UnlinkKind, WriteFlags, is_supported_socket,
+  is_valid_file_offset, socket_addr_from_buf, socket_addr_into_buf,
 };
 use crate::backend::{Done, IoBackend, OpKey, Queued};
 
@@ -715,6 +716,7 @@ fn write_entries(
     unreachable!("a listing belongs to a directory read")
   };
   let (mut written, mut raw_written) = (0, 0);
+  // Bounded by `carry`: each pass that does not stop takes one entry.
   while let Some(entry) = carry.front() {
     let name = entry.name.as_bytes();
     let (Ok(offset), Ok(len)) =
@@ -760,6 +762,7 @@ fn write_datagram(op: &Op, datagram: &[u8], from: IpSocketAddress) -> isize {
   };
   let mut copied = 0;
   let mut index = 0;
+  // Bounded by the operation's buffer count: `buffer` has none past it.
   while copied < datagram.len()
     && let Some((ptr, len)) = buffer(op, index)
   {
@@ -1472,10 +1475,7 @@ impl Wasi {
     let op: &'static Op = unsafe { held(&pending.op) };
     let call = match op {
       Op::Nop => return Err(0),
-      Op::Read { offset, .. } | Op::Write { offset, .. } => {
-        if !is_valid_file_offset(*offset) {
-          return Err(fail(libc::EINVAL));
-        }
+      Op::Read { .. } | Op::Write { .. } => {
         return self.begin_transfer(id, pending);
       }
       Op::Recv { fd, flags, .. } => {
@@ -1486,14 +1486,9 @@ impl Wasi {
         if with_table(|table| table.kind(raw)) != Some(Kind::Udp) {
           return self.begin_transfer(id, pending);
         }
-        Call::ReceiveFrom(with_table(|table| {
-          let socket = table.udp(raw).map_err(fail)?;
-          // SAFETY: the `Resource` in `pending.op` keeps the socket open
-          // until the call is dropped.
-          Ok::<_, isize>(sockets::ReceiveFrom::new(unsafe { held(socket) }))
-        })?)
+        receive_from_call(raw)?
       }
-      Op::Send { fd, msg, flags } => {
+      Op::Send { fd, flags, .. } => {
         if !flags.is_empty() {
           return Err(fail(libc::ENOTSUP));
         }
@@ -1501,229 +1496,39 @@ impl Wasi {
         if with_table(|table| table.kind(raw)) != Some(Kind::Udp) {
           return self.begin_transfer(id, pending);
         }
-        // A datagram is one buffer. Several are joined into one.
-        let mut joined = Vec::new();
-        let data: &'static [u8] = if msg.buf_count.get() == 1 {
-          let Some((ptr, len)) = buffer(op, 0) else {
-            unreachable!("a send has at least one buffer")
-          };
-          // SAFETY: the driver keeps the buffer valid and unchanged until
-          // this operation is reported, which is after the call is dropped.
-          unsafe { std::slice::from_raw_parts(ptr, len) }
-        } else {
-          let mut index = 0;
-          while let Some((ptr, len)) = buffer(op, index) {
-            // SAFETY: as above, for the duration of this copy.
-            joined.extend_from_slice(unsafe {
-              std::slice::from_raw_parts(ptr, len)
-            });
-            index += 1;
-          }
-          // SAFETY: `joined` is stored next to the call and not changed.
-          // Moving a `Vec` does not move its bytes.
-          unsafe { held(joined.as_slice()) }
-        };
-        let remote = msg.to.map(to_wasi);
-        let call = with_table(|table| {
-          let socket = table.udp(raw).map_err(fail)?;
-          // SAFETY: as for `ReceiveFrom`.
-          let socket = unsafe { held(socket) };
-          Ok::<_, isize>(sockets::SendTo::new(socket, data, remote))
-        })?;
-        Call::SendTo { call, len: data.len(), _joined: joined }
+        send_to_call(op, raw)?
       }
       Op::Socket { domain, ty, proto } => {
-        return Err(self.socket(
-          *domain,
-          *ty,
-          is_supported_socket(*domain, *ty, *proto),
-        ));
+        return Err(self.socket(*domain, *ty, *proto));
       }
       Op::Bind { fd, addr } => {
-        let local = address(addr)?;
-        return Err(with_table(|table| {
-          let bound = match table.entry(fd.as_raw_fd()) {
-            Ok(Entry::Tcp(tcp)) => tcp.socket.bind(local),
-            Ok(Entry::Udp(udp)) => udp.bind(local),
-            Ok(Entry::File(_)) => return fail(libc::ENOTSOCK),
-            Err(errno) => return fail(errno),
-          };
-          match bound {
-            Ok(()) => 0,
-            Err(error) => fail(socket_errno(&error)),
-          }
-        }));
+        return Err(bind(fd.as_raw_fd(), address(addr)?));
       }
       Op::Listen { fd, backlog } => {
         return Err(self.listen(fd.as_raw_fd(), *backlog));
       }
       Op::Accept { fd, .. } => {
-        let listener = with_table(|table| {
-          let tcp = table.tcp(fd.as_raw_fd()).map_err(fail)?;
-          if tcp.owner != self.id {
-            return Err(fail(libc::EBADF));
-          }
-          // Not listening: `accept` on such a socket is `EINVAL`.
-          tcp.listener.ok_or(fail(libc::EINVAL))
-        })?;
-        pending.stage = Stage::Accept(Accepted::new());
-        let Stage::Accept(slot) = &mut pending.stage else {
-          unreachable!("the stage was just set")
-        };
-        // SAFETY: `pending` is boxed and stays in `ops` until the step's
-        // end is handled.
-        let pushed = unsafe { self.steps.accept(listener, slot, id) };
-        if pushed.is_err() {
-          unreachable!("a listener is open and its lane carries one accept")
-        }
-        return Ok(());
+        return self.begin_accept(id, pending, fd.as_raw_fd());
       }
       Op::Connect { fd, addr } => {
         let remote = address(addr)?;
         let raw = fd.as_raw_fd();
         if with_table(|table| table.kind(raw)) == Some(Kind::Udp) {
-          return Err(with_table(|table| {
-            match table.udp(raw).map(|udp| udp.connect(remote)) {
-              Ok(Ok(())) => 0,
-              Ok(Err(error)) => fail(socket_errno(&error)),
-              Err(errno) => fail(errno),
-            }
-          }));
+          return Err(connect_udp(raw, remote));
         }
-        let call = with_table(|table| {
-          let tcp = table.tcp(raw).map_err(fail)?;
-          // SAFETY: the `Resource` in `pending.op` keeps the socket open
-          // until the call is dropped.
-          let socket = unsafe { held(&tcp.socket) };
-          Ok::<_, isize>(sockets::Connect::new(socket, remote))
-        })?;
-        Call::Connect { call, raw }
+        connect_call(raw, remote)?
       }
       Op::Shutdown { fd, how } => {
         return Err(self.shutdown(fd.as_raw_fd(), *how));
       }
-      Op::OpenAt { dir_fd, path, flags, mode: _ } => {
-        let (open_flags, descriptor_flags) = open_flags(*flags)?;
-        let follow = if flags.contains(OpenFlags::NOFOLLOW) {
-          PathFlags::empty()
-        } else {
-          PathFlags::SYMLINK_FOLLOW
-        };
-        let call = locate(dir_fd.as_raw_fd(), path, |dir, path| {
-          fs::OpenAt::new(dir, follow, path, open_flags, descriptor_flags)
-        })?;
-        Call::Open { call, append: flags.contains(OpenFlags::APPEND) }
-      }
-      Op::Stat { target: StatTarget::Fd { fd }, .. } => {
-        Call::Stat(descriptor(fd.as_raw_fd(), fs::Stat::new)?)
-      }
-      Op::Stat {
-        target: StatTarget::Path { dir_fd, path, follow_symlinks },
-        ..
-      } => {
-        let flags = if *follow_symlinks {
-          PathFlags::SYMLINK_FOLLOW
-        } else {
-          PathFlags::empty()
-        };
-        Call::StatAt(locate(dir_fd.as_raw_fd(), path, |dir, path| {
-          fs::StatAt::new(dir, flags, path)
-        })?)
-      }
-      Op::MkdirAt { dir_fd, path, mode: _ } => Call::Mkdir(locate(
-        dir_fd.as_raw_fd(),
-        path,
-        fs::CreateDirectoryAt::new,
-      )?),
-      Op::UnlinkAt { dir_fd, path, kind: UnlinkKind::File } => {
-        Call::Unlink(locate(dir_fd.as_raw_fd(), path, fs::UnlinkFileAt::new)?)
-      }
-      Op::UnlinkAt { dir_fd, path, kind: UnlinkKind::Directory } => {
-        Call::Rmdir(locate(
-          dir_fd.as_raw_fd(),
-          path,
-          fs::RemoveDirectoryAt::new,
-        )?)
-      }
-      Op::ReadlinkAt { dir_fd, path, .. } => {
-        Call::Readlink(locate(dir_fd.as_raw_fd(), path, fs::ReadlinkAt::new)?)
-      }
-      Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path } => {
-        Call::Rename(locate2(
-          (old_dir_fd.as_raw_fd(), old_path),
-          (new_dir_fd.as_raw_fd(), new_path),
-          fs::RenameAt::new,
-        )?)
-      }
-      Op::LinkAt {
-        kind: LinkKind::Hard,
-        source_dir_fd,
-        source_path,
-        new_dir_fd,
-        new_path,
-      } => Call::Link(locate2(
-        (source_dir_fd.as_raw_fd(), source_path),
-        (new_dir_fd.as_raw_fd(), new_path),
-        |old_dir, old_path, new_dir, new_path| {
-          fs::LinkAt::new(
-            old_dir,
-            PathFlags::empty(),
-            old_path,
-            new_dir,
-            new_path,
-          )
-        },
-      )?),
-      Op::LinkAt {
-        kind: LinkKind::Soft,
-        source_path,
-        new_dir_fd,
-        new_path,
-        ..
-      } => {
-        let target = text(source_path)?;
-        Call::Symlink(locate(new_dir_fd.as_raw_fd(), new_path, |dir, path| {
-          fs::SymlinkAt::new(dir, target, path)
-        })?)
-      }
-      Op::Fsync { fd } => {
-        Call::Sync(descriptor(fd.as_raw_fd(), fs::Sync::new)?)
-      }
       Op::GetCwd { out } => {
-        let cwd = wasip3::cli::environment::get_initial_cwd()
-          .unwrap_or_else(|| String::from("/"));
-        // SAFETY: the driver keeps `out` valid and unaliased until this
-        // operation is reported.
-        unsafe { *out.as_ptr() = OsString::from(cwd) };
+        write_cwd(*out);
         return Err(0);
       }
       Op::ReadDir { fd, .. } => {
-        let raw = fd.as_raw_fd();
-        with_table(|table| {
-          let file = table.file(raw).map_err(fail)?;
-          let listing = file.listing.get_or_insert_with(|| {
-            let (entries, status) = file.descriptor.read_directory();
-            Box::new(Listing {
-              owner: self.id,
-              stream: Some(self.steps.set.add_dir_reader(entries)),
-              status: fs::StreamStatus::new(status),
-              state: ListingState::Reading,
-              buf: DirEntryBuf::with_capacity(LISTING_BATCH),
-              carry: VecDeque::new(),
-            })
-          });
-          if listing.owner != self.id {
-            return Err(fail(libc::EBADF));
-          }
-          Ok(())
-        })?;
-        return match self.list(id, pending) {
-          Some(result) => Err(result),
-          None => Ok(()),
-        };
+        return self.begin_read_dir(id, pending, fd.as_raw_fd());
       }
-      // WASI has no processes to spawn.
-      _ => return Err(fail(libc::ENOTSUP)),
+      _ => file_call(op)?,
     };
     pending.stage = Stage::Call(call);
     let Stage::Call(call) = &mut pending.stage else {
@@ -1735,15 +1540,81 @@ impl Wasi {
     Ok(())
   }
 
-  /// Creates a socket. `supported` says whether lio allows the combination
-  /// at all.
+  /// Starts accepting a connection on the listening socket `raw`. Split
+  /// from [`begin`](Self::begin) because an accept has a stage of its own.
+  fn begin_accept(
+    &mut self,
+    id: u64,
+    pending: &mut Pending,
+    raw: RawResource,
+  ) -> Result<(), isize> {
+    assert!(matches!(pending.stage, Stage::Queued), "an accept begins once");
+    let listener = with_table(|table| {
+      let tcp = table.tcp(raw).map_err(fail)?;
+      if tcp.owner != self.id {
+        return Err(fail(libc::EBADF));
+      }
+      // Not listening: `accept` on such a socket is `EINVAL`.
+      tcp.listener.ok_or(fail(libc::EINVAL))
+    })?;
+    pending.stage = Stage::Accept(Accepted::new());
+    let Stage::Accept(slot) = &mut pending.stage else {
+      unreachable!("the stage was just set")
+    };
+    // SAFETY: `pending` is boxed and stays in `ops` until the step's
+    // end is handled.
+    let pushed = unsafe { self.steps.accept(listener, slot, id) };
+    if pushed.is_err() {
+      unreachable!("a listener is open and its lane carries one accept")
+    }
+    Ok(())
+  }
+
+  /// Starts a `ReadDir` on the directory `raw`, opening its listing on
+  /// first use. Split from [`begin`](Self::begin) because a listing lives
+  /// with its directory, not with the operation.
+  fn begin_read_dir(
+    &mut self,
+    id: u64,
+    pending: &mut Pending,
+    raw: RawResource,
+  ) -> Result<(), isize> {
+    assert!(
+      matches!(pending.stage, Stage::Queued),
+      "a directory read begins once"
+    );
+    with_table(|table| {
+      let file = table.file(raw).map_err(fail)?;
+      let listing = file.listing.get_or_insert_with(|| {
+        let (entries, status) = file.descriptor.read_directory();
+        Box::new(Listing {
+          owner: self.id,
+          stream: Some(self.steps.set.add_dir_reader(entries)),
+          status: fs::StreamStatus::new(status),
+          state: ListingState::Reading,
+          buf: DirEntryBuf::with_capacity(LISTING_BATCH),
+          carry: VecDeque::new(),
+        })
+      });
+      if listing.owner != self.id {
+        return Err(fail(libc::EBADF));
+      }
+      Ok(())
+    })?;
+    match self.list(id, pending) {
+      Some(result) => Err(result),
+      None => Ok(()),
+    }
+  }
+
+  /// Creates a socket, if lio allows the combination at all.
   fn socket(
     &mut self,
     domain: SockDomain,
     ty: SockType,
-    supported: bool,
+    proto: SockProto,
   ) -> isize {
-    if !supported {
+    if !is_supported_socket(domain, ty, proto) {
       return fail(libc::EINVAL);
     }
     let family = match domain {
@@ -1872,6 +1743,9 @@ impl Wasi {
       }
       _ => unreachable!("only reads, writes, receives and sends transfer"),
     };
+    if !is_valid_file_offset(offset) {
+      return Err(fail(libc::EINVAL));
+    }
 
     let mut transfer = match with_table(|table| table.kind(raw)) {
       None => return Err(fail(libc::EBADF)),
@@ -1893,50 +1767,7 @@ impl Wasi {
         transfer.socket = true;
         transfer
       }
-      Some(Kind::File) => {
-        let append = flags.contains(WriteFlags::APPEND);
-        let (stream, status, sync, sync_data, position) =
-          with_table(|table| {
-            let file = table.file(raw).map_err(fail)?;
-            let at = offset.unwrap_or(file.cursor);
-            // SAFETY: the `Resource` in `pending.op` keeps the file open
-            // until these calls are dropped.
-            let descriptor = unsafe { held(&file.descriptor) };
-            let appends =
-              writing && (append || (offset.is_none() && file.append));
-            let (stream, status) = if writing {
-              let (writer, reader) = wasip3::wit_stream::new::<u8>();
-              let status = if appends {
-                descriptor.append_via_stream(reader)
-              } else {
-                descriptor.write_via_stream(reader, at)
-              };
-              (Stream::Write(self.steps.set.add_writer(writer)), status)
-            } else {
-              let (reader, status) = descriptor.read_via_stream(at);
-              (Stream::Read(self.steps.set.add_reader(reader)), status)
-            };
-            let sync = flags
-              .contains(WriteFlags::SYNC)
-              .then(|| fs::Sync::new(descriptor));
-            let sync_data = (flags.contains(WriteFlags::DSYNC)
-              && sync.is_none())
-            .then(|| fs::SyncData::new(descriptor));
-            // An append lands at the end of the file, wherever the cursor
-            // was. Like `O_APPEND`, it leaves the cursor at the new end.
-            let position =
-              (appends && offset.is_none()).then(|| fs::Stat::new(descriptor));
-            Ok::<_, isize>((stream, status, sync, sync_data, position))
-          })?;
-        let mut transfer = Transfer::new(raw, stream);
-        transfer.owned = true;
-        transfer.status = Some(Status::File(fs::StreamStatus::new(status)));
-        transfer.sync = sync;
-        transfer.sync_data = sync_data;
-        transfer.moves_cursor = offset.is_none() && position.is_none();
-        transfer.position = position;
-        transfer
-      }
+      Some(Kind::File) => self.file_transfer(raw, offset, writing, flags)?,
     };
 
     let more = self.push_data(id, &pending.op, &mut transfer);
@@ -1950,6 +1781,57 @@ impl Wasi {
       Some(result) => Err(result),
       None => Ok(()),
     }
+  }
+
+  /// A read or write of the file `raw`, on a stream of its own, with the
+  /// sync and the size read it asks for. Split from
+  /// [`begin_transfer`](Self::begin_transfer) because a file's stream is
+  /// opened per operation, at the operation's offset or the cursor.
+  fn file_transfer(
+    &mut self,
+    raw: RawResource,
+    offset: Option<u64>,
+    writing: bool,
+    flags: WriteFlags,
+  ) -> Result<Transfer, isize> {
+    let append = flags.contains(WriteFlags::APPEND);
+    let (stream, status, sync, sync_data, position) = with_table(|table| {
+      let file = table.file(raw).map_err(fail)?;
+      let at = offset.unwrap_or(file.cursor);
+      // SAFETY: the `Resource` in the pending operation keeps the file open
+      // until these calls are dropped.
+      let descriptor = unsafe { held(&file.descriptor) };
+      let appends = writing && (append || (offset.is_none() && file.append));
+      let (stream, status) = if writing {
+        let (writer, reader) = wasip3::wit_stream::new::<u8>();
+        let status = if appends {
+          descriptor.append_via_stream(reader)
+        } else {
+          descriptor.write_via_stream(reader, at)
+        };
+        (Stream::Write(self.steps.set.add_writer(writer)), status)
+      } else {
+        let (reader, status) = descriptor.read_via_stream(at);
+        (Stream::Read(self.steps.set.add_reader(reader)), status)
+      };
+      let sync =
+        flags.contains(WriteFlags::SYNC).then(|| fs::Sync::new(descriptor));
+      let sync_data = (flags.contains(WriteFlags::DSYNC) && sync.is_none())
+        .then(|| fs::SyncData::new(descriptor));
+      // An append lands at the end of the file, wherever the cursor was.
+      // Like `O_APPEND`, it leaves the cursor at the new end.
+      let position =
+        (appends && offset.is_none()).then(|| fs::Stat::new(descriptor));
+      Ok::<_, isize>((stream, status, sync, sync_data, position))
+    })?;
+    let mut transfer = Transfer::new(raw, stream);
+    transfer.owned = true;
+    transfer.status = Some(Status::File(fs::StreamStatus::new(status)));
+    transfer.sync = sync;
+    transfer.sync_data = sync_data;
+    transfer.moves_cursor = offset.is_none() && position.is_none();
+    transfer.position = position;
+    Ok(transfer)
   }
 
   /// The shared stream of a standard resource, opened on first use.
@@ -2032,10 +1914,10 @@ impl Wasi {
   /// Starts moving the next buffer that has room or data left. Returns
   /// `false` when every buffer is done.
   fn push_data(&mut self, id: u64, op: &Op, transfer: &mut Transfer) -> bool {
-    loop {
-      let Some((ptr, len)) = buffer(op, transfer.index) else {
-        return false;
-      };
+    // Bounded by the operation's buffer count: `buffer` has none past it,
+    // and each pass that does not return moves to the next buffer.
+    while let Some((ptr, len)) = buffer(op, transfer.index) {
+      assert!(transfer.within <= len, "a step moved more than its buffer");
       if transfer.within == len {
         transfer.index += 1;
         transfer.within = 0;
@@ -2057,6 +1939,7 @@ impl Wasi {
       }
       return true;
     }
+    false
   }
 
   /// Handles the end of one step of operation `id`.
@@ -2104,115 +1987,157 @@ impl Wasi {
         self.listed(id, pending, step, outcome)
       }
       Stage::Transfer(transfer) => match transfer.phase {
-        Phase::Data => {
-          transfer.total += outcome.count();
-          transfer.within += outcome.count();
-          match outcome {
-            // A write sends everything, and a file is read until the
-            // buffers are full or it ends. A socket or standard input
-            // returns what arrived.
-            Outcome::Transferred(_)
-              if (transfer.owned || transfer.writing)
-                && self.push_data(id, op, transfer) =>
-            {
-              None
-            }
-            Outcome::Transferred(_) => self.end_of_data(id, pending),
-            Outcome::Closed(_) => {
-              transfer.broken = transfer.writing;
-              self.stream_ended(id, pending)
-            }
-            Outcome::Cancelled(_) => {
-              let total = transfer.total;
-              self.release(pending);
-              Some(if total > 0 { total as isize } else { CANCELLED })
-            }
-            Outcome::Returned => unreachable!("a stream operation returned"),
-          }
-        }
-        Phase::Status => {
-          let status = match (&outcome, transfer.status.as_mut()) {
-            (Outcome::Returned, Some(status)) => status.result(),
-            _ => None,
-          };
-          let (total, writing, broken) =
-            (transfer.total, transfer.writing, transfer.broken);
-          match (outcome, status) {
-            // The peer stopped reading without an error of its own.
-            (Outcome::Returned, Some(Ok(()))) if broken => {
-              self.release(pending);
-              Some(if total > 0 { total as isize } else { fail(libc::EPIPE) })
-            }
-            (Outcome::Returned, Some(Ok(()))) => self.after_status(id, pending),
-            (Outcome::Returned, Some(Err(errno))) => {
-              self.release(pending);
-              // Data that arrived before a read failed is still delivered.
-              Some(if !writing && total > 0 {
-                total as isize
-              } else {
-                fail(errno)
-              })
-            }
-            (Outcome::Cancelled(_), _) => {
-              self.release(pending);
-              Some(if !writing && total > 0 {
-                total as isize
-              } else {
-                CANCELLED
-              })
-            }
-            (other, _) => unreachable!("a stream status ended as {other:?}"),
-          }
-        }
-        Phase::Sync => {
-          let result = match outcome {
-            Outcome::Returned => {
-              let synced = match (&mut transfer.sync, &mut transfer.sync_data) {
-                (Some(sync), _) => sync.result(),
-                (None, Some(sync)) => sync.result(),
-                (None, None) => unreachable!("a sync phase has a sync call"),
-              };
-              match synced {
-                Some(Ok(())) => return self.after_sync(id, pending),
-                Some(Err(error)) if transfer.position.is_some() => {
-                  transfer.failed = Some(fail(errno(&error)));
-                  return self.after_sync(id, pending);
-                }
-                Some(Err(error)) => fail(errno(&error)),
-                None => unreachable!("a returned call has a result"),
-              }
-            }
-            Outcome::Cancelled(_) => CANCELLED,
-            other => unreachable!("a sync ended as {other:?}"),
-          };
-          self.release(pending);
-          Some(result)
-        }
-        Phase::Position => {
-          // The data is written either way. If the size could not be read,
-          // nothing says where the end is, and the cursor stays where it
-          // was.
-          let size = match (outcome, transfer.position.as_mut()) {
-            (Outcome::Returned, Some(stat)) => match stat.result() {
-              Some(Ok(stat)) => Some(stat.size),
-              _ => None,
-            },
-            _ => None,
-          };
-          let raw = transfer.raw;
-          let result = transfer.failed.unwrap_or(transfer.total as isize);
-          if let Some(size) = size {
-            with_table(|table| {
-              if let Ok(file) = table.file(raw) {
-                file.cursor = size;
-              }
-            });
-          }
-          self.release(pending);
-          Some(result)
-        }
+        Phase::Data => self.advance_data(id, pending, outcome),
+        Phase::Status => self.advance_status(id, pending, outcome),
+        Phase::Sync => self.advance_sync(id, pending, outcome),
+        Phase::Position => self.advance_position(pending, outcome),
       },
     }
+  }
+
+  /// Handles the end of a read or write of a transfer's buffer: moves on
+  /// to the next buffer, or ends the data. Split from
+  /// [`advance`](Self::advance), one helper per phase.
+  fn advance_data(
+    &mut self,
+    id: u64,
+    pending: &mut Pending,
+    outcome: Outcome,
+  ) -> Option<isize> {
+    let Pending { op, stage: Stage::Transfer(transfer), .. } = pending else {
+      unreachable!("only a transfer moves data")
+    };
+    assert!(matches!(transfer.phase, Phase::Data), "not moving data");
+    transfer.total += outcome.count();
+    transfer.within += outcome.count();
+    match outcome {
+      // A write sends everything, and a file is read until the buffers are
+      // full or it ends. A socket or standard input returns what arrived.
+      Outcome::Transferred(_)
+        if (transfer.owned || transfer.writing)
+          && self.push_data(id, op, transfer) =>
+      {
+        None
+      }
+      Outcome::Transferred(_) => self.end_of_data(id, pending),
+      Outcome::Closed(_) => {
+        transfer.broken = transfer.writing;
+        self.stream_ended(id, pending)
+      }
+      Outcome::Cancelled(_) => {
+        let total = transfer.total;
+        self.release(pending);
+        Some(if total > 0 { total as isize } else { CANCELLED })
+      }
+      Outcome::Returned => unreachable!("a stream operation returned"),
+    }
+  }
+
+  /// Handles the status of a transfer's stream that ended: an error, or
+  /// on to the sync. Split from [`advance`](Self::advance).
+  fn advance_status(
+    &mut self,
+    id: u64,
+    pending: &mut Pending,
+    outcome: Outcome,
+  ) -> Option<isize> {
+    let Stage::Transfer(transfer) = &mut pending.stage else {
+      unreachable!("only a transfer has a status")
+    };
+    assert!(matches!(transfer.phase, Phase::Status), "not reading a status");
+    let status = match (&outcome, transfer.status.as_mut()) {
+      (Outcome::Returned, Some(status)) => status.result(),
+      _ => None,
+    };
+    let (total, writing, broken) =
+      (transfer.total, transfer.writing, transfer.broken);
+    match (outcome, status) {
+      // The peer stopped reading without an error of its own.
+      (Outcome::Returned, Some(Ok(()))) if broken => {
+        self.release(pending);
+        Some(if total > 0 { total as isize } else { fail(libc::EPIPE) })
+      }
+      (Outcome::Returned, Some(Ok(()))) => self.after_status(id, pending),
+      (Outcome::Returned, Some(Err(errno))) => {
+        self.release(pending);
+        // Data that arrived before a read failed is still delivered.
+        Some(if !writing && total > 0 { total as isize } else { fail(errno) })
+      }
+      (Outcome::Cancelled(_), _) => {
+        self.release(pending);
+        Some(if !writing && total > 0 { total as isize } else { CANCELLED })
+      }
+      (other, _) => unreachable!("a stream status ended as {other:?}"),
+    }
+  }
+
+  /// Handles the end of the sync a write asked for. Split from
+  /// [`advance`](Self::advance).
+  fn advance_sync(
+    &mut self,
+    id: u64,
+    pending: &mut Pending,
+    outcome: Outcome,
+  ) -> Option<isize> {
+    let Stage::Transfer(transfer) = &mut pending.stage else {
+      unreachable!("only a transfer syncs")
+    };
+    assert!(matches!(transfer.phase, Phase::Sync), "not syncing");
+    let result = match outcome {
+      Outcome::Returned => {
+        let synced = match (&mut transfer.sync, &mut transfer.sync_data) {
+          (Some(sync), _) => sync.result(),
+          (None, Some(sync)) => sync.result(),
+          (None, None) => unreachable!("a sync phase has a sync call"),
+        };
+        match synced {
+          Some(Ok(())) => return self.after_sync(id, pending),
+          Some(Err(error)) if transfer.position.is_some() => {
+            transfer.failed = Some(fail(errno(&error)));
+            return self.after_sync(id, pending);
+          }
+          Some(Err(error)) => fail(errno(&error)),
+          None => unreachable!("a returned call has a result"),
+        }
+      }
+      Outcome::Cancelled(_) => CANCELLED,
+      other => unreachable!("a sync ended as {other:?}"),
+    };
+    self.release(pending);
+    Some(result)
+  }
+
+  /// Handles the read of the file's size after an append, which places the
+  /// cursor. Split from [`advance`](Self::advance).
+  fn advance_position(
+    &mut self,
+    pending: &mut Pending,
+    outcome: Outcome,
+  ) -> Option<isize> {
+    let Stage::Transfer(transfer) = &mut pending.stage else {
+      unreachable!("only a transfer reads a position")
+    };
+    assert!(matches!(transfer.phase, Phase::Position), "not placing a cursor");
+    // The data is written either way. If the size could not be read,
+    // nothing says where the end is, and the cursor stays where it was.
+    let size = match (outcome, transfer.position.as_mut()) {
+      (Outcome::Returned, Some(stat)) => match stat.result() {
+        Some(Ok(stat)) => Some(stat.size),
+        _ => None,
+      },
+      _ => None,
+    };
+    let raw = transfer.raw;
+    let result = transfer.failed.unwrap_or(transfer.total as isize);
+    if let Some(size) = size {
+      with_table(|table| {
+        if let Ok(file) = table.file(raw) {
+          file.cursor = size;
+        }
+      });
+    }
+    self.release(pending);
+    Some(result)
   }
 
   /// Gives a `ReadDir` what the listing has for it, or asks the host for
@@ -2476,6 +2401,8 @@ impl Wasi {
 
   /// Handles every step that has ended, without blocking.
   fn pump(&mut self) {
+    // Bounded by the host: each pass handles one step that ended, and an
+    // operation has finitely many steps.
     while let Some(done) = self.steps.poll() {
       self.on_step(done);
     }
@@ -2589,6 +2516,221 @@ fn locate2<C>(
     // SAFETY: as in `locate`.
     Ok(build(old, old_path, unsafe { held(new) }, new_path))
   })
+}
+
+/// Builds the call for a filesystem operation, which finishes when the call
+/// returns. Split from [`Wasi::begin`] because these all take the same
+/// path: resolve, build, call.
+fn file_call(op: &'static Op) -> Result<Call, isize> {
+  match op {
+    Op::OpenAt { dir_fd, path, flags, mode: _ } => {
+      open_call(dir_fd.as_raw_fd(), path, *flags)
+    }
+    Op::Stat { target: StatTarget::Fd { fd }, .. } => {
+      descriptor(fd.as_raw_fd(), fs::Stat::new).map(Call::Stat)
+    }
+    Op::Stat {
+      target: StatTarget::Path { dir_fd, path, follow_symlinks },
+      ..
+    } => {
+      let flags = if *follow_symlinks {
+        PathFlags::SYMLINK_FOLLOW
+      } else {
+        PathFlags::empty()
+      };
+      locate(dir_fd.as_raw_fd(), path, |dir, path| {
+        fs::StatAt::new(dir, flags, path)
+      })
+      .map(Call::StatAt)
+    }
+    Op::MkdirAt { dir_fd, path, mode: _ } => {
+      locate(dir_fd.as_raw_fd(), path, fs::CreateDirectoryAt::new)
+        .map(Call::Mkdir)
+    }
+    Op::UnlinkAt { dir_fd, path, kind: UnlinkKind::File } => {
+      locate(dir_fd.as_raw_fd(), path, fs::UnlinkFileAt::new).map(Call::Unlink)
+    }
+    Op::UnlinkAt { dir_fd, path, kind: UnlinkKind::Directory } => {
+      locate(dir_fd.as_raw_fd(), path, fs::RemoveDirectoryAt::new)
+        .map(Call::Rmdir)
+    }
+    Op::ReadlinkAt { dir_fd, path, .. } => {
+      locate(dir_fd.as_raw_fd(), path, fs::ReadlinkAt::new).map(Call::Readlink)
+    }
+    Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path } => locate2(
+      (old_dir_fd.as_raw_fd(), old_path),
+      (new_dir_fd.as_raw_fd(), new_path),
+      fs::RenameAt::new,
+    )
+    .map(Call::Rename),
+    Op::LinkAt { kind, source_dir_fd, source_path, new_dir_fd, new_path } => {
+      link_call(
+        *kind,
+        (source_dir_fd.as_raw_fd(), source_path),
+        (new_dir_fd.as_raw_fd(), new_path),
+      )
+    }
+    Op::Fsync { fd } => {
+      descriptor(fd.as_raw_fd(), fs::Sync::new).map(Call::Sync)
+    }
+    // WASI has no processes to spawn.
+    _ => Err(fail(libc::ENOTSUP)),
+  }
+}
+
+/// Builds the call that opens `path` below `dir`. Split from
+/// [`file_call`] because it alone translates flags.
+fn open_call(
+  dir: RawResource,
+  path: &'static CString,
+  flags: OpenFlags,
+) -> Result<Call, isize> {
+  let (open_flags, descriptor_flags) = open_flags(flags)?;
+  let follow = if flags.contains(OpenFlags::NOFOLLOW) {
+    PathFlags::empty()
+  } else {
+    PathFlags::SYMLINK_FOLLOW
+  };
+  let call = locate(dir, path, |dir, path| {
+    fs::OpenAt::new(dir, follow, path, open_flags, descriptor_flags)
+  })?;
+  Ok(Call::Open { call, append: flags.contains(OpenFlags::APPEND) })
+}
+
+/// Builds the call that links `new` to `source`: a hard link resolves both
+/// paths, a symbolic link stores the source path as its text. Split from
+/// [`file_call`] because the two kinds build different calls.
+fn link_call(
+  kind: LinkKind,
+  (source_dir, source_path): (RawResource, &'static CString),
+  (new_dir, new_path): (RawResource, &'static CString),
+) -> Result<Call, isize> {
+  match kind {
+    LinkKind::Hard => locate2(
+      (source_dir, source_path),
+      (new_dir, new_path),
+      |old_dir, old_path, new_dir, new_path| {
+        fs::LinkAt::new(
+          old_dir,
+          PathFlags::empty(),
+          old_path,
+          new_dir,
+          new_path,
+        )
+      },
+    )
+    .map(Call::Link),
+    LinkKind::Soft => {
+      let target = text(source_path)?;
+      locate(new_dir, new_path, |dir, path| {
+        fs::SymlinkAt::new(dir, target, path)
+      })
+      .map(Call::Symlink)
+    }
+  }
+}
+
+/// Builds the call that receives one datagram on the UDP socket `raw`.
+fn receive_from_call(raw: RawResource) -> Result<Call, isize> {
+  with_table(|table| {
+    let socket = table.udp(raw).map_err(fail)?;
+    // SAFETY: the `Resource` in the pending operation keeps the socket open
+    // until the call is dropped.
+    Ok(Call::ReceiveFrom(sockets::ReceiveFrom::new(unsafe { held(socket) })))
+  })
+}
+
+/// Builds the call that sends a `Send`'s buffers as one datagram on the
+/// UDP socket `raw`.
+fn send_to_call(op: &'static Op, raw: RawResource) -> Result<Call, isize> {
+  let Op::Send { msg, .. } = op else {
+    unreachable!("a send call belongs to a send operation")
+  };
+  let (data, joined) = send_to_datagram(op, msg.buf_count.get());
+  let remote = msg.to.map(to_wasi);
+  let call = with_table(|table| {
+    let socket = table.udp(raw).map_err(fail)?;
+    // SAFETY: as for `ReceiveFrom`.
+    let socket = unsafe { held(socket) };
+    Ok::<_, isize>(sockets::SendTo::new(socket, data, remote))
+  })?;
+  Ok(Call::SendTo { call, len: data.len(), _joined: joined })
+}
+
+/// The datagram a send with `count` buffers carries. A datagram is one
+/// buffer, so several are joined into the returned `Vec`, which the slice
+/// then points into and which has to be kept with the call.
+fn send_to_datagram(op: &'static Op, count: usize) -> (&'static [u8], Vec<u8>) {
+  if count == 1 {
+    let Some((ptr, len)) = buffer(op, 0) else {
+      unreachable!("a send has at least one buffer")
+    };
+    // SAFETY: the driver keeps the buffer valid and unchanged until this
+    // operation is reported, which is after the call is dropped.
+    return (unsafe { std::slice::from_raw_parts(ptr, len) }, Vec::new());
+  }
+  let mut joined = Vec::new();
+  for index in 0..count {
+    let Some((ptr, len)) = buffer(op, index) else {
+      unreachable!("a send has a buffer below its count")
+    };
+    // SAFETY: as above, for the duration of this copy.
+    joined.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
+  }
+  // SAFETY: `joined` is stored next to the call and not changed. Moving a
+  // `Vec` does not move its bytes.
+  (unsafe { held(joined.as_slice()) }, joined)
+}
+
+/// Writes the working directory a `GetCwd` asks for. WASI has only the
+/// initial one, and `/` stands in when the host has none.
+fn write_cwd(out: NonNull<OsString>) {
+  let cwd = wasip3::cli::environment::get_initial_cwd()
+    .unwrap_or_else(|| String::from("/"));
+  // SAFETY: the driver keeps `out` valid and unaliased until this operation
+  // is reported.
+  unsafe { *out.as_ptr() = OsString::from(cwd) };
+}
+
+/// Binds the TCP or UDP socket `raw` to `local`.
+fn bind(raw: RawResource, local: IpSocketAddress) -> isize {
+  with_table(|table| {
+    let bound = match table.entry(raw) {
+      Ok(Entry::Tcp(tcp)) => tcp.socket.bind(local),
+      Ok(Entry::Udp(udp)) => udp.bind(local),
+      Ok(Entry::File(_)) => return fail(libc::ENOTSOCK),
+      Err(errno) => return fail(errno),
+    };
+    match bound {
+      Ok(()) => 0,
+      Err(error) => fail(socket_errno(&error)),
+    }
+  })
+}
+
+/// Connects the UDP socket `raw` to `remote`, which only sets its default
+/// peer, so it finishes at once.
+fn connect_udp(raw: RawResource, remote: IpSocketAddress) -> isize {
+  with_table(|table| match table.udp(raw).map(|udp| udp.connect(remote)) {
+    Ok(Ok(())) => 0,
+    Ok(Err(error)) => fail(socket_errno(&error)),
+    Err(errno) => fail(errno),
+  })
+}
+
+/// Builds the call that connects the TCP socket `raw` to `remote`.
+fn connect_call(
+  raw: RawResource,
+  remote: IpSocketAddress,
+) -> Result<Call, isize> {
+  let call = with_table(|table| {
+    let tcp = table.tcp(raw).map_err(fail)?;
+    // SAFETY: the `Resource` in the pending operation keeps the socket open
+    // until the call is dropped.
+    let socket = unsafe { held(&tcp.socket) };
+    Ok::<_, isize>(sockets::Connect::new(socket, remote))
+  })?;
+  Ok(Call::Connect { call, raw })
 }
 
 /// Translates portable open flags to WASI's two flag sets.
@@ -2718,6 +2860,8 @@ impl IoBackend for Wasi {
       match timeout {
         Some(Duration::ZERO) => {}
         None => {
+          // Bounded by the host, as asked: it blocks until a step ends, and
+          // stops when no step is outstanding.
           while self.ready.is_empty() {
             let Some(done) = self.steps.wait() else {
               break;
@@ -2731,6 +2875,7 @@ impl IoBackend for Wasi {
           // SAFETY: `self.timer` is not touched until `timer_pending` is
           // cleared by the timer's end, which happens before this returns.
           unsafe { self.steps.call(&mut self.timer, TIMER) };
+          // Bounded by the timer: its step ends by `limit` at the latest.
           while self.ready.is_empty() && self.timer_pending {
             let Some(done) = self.steps.wait() else {
               break;

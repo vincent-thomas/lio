@@ -645,6 +645,8 @@ impl IoUring {
     }
 
     let deadline = Instant::now() + DRAIN_GRACE;
+    // Bounded by `DRAIN_GRACE`: no pass waits past the deadline, and the
+    // first pass after it stops.
     while !self.pending.is_empty() {
       let remaining = deadline.saturating_duration_since(Instant::now());
       if remaining.is_zero() || self.ring().submit().is_err() {
@@ -658,6 +660,8 @@ impl IoUring {
         Ok(None) => continue,
         Err(_) => break,
       }
+      // Bounded by the requests in flight: each pass takes one completion,
+      // and nothing is submitted until it stops.
       while let Ok(Some(completion)) = self.ring().try_wait() {
         self.reap(completion.user_data(), completion.result(), None);
       }
@@ -844,60 +848,7 @@ impl IoUring {
       unsafe { &mut *opaque.cast::<ReadDirState>() }
     };
     state.ensure_capacity(raw.len());
-    let result = (|| {
-      let mut written = 0usize;
-      let mut raw_written = 0usize;
-      loop {
-        if written == out.len() || raw_written == raw.len() {
-          break;
-        }
-
-        if state.cursor == state.filled {
-          Self::refill_read_dir_state(fd, state)?;
-          if state.cursor == state.filled {
-            break;
-          }
-        }
-
-        let Some((ino, dtype, reclen, name)) = Self::current_dirent(state)?
-        else {
-          break;
-        };
-        let name_len = name.len();
-
-        if Self::is_dot_entry(name) {
-          state.cursor += reclen;
-          continue;
-        }
-
-        if raw_written + name_len > raw.len() {
-          break;
-        }
-        // SAFETY: bounds were checked above and source/destination do not
-        // overlap because `name` points into `state.buf`, not `raw`.
-        unsafe {
-          std::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            raw.as_mut_ptr().add(raw_written),
-            name_len,
-          );
-        }
-        out[written] = DirEntryRef {
-          name_offset: raw_written as u32,
-          name_len: name_len as u16,
-          file_type: file_type_from_dirent_dtype(dtype),
-          ino: Some(ino),
-        };
-        raw_written += name_len;
-        written += 1;
-        state.cursor += reclen;
-      }
-      Ok(ReadDirResult {
-        entries: written,
-        raw_written,
-        eof: state.eof && state.cursor == state.filled,
-      })
-    })();
+    let result = Self::read_dir_fill(fd, state, raw, out);
 
     match result {
       Ok(entries) => {
@@ -937,6 +888,76 @@ impl IoUring {
         Err(err)
       }
     }
+  }
+
+  /// Copies the directory's next entries into `out` and their names into
+  /// `raw`, refilling `state` from the kernel as it runs dry. It only reads
+  /// and advances `state`: whether `state` is kept or freed afterwards is
+  /// `read_dir_entries`'s to decide.
+  fn read_dir_fill(
+    fd: std::os::fd::RawFd,
+    state: &mut ReadDirState,
+    raw: &mut [u8],
+    out: &mut [DirEntryRef],
+  ) -> io::Result<ReadDirResult> {
+    assert!(state.cursor <= state.filled, "cursor past the records read");
+    let mut written = 0usize;
+    let mut raw_written = 0usize;
+    // Bounded by the directory: every pass that does not stop consumes one
+    // record, and the kernel hands out each record once.
+    loop {
+      if written == out.len() || raw_written == raw.len() {
+        break;
+      }
+
+      if state.cursor == state.filled {
+        Self::refill_read_dir_state(fd, state)?;
+        if state.cursor == state.filled {
+          break;
+        }
+      }
+
+      let Some((ino, dtype, reclen, name)) = Self::current_dirent(state)?
+      else {
+        break;
+      };
+      // `current_dirent` refuses a shorter record: each one moves the
+      // cursor forward.
+      assert!(reclen >= LINUX_DIRENT64_NAME_OFFSET);
+      let name_len = name.len();
+
+      if Self::is_dot_entry(name) {
+        state.cursor += reclen;
+        continue;
+      }
+
+      if raw_written + name_len > raw.len() {
+        break;
+      }
+      // SAFETY: bounds were checked above and source/destination do not
+      // overlap because `name` points into `state.buf`, not `raw`.
+      unsafe {
+        std::ptr::copy_nonoverlapping(
+          name.as_ptr(),
+          raw.as_mut_ptr().add(raw_written),
+          name_len,
+        );
+      }
+      out[written] = DirEntryRef {
+        name_offset: raw_written as u32,
+        name_len: name_len as u16,
+        file_type: file_type_from_dirent_dtype(dtype),
+        ino: Some(ino),
+      };
+      raw_written += name_len;
+      written += 1;
+      state.cursor += reclen;
+    }
+    Ok(ReadDirResult {
+      entries: written,
+      raw_written,
+      eof: state.eof && state.cursor == state.filled,
+    })
   }
 
   fn validate_op(op: &Op) -> Option<isize> {
@@ -1382,6 +1403,53 @@ impl IoUring {
       _ => return None,
     })
   }
+
+  /// The `iovec` of an operation's one region, which `attempt` lowers on
+  /// the stack rather than into the operation's native state.
+  ///
+  /// # Safety
+  ///
+  /// `region` points to a live region for as long as the returned `iovec`
+  /// is used.
+  #[inline]
+  unsafe fn attempt_iovec<B: crate::backend::op::ByteSpan>(
+    region: NonNull<B>,
+  ) -> libc::iovec {
+    // SAFETY: the caller keeps the region live.
+    let region = unsafe { region.as_ref() };
+    libc::iovec {
+      iov_base: region.bytes_ptr().cast(),
+      iov_len: region.bytes_len(),
+    }
+  }
+
+  /// `attempt`'s try of a read or write over more than one region: the
+  /// `iovec`s are lowered on the stack, no arena, and live only for the try.
+  #[inline]
+  fn attempt_rw<B: crate::backend::op::ByteSpan>(
+    tries: &mut Tries,
+    op: &Op,
+    iovecs: NonNull<B>,
+    iov_count: usize,
+  ) -> Option<isize> {
+    assert!(matches!(op, Op::Read { .. } | Op::Write { .. }));
+    NativeRwState::from_raws(iovecs, iov_count).and_then(|mut state| {
+      Self::try_here(tries, op, LoweredState::Rw(NonNull::from(&mut state)))
+    })
+  }
+
+  /// `attempt`'s try of an operation that is lowered into the scratch
+  /// arena first. The arena is reset for it: nothing lowered before
+  /// outlived its own attempt.
+  #[inline]
+  fn attempt_lowered(&mut self, op: &Op) -> Option<isize> {
+    self.scratch.reset();
+    match LoweredState::lower_in(op, &self.scratch, self.single_socket) {
+      Ok(LoweredState::Stat) => Some(Self::stat_here(op)),
+      Ok(lowered) => Self::here(&mut self.tries, op, lowered),
+      Err(_) => None,
+    }
+  }
 }
 
 impl IoBackend for IoUring {
@@ -1396,49 +1464,27 @@ impl IoBackend for IoUring {
       Op::Read { fd, iovecs, iov_count: 1, offset: Some(offset), .. }
         if Self::validate_op(op).is_none() =>
       {
-        use crate::backend::op::ByteSpan;
         // SAFETY: the op's one region stays live until this call returns.
-        let region = unsafe { iovecs.as_ref() };
-        let one = libc::iovec {
-          iov_base: region.bytes_ptr().cast(),
-          iov_len: region.bytes_len(),
-        };
+        let one = unsafe { Self::attempt_iovec(*iovecs) };
         self.tries.make(op, || Self::read_here(fd.as_raw_fd(), &[one], *offset))
       }
       Op::Write { fd, iovecs, iov_count: 1, offset, flags }
         if Self::validate_op(op).is_none() =>
       {
-        use crate::backend::op::ByteSpan;
         // SAFETY: as above.
-        let region = unsafe { iovecs.as_ref() };
-        let one = libc::iovec {
-          iov_base: region.bytes_ptr().cast(),
-          iov_len: region.bytes_len(),
-        };
+        let one = unsafe { Self::attempt_iovec(*iovecs) };
         Self::write_here(fd.as_raw_fd(), &[one], *offset, *flags)
       }
       // More are lowered on the stack too: no arena.
       Op::Read { iovecs, iov_count, offset: Some(_), .. }
         if Self::validate_op(op).is_none() =>
       {
-        NativeRwState::from_raws(*iovecs, *iov_count).and_then(|mut state| {
-          Self::try_here(
-            &mut self.tries,
-            op,
-            LoweredState::Rw(NonNull::from(&mut state)),
-          )
-        })
+        Self::attempt_rw(&mut self.tries, op, *iovecs, *iov_count)
       }
       Op::Write { iovecs, iov_count, .. }
         if Self::validate_op(op).is_none() =>
       {
-        NativeRwState::from_raws(*iovecs, *iov_count).and_then(|mut state| {
-          Self::try_here(
-            &mut self.tries,
-            op,
-            LoweredState::Rw(NonNull::from(&mut state)),
-          )
-        })
+        Self::attempt_rw(&mut self.tries, op, *iovecs, *iov_count)
       }
       // A receive is not: see `try_here`.
       Op::Send { .. }
@@ -1450,12 +1496,7 @@ impl IoBackend for IoUring {
       | Op::Stat { .. }
         if Self::validate_op(op).is_none() =>
       {
-        self.scratch.reset();
-        match LoweredState::lower_in(op, &self.scratch, self.single_socket) {
-          Ok(LoweredState::Stat) => Some(Self::stat_here(op)),
-          Ok(lowered) => Self::here(&mut self.tries, op, lowered),
-          Err(_) => None,
-        }
+        self.attempt_lowered(op)
       }
       // What `start` performs with a system call of its own, which never
       // goes on the ring.
@@ -1614,6 +1655,8 @@ impl IoBackend for IoUring {
 
     if let Some(completion) = first {
       self.reap(completion.user_data(), completion.result(), Some(&mut *done));
+      // Bounded by the requests in flight: each pass but the last takes at
+      // least one completion, and nothing is submitted until it stops.
       loop {
         // What the ring holds is read in place, then `try_wait` brings in
         // what the kernel held back, if anything, until nothing is left.
