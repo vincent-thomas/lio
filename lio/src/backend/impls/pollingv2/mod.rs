@@ -1387,7 +1387,8 @@ impl Poller {
               &mut len
             ));
             if result >= 0
-              && let Ok(addr) = Self::raise_socket_addr(&storage, len)
+              && let Ok(addr) =
+                sockaddr::socket_addr_buf_from_storage(&storage, len)
             {
               // SAFETY: `out` points to operation-owned output storage.
               unsafe {
