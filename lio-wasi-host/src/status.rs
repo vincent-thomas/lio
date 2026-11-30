@@ -63,7 +63,7 @@ impl<E: Ends> End<E> {
 impl<E: Ends> Drop for End<E> {
   fn drop(&mut self) {
     // SAFETY: taken once, here, and not used again.
-    let shared = unsafe { ManuallyDrop::take(&mut self.0) };
+    let shared = unsafe { ManuallyDrop::take(&mut self.0) }.into_inner();
     if Rc::strong_count(&shared) > 1 {
       return;
     }
@@ -74,7 +74,7 @@ impl<E: Ends> Drop for End<E> {
     E::spare(|spare| {
       let mut spare = spare.borrow_mut();
       if spare.len() < SPARE {
-        spare.push(Rc::clone(&shared));
+        spare.push(shared);
       }
     });
   }
@@ -143,7 +143,9 @@ impl<E: Ends> Future for Status<E> {
         "a stream went away without saying how it ended",
       )));
     }
-    shared.waker.set(Some(cx.waker().clone()));
+    let prev = shared.waker.take();
+    let keep = prev.as_ref().is_some_and(|w| w.will_wake(cx.waker()));
+    shared.waker.set(if keep { prev } else { Some(cx.waker().clone()) });
     Poll::Pending
   }
 }
