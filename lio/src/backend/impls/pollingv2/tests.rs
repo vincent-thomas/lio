@@ -1736,10 +1736,7 @@ where
   Ok(())
 }
 
-/// Test edge key values (0 and near-MAX)
-///
-/// Note: u64::MAX is reserved for NOTIFY_KEY, u64::MAX-1 for WHEEL_TIMER_KEY,
-/// and u64::MAX-2 for TIMEOUT_REMOVE_KEY, so we test with MAX-3.
+/// Test edge key values (0, 1 and MAX): no key is reserved.
 pub fn test_edge_key_values<P>(poller: P) -> io::Result<()>
 where
   P: ReadinessPoll,
@@ -1763,8 +1760,7 @@ where
   // Test key = 1 (another simple edge case)
   poller.add(fd2, 1, Interest::WRITE)?;
 
-  // Test key = u64::MAX - 3 (avoid reserved keys: MAX, MAX-1, MAX-2)
-  poller.add(fd3, u64::MAX - 3, Interest::WRITE)?;
+  poller.add(fd3, u64::MAX, Interest::WRITE)?;
 
   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
 
@@ -1785,14 +1781,14 @@ where
     if key == 1 {
       found_one = true;
     }
-    if key == u64::MAX - 3 {
+    if key == u64::MAX {
       found_near_max = true;
     }
   }
 
   assert!(found_zero, "Should find event with key 0");
   assert!(found_one, "Should find event with key 1");
-  assert!(found_near_max, "Should find event with key MAX-3");
+  assert!(found_near_max, "Should find event with key MAX");
 
   Ok(())
 }
@@ -2131,7 +2127,7 @@ where
 /// - registering read/write/both interests
 /// - modifying and deleting registrations
 /// - readiness delivery for one or many fds
-/// - notify and timeout behavior
+/// - timeout behavior
 /// - edge-triggered delivery, and `modify` looking again
 /// - duplicate/add/modify/delete edge cases
 /// - invalid/closed fd handling
