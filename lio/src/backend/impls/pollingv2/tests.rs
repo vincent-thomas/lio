@@ -264,7 +264,7 @@ mod immediate_sockets {
 
     let (socket, mut peer) = pair(true);
     peer.write_all(b"hello").unwrap();
-    let mut buffers = [[0u8; 4]; crate::buf::MAX_IOV_COUNT + 1];
+    let mut buffers = [[0u8; 4]; crate::buf::IOV_COUNT_MAX + 1];
     let raws: Vec<RawBufMut<'static>> = buffers
       .iter_mut()
       // SAFETY: the buffers outlive every use of the backend below.
@@ -377,7 +377,7 @@ mod immediate_sockets {
 /// The OS watches a descriptor from the first operation that waits on it
 /// until it is closed. These check that no operation waits forever for it.
 mod persistent_registrations {
-  use super::super::{Interest, MAX_SPIN, Poller};
+  use super::super::{Interest, Poller, SPIN_MAX};
   use crate::api::resource::Resource;
   use crate::backend::Tracked;
   use crate::backend::op::{
@@ -695,7 +695,7 @@ mod persistent_registrations {
     // It was there at once: the next wait looks for a while before it
     // sleeps, never longer than the limit.
     let spin = backend.backend().spin;
-    assert!(!spin.is_zero() && spin <= MAX_SPIN, "{spin:?}");
+    assert!(!spin.is_zero() && spin <= SPIN_MAX, "{spin:?}");
   }
 
   #[test]

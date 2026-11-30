@@ -129,7 +129,7 @@ pub(crate) trait ReadinessPoll {
 }
 
 type LoweredMsg = (
-  [libc::iovec; crate::buf::MAX_IOV_COUNT],
+  [libc::iovec; crate::buf::IOV_COUNT_MAX],
   libc::msghdr,
   Option<(libc::sockaddr_storage, libc::socklen_t)>,
 );
@@ -320,14 +320,14 @@ pub struct Poller {
 
 /// The longest a wait looks for events before it sleeps: about the time a
 /// reply takes to come back over loopback, with room to spare.
-const MAX_SPIN: Duration = Duration::from_micros(50);
+const SPIN_MAX: Duration = Duration::from_micros(50);
 
 /// Waits for events into `events`, for at most `timeout`.
 ///
 /// Falling asleep and being woken costs more than a reply that is about to
 /// come takes to arrive. So a wait that may sleep first looks without
 /// sleeping, for up to `spin`, and sleeps only if nothing came. `spin`
-/// follows what the waits find: a wait that had events within [`MAX_SPIN`]
+/// follows what the waits find: a wait that had events within [`SPIN_MAX`]
 /// has the next one look for half as long again as this one took, and one
 /// that did not has the next sleep at once. An idle descriptor set never
 /// spins, and no wait outlasts its timeout.
@@ -359,8 +359,8 @@ fn look_then_sleep(
     count = sys.wait(events.as_buf(), left)?;
   }
   let took = started.elapsed();
-  *spin = if count > 0 && took <= MAX_SPIN {
-    (took + took / 2).min(MAX_SPIN)
+  *spin = if count > 0 && took <= SPIN_MAX {
+    (took + took / 2).min(SPIN_MAX)
   } else {
     Duration::ZERO
   };
@@ -1138,7 +1138,7 @@ impl Poller {
   }
 
   /// `offset` as the system's, when it is a valid one. An offset past
-  /// [`MAX_FILE_OFFSET`](crate::backend::op::MAX_FILE_OFFSET) is not: it
+  /// [`FILE_OFFSET_MAX`](crate::backend::op::FILE_OFFSET_MAX) is not: it
   /// is left for [`validate_op`](Self::validate_op) to refuse.
   #[inline]
   fn seek_offset(offset: u64) -> Option<libc::off_t> {

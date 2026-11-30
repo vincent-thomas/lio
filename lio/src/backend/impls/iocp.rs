@@ -79,7 +79,7 @@ const BLOCKING_KEY: usize = usize::MAX - 1;
 const ACCEPT_ADDR_LEN: usize = mem::size_of::<Storage>() + 16;
 
 /// How many completion entries one `GetQueuedCompletionStatusEx` call reaps.
-const MAX_ENTRIES: usize = 256;
+const ENTRIES_MAX: usize = 256;
 
 type ConnectExFn = unsafe extern "system" fn(
   ws::SOCKET,
@@ -912,12 +912,12 @@ impl Iocp {
     mut done: Option<&mut Done<'_>>,
   ) -> io::Result<bool> {
     let mut removed = 0u32;
-    // SAFETY: `entries` has room for `MAX_ENTRIES` entries.
+    // SAFETY: `entries` has room for `ENTRIES_MAX` entries.
     let ok = unsafe {
       GetQueuedCompletionStatusEx(
         self.port,
         self.entries.as_mut_ptr(),
-        MAX_ENTRIES as u32,
+        ENTRIES_MAX as u32,
         &mut removed,
         timeout,
         FALSE,
@@ -985,7 +985,7 @@ impl Iocp {
         }
       }
     }
-    self.entries = Vec::with_capacity(MAX_ENTRIES);
+    self.entries = Vec::with_capacity(ENTRIES_MAX);
     Ok(true)
   }
 }
@@ -1075,7 +1075,7 @@ impl IoBackend for Iocp {
     }
     self.in_flight = HashSet::with_capacity(cap);
     self.by_key = PerOp::new(cap);
-    self.entries = Vec::with_capacity(MAX_ENTRIES);
+    self.entries = Vec::with_capacity(ENTRIES_MAX);
     Ok(())
   }
 

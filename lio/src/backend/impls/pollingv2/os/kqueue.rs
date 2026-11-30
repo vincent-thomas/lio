@@ -167,7 +167,7 @@ impl OsPoller {
       if wanted.write {
         pending.push(Self::watch_change(fd, libc::EVFILT_WRITE, key));
       }
-      pending.len() >= Self::MAX_PENDING
+      pending.len() >= Self::PENDING_MAX
     };
     if full {
       self.submit_pending()?;
@@ -185,7 +185,7 @@ impl OsPoller {
 
   /// The most registrations left for a wait to submit. A wait has to have
   /// room for every one of them to be refused.
-  const MAX_PENDING: usize = 128;
+  const PENDING_MAX: usize = 128;
 
   /// Whether `event` is about the descriptor `fd`.
   fn is_for(event: &libc::kevent, fd: RawFd) -> bool {

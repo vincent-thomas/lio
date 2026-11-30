@@ -99,13 +99,13 @@ macro_rules! portable_flags {
 /// Windows), so a larger offset cannot be honoured. Op models never submit
 /// one; a backend that receives one anyway completes the op with `EINVAL`
 /// rather than truncating or wrapping it.
-pub const MAX_FILE_OFFSET: u64 = i64::MAX as u64;
+pub const FILE_OFFSET_MAX: u64 = i64::MAX as u64;
 
 /// Whether a read or write `offset` is one a backend can honour: the current
-/// position (`None`) or an absolute offset of at most [`MAX_FILE_OFFSET`].
+/// position (`None`) or an absolute offset of at most [`FILE_OFFSET_MAX`].
 pub const fn is_valid_file_offset(offset: Option<u64>) -> bool {
   match offset {
-    Some(offset) => offset <= MAX_FILE_OFFSET,
+    Some(offset) => offset <= FILE_OFFSET_MAX,
     None => true,
   }
 }
@@ -953,7 +953,7 @@ pub enum Op {
     iov_count: usize,
     /// Absolute file offset, or `None` for the current file position.
     ///
-    /// `Some(offset)` is at most [`MAX_FILE_OFFSET`]; backends complete a
+    /// `Some(offset)` is at most [`FILE_OFFSET_MAX`]; backends complete a
     /// larger one with `EINVAL`.
     offset: Option<u64>,
     /// Portable read flags.
@@ -978,7 +978,7 @@ pub enum Op {
     iov_count: usize,
     /// Absolute file offset, or `None` for the current file position.
     ///
-    /// `Some(offset)` is at most [`MAX_FILE_OFFSET`]; backends complete a
+    /// `Some(offset)` is at most [`FILE_OFFSET_MAX`]; backends complete a
     /// larger one with `EINVAL`.
     offset: Option<u64>,
     /// Portable write flags.

@@ -22,8 +22,8 @@ typedef struct sockaddr_storage sockaddr_storage;
 # - Test-backend and contract types the C API never names.
 # `ffi::header_tests` fails when anything else slips in.
 exclude = [
-  "MAX_FILE_OFFSET",
-  "MAX_IOV_COUNT",
+  "FILE_OFFSET_MAX",
+  "IOV_COUNT_MAX",
   "POISON",
   "CANCELLED",
   "CANCELLED_BEFORE_START",
