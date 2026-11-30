@@ -364,6 +364,15 @@ fn report(done: &mut Done<'_>, key: OpKey, result: isize) {
   unsafe { done.complete(key, result) }
 }
 
+/// Whether the poller never says a FIFO has reached its end. On Apple's
+/// systems kqueue watches a FIFO through its vnode, and the kernel posts to
+/// the vnode when bytes are written or read, not when the last writer
+/// closes; the read filter also fires only while there are bytes. A read
+/// parked at the end would wait forever. So a read of a FIFO that blocks is
+/// made at once there, as one of a regular file is, and waits on this
+/// thread as the open of the FIFO did.
+const FIFO_END_UNSEEN: bool = cfg!(target_vendor = "apple");
+
 // EAGAIN and EWOULDBLOCK are the same on Linux, but may differ on other systems
 const EAGAIN_NEG: isize = -(libc::EAGAIN as isize);
 const EWOULDBLOCK_NEG: isize = -(libc::EWOULDBLOCK as isize);
@@ -1032,7 +1041,18 @@ impl Poller {
     // SAFETY: successful `fstat` initialized `stat`.
     let stat = unsafe { stat.assume_init() };
 
-    (stat.st_mode & libc::S_IFMT) == libc::S_IFREG
+    let kind = stat.st_mode & libc::S_IFMT;
+    kind == libc::S_IFREG
+      || (FIFO_END_UNSEEN
+        && kind == libc::S_IFIFO
+        && matches!(op, Op::Read { .. })
+        && Self::blocks(fd))
+  }
+
+  /// Whether `fd` is in blocking mode.
+  fn blocks(fd: RawFd) -> bool {
+    let flags = syscall!(raw fcntl(fd, libc::F_GETFL));
+    flags >= 0 && flags & libc::O_NONBLOCK as isize == 0
   }
 
   /// Validate malformed ops that should fail immediately without readiness registration.
