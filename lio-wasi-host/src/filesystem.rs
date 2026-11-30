@@ -468,7 +468,12 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     if writable && !crate::gather::any() {
       match data.try_into::<FileSource<ErrorCode>>(&mut host) {
         Ok(source) => {
-          let status = copy_file(source, resource, offset);
+          let (status, active) = copy_file(source, resource, offset);
+          if let Some(active) = active {
+            let copies = &mut host.get().copies;
+            copies.retain(|copy| !copy.is_done());
+            copies.push(active);
+          }
           return FutureReader::new(&mut host, status);
         }
         Err(data) => {

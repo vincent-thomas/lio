@@ -90,6 +90,8 @@ pub struct WasiCtx {
   pub(crate) started: Instant,
   /// Set by [`Store::new`]: the guest's own memory may be a read's buffer.
   pub(crate) lending: Option<lend::LendingRef>,
+  /// Direct file-to-file copies still in flight; cancelled if the store drops.
+  pub(crate) copies: Vec<local::Local<stream::CopyTask>>,
 }
 
 impl WasiCtx {
@@ -170,6 +172,7 @@ impl WasiCtxBuilder {
       name_lookup: self.name_lookup,
       started: Instant::now(),
       lending: None,
+      copies: Vec::new(),
     }
   }
 }
