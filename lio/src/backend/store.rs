@@ -10,8 +10,6 @@ use std::mem::MaybeUninit;
 
 use bumpalo::Bump;
 
-#[cfg(test)]
-use crate::api::op::Action;
 use crate::backend::Keep;
 use crate::registration::{Registration, Task};
 use crate::slab::{SlabKey, SlotPool};
@@ -33,20 +31,6 @@ struct StoreSlot {
 pub(crate) struct OpStore {
   slots: SlotPool<StoreSlot>,
 }
-
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) struct StoreAtCapacity;
-
-#[cfg(test)]
-impl std::fmt::Display for StoreAtCapacity {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str("StoreAtCapacity")
-  }
-}
-
-#[cfg(test)]
-impl std::error::Error for StoreAtCapacity {}
 
 impl OpStore {
   /// Creates a new OpStore with default capacity (1024).
@@ -72,57 +56,19 @@ impl OpStore {
     &mut self,
     init: impl FnOnce(&mut Bump) -> Registration,
   ) -> u64 {
-    self.try_insert_with(init).expect("at capacity")
-  }
-
-  /// Inserts an operation built using the slot's model-lifetime bump arena.
-  #[cfg(test)]
-  pub fn try_insert_with(
-    &mut self,
-    init: impl FnOnce(&mut Bump) -> Registration,
-  ) -> Result<u64, StoreAtCapacity> {
     let Some((key, _)) = self.slots.allocate_with(|slot| {
       slot.model_bump.reset();
       slot.registration.write(init(&mut slot.model_bump));
     }) else {
-      return Err(StoreAtCapacity);
+      panic!("insert_with on a full store");
     };
-    Ok(key.as_u64())
+    key.as_u64()
   }
 
   /// Whether every slot is occupied.
   #[inline]
   pub fn is_full(&self) -> bool {
     !self.slots.has_free_slot()
-  }
-
-  /// Inserts an operation and returns everything needed for its initial dispatch.
-  ///
-  /// Keeping the just-allocated slot borrowed avoids looking it up again by its
-  /// generational ID. The slot is only claimed once `init` and the first
-  /// [`action`](Registration::action) return, so if either panics the store
-  /// is left unchanged: a panicking `action` drops the registration instead of
-  /// leaving it in a slot nothing would ever free.
-  ///
-  /// The caller must have checked [`is_full`](Self::is_full) first.
-  #[cfg(test)]
-  #[inline]
-  pub fn insert_with_action(
-    &mut self,
-    init: impl FnOnce(&mut Bump) -> Registration,
-  ) -> (u64, Option<Action<'static>>) {
-    let mut action = None;
-    let Some((key, _)) = self.slots.allocate_with(|slot| {
-      slot.model_bump.reset();
-      let registration = slot.registration.write(init(&mut slot.model_bump));
-      let mut guard = DropOnUnwind { registration, armed: true };
-      action = guard.registration.action();
-      // It returned: the slot gets claimed and owns the registration now.
-      guard.armed = false;
-    }) else {
-      panic!("insert_with_action on a full store: check is_full first");
-    };
-    (key.as_u64(), action)
   }
 
   /// Removes an operation from the store and drops it.
@@ -158,14 +104,14 @@ impl OpStore {
     Some(Detached { registration, slot: key.slot() })
   }
 
-  /// Makes a slot whose registration was [`detach`](Self::detach)ed and
-  /// dropped available again.
   /// Number of detached registrations whose slot is not released yet.
   #[inline]
   pub fn retired(&self) -> usize {
     self.slots.retired()
   }
 
+  /// Makes a slot whose registration was [`detach`](Self::detach)ed and
+  /// dropped available again.
   #[inline]
   pub fn release(&mut self, slot: u32) {
     self.slots.release(slot);
@@ -392,25 +338,6 @@ impl Drop for InsertGuard {
   }
 }
 
-/// Drops a registration that was written into a slot not claimed yet, if
-/// whatever runs before the claim panics. Disarmed once that code returned.
-#[cfg(test)]
-struct DropOnUnwind<'a> {
-  registration: &'a mut Registration,
-  armed: bool,
-}
-
-#[cfg(test)]
-impl Drop for DropOnUnwind<'_> {
-  fn drop(&mut self) {
-    if self.armed {
-      // SAFETY: still armed, so `insert_with_action` is unwinding. The slot
-      // was never claimed, so nothing else will drop or read this value.
-      unsafe { std::ptr::drop_in_place(self.registration) };
-    }
-  }
-}
-
 /// A registration taken out of the store whose slot stays reserved until
 /// [`OpStore::release`]: the registration points into that slot's arenas.
 pub(crate) struct Detached {
@@ -632,7 +559,7 @@ mod tests {
     store.release(slot);
     assert!(!store.is_full(), "a replacement is free");
 
-    let (id, _) = store.insert_with_action(dummy_stored_op);
+    let id = store.insert_with(dummy_stored_op);
     let key = SlabKey::from_u64(id);
     assert_eq!((key.slot(), key.generation()), (1, 0));
     assert!(store.is_full(), "the capacity is still one");
@@ -729,10 +656,14 @@ mod tests {
   }
 
   #[test]
-  fn test_try_insert_errors_at_capacity() {
+  #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic")]
+  fn inserting_into_a_full_store_panics() {
     let mut store = OpStore::with_capacity(1);
-    let _ = store.try_insert_with(dummy_stored_op).unwrap();
-    let err = store.try_insert_with(dummy_stored_op).unwrap_err();
-    assert_eq!(err.to_string(), "StoreAtCapacity");
+    store.insert_with(dummy_stored_op);
+    assert!(store.is_full());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      store.insert_with(dummy_stored_op)
+    }));
+    assert!(result.is_err());
   }
 }
