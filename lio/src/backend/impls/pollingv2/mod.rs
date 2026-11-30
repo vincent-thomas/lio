@@ -36,6 +36,8 @@ use crate::backend::op::ByteSpan;
 use crate::backend::{
   Attempted, Done, IoBackend, Offered, OpKey, PerOp, Queued, Started,
   impls::pollingv2::interest::Interest,
+  impls::sockaddr,
+  impls::syscall::neg_errno,
   impls::unix_ops,
   impls::unix_stat::{file_stat_from_raw, file_type_from_dirent_dtype},
   op::{
@@ -368,9 +370,19 @@ fn report(done: &mut Done<'_>, key: OpKey, result: isize) {
 // EAGAIN and EWOULDBLOCK are the same on Linux, but may differ on other systems
 const EAGAIN_NEG: isize = -(libc::EAGAIN as isize);
 const EWOULDBLOCK_NEG: isize = -(libc::EWOULDBLOCK as isize);
-/// An error from the OS poller, as an operation's raw result.
-fn raw_error(err: &io::Error) -> isize {
-  err.raw_os_error().map_or(-(libc::EIO as isize), |code| -(code as isize))
+/// Sets this thread's errno to 0.
+fn clear_errno() {
+  #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+  // SAFETY: returns this thread's errno, which is always valid to write.
+  let errno = unsafe { libc::__errno_location() };
+  #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+  // SAFETY: as above.
+  let errno = unsafe { libc::__error() };
+  #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+  // SAFETY: as above.
+  let errno = unsafe { libc::__errno() };
+  // SAFETY: `errno` points to this thread's errno.
+  unsafe { *errno = 0 };
 }
 
 impl Poller {
@@ -569,7 +581,7 @@ impl Poller {
     if let Some(op) = self.parked.take(key) {
       let mut result = Self::exec_op(&op);
       if Self::would_block(result) {
-        result = raw_error(&err);
+        result = neg_errno(&err);
       }
       report(done, key, result);
     }
@@ -638,7 +650,6 @@ impl Poller {
     raw: &mut [u8],
     out: &mut [DirEntryRef],
   ) -> io::Result<ReadDirResult> {
-    let mut created_here = false;
     let dir = if opaque.is_null() {
       let dup_fd = syscall!(dup(fd))?;
 
@@ -654,7 +665,6 @@ impl Poller {
       *opaque_drop = Some(unsafe {
         crate::backend::op::OpaqueDrop::new(Self::drop_readdir_state)
       });
-      created_here = true;
       dir
     } else {
       opaque.cast()
@@ -687,23 +697,8 @@ impl Poller {
         } else {
           None
         };
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        // SAFETY: resetting thread-local errno before `readdir`.
-        unsafe {
-          *libc::__errno_location() = 0;
-        }
-        #[cfg(any(
-          target_os = "macos",
-          target_os = "ios",
-          target_os = "freebsd",
-          target_os = "dragonfly",
-          target_os = "openbsd",
-          target_os = "netbsd"
-        ))]
-        // SAFETY: resetting thread-local errno before `readdir`.
-        unsafe {
-          *libc::__error() = 0;
-        }
+        // `readdir` reports an error only through errno.
+        clear_errno();
 
         // SAFETY: `dir` is a valid `DIR*` stream owned by this function.
         let entry = unsafe { libc::readdir(dir) };
@@ -763,27 +758,13 @@ impl Poller {
         }
       }
       Err(err) => {
-        if !created_here || !dir.is_null() {
-          let _ = syscall!(raw closedir(dir));
-          *opaque = std::ptr::null_mut();
-          *opaque_drop = None;
-        }
+        // `dir` is open either way: just opened, or carried over.
+        let _ = syscall!(raw closedir(dir));
+        *opaque = std::ptr::null_mut();
+        *opaque_drop = None;
         Err(err)
       }
     }
-  }
-
-  fn lower_socket_addr(
-    addr: &crate::backend::op::SocketAddrBuf,
-  ) -> io::Result<(libc::sockaddr_storage, libc::socklen_t)> {
-    crate::backend::impls::sockaddr::socket_addr_buf_to_storage(addr)
-  }
-
-  fn raise_socket_addr(
-    storage: &libc::sockaddr_storage,
-    len: libc::socklen_t,
-  ) -> io::Result<crate::backend::op::SocketAddrBuf> {
-    crate::backend::impls::sockaddr::socket_addr_buf_from_storage(storage, len)
   }
 
   fn lower_recv_msg(msg: &MsgRecv) -> Option<LoweredMsg> {
@@ -820,8 +801,7 @@ impl Poller {
       crate::backend::impls::iovec::fill_iovecs(msg.bufs, msg.buf_count.get())
     }?;
 
-    let addr =
-      msg.to.map(crate::backend::impls::sockaddr::socket_addr_to_storage);
+    let addr = msg.to.map(sockaddr::socket_addr_to_storage);
     let hdr = libc::msghdr {
       msg_name: std::ptr::null_mut(),
       msg_namelen: 0,
@@ -1200,7 +1180,7 @@ impl Poller {
   ) -> Option<isize> {
     let sent =
       syscall!(raw send(fd, bytes.cast(), len, flags | libc::MSG_DONTWAIT));
-    if sent == EAGAIN_NEG || sent == EWOULDBLOCK_NEG {
+    if Self::would_block(sent) {
       return None;
     }
     if sent < 0 || sent as usize >= len {
@@ -1315,7 +1295,8 @@ impl Poller {
         let result = syscall!(raw recvmsg(fd, &mut hdr, crate::backend::native::recv_flags(*flags) | socket_flags));
         if result >= 0
           && let (Some(out), Some((storage, len))) = (msg.from, addr.as_ref())
-          && let Ok(addr) = Self::raise_socket_addr(storage, *len)
+          && let Ok(addr) =
+            sockaddr::socket_addr_buf_from_storage(storage, *len)
         {
           unsafe {
             *out.as_ptr() = addr;
@@ -1366,16 +1347,16 @@ impl Poller {
           let accepted_fd = result as RawFd;
           if let Err(err) = Self::configure_socket_fd(accepted_fd) {
             let _ = syscall!(raw close(accepted_fd));
-            return -(err.raw_os_error().unwrap_or(libc::EINVAL) as isize);
+            return neg_errno(&err);
           }
-          match Self::raise_socket_addr(&storage, len) {
+          match sockaddr::socket_addr_buf_from_storage(&storage, len) {
             Ok(peer) => {
               // SAFETY: `addr` points to caller-provided writable peer storage.
               unsafe { *addr.as_ptr() = peer }
             }
             Err(err) => {
               let _ = syscall!(raw close(accepted_fd));
-              return -(err.raw_os_error().unwrap_or(libc::EINVAL) as isize);
+              return neg_errno(&err);
             }
           }
         }
@@ -1473,9 +1454,7 @@ impl Poller {
       Op::Spawn { spec } => unix_ops::spawn(spec),
 
       Op::Socket { domain, ty, proto } => {
-        match crate::backend::impls::sockaddr::socket_to_raw(
-          *domain, *ty, *proto,
-        ) {
+        match sockaddr::socket_to_raw(*domain, *ty, *proto) {
           Ok((domain, ty, proto)) => {
             let result = syscall!(raw socket(domain, ty, proto));
             if result < 0 {
@@ -1484,7 +1463,7 @@ impl Poller {
               let fd = result as RawFd;
               if let Err(err) = Self::configure_socket_fd(fd) {
                 let _ = syscall!(raw close(fd));
-                -(err.raw_os_error().unwrap_or(libc::EINVAL) as isize)
+                neg_errno(&err)
               } else {
                 result
               }
@@ -1493,13 +1472,14 @@ impl Poller {
           Err(errno) => -(errno as isize),
         }
       }
-      Op::Bind { fd, addr } => match Self::lower_socket_addr(addr) {
+      Op::Bind { fd, addr } => match sockaddr::socket_addr_buf_to_storage(addr)
+      {
         Ok((storage, len)) => syscall!(raw bind(
           fd.as_raw_fd(),
           (&storage as *const libc::sockaddr_storage).cast(),
           len
         )),
-        Err(err) => -(err.raw_os_error().unwrap_or(libc::EINVAL) as isize),
+        Err(err) => neg_errno(&err),
       },
       Op::Listen { fd, backlog } => {
         syscall!(raw listen(fd.as_raw_fd(), *backlog))
@@ -1581,7 +1561,8 @@ impl IoBackend for Poller {
     }
 
     if let Op::Connect { fd, addr } = &*op {
-      let Ok((storage, len)) = Self::lower_socket_addr(addr) else {
+      let Ok((storage, len)) = sockaddr::socket_addr_buf_to_storage(addr)
+      else {
         report(done, key, -(libc::EINVAL as isize));
         return started;
       };

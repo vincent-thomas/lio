@@ -4,7 +4,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 use std::{io, ptr};
 
-#[cfg(target_os = "linux")]
 fn epoll_pwait2_raw(
   epfd: RawFd,
   events: *mut libc::epoll_event,
@@ -26,14 +25,7 @@ fn epoll_pwait2_raw(
     )
   };
 
-  if res >= 0 {
-    Ok(res as i32)
-  } else {
-    // SAFETY: on Linux, `__errno_location` returns a thread-local pointer to
-    // the current `errno` value set by the failed syscall above.
-    let errno = unsafe { *libc::__errno_location() };
-    Err(io::Error::from_raw_os_error(errno))
-  }
+  if res >= 0 { Ok(res as i32) } else { Err(io::Error::last_os_error()) }
 }
 
 /// Wrapper around an epoll file descriptor
@@ -129,14 +121,8 @@ impl ReadinessPoll for OsPoller {
     events: &mut [Self::NativeEvent],
     timeout: Option<Duration>,
   ) -> io::Result<usize> {
-    // `epoll_pwait2` takes the timeout to the nanosecond. One too long to
-    // say is no timeout.
-    let timeout = timeout.and_then(|t| {
-      Some(libc::timespec {
-        tv_sec: libc::time_t::try_from(t.as_secs()).ok()?,
-        tv_nsec: t.subsec_nanos() as _,
-      })
-    });
+    // `epoll_pwait2` takes the timeout to the nanosecond.
+    let timeout = super::timespec(timeout);
 
     let n = epoll_pwait2_raw(
       self.epoll_fd.as_raw_fd(),

@@ -6,6 +6,13 @@ pub(crate) fn last_os_error_code() -> i32 {
   std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+/// An error's errno, negated as an operation reports it. `EIO` for an
+/// error the OS did not report.
+#[inline]
+pub(crate) fn neg_errno(err: &std::io::Error) -> isize {
+  -(err.raw_os_error().unwrap_or(libc::EIO) as isize)
+}
+
 macro_rules! syscall {
   (raw $fn: ident ( $($arg: expr),* $(,)* ) ? ) => {{
       let val = syscall!(raw $fn ($($arg),*));

@@ -1495,7 +1495,7 @@ impl IoBackend for IoUring {
     let lowered =
       LoweredState::lower_in(queued.as_op(), step_bump, self.single_socket);
     let refused = match &lowered {
-      Err(err) => Some(-(err.raw_os_error().unwrap_or(libc::EIO) as isize)),
+      Err(err) => Some(crate::backend::impls::syscall::neg_errno(err)),
       Ok(_) => Self::validate_op(queued.as_op()),
     };
     let (Ok(lowered), None) = (lowered, refused) else {

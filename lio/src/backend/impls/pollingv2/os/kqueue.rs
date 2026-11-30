@@ -128,7 +128,7 @@ impl OsPoller {
     ));
 
     match result {
-      Err(err) if !utils::is_not_found_error(&err) => Err(err),
+      Err(err) if err.raw_os_error() != Some(libc::ENOENT) => Err(err),
       _ => Ok(()),
     }
   }
@@ -323,8 +323,7 @@ impl ReadinessPoll for OsPoller {
     events: &mut [Self::NativeEvent],
     timeout: Option<Duration>,
   ) -> io::Result<usize> {
-    // Convert timeout and create pointer from storage reference
-    let timeout_storage = utils::timeout_to_timespec(timeout);
+    let timeout_storage = super::timespec(timeout);
     let timeout_ptr = timeout_storage
       .as_ref()
       .map_or(std::ptr::null(), |ts| ts as *const libc::timespec);
@@ -411,14 +410,11 @@ impl ReadinessPoll for OsPoller {
   }
 
   fn event_interest(event: &Self::NativeEvent) -> Interest {
-    // kqueue returns one event per filter, so only one will be set
-    match event.filter {
-      libc::EVFILT_READ => Interest::READ,
-      libc::EVFILT_WRITE => Interest::WRITE,
-      libc::EVFILT_TIMER => Interest::TIMER,
-      libc::EVFILT_VNODE => Interest::VNODE,
-      libc::EVFILT_SIGNAL => Interest::SIGNAL,
-      _ => Interest::READ, // Fallback
+    // One event per filter, and only the read and write filters are added.
+    if event.filter == libc::EVFILT_WRITE {
+      Interest::WRITE
+    } else {
+      Interest::READ
     }
   }
 }
@@ -484,37 +480,5 @@ mod tests {
     let mut events: [libc::kevent; 8] = unsafe { std::mem::zeroed() };
     let ready = poller.wait(&mut events, Some(Duration::ZERO)).unwrap();
     assert_eq!(ready, 0, "the kernel no longer watches it");
-  }
-}
-
-mod utils {
-  use std::io;
-  use std::time::Duration;
-
-  /// Convert Duration to libc::timespec
-  ///
-  /// Shared between kqueue and epoll implementations
-  pub fn duration_to_timespec(duration: Duration) -> libc::timespec {
-    libc::timespec {
-      tv_sec: duration.as_secs() as libc::time_t,
-      tv_nsec: duration.subsec_nanos() as libc::c_long,
-    }
-  }
-
-  /// Convert Option<Duration> to timespec storage
-  ///
-  /// Returns the timespec value that must be kept alive for the duration of the syscall.
-  /// The caller should create a pointer from a reference to this storage.
-  pub fn timeout_to_timespec(
-    timeout: Option<Duration>,
-  ) -> Option<libc::timespec> {
-    timeout.map(duration_to_timespec)
-  }
-
-  /// Check if an error is "not found" (ENOENT)
-  ///
-  /// Used when deleting non-existent fd interests - should not error
-  pub fn is_not_found_error(err: &io::Error) -> bool {
-    err.raw_os_error() == Some(libc::ENOENT)
   }
 }

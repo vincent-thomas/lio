@@ -9,16 +9,12 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::ptr::NonNull;
 
 use crate::api::resource::Resource;
+use crate::backend::impls::syscall::neg_errno;
 use crate::backend::native::file_mode;
 use crate::backend::op::{
   DirEntryRef, FileMode, LinkKind, Op, OpaqueDropFn, ReadDirResult, SpawnSpec,
   UnlinkKind,
 };
-
-/// An error's errno, negated as an operation reports it.
-fn neg_errno(err: &io::Error) -> isize {
-  -(err.raw_os_error().unwrap_or(libc::EIO) as isize)
-}
 
 #[inline]
 pub(crate) fn unlinkat(dir: &Resource, path: &CStr, kind: UnlinkKind) -> isize {
