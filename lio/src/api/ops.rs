@@ -537,10 +537,10 @@ leaf!(
 impl Cx<'_> {
   /// Reads at `offset`, or from the current position when `None`.
   ///
-  /// An offset past [`MAX_FILE_OFFSET`] submits no read and fails with
+  /// An offset past [`FILE_OFFSET_MAX`] submits no read and fails with
   /// `InvalidInput`.
   ///
-  /// [`MAX_FILE_OFFSET`]: crate::backend::op::MAX_FILE_OFFSET
+  /// [`FILE_OFFSET_MAX`]: crate::backend::op::FILE_OFFSET_MAX
   #[inline]
   pub(crate) fn read<B: IoBufMutVec>(
     &mut self,
@@ -590,10 +590,10 @@ leaf!(
 impl Cx<'_> {
   /// Writes at `offset`, or at the current position when `None`.
   ///
-  /// An offset past [`MAX_FILE_OFFSET`] submits no write and fails with
+  /// An offset past [`FILE_OFFSET_MAX`] submits no write and fails with
   /// `InvalidInput`.
   ///
-  /// [`MAX_FILE_OFFSET`]: crate::backend::op::MAX_FILE_OFFSET
+  /// [`FILE_OFFSET_MAX`]: crate::backend::op::FILE_OFFSET_MAX
   #[inline]
   pub(crate) fn write<B: IoBufVec + 'static>(
     &mut self,

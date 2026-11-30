@@ -17,7 +17,7 @@
 //!
 //! # Constants
 //!
-//! - [`MAX_IOV_COUNT`]: Maximum number of buffers for vectored I/O (16).
+//! - [`IOV_COUNT_MAX`]: Maximum number of buffers for vectored I/O (16).
 
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -86,7 +86,7 @@ impl<'a> Initialized<'a> {
 /// Maximum number of buffers supported for vectored I/O operations.
 ///
 /// This matches the typical kernel limit and ensures efficient syscall handling.
-pub const MAX_IOV_COUNT: usize = 16;
+pub const IOV_COUNT_MAX: usize = 16;
 
 /// Result type for operations that return both a result and a buffer.
 ///
@@ -213,21 +213,21 @@ pub unsafe trait IoBufVec {
 /// Every region borrows from the collection for the same lifetime `'a`, so the
 /// borrow checker proves they are disjoint and all valid at once.
 ///
-/// Holds at most [`MAX_IOV_COUNT`] regions; further pushes are ignored.
+/// Holds at most [`IOV_COUNT_MAX`] regions; further pushes are ignored.
 pub struct IoSlicesMut<'a> {
   /// Only the first `len` are written: a single buffer, the common case,
   /// should not pay for the other fifteen.
-  slices: [MaybeUninit<&'a mut [MaybeUninit<u8>]>; MAX_IOV_COUNT],
+  slices: [MaybeUninit<&'a mut [MaybeUninit<u8>]>; IOV_COUNT_MAX],
   len: usize,
 }
 
 impl<'a> IoSlicesMut<'a> {
   /// Creates an empty set of regions.
   pub fn new() -> Self {
-    Self { slices: [const { MaybeUninit::uninit() }; MAX_IOV_COUNT], len: 0 }
+    Self { slices: [const { MaybeUninit::uninit() }; IOV_COUNT_MAX], len: 0 }
   }
 
-  /// Appends a region. Ignored once [`MAX_IOV_COUNT`] regions are held.
+  /// Appends a region. Ignored once [`IOV_COUNT_MAX`] regions are held.
   pub fn push(&mut self, region: &'a mut [MaybeUninit<u8>]) {
     if let Some(slot) = self.slices.get_mut(self.len) {
       slot.write(region);

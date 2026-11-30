@@ -20,7 +20,7 @@ use std::task::Waker;
 use bumpalo::Bump;
 
 use crate::api::op::{Action, Completion};
-use crate::buf::MAX_IOV_COUNT;
+use crate::buf::IOV_COUNT_MAX;
 use crate::model::{Cx, Drive, Turn};
 
 /// Builds the action an operation submits from the memory it owns.
@@ -47,11 +47,11 @@ pub(crate) type ReturnFn<S, R, Out> =
 /// The regions of a buffer that are lent to the backend, in the form `R`
 /// the backend takes them in.
 ///
-/// It has room for [`MAX_IOV_COUNT`], but only the ones in use are ever
+/// It has room for [`IOV_COUNT_MAX`], but only the ones in use are ever
 /// written, and it is made where it stays: a single buffer, the common
 /// case, does not pay for the rest.
 pub(crate) struct Regions<R> {
-  slots: [MaybeUninit<R>; MAX_IOV_COUNT],
+  slots: [MaybeUninit<R>; IOV_COUNT_MAX],
   count: usize,
 }
 
@@ -70,11 +70,11 @@ impl<R> Regions<R> {
   /// No regions, for an operation that is attempted before it has a slot.
   #[inline]
   pub(crate) fn empty() -> Self {
-    Self { slots: [const { MaybeUninit::uninit() }; MAX_IOV_COUNT], count: 0 }
+    Self { slots: [const { MaybeUninit::uninit() }; IOV_COUNT_MAX], count: 0 }
   }
 
   /// Lends `regions`, in place of what was lent before. Regions past
-  /// [`MAX_IOV_COUNT`] are left out.
+  /// [`IOV_COUNT_MAX`] are left out.
   #[inline]
   pub(crate) fn lend(&mut self, regions: impl Iterator<Item = R>) {
     let mut count = 0;

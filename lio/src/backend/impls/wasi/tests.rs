@@ -377,7 +377,7 @@ fn an_offset_past_the_limit_is_invalid() {
   let flags = OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE;
   let raw = open(&mut backend, &format!("{root}/data"), flags);
   let file = own(&backend, raw);
-  let past = Some(crate::backend::op::MAX_FILE_OFFSET + 1);
+  let past = Some(crate::backend::op::FILE_OFFSET_MAX + 1);
 
   let mut buf = [0u8; 4];
   let bufs = [RawBufMut::from_mut(&mut buf)];

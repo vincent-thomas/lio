@@ -56,7 +56,7 @@ struct PendingOp {
 
 #[derive(Debug)]
 struct NativeMsgState {
-  iovecs: [libc::iovec; crate::buf::MAX_IOV_COUNT],
+  iovecs: [libc::iovec; crate::buf::IOV_COUNT_MAX],
   iov_count: usize,
   addr: Option<(libc::sockaddr_storage, libc::socklen_t)>,
   from_out: Option<std::ptr::NonNull<crate::backend::op::SocketAddrBuf>>,
@@ -121,7 +121,7 @@ impl NativeMsgState {
 
 #[derive(Debug)]
 struct NativeRwState {
-  iovecs: [libc::iovec; crate::buf::MAX_IOV_COUNT],
+  iovecs: [libc::iovec; crate::buf::IOV_COUNT_MAX],
 }
 
 #[derive(Debug)]
@@ -394,7 +394,7 @@ pub struct IoUring {
 
 /// The longest run of operations of one kind that `TryGate` sends straight
 /// to the ring: 1 in 65 is still tried while the tries keep failing.
-const MAX_TRY_BACKOFF: u16 = 64;
+const TRY_BACKOFF_MAX: u16 = 64;
 
 /// Whether the next direct try of one kind is worth making.
 ///
@@ -407,7 +407,7 @@ const MAX_TRY_BACKOFF: u16 = 64;
 /// disk requests for the same bytes, than with no tries at all.
 ///
 /// So tries back off as they fail. After the n-th failure in a row the next
-/// 2^(n-1) operations of the kind, up to `MAX_TRY_BACKOFF`, go straight to
+/// 2^(n-1) operations of the kind, up to `TRY_BACKOFF_MAX`, go straight to
 /// the ring; then one is tried again. A try that succeeds ends the backoff.
 #[derive(Debug, Default)]
 struct TryGate {
@@ -432,7 +432,7 @@ impl TryGate {
     if succeeded {
       self.backoff = 0;
     } else {
-      self.backoff = self.backoff.saturating_mul(2).clamp(1, MAX_TRY_BACKOFF);
+      self.backoff = self.backoff.saturating_mul(2).clamp(1, TRY_BACKOFF_MAX);
       self.skip = self.backoff;
     }
   }
@@ -735,7 +735,7 @@ impl IoUring {
   #[inline]
   /// The SQE offset for a read or write: io_uring takes `-1` (all bits set)
   /// as the current file position. `validate_op` has rejected offsets past
-  /// `MAX_FILE_OFFSET`, so an absolute offset never reaches that value.
+  /// `FILE_OFFSET_MAX`, so an absolute offset never reaches that value.
   fn io_offset(offset: Option<u64>) -> u64 {
     offset.unwrap_or(u64::MAX)
   }

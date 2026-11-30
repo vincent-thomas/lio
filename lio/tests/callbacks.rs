@@ -256,7 +256,7 @@ fn panicking_callback_frees_its_slot() {
   run_until(&lio, &done);
 }
 
-const MAX_BLOCK: Duration = Duration::from_secs(2);
+const BLOCK_MAX: Duration = Duration::from_secs(2);
 
 /// Completes every queued no-op on the next wait, in submission order.
 /// With nothing queued, a wait blocks for its timeout (at most two seconds)
@@ -288,7 +288,7 @@ impl lio::backend::IoBackend for InOrderBackend {
     done: &mut lio::backend::Done<'_>,
   ) -> std::io::Result<()> {
     if self.queued.is_empty() && done.waiting() == 0 {
-      std::thread::sleep(timeout.unwrap_or(Duration::MAX).min(MAX_BLOCK));
+      std::thread::sleep(timeout.unwrap_or(Duration::MAX).min(BLOCK_MAX));
     }
     for key in self.queued.drain(..) {
       // SAFETY: it never copied an address, and reports only nops, for

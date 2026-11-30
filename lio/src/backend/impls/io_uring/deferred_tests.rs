@@ -319,7 +319,7 @@ fn read_with_more_iovecs_than_the_native_array_is_rejected() {
   });
   let mut backend = Tracked::new(IoUring::new());
   backend.init(8).unwrap();
-  let mut buffers = [[0u8; 4]; crate::buf::MAX_IOV_COUNT + 1];
+  let mut buffers = [[0u8; 4]; crate::buf::IOV_COUNT_MAX + 1];
   let raws: Vec<RawBufMut<'static>> = buffers
     .iter_mut()
     // SAFETY: the buffers outlive every use of the backend below.
