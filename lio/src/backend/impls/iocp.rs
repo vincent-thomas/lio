@@ -26,6 +26,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread;
@@ -211,7 +213,10 @@ struct BlockingPool {
 }
 
 impl BlockingPool {
-  fn new(port: HANDLE) -> io::Result<Self> {
+  fn new(
+    port: HANDLE,
+    #[cfg(test)] refuse_posts: Arc<AtomicUsize>,
+  ) -> io::Result<Self> {
     let (tx, rx) = mpsc::channel::<BlockingJob>();
     let rx = Arc::new(Mutex::new(rx));
     let shutting_down = Arc::new(AtomicBool::new(false));
@@ -222,9 +227,19 @@ impl BlockingPool {
       .map(|i| {
         let rx = Arc::clone(&rx);
         let shutting_down = Arc::clone(&shutting_down);
-        thread::Builder::new()
-          .name(format!("lio-iocp-blocking-{i}"))
-          .spawn(move || worker_loop(port as HANDLE, &rx, &shutting_down))
+        #[cfg(test)]
+        let refuse_posts = Arc::clone(&refuse_posts);
+        thread::Builder::new().name(format!("lio-iocp-blocking-{i}")).spawn(
+          move || {
+            worker_loop(
+              port as HANDLE,
+              &rx,
+              &shutting_down,
+              #[cfg(test)]
+              &refuse_posts,
+            )
+          },
+        )
       })
       .collect::<io::Result<Vec<_>>>()?;
     Ok(Self { jobs: Some(tx), workers, shutting_down })
@@ -255,6 +270,7 @@ fn worker_loop(
   port: HANDLE,
   rx: &Mutex<mpsc::Receiver<BlockingJob>>,
   shutting_down: &AtomicBool,
+  #[cfg(test)] refuse_posts: &AtomicUsize,
 ) {
   loop {
     let job = match rx.lock() {
@@ -270,15 +286,56 @@ fn worker_loop(
     }
     let result = run_blocking(op);
     // Only the key travels with the result: whoever reaps it reports it.
-    let done = Box::into_raw(Box::new(BlockingDone { result, key }));
-    // SAFETY: the pointer is only passed through the port and turned back
-    // into a `Box` by `reap`.
-    let posted =
-      unsafe { PostQueuedCompletionStatus(port, 0, BLOCKING_KEY, done.cast()) };
-    if posted == FALSE {
-      // SAFETY: the packet was not queued, so we still own `done`.
-      drop(unsafe { Box::from_raw(done) });
+    // This box is the only copy. It stays with the worker until the port
+    // accepts it.
+    let mut done = Box::new(BlockingDone { result, key });
+    loop {
+      let raw = Box::into_raw(done);
+      let queued = queue_blocking_done(
+        port,
+        raw,
+        #[cfg(test)]
+        refuse_posts,
+      );
+      if queued {
+        break;
+      }
+      // SAFETY: `queue_blocking_done` did not queue the packet, so `raw`
+      // still belongs to this worker.
+      done = unsafe { Box::from_raw(raw) };
+      // `PostQueuedCompletionStatus` fails when the kernel is briefly out
+      // of room for a packet. This worker's port stays open until the
+      // worker returns, so try again. Dropping `done` would never report
+      // the operation and would leave `blocking_in_flight` high, so
+      // `wait(None)` could block with nothing left to wake it.
+      thread::sleep(Duration::from_millis(1));
     }
+  }
+}
+
+/// Queues `done` on `port` under [`BLOCKING_KEY`].
+///
+/// Returns whether the port took `done`. On `false` the caller still owns
+/// the box.
+fn queue_blocking_done(
+  port: HANDLE,
+  done: *mut BlockingDone,
+  #[cfg(test)] refuse_posts: &AtomicUsize,
+) -> bool {
+  // A test asks for this failure so the worker's retry can be observed.
+  // The packet is not given to the port, and the caller still owns `done`.
+  #[cfg(test)]
+  if refuse_posts
+    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+    .is_ok()
+  {
+    return false;
+  }
+  // SAFETY: `done` is a boxed `BlockingDone` the caller owns. The port
+  // becomes the owner only when this returns true; `reap` turns it back
+  // into a `Box`. A false return leaves the box with the caller.
+  unsafe {
+    PostQueuedCompletionStatus(port, 0, BLOCKING_KEY, done.cast()) != FALSE
   }
 }
 
@@ -295,6 +352,11 @@ pub struct Iocp {
   pool: Option<BlockingPool>,
   /// Jobs handed to the pool whose results have not been reaped yet.
   blocking_in_flight: usize,
+  /// How many times the next blocking-job posts should fail. Tests set
+  /// this so a worker has to keep the result and post it again. It stays
+  /// zero outside those tests.
+  #[cfg(test)]
+  refuse_blocking_posts: Arc<AtomicUsize>,
   /// Whether `init` raised the process's timer resolution, which `drop`
   /// then lowers again.
   fine_timer: bool,
@@ -310,6 +372,8 @@ impl Default for Iocp {
       connect_ex: None,
       pool: None,
       blocking_in_flight: 0,
+      #[cfg(test)]
+      refuse_blocking_posts: Arc::new(AtomicUsize::new(0)),
       fine_timer: false,
     }
   }
@@ -548,7 +612,11 @@ impl Iocp {
   /// port.
   fn offload(&mut self, key: OpKey, op: Op) -> Option<isize> {
     if self.pool.is_none() {
-      match BlockingPool::new(self.port) {
+      match BlockingPool::new(
+        self.port,
+        #[cfg(test)]
+        Arc::clone(&self.refuse_blocking_posts),
+      ) {
         Ok(pool) => self.pool = Some(pool),
         Err(err) => return Some(io_error(err)),
       }
@@ -1700,4 +1768,45 @@ fn spawn(spec: &SpawnSpec) -> io::Result<isize> {
     }
   }
   Ok(command.spawn()?.id() as isize)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::ffi::OsString;
+  use std::sync::atomic::Ordering;
+  use std::time::Duration;
+
+  use super::*;
+  use crate::backend::Tracked;
+  use crate::backend::op::BorrowedOp;
+
+  /// A failed `PostQueuedCompletionStatus` used to drop the only copy of a
+  /// finished blocking job. The operation never completed,
+  /// `blocking_in_flight` stayed high, and `wait(None)` could block forever.
+  /// The bounded wait here fails the assertion instead of hanging the suite.
+  #[test]
+  #[cfg_attr(miri, ignore = "needs a real backend")]
+  fn a_refused_post_still_reports_the_blocking_job() {
+    let mut backend = Tracked::new(Iocp::new());
+    backend.init(8).unwrap();
+    backend.backend_mut().refuse_blocking_posts.store(1, Ordering::SeqCst);
+
+    let mut cwd = OsString::new();
+    // SAFETY: `cwd` outlives the `OpCompleted` collected below.
+    unsafe { backend.push(1, BorrowedOp::getcwd(&mut cwd)) };
+
+    let mut completed = Vec::new();
+    backend.wait(Some(Duration::from_secs(5)), &mut completed).unwrap();
+    assert_eq!(completed.len(), 1, "the refused post must still be reported");
+    assert_eq!(completed[0].registration_id(), 1);
+    assert_eq!(completed[0].result(), 0);
+    assert!(!completed[0].is_cancelled());
+    assert!(!cwd.is_empty());
+    assert_eq!(backend.backend().blocking_in_flight, 0);
+    assert_eq!(
+      backend.backend().refuse_blocking_posts.load(Ordering::SeqCst),
+      0,
+      "the worker must have taken the refused post",
+    );
+  }
 }
