@@ -41,7 +41,12 @@ unsafe impl<T: Send> Sync for Shared<T> {}
 
 impl<T> Drop for Shared<T> {
   fn drop(&mut self) {
-    if *self.state.get_mut() == SENT {
+    let state = *self.state.get_mut();
+    // The sender lets go of its share only after it sends or closes, and a
+    // waiting receiver holds its share.
+    assert_ne!(state, EMPTY, "oneshot: dropped with nothing sent or closed");
+    assert_ne!(state, PARKED, "oneshot: dropped with a receiver waiting");
+    if state == SENT {
       // SAFETY: `SENT` means the sender wrote the value and nobody took it.
       unsafe { self.value.get_mut().assume_init_drop() };
     }
@@ -55,9 +60,10 @@ impl<T> Shared<T> {
     // SAFETY: the sender found `PARKED`, which the receiver set after it
     // wrote `waiter`, and the receiver does not write it again before the
     // state is `EMPTY` once more, which only it makes it, from `PARKED`.
-    if let Some(thread) = unsafe { &*self.waiter.get() } {
-      thread.unpark();
-    }
+    let Some(thread) = (unsafe { &*self.waiter.get() }) else {
+      unreachable!("oneshot: a receiver waits with no thread to wake");
+    };
+    thread.unpark();
   }
 }
 
@@ -138,6 +144,9 @@ impl<T> Receiver<T> {
     &mut self,
     deadline: Option<Instant>,
   ) -> Option<Result<T, Closed>> {
+    // Not bounded here: the sender and the deadline are. A pass that does
+    // not return parks, or follows a state the sender changed meanwhile;
+    // a park may wake early, for nothing, any number of times.
     loop {
       if let Some(received) = self.try_recv() {
         return Some(received);

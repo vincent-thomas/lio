@@ -176,9 +176,11 @@ where
     let mut sender = Some(sender);
     // The handle is dropped: the model runs until it is done.
     let _task = self.when_done(move |res| {
-      if let Some(sender) = sender.take() {
-        sender.send(res);
-      }
+      // A model has one item, so its result is sent once.
+      let Some(sender) = sender.take() else {
+        unreachable!("lio: a model's result was sent twice");
+      };
+      sender.send(res);
     });
 
     Receiver { recv: Some(receiver) }
@@ -529,6 +531,8 @@ struct StreamSlot<T> {
 
 impl<T> StreamSlot<T> {
   fn push_item(&mut self, item: T) {
+    // The sink goes with the stream's `StreamEnd`, so nothing follows it.
+    assert!(!self.ended, "lio: a stream item arrived after its end");
     if self.slot.item.is_some() {
       self.queued.push_back(item);
     } else {
@@ -537,6 +541,10 @@ impl<T> StreamSlot<T> {
   }
 
   fn pop_item(&mut self) -> Option<T> {
+    // Paired with `push_item`: items queue behind the one in the slot.
+    if self.slot.item.is_none() {
+      assert!(self.queued.is_empty(), "lio: stream items queue behind none");
+    }
     let item = self.slot.item.take()?;
     if let Some(next) = self.queued.pop_front() {
       self.slot.item = Some(next);
@@ -555,6 +563,8 @@ impl<T> Drop for StreamEnd<T> {
   fn drop(&mut self) {
     let waker = {
       let mut wait = self.slot.borrow_mut();
+      // One `StreamEnd` is made for each slot.
+      assert!(!wait.ended, "lio: a stream ended twice");
       wait.ended = true;
       // Queued items sit behind `slot.item`, so one waiting item means the
       // consumer will see it on the next poll. The sink already woke.
@@ -1157,7 +1167,9 @@ mod tests {
       if self.2 {
         return Next::End;
       }
-      loop {
+      // The first pass steps, if that is not done already: the second has
+      // the item.
+      for _ in 0..2 {
         let _ = ready!(self.1.poll(cx));
         if std::mem::replace(&mut self.0, true) {
           self.2 = true;
@@ -1165,6 +1177,7 @@ mod tests {
         }
         self.1 = api::nop();
       }
+      unreachable!("a step without an item is taken once");
     }
   }
 
@@ -1254,13 +1267,19 @@ mod tests {
       lio.try_run().unwrap();
     }
     let mut items = Vec::new();
-    loop {
+    // Three items and the end: a stream that never ends fails here.
+    let mut ended = false;
+    for _ in 0..4 {
       match Box::pin(stream.next()).as_mut().poll(&mut cx) {
         Poll::Ready(Some(item)) => items.push(item),
-        Poll::Ready(None) => break,
+        Poll::Ready(None) => {
+          ended = true;
+          break;
+        }
         Poll::Pending => panic!("a stream item was dropped"),
       }
     }
+    assert!(ended, "the stream did not end: {items:?}");
     assert_eq!(items, [1, 2, 3]);
   }
 

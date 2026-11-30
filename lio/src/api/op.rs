@@ -75,6 +75,8 @@ impl Completion {
   /// does not fit an `i32`, comes from a broken backend; it is reported as
   /// such rather than wrapped into some other code.
   pub(crate) fn os_error(&self) -> std::io::Error {
+    // Callers check first: a result that is not negative is no error.
+    assert!(self.result < 0, "os_error of a result of {}", self.result);
     match self.result.checked_neg().and_then(|code| i32::try_from(code).ok()) {
       Some(code) => std::io::Error::from_raw_os_error(code),
       None => std::io::Error::other(format!(
@@ -101,6 +103,9 @@ impl CompletionFlags {
     (self.0 & other.0) == other.0
   }
 }
+
+// Every set of flags contains the empty one: a flag must be a bit.
+const _: () = assert!(CompletionFlags::TIMER.0 != CompletionFlags::empty().0);
 
 /// What one operation asks the driver to do.
 ///

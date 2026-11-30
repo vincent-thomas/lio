@@ -82,6 +82,7 @@ impl TimeManager {
   pub fn schedule(&mut self, id: TimerId, duration: Duration) {
     self.sync_to_now();
     self.clock.schedule_at(id, self.deadline_ticks_after(duration));
+    assert!(self.clock.contains(id), "time: timer {id} was not scheduled");
   }
 
   /// Returns whether no active or pending timers are tracked.

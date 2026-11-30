@@ -200,6 +200,7 @@ impl IoBackend for ScriptedBackend {
     let (started, key, op) = op.begin();
     let auto = {
       let mut script = self.0.borrow_mut();
+      assert!(script.init.is_some(), "ScriptedBackend: started before init");
       script.pushed.push(id);
       script.in_flight.push((id, key, std::mem::replace(op, Op::Nop)));
       script.auto
@@ -233,6 +234,10 @@ impl IoBackend for ScriptedBackend {
       script.stop_cancelled();
     }
     for (key, result, stopped) in script.ready.drain(..) {
+      // Paired with `stop_cancelled`, the only place that stops one.
+      if stopped {
+        assert_eq!(result, CANCELLED);
+      }
       // SAFETY: no kernel or thread ever sees the addresses, and the
       // operation left `in_flight` when this report was queued. Every byte
       // the operation could receive was written then, so any byte count the
@@ -403,8 +408,12 @@ impl<B: IoBackend> Checked<B> {
   ) -> R {
     let before = done.waiting();
     let result = call(&mut self.inner, done);
+    assert!(done.waiting() >= before, "reports are only ever added");
     for reported in &done.reported()[before..] {
-      self.in_flight.remove(&reported.registration_id());
+      // The table reports only what it started, and each of those once.
+      let id = reported.registration_id();
+      let was_in_flight = self.in_flight.remove(&id);
+      assert!(was_in_flight, "contract: operation {id} reported, not started");
     }
     result
   }
@@ -433,14 +442,18 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     step_bump: &mut Bump,
     done: &mut Done<'_>,
   ) -> Started {
-    self.cap("start");
+    let cap = self.cap("start");
     // In flight before the call: the backend may report it from there.
     let id = op.id();
-    self.in_flight.insert(id);
+    let fresh = self.in_flight.insert(id);
+    assert!(fresh, "contract: operation {id} started while in flight");
+    assert!(self.in_flight.len() <= cap, "contract: over the capacity");
     let started =
       self.tracking(done, |inner, done| inner.start(op, step_bump, done));
     if !started.began() {
-      self.in_flight.remove(&id);
+      // A refused operation's key never reached the backend to report.
+      let was_in_flight = self.in_flight.remove(&id);
+      assert!(was_in_flight);
     }
     started
   }

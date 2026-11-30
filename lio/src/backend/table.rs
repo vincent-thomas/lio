@@ -287,6 +287,8 @@ impl Done<'_> {
     let Some(keep) = entry.keep.take() else {
       return;
     };
+    // Paired with `Tracked::start`, which counted it in.
+    assert!(*self.live > 0, "IoBackend: reported more operations than started");
     *self.live -= 1;
     self.ready.push(OpCompleted {
       registration_id: entry.id,
@@ -322,6 +324,7 @@ impl Done<'_> {
   /// and `result` is negative.
   #[inline]
   pub unsafe fn cancelled(&mut self, key: OpKey, result: isize) {
+    assert!(result < 0, "IoBackend: a stopped operation reports an error");
     self.report(key, result, true);
   }
 
@@ -377,6 +380,7 @@ impl<T> PerOp<T> {
     if old.is_none() {
       self.len += 1;
     }
+    assert!(self.len <= self.slots.len(), "PerOp: counted more than it holds");
     old.map(|(_, value)| value)
   }
 
@@ -384,6 +388,7 @@ impl<T> PerOp<T> {
   #[cold]
   #[inline(never)]
   fn grow(&mut self, slot: usize) {
+    assert!(slot >= self.slots.len(), "PerOp: grown for a slot it has");
     self.slots.resize_with(slot + 1, || None);
   }
 
@@ -415,6 +420,8 @@ impl<T> PerOp<T> {
     if !matches!(slot, Some((stored, _)) if *stored == key) {
       return None;
     }
+    // Paired with `insert`, which counted the slot's state in.
+    assert!(self.len > 0, "PerOp: holds state it did not count");
     self.len -= 1;
     slot.take().map(|(_, value)| value)
   }
@@ -706,6 +713,8 @@ impl<B: IoBackend> Tracked<B> {
     if slot >= self.entries.len() {
       self.grow(slot);
     }
+    // Every slot has its entry and its arena.
+    assert_eq!(self.entries.len(), self.arenas.len());
     slot
   }
 
@@ -714,6 +723,7 @@ impl<B: IoBackend> Tracked<B> {
   #[cold]
   #[inline(never)]
   fn grow(&mut self, slot: usize) {
+    assert!(slot >= self.entries.len(), "IoBackend: grown for a slot it has");
     self.entries.resize_with(slot + 1, Entry::vacant);
     self.arenas.resize_with(slot + 1, Bump::new);
   }
@@ -786,9 +796,12 @@ impl<B: IoBackend> Tracked<B> {
     keep: Keep,
     attempted: bool,
   ) {
-    let Self { backend, entries, arenas, ready, live, .. } = self;
+    let Self { backend, entries, arenas, ready, live, cap } = self;
     let entry = &mut entries[slot];
+    // Paired with `claim`: the slot holds no operation in flight.
+    assert!(entry.keep.is_none());
     *live += 1;
+    assert!(*live <= *cap, "IoBackend: more operations in flight than room");
     entry.generation = entry.generation.wrapping_add(1);
     // From here on it is the backend's, unless the backend refuses it. One
     // the backend panics on stays that way: its memory is kept.
@@ -805,6 +818,9 @@ impl<B: IoBackend> Tracked<B> {
     if let Outcome::Refused(result) = started.0 {
       // The backend never had the key, so it cannot have reported it.
       done.report(key, result, false);
+      // So this report is the one `take_started` finds.
+      assert!(entries[slot].keep.is_none());
+      assert_eq!(ready.last().map(OpCompleted::registration_id), Some(id));
     }
   }
 
@@ -882,6 +898,7 @@ impl<B: IoBackend> Tracked<B> {
     // What was reported since the last wait is in `ready`: the backend
     // reports the rest straight into `completed`.
     std::mem::swap(completed, &mut self.ready);
+    assert!(self.ready.is_empty(), "collected reports are not kept twice");
     let mut done = Done {
       entries: &mut self.entries,
       ready: completed,

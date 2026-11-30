@@ -88,6 +88,10 @@ impl<R> Regions<R> {
   /// What is lent.
   #[inline]
   pub(crate) fn lent(&self) -> &[R] {
+    assert!(
+      self.count <= IOV_COUNT_MAX,
+      "more regions lent than there is room for"
+    );
     // SAFETY: `lend` wrote the first `count` slots, and `MaybeUninit<R>`
     // has the layout of `R`.
     unsafe {
@@ -438,6 +442,8 @@ impl Registration {
     // driver's thread, through the slot, and not during this block.
     let waker = unsafe {
       let mailbox = &mut (*payload).mailbox;
+      // The model is gone once it has an item: there is never a second.
+      assert!(mailbox.item.is_none(), "a model left its future two items");
       mailbox.item = Some(item);
       mailbox.waker.take()
     };
@@ -495,6 +501,8 @@ impl Registration {
     let Some(task) = self.task.as_mut() else {
       unreachable!("a future's slot runs no model");
     };
+    // The future stops asking once it has the item, or is gone.
+    assert!(task.held, "a future asked a slot it let go of for its item");
     // SAFETY: the payload is an `AwaitedPayload` whose item is `T`, which
     // is `repr(C)` with a `Mailbox<T>` first, and nothing else refers to
     // the mailbox: whoever polls the model holds no reference to it while
@@ -530,6 +538,7 @@ impl Registration {
     let Some(task) = self.task.as_mut() else {
       return (None, None);
     };
+    assert!(task.held, "a future let go of its slot twice");
     task.held = false;
     // SAFETY: as in `take_mail`.
     let mailbox = unsafe { &mut *task.raw.payload.cast::<Mailbox<T>>() };
@@ -545,6 +554,8 @@ impl Registration {
     // and lives in the slot's arena. The task is marked busy, so this is the
     // only reference to it.
     let payload = unsafe { &mut *payload.cast::<TaskPayload<M, F>>() };
+    // Not bounded here: the model is. Each pass hands its sink one more
+    // item, and the model ends the loop by waiting, ending or finishing.
     loop {
       let Some(model) = payload.model.as_mut() else { return true };
       match model.drive(cx) {
@@ -596,12 +607,16 @@ impl Registration {
     let task = self.task.as_mut()?;
     task.notified = false;
     if task.finished {
+      // Marked finished only once whoever had it busy is done with it.
+      assert!(!task.busy, "a finished model is still busy");
       return None;
     }
     if task.busy {
       task.woken = true;
       return None;
     }
+    // The driver drops a model asked to stop instead: see `cancel_task`.
+    assert!(!task.cancelled, "a model asked to stop was polled");
     task.busy = true;
     task.woken = false;
     Some(task.raw)
@@ -612,6 +627,9 @@ impl Registration {
     let Some(task) = self.task.as_mut() else {
       unreachable!("a poll ended in a slot that runs no model");
     };
+    // Paired with `begin_poll` and `cancel_task`, which mark it busy.
+    assert!(task.busy, "a poll ended for a model that was not busy");
+    assert!(!task.finished, "a poll ended for a model that was finished");
     if finished {
       task.busy = false;
       task.finished = true;
@@ -634,6 +652,7 @@ impl Registration {
   pub(crate) fn cancel_task(&mut self) -> Option<RawTask> {
     let task = self.task.as_mut()?;
     if task.finished {
+      assert!(!task.busy, "a finished model is still busy");
       return None;
     }
     task.cancelled = true;
@@ -648,6 +667,9 @@ impl Registration {
   /// polled again.
   pub(crate) fn poll_panicked(&mut self) {
     if let Some(task) = self.task.as_mut() {
+      // It unwound out of `poll`, between `begin_poll` and `end_poll`.
+      assert!(task.busy, "a model that was not busy unwound");
+      assert!(!task.finished, "a finished model unwound");
       task.busy = false;
       task.cancelled = true;
     }
@@ -755,6 +777,7 @@ impl Registration {
       self.cell.stage == Stage::Free,
       "driver: started an operation in a slot that holds one"
     );
+    assert!(!payload.is_null(), "driver: an operation with no memory");
     self.cell.seq += 1;
     self.cell.stage = Stage::InFlight;
     self.cell.abandoned = false;
@@ -851,6 +874,11 @@ impl Registration {
   /// The driver calls this once, when it submits the operation.
   #[inline]
   pub(crate) fn with_action(&mut self, f: &mut dyn for<'a> FnMut(Action<'a>)) {
+    assert_eq!(
+      self.cell.stage,
+      Stage::InFlight,
+      "driver: submitted an operation that was not just started"
+    );
     (self.cell.with_action_fn)(self.cell.payload, f);
   }
 
@@ -876,6 +904,12 @@ impl Registration {
   /// The result was read. Returns the slot of the model to poll, when
   /// there is still a ticket to take the result.
   pub(crate) fn end_completion(&mut self) -> Option<u64> {
+    // Paired with `begin_completion`: nothing else moves a busy operation.
+    assert_eq!(
+      self.cell.stage,
+      Stage::Busy,
+      "driver: a completion ended that was not begun"
+    );
     if self.cell.abandoned {
       // Nothing is left to drop, unless the ticket was dropped while the
       // result was being read: then the result was kept for it.
@@ -891,6 +925,11 @@ impl Registration {
   /// Reading the result unwound. The operation's memory is in an unknown
   /// state and is not dropped.
   pub(crate) fn completion_panicked(&mut self) {
+    assert_eq!(
+      self.cell.stage,
+      Stage::Busy,
+      "driver: a completion unwound that was not begun"
+    );
     self.cell.stage = Stage::Free;
   }
 
@@ -911,10 +950,15 @@ impl Registration {
     }
     match self.cell.stage {
       Stage::Ready => {
+        // An abandoned result is dropped as it arrives: it is never ready.
+        assert!(!self.cell.abandoned, "driver: an abandoned result is ready");
         self.cell.stage = Stage::Free;
         // SAFETY: the payload is an `OpPayload<S, Out>` for the caller's
         // `Out`, which is `repr(C)` with `result: Option<Out>` first.
-        unsafe { (*self.cell.payload.cast::<Option<Out>>()).take() }
+        let out = unsafe { (*self.cell.payload.cast::<Option<Out>>()).take() };
+        // Kept by `end_completion`, and taken only here, once.
+        assert!(out.is_some(), "driver: a ready operation holds no result");
+        out
       }
       Stage::InFlight => {
         self.cell.waiter = waiter;
@@ -951,18 +995,36 @@ impl Registration {
   /// The operation stays in the backend until it reports: its result is
   /// dropped when it does.
   pub(crate) fn abandon_in_flight(&mut self) {
+    assert_eq!(
+      self.cell.stage,
+      Stage::InFlight,
+      "driver: abandoned in flight an operation that is not"
+    );
     self.cell.abandoned = true;
   }
 
   /// Marks the operation busy and returns what drops its memory or its
   /// untaken result.
   pub(crate) fn begin_drop(&mut self) -> RawOp {
+    // Only an untaken result, or a timer the driver took back, is dropped.
+    assert_ne!(self.cell.stage, Stage::Free, "driver: dropped no operation");
+    assert_ne!(
+      self.cell.stage,
+      Stage::Busy,
+      "driver: dropped a busy operation"
+    );
     self.cell.stage = Stage::Busy;
     self.raw_op()
   }
 
   /// The caller of [`begin_drop`](Self::begin_drop) is done.
   pub(crate) fn end_drop(&mut self) {
+    // Paired with `begin_drop`.
+    assert_eq!(
+      self.cell.stage,
+      Stage::Busy,
+      "driver: a drop ended that was not begun"
+    );
     self.cell.stage = Stage::Free;
   }
 
