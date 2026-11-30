@@ -2,6 +2,7 @@
 //! operation. Creating, binding and configuring a socket never waits and is
 //! a direct system call.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::net::{
   IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6,
@@ -35,6 +36,32 @@ type Sock<T> = wasmtime::Result<Result<T, ErrorCode>>;
 
 /// The largest datagram UDP carries.
 const MAX_DATAGRAM: usize = 64 * 1024;
+
+/// How many 64 KiB datagram receive buffers wait on this thread.
+const SPARE_UDP_BUFS: usize = 128;
+
+thread_local! {
+  static UDP_BUFS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_udp_buf() -> Vec<u8> {
+  UDP_BUFS
+    .with(|bufs| bufs.borrow_mut().pop())
+    .unwrap_or_else(|| Vec::with_capacity(MAX_DATAGRAM))
+}
+
+fn return_udp_buf(mut buf: Vec<u8>) {
+  if buf.capacity() < MAX_DATAGRAM || buf.capacity() > 2 * MAX_DATAGRAM {
+    return;
+  }
+  buf.clear();
+  UDP_BUFS.with(|bufs| {
+    let mut bufs = bufs.borrow_mut();
+    if bufs.len() < SPARE_UDP_BUFS {
+      bufs.push(buf);
+    }
+  });
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TcpState {
@@ -595,15 +622,15 @@ impl<T: Send + 'static> types::HostTcpSocketWithStore<T> for LioWasi {
         let alive = std::sync::Arc::new(());
         socket.state = TcpState::Connecting;
         socket.connecting = std::sync::Arc::downgrade(&alive);
-        Ok((socket.resource.clone(), remote, alive))
+        Ok((op_waits(api::connect(&socket.resource, remote)), alive))
       })())
     })?;
     // Held until the socket's state says how the connect ended.
-    let (resource, remote, _alive) = match started {
+    let (connect, _alive) = match started {
       Ok(started) => started,
       Err(error) => return Ok(Err(error)),
     };
-    let connected = op_waits(api::connect(&resource, remote)).await;
+    let connected = connect.await;
     accessor.with(|mut store| {
       // The guest may have dropped the socket while it connected.
       if let Ok(socket) = store.get().tcp(&this) {
@@ -844,37 +871,37 @@ impl<T: Send + 'static> types::HostUdpSocketWithStore<T> for LioWasi {
     data: Vec<u8>,
     remote: Option<IpSocketAddress>,
   ) -> Sock<()> {
-    let (resource, family, connected) = accessor.with(|mut store| {
-      let socket = store.get().udp(&this)?;
-      Ok::<_, wasmtime::Error>((
-        socket.resource.clone(),
-        socket.family,
-        socket.connected,
-      ))
-    })?;
     if data.len() > MAX_DATAGRAM {
       return Ok(Err(ErrorCode::DatagramTooLarge));
     }
     let len = data.len();
-    let (sent, _data) = match (remote, connected) {
-      (Some(remote), connected) => {
-        let remote = match address(family, remote) {
-          Ok(remote) => remote,
-          Err(error) => return Ok(Err(error)),
-        };
-        // A connected socket sends only to its peer.
-        if connected.is_some_and(|peer| peer != remote) {
-          return Ok(Err(ErrorCode::InvalidArgument));
+    let send = accessor.with(|mut store| {
+      let socket = store.get().udp(&this)?;
+      Ok::<_, wasmtime::Error>(match (remote, socket.connected) {
+        (Some(remote), connected) => {
+          let remote = match address(socket.family, remote) {
+            Ok(remote) => remote,
+            Err(error) => return Ok(Err(error)),
+          };
+          // A connected socket sends only to its peer.
+          if connected.is_some_and(|peer| peer != remote) {
+            return Ok(Err(ErrorCode::InvalidArgument));
+          }
+          if connected.is_some() {
+            Ok(op(api::send(&socket.resource, data, None)))
+          } else {
+            Ok(op(api::sendto(&socket.resource, data, remote, None)))
+          }
         }
-        if connected.is_some() {
-          op(api::send(&resource, data, None)).await
-        } else {
-          op(api::sendto(&resource, data, remote, None)).await
-        }
-      }
-      (None, Some(_)) => op(api::send(&resource, data, None)).await,
-      (None, None) => return Ok(Err(ErrorCode::InvalidArgument)),
+        (None, Some(_)) => Ok(op(api::send(&socket.resource, data, None))),
+        (None, None) => Err(ErrorCode::InvalidArgument),
+      })
+    })?;
+    let send = match send {
+      Ok(send) => send,
+      Err(error) => return Ok(Err(error)),
     };
+    let (sent, _data) = send.await;
     Ok(match sent {
       Ok(sent) if sent == len => Ok(()),
       Ok(_) => Err(ErrorCode::DatagramTooLarge),
@@ -886,19 +913,34 @@ impl<T: Send + 'static> types::HostUdpSocketWithStore<T> for LioWasi {
     accessor: &Accessor<T, Self>,
     this: Handle<UdpSocket>,
   ) -> Sock<(Vec<u8>, IpSocketAddress)> {
-    let (resource, connected) = accessor.with(|mut store| {
+    let (recv, connected) = accessor.with(|mut store| {
       let socket = store.get().udp(&this)?;
-      Ok::<_, wasmtime::Error>((socket.resource.clone(), socket.connected))
+      let buf = take_udp_buf();
+      Ok::<_, wasmtime::Error>((
+        op_waits(api::recvfrom(&socket.resource, buf, None)),
+        socket.connected,
+      ))
     })?;
-    let buf = Vec::with_capacity(MAX_DATAGRAM);
-    let (received, buf, from) =
-      op_waits(api::recvfrom(&resource, buf, None)).await;
+    let (received, buf, from) = recv.await;
     Ok(match (received, from.or(connected)) {
-      (Ok(_), Some(from)) => Ok((buf, from_std(from))),
+      (Ok(_), Some(from)) => {
+        let payload = if buf.len() < MAX_DATAGRAM / 2 {
+          let small = buf.clone();
+          return_udp_buf(buf);
+          small
+        } else {
+          buf
+        };
+        Ok((payload, from_std(from)))
+      }
       (Ok(_), None) => {
+        return_udp_buf(buf);
         Err(ErrorCode::Other(Some(String::from("the datagram has no sender"))))
       }
-      (Err(error), _) => Err(socket_error(&error)),
+      (Err(error), _) => {
+        return_udp_buf(buf);
+        Err(socket_error(&error))
+      }
     })
   }
 }

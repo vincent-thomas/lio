@@ -1,6 +1,6 @@
 //! `wasi:filesystem`, on lio's file operations.
 
-use std::collections::VecDeque;
+use std::borrow::Cow;
 use std::ffi::CString;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -25,7 +25,9 @@ use crate::bindings::wasi::filesystem::types::{
   OpenFlags, PathFlags,
 };
 use crate::io::{Op, fs_error, op};
-use crate::stream::{ByteReader, ByteWriter, ReadFrom, WriteTo};
+use crate::stream::{
+  ByteReader, ByteWriter, FileSource, ReadFrom, WriteTo, copy_file,
+};
 use crate::{LioWasi, WasiCtx};
 
 /// An open file or directory.
@@ -79,36 +81,43 @@ impl Descriptor {
 
 type Fs<T> = wasmtime::Result<Result<T, ErrorCode>>;
 
-/// The descriptor `fd` names, once every gathered write is in its file
-/// (`crate::gather`): each filesystem call starts here, so the guest sees
-/// its own writes.
-async fn get<T>(
-  accessor: &Accessor<T, LioWasi>,
-  fd: &Handle<Descriptor>,
-) -> wasmtime::Result<Descriptor> {
+/// Waits until every gathered write on this thread is in its file
+/// (`crate::gather`), so filesystem calls always see the guest's writes.
+#[inline]
+async fn settle() {
   if crate::gather::any() {
     crate::gather::settled().await;
   }
-  accessor.with(|mut store| Ok(store.get().table.get(fd)?.clone()))
 }
 
-/// A guest path as the C string lio takes, refused if it could leave the
-/// directory it is relative to.
+/// Whether `path` needs no normalization: non-empty, relative, and contains
+/// no empty, `.`, or `..` segments.
+#[inline]
+fn is_clean_path(path: &str) -> bool {
+  if !path.contains('/') {
+    return !matches!(path, "." | "..");
+  }
+  path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Validates and resolves `path` without allocating when it is already clean.
 ///
 /// Every `..` is resolved here, against the names before it, and none
 /// reaches the system. There, one that follows a symbolic link steps out of
 /// wherever the link leads: with a link to `.`, `link/..` is the parent of
 /// the directory itself.
-fn path(path: &str) -> Result<CString, ErrorCode> {
+fn resolve_path(path: &str) -> Result<Cow<'_, str>, ErrorCode> {
   if path.is_empty() {
     return Err(ErrorCode::NoEntry);
   }
   if path.starts_with('/') {
     return Err(ErrorCode::NotPermitted);
   }
-  // Names alone, the common case, resolve to themselves.
-  if path.split('/').all(|part| !matches!(part, "" | "." | "..")) {
-    return CString::new(path).map_err(|_| ErrorCode::Invalid);
+  if is_clean_path(path) {
+    if path.as_bytes().contains(&0) {
+      return Err(ErrorCode::Invalid);
+    }
+    return Ok(Cow::Borrowed(path));
   }
   let mut names: Vec<&str> = Vec::new();
   for part in path.split('/') {
@@ -122,20 +131,33 @@ fn path(path: &str) -> Result<CString, ErrorCode> {
   }
   let resolved =
     if names.is_empty() { String::from(".") } else { names.join("/") };
-  CString::new(resolved).map_err(|_| ErrorCode::Invalid)
+  if resolved.as_bytes().contains(&0) {
+    return Err(ErrorCode::Invalid);
+  }
+  Ok(Cow::Owned(resolved))
+}
+
+/// A guest path as the C string lio takes, refused if it could leave the
+/// directory it is relative to.
+fn path(path: String) -> Result<CString, ErrorCode> {
+  match resolve_path(&path)? {
+    Cow::Borrowed(_) => CString::new(path.into_bytes()),
+    Cow::Owned(resolved) => CString::new(resolved.into_bytes()),
+  }
+  .map_err(|_| ErrorCode::Invalid)
 }
 
 /// The text a symbolic link a guest makes may store: relative, and with no
 /// `..`. The system resolves it, wherever the link is followed from, so
 /// one with a `..` could leave the directory by way of another link.
-fn link_target(target: &str) -> Result<CString, ErrorCode> {
+fn link_target(target: String) -> Result<CString, ErrorCode> {
   if target.is_empty() {
     return Err(ErrorCode::NoEntry);
   }
   if target.starts_with('/') || target.split('/').any(|part| part == "..") {
     return Err(ErrorCode::NotPermitted);
   }
-  CString::new(target).map_err(|_| ErrorCode::Invalid)
+  CString::new(target.into_bytes()).map_err(|_| ErrorCode::Invalid)
 }
 
 fn mode(octal: u32) -> FileMode {
@@ -254,8 +276,8 @@ fn nothing(_: &Resource) {}
 // ─────────────────────────────── directories ────────────────────────────────
 
 /// Entries asked of the OS per read, and the bytes their names may take.
-const ENTRIES: usize = 256;
-const NAME_BYTES: usize = 32 * 1024;
+const ENTRIES: usize = 1024;
+const NAME_BYTES: usize = 64 * 1024;
 
 enum Listing {
   /// Opening the directory again, so that the listing has a position of its
@@ -269,8 +291,6 @@ enum Listing {
 /// The host end of a directory's `stream<directory-entry>`.
 struct DirReader {
   listing: Listing,
-  /// Entries read and not yet given to the guest.
-  ready: VecDeque<DirectoryEntry>,
   status: Option<crate::status::Sender<ErrorCode>>,
 }
 
@@ -281,23 +301,28 @@ impl DirReader {
     }
   }
 
-  /// Queues a batch. Returns whether the listing is over.
-  fn take(&mut self, batch: &ReadDirBuf) -> Result<bool, ErrorCode> {
-    let mut entries = 0;
+  /// Parses a batch into entries. Returns the entries and whether the listing
+  /// is over.
+  fn take(
+    &mut self,
+    batch: &ReadDirBuf,
+  ) -> Result<(Vec<DirectoryEntry>, bool), ErrorCode> {
+    let mut entries = Vec::with_capacity(batch.result.entries);
+    let mut seen = 0;
     for entry in batch.iter() {
-      entries += 1;
+      seen += 1;
       if entry.name == b"." || entry.name == b".." {
         continue;
       }
       let Ok(name) = std::str::from_utf8(entry.name) else {
         return Err(ErrorCode::IllegalByteSequence);
       };
-      self.ready.push_back(DirectoryEntry {
+      entries.push(DirectoryEntry {
         type_: entry.file_type.map_or(DescriptorType::Other(None), kind),
         name: name.to_owned(),
       });
     }
-    Ok(batch.result.eof || entries == 0)
+    Ok((entries, batch.result.eof || seen == 0))
   }
 }
 
@@ -321,9 +346,9 @@ impl<D> StreamProducer<D> for DirReader {
     let me = self.get_mut();
     let wanted = dst.remaining(&mut store)?;
     // A read of nothing asks whether there is more: not once the listing
-    // is over and everything read has been given out.
+    // is over.
     if wanted == Some(0) {
-      let over = matches!(me.listing, Listing::Ended) && me.ready.is_empty();
+      let over = matches!(me.listing, Listing::Ended);
       return Poll::Ready(Ok(if over {
         StreamResult::Dropped
       } else {
@@ -338,12 +363,6 @@ impl<D> StreamProducer<D> for DirReader {
       }
     };
     loop {
-      if !me.ready.is_empty() {
-        let count = wanted.unwrap_or(ENTRIES).min(me.ready.len());
-        let batch: Vec<DirectoryEntry> = me.ready.drain(..count).collect();
-        dst.set_buffer(batch.into());
-        return Poll::Ready(Ok(StreamResult::Completed));
-      }
       match std::mem::replace(&mut me.listing, Listing::Ended) {
         Listing::Ended => return Poll::Ready(Ok(StreamResult::Dropped)),
         Listing::Opening(mut open) => match Pin::new(&mut open).poll(cx) {
@@ -367,10 +386,18 @@ impl<D> StreamProducer<D> for DirReader {
             return waiting(finish);
           }
           Poll::Ready(Ok(batch)) => match me.take(&batch) {
-            Ok(true) => me.end(Ok(())),
-            Ok(false) => me.listing = Listing::Idle(dir, batch),
+            Ok((entries, done)) => {
+              if done {
+                me.end(Ok(()));
+              } else {
+                me.listing = Listing::Idle(dir, batch);
+              }
+              if !entries.is_empty() {
+                dst.set_buffer(entries.into());
+                return Poll::Ready(Ok(StreamResult::Completed));
+              }
+            }
             Err(error) => {
-              me.ready.clear();
               me.end(Err(error));
             }
           },
@@ -435,8 +462,28 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     data: StreamReader<u8>,
     offset: Filesize,
   ) -> wasmtime::Result<FutureReader<Result<(), ErrorCode>>> {
-    let descriptor = host.get().table.get(&fd)?.clone();
-    write(host, descriptor, data, |file| WriteTo::File(file, offset))
+    let descriptor = host.get().table.get(&fd)?;
+    let writable = descriptor.flags.contains(DescriptorFlags::WRITE);
+    let resource = descriptor.resource.clone();
+    if writable && !crate::gather::any() {
+      match data.try_into::<FileSource<ErrorCode>>(&mut host) {
+        Ok(source) => {
+          let (status, active) = copy_file(source, resource, offset);
+          if let Some(active) = active {
+            let copies = &mut host.get().copies;
+            copies.retain(|copy| !copy.is_done());
+            copies.push(active);
+          }
+          return FutureReader::new(&mut host, status);
+        }
+        Err(data) => {
+          return write(host, resource, writable, data, |file| {
+            WriteTo::File(file, offset)
+          });
+        }
+      }
+    }
+    write(host, resource, writable, data, |file| WriteTo::File(file, offset))
   }
 
   fn append_via_stream(
@@ -444,8 +491,10 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     data: StreamReader<u8>,
   ) -> wasmtime::Result<FutureReader<Result<(), ErrorCode>>> {
-    let descriptor = host.get().table.get(&fd)?.clone();
-    write(host, descriptor, data, WriteTo::Append)
+    let descriptor = host.get().table.get(&fd)?;
+    let writable = descriptor.flags.contains(DescriptorFlags::WRITE);
+    let resource = descriptor.resource.clone();
+    write(host, resource, writable, data, WriteTo::Append)
   }
 
   async fn advise(
@@ -456,8 +505,15 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     _advice: Advice,
   ) -> Fs<()> {
     // Advice changes no result, and lio has no operation for it.
-    let descriptor = get(accessor, &fd).await?;
-    Ok(if descriptor.is_dir() { Err(ErrorCode::BadDescriptor) } else { Ok(()) })
+    settle().await;
+    accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      Ok(if descriptor.is_dir() {
+        Err(ErrorCode::BadDescriptor)
+      } else {
+        Ok(())
+      })
+    })
   }
 
   async fn sync_data(
@@ -465,28 +521,34 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
   ) -> Fs<()> {
     // lio syncs data and metadata together.
-    let descriptor = get(accessor, &fd).await?;
-    Ok(op(api::fsync(&descriptor.resource)).await.map_err(|e| fs_error(&e)))
+    settle().await;
+    let sync = accessor.with(|mut store| {
+      Ok::<_, wasmtime::Error>(op(api::fsync(
+        &store.get().table.get(&fd)?.resource,
+      )))
+    })?;
+    Ok(sync.await.map_err(|e| fs_error(&e)))
   }
 
   async fn get_flags(
     accessor: &Accessor<T, Self>,
     fd: Handle<Descriptor>,
   ) -> Fs<DescriptorFlags> {
-    Ok(Ok(get(accessor, &fd).await?.flags))
+    settle().await;
+    accessor.with(|mut store| Ok(Ok(store.get().table.get(&fd)?.flags)))
   }
 
   async fn get_type(
     accessor: &Accessor<T, Self>,
     fd: Handle<Descriptor>,
   ) -> Fs<DescriptorType> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok(
-      op(api::fstat(&descriptor.resource))
-        .await
-        .map(|stat| kind(stat.file_type))
-        .map_err(|e| fs_error(&e)),
-    )
+    settle().await;
+    let stat = accessor.with(|mut store| {
+      Ok::<_, wasmtime::Error>(op(api::fstat(
+        &store.get().table.get(&fd)?.resource,
+      )))
+    })?;
+    Ok(stat.await.map(|stat| kind(stat.file_type)).map_err(|e| fs_error(&e)))
   }
 
   async fn set_size(
@@ -494,14 +556,17 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     size: Filesize,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd).await?;
-    if descriptor.is_dir() {
-      return Ok(Err(ErrorCode::BadDescriptor));
-    }
-    if !descriptor.flags.contains(DescriptorFlags::WRITE) {
-      return Ok(Err(ErrorCode::NotPermitted));
-    }
-    Ok(rustix::fs::ftruncate(&descriptor.resource, size).map_err(errno))
+    settle().await;
+    accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      if descriptor.is_dir() {
+        return Ok(Err(ErrorCode::BadDescriptor));
+      }
+      if !descriptor.flags.contains(DescriptorFlags::WRITE) {
+        return Ok(Err(ErrorCode::NotPermitted));
+      }
+      Ok(rustix::fs::ftruncate(&descriptor.resource, size).map_err(errno))
+    })
   }
 
   async fn set_times(
@@ -510,20 +575,23 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     access: NewTimestamp,
     modification: NewTimestamp,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd).await?;
-    // The system lets a file's owner set its times through any descriptor.
-    // Here it takes the right to change what the descriptor names.
-    let may = if descriptor.is_dir() {
-      DescriptorFlags::MUTATE_DIRECTORY
-    } else {
-      DescriptorFlags::WRITE
-    };
-    if !descriptor.flags.contains(may) {
-      return Ok(Err(ErrorCode::NotPermitted));
-    }
-    Ok(timestamps(access, modification).and_then(|times| {
-      rustix::fs::futimens(&descriptor.resource, &times).map_err(errno)
-    }))
+    settle().await;
+    accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      // The system lets a file's owner set its times through any descriptor.
+      // Here it takes the right to change what the descriptor names.
+      let may = if descriptor.is_dir() {
+        DescriptorFlags::MUTATE_DIRECTORY
+      } else {
+        DescriptorFlags::WRITE
+      };
+      if !descriptor.flags.contains(may) {
+        return Ok(Err(ErrorCode::NotPermitted));
+      }
+      Ok(timestamps(access, modification).and_then(|times| {
+        rustix::fs::futimens(&descriptor.resource, &times).map_err(errno)
+      }))
+    })
   }
 
   fn read_directory(
@@ -533,28 +601,27 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     StreamReader<DirectoryEntry>,
     FutureReader<Result<(), ErrorCode>>,
   )> {
-    let descriptor = host.get().table.get(&fd)?.clone();
     let (status, ended) = crate::status::channel();
-    let mut reader = DirReader {
-      listing: Listing::Ended,
-      ready: VecDeque::new(),
-      status: Some(status),
-    };
-    match descriptor.dir() {
-      // As for a file: the guest's flags say whether it may be read.
-      Ok(_) if !descriptor.flags.contains(DescriptorFlags::READ) => {
-        reader.end(Err(ErrorCode::NotPermitted));
+    let mut reader =
+      DirReader { listing: Listing::Ended, status: Some(status) };
+    {
+      let descriptor = host.get().table.get(&fd)?;
+      match descriptor.dir() {
+        // As for a file: the guest's flags say whether it may be read.
+        Ok(_) if !descriptor.flags.contains(DescriptorFlags::READ) => {
+          reader.end(Err(ErrorCode::NotPermitted));
+        }
+        Ok(dir) => {
+          let flags = api::OpenFlags::READ | api::OpenFlags::DIRECTORY;
+          reader.listing = Listing::Opening(op(api::openat(
+            dir,
+            c".".to_owned(),
+            flags,
+            mode(0),
+          )));
+        }
+        Err(error) => reader.end(Err(error)),
       }
-      Ok(dir) => {
-        let flags = api::OpenFlags::READ | api::OpenFlags::DIRECTORY;
-        reader.listing = Listing::Opening(op(api::openat(
-          dir,
-          c".".to_owned(),
-          flags,
-          mode(0),
-        )));
-      }
-      Err(error) => reader.end(Err(error)),
     }
     Ok((
       StreamReader::new(&mut host, reader)?,
@@ -566,8 +633,13 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     accessor: &Accessor<T, Self>,
     fd: Handle<Descriptor>,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok(op(api::fsync(&descriptor.resource)).await.map_err(|e| fs_error(&e)))
+    settle().await;
+    let sync = accessor.with(|mut store| {
+      Ok::<_, wasmtime::Error>(op(api::fsync(
+        &store.get().table.get(&fd)?.resource,
+      )))
+    })?;
+    Ok(sync.await.map_err(|e| fs_error(&e)))
   }
 
   async fn create_directory_at(
@@ -575,24 +647,29 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     at: String,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok(
-      async {
+    settle().await;
+    let mkdir = accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      Ok::<_, wasmtime::Error>((|| {
         let dir = descriptor.dir_mut()?;
-        op(api::mkdirat(dir, path(&at)?, mode(0o777)))
-          .await
-          .map_err(|e| fs_error(&e))
-      }
-      .await,
-    )
+        Ok(op(api::mkdirat(dir, path(at)?, mode(0o777))))
+      })())
+    })?;
+    match mkdir {
+      Ok(mkdir) => Ok(mkdir.await.map_err(|e| fs_error(&e))),
+      Err(error) => Ok(Err(error)),
+    }
   }
 
   async fn stat(
     accessor: &Accessor<T, Self>,
     fd: Handle<Descriptor>,
   ) -> Fs<DescriptorStat> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok(rustix::fs::fstat(&descriptor.resource).map(stat).map_err(errno))
+    settle().await;
+    accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      Ok(rustix::fs::fstat(&descriptor.resource).map(stat).map_err(errno))
+    })
   }
 
   async fn stat_at(
@@ -601,13 +678,17 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     path_flags: PathFlags,
     at: String,
   ) -> Fs<DescriptorStat> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok((|| {
-      let dir = descriptor.dir()?;
-      rustix::fs::statat(dir, path(&at)?, at_flags(path_flags))
-        .map(stat)
-        .map_err(errno)
-    })())
+    settle().await;
+    accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      Ok((|| {
+        let dir = descriptor.dir()?;
+        let at = resolve_path(&at)?;
+        rustix::fs::statat(dir, at.as_ref(), at_flags(path_flags))
+          .map(stat)
+          .map_err(errno)
+      })())
+    })
   }
 
   async fn set_times_at(
@@ -618,13 +699,17 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     access: NewTimestamp,
     modification: NewTimestamp,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok((|| {
-      let dir = descriptor.dir_mut()?;
-      let times = timestamps(access, modification)?;
-      rustix::fs::utimensat(dir, path(&at)?, &times, at_flags(path_flags))
-        .map_err(errno)
-    })())
+    settle().await;
+    accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      Ok((|| {
+        let dir = descriptor.dir_mut()?;
+        let times = timestamps(access, modification)?;
+        let at = resolve_path(&at)?;
+        rustix::fs::utimensat(dir, at.as_ref(), &times, at_flags(path_flags))
+          .map_err(errno)
+      })())
+    })
   }
 
   async fn link_at(
@@ -635,23 +720,28 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     new_fd: Handle<Descriptor>,
     new_path: String,
   ) -> Fs<()> {
-    let (old, new) = (get(accessor, &fd).await?, get(accessor, &new_fd).await?);
-    Ok(
-      async {
+    settle().await;
+    let link = accessor.with(|mut store| {
+      let table = &store.get().table;
+      let old = table.get(&fd)?;
+      let new = table.get(&new_fd)?;
+      Ok::<_, wasmtime::Error>((|| {
         if old_path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
           return Err(ErrorCode::Invalid);
         }
-        let link = api::linkat(
+        Ok(op(api::linkat(
           old.dir_mut()?,
-          path(&old_path)?,
+          path(old_path)?,
           new.dir_mut()?,
-          path(&new_path)?,
+          path(new_path)?,
           LinkKind::Hard,
-        );
-        op(link).await.map_err(|e| fs_error(&e))
-      }
-      .await,
-    )
+        )))
+      })())
+    })?;
+    match link {
+      Ok(link) => Ok(link.await.map_err(|e| fs_error(&e))),
+      Err(error) => Ok(Err(error)),
+    }
   }
 
   async fn open_at(
@@ -662,72 +752,76 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     open_flags: OpenFlags,
     flags: DescriptorFlags,
   ) -> Fs<Handle<Descriptor>> {
-    let parent = get(accessor, &fd).await?;
-    let opened = async {
-      let dir = parent.dir()?;
-      let at = path(&at)?;
-      let directory = open_flags.contains(OpenFlags::DIRECTORY);
-      let writes = flags.contains(DescriptorFlags::WRITE) && !directory;
-      let changes = writes
-        || open_flags.intersects(OpenFlags::CREATE | OpenFlags::TRUNCATE);
-      // A directory is made with `create-directory-at`. The system's own
-      // `open` would make a file of that name, or refuse.
-      if directory
-        && open_flags.intersects(
-          OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::TRUNCATE,
-        )
-      {
-        return Err(ErrorCode::Invalid);
-      }
-      // The right to change a directory's entries comes from its parent:
-      // a descriptor cannot have it if the one it was opened from did not.
-      let mutates = flags.contains(DescriptorFlags::MUTATE_DIRECTORY);
-      if (changes || mutates)
-        && !parent.flags.contains(DescriptorFlags::MUTATE_DIRECTORY)
-      {
-        return Err(ErrorCode::NotPermitted);
-      }
+    settle().await;
+    let directory = open_flags.contains(OpenFlags::DIRECTORY);
+    let open = accessor.with(|mut store| {
+      let parent = store.get().table.get(&fd)?;
+      Ok::<_, wasmtime::Error>((|| {
+        let dir = parent.dir()?;
+        let at = path(at)?;
+        let writes = flags.contains(DescriptorFlags::WRITE) && !directory;
+        let changes = writes
+          || open_flags.intersects(OpenFlags::CREATE | OpenFlags::TRUNCATE);
+        // A directory is made with `create-directory-at`. The system's own
+        // `open` would make a file of that name, or refuse.
+        if directory
+          && open_flags.intersects(
+            OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::TRUNCATE,
+          )
+        {
+          return Err(ErrorCode::Invalid);
+        }
+        // The right to change a directory's entries comes from its parent:
+        // a descriptor cannot have it if the one it was opened from did not.
+        let mutates = flags.contains(DescriptorFlags::MUTATE_DIRECTORY);
+        if (changes || mutates)
+          && !parent.flags.contains(DescriptorFlags::MUTATE_DIRECTORY)
+        {
+          return Err(ErrorCode::NotPermitted);
+        }
 
-      let mut how = api::OpenFlags::empty();
-      if flags.contains(DescriptorFlags::READ) || !writes {
-        how |= api::OpenFlags::READ;
-      }
-      // A file that is created or cut short is opened for writing whatever
-      // the guest asked: the system does neither through a descriptor that
-      // only reads. What the guest may do with it is in its own flags.
-      if changes {
-        how |= api::OpenFlags::WRITE;
-      }
-      if directory {
-        how |= api::OpenFlags::DIRECTORY;
-      }
-      if open_flags.contains(OpenFlags::CREATE) {
-        how |= api::OpenFlags::CREATE;
-      }
-      if open_flags.contains(OpenFlags::EXCLUSIVE) {
-        how |= api::OpenFlags::EXCLUSIVE;
-      }
-      if open_flags.contains(OpenFlags::TRUNCATE) {
-        how |= api::OpenFlags::TRUNCATE;
-      }
+        let mut how = api::OpenFlags::empty();
+        if flags.contains(DescriptorFlags::READ) || !writes {
+          how |= api::OpenFlags::READ;
+        }
+        // A file that is created or cut short is opened for writing whatever
+        // the guest asked: the system does neither through a descriptor that
+        // only reads. What the guest may do with it is in its own flags.
+        if changes {
+          how |= api::OpenFlags::WRITE;
+        }
+        if directory {
+          how |= api::OpenFlags::DIRECTORY;
+        }
+        if open_flags.contains(OpenFlags::CREATE) {
+          how |= api::OpenFlags::CREATE;
+        }
+        if open_flags.contains(OpenFlags::EXCLUSIVE) {
+          how |= api::OpenFlags::EXCLUSIVE;
+        }
+        if open_flags.contains(OpenFlags::TRUNCATE) {
+          how |= api::OpenFlags::TRUNCATE;
+        }
 
-      if !path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
-        how |= api::OpenFlags::NOFOLLOW;
-      }
-      let resource = op(api::openat(dir, at, how, mode(0o666)))
-        .await
-        .map_err(|e| fs_error(&e))?;
-      let dir = directory.then_some(true);
-      Ok(Descriptor { resource, dir, flags })
-    }
-    .await;
-    match opened {
-      Ok(descriptor) => {
+        if !path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
+          how |= api::OpenFlags::NOFOLLOW;
+        }
+        Ok(op(api::openat(dir, at, how, mode(0o666))))
+      })())
+    })?;
+    let open = match open {
+      Ok(open) => open,
+      Err(error) => return Ok(Err(error)),
+    };
+    match open.await {
+      Ok(resource) => {
+        let descriptor =
+          Descriptor { resource, dir: directory.then_some(true), flags };
         let handle =
           accessor.with(|mut store| store.get().table.push(descriptor))?;
         Ok(Ok(handle))
       }
-      Err(error) => Ok(Err(error)),
+      Err(error) => Ok(Err(fs_error(&error))),
     }
   }
 
@@ -736,17 +830,22 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     at: String,
   ) -> Fs<String> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok(
-      async {
+    settle().await;
+    let readlink = accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      Ok::<_, wasmtime::Error>((|| {
         let buf = Vec::with_capacity(4096);
-        let (result, buf) =
-          op(api::readlinkat(descriptor.dir()?, path(&at)?, buf)).await;
-        result.map_err(|e| fs_error(&e))?;
-        String::from_utf8(buf).map_err(|_| ErrorCode::IllegalByteSequence)
-      }
-      .await,
-    )
+        Ok(op(api::readlinkat(descriptor.dir()?, path(at)?, buf)))
+      })())
+    })?;
+    let readlink = match readlink {
+      Ok(readlink) => readlink,
+      Err(error) => return Ok(Err(error)),
+    };
+    let (result, buf) = readlink.await;
+    Ok(result.map_err(|e| fs_error(&e)).and_then(|_| {
+      String::from_utf8(buf).map_err(|_| ErrorCode::IllegalByteSequence)
+    }))
   }
 
   async fn remove_directory_at(
@@ -754,16 +853,18 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     at: String,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok(
-      async {
+    settle().await;
+    let unlink = accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      Ok::<_, wasmtime::Error>((|| {
         let dir = descriptor.dir_mut()?;
-        op(api::unlinkat(dir, path(&at)?, UnlinkKind::Directory))
-          .await
-          .map_err(|e| fs_error(&e))
-      }
-      .await,
-    )
+        Ok(op(api::unlinkat(dir, path(at)?, UnlinkKind::Directory)))
+      })())
+    })?;
+    match unlink {
+      Ok(unlink) => Ok(unlink.await.map_err(|e| fs_error(&e))),
+      Err(error) => Ok(Err(error)),
+    }
   }
 
   async fn rename_at(
@@ -773,19 +874,24 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     new_fd: Handle<Descriptor>,
     new_path: String,
   ) -> Fs<()> {
-    let (old, new) = (get(accessor, &fd).await?, get(accessor, &new_fd).await?);
-    Ok(
-      async {
-        let rename = api::renameat(
+    settle().await;
+    let rename = accessor.with(|mut store| {
+      let table = &store.get().table;
+      let old = table.get(&fd)?;
+      let new = table.get(&new_fd)?;
+      Ok::<_, wasmtime::Error>((|| {
+        Ok(op(api::renameat(
           old.dir_mut()?,
-          path(&old_path)?,
+          path(old_path)?,
           new.dir_mut()?,
-          path(&new_path)?,
-        );
-        op(rename).await.map_err(|e| fs_error(&e))
-      }
-      .await,
-    )
+          path(new_path)?,
+        )))
+      })())
+    })?;
+    match rename {
+      Ok(rename) => Ok(rename.await.map_err(|e| fs_error(&e))),
+      Err(error) => Ok(Err(error)),
+    }
   }
 
   async fn symlink_at(
@@ -794,22 +900,25 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     old_path: String,
     new_path: String,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok(
-      async {
+    settle().await;
+    let link = accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      Ok::<_, wasmtime::Error>((|| {
         let dir = descriptor.dir_mut()?;
         // The target is text the link stores, which the system resolves.
-        let link = api::linkat(
+        Ok(op(api::linkat(
           dir,
-          link_target(&old_path)?,
+          link_target(old_path)?,
           dir,
-          path(&new_path)?,
+          path(new_path)?,
           LinkKind::Soft,
-        );
-        op(link).await.map_err(|e| fs_error(&e))
-      }
-      .await,
-    )
+        )))
+      })())
+    })?;
+    match link {
+      Ok(link) => Ok(link.await.map_err(|e| fs_error(&e))),
+      Err(error) => Ok(Err(error)),
+    }
   }
 
   async fn unlink_file_at(
@@ -817,16 +926,18 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     at: String,
   ) -> Fs<()> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok(
-      async {
+    settle().await;
+    let unlink = accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      Ok::<_, wasmtime::Error>((|| {
         let dir = descriptor.dir_mut()?;
-        op(api::unlinkat(dir, path(&at)?, UnlinkKind::File))
-          .await
-          .map_err(|e| fs_error(&e))
-      }
-      .await,
-    )
+        Ok(op(api::unlinkat(dir, path(at)?, UnlinkKind::File)))
+      })())
+    })?;
+    match unlink {
+      Ok(unlink) => Ok(unlink.await.map_err(|e| fs_error(&e))),
+      Err(error) => Ok(Err(error)),
+    }
   }
 
   async fn is_same_object(
@@ -834,22 +945,30 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
     other: Handle<Descriptor>,
   ) -> wasmtime::Result<bool> {
-    let (a, b) = (get(accessor, &fd).await?, get(accessor, &other).await?);
-    let (a, b) =
-      (rustix::fs::fstat(&a.resource)?, rustix::fs::fstat(&b.resource)?);
-    Ok(a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+    settle().await;
+    accessor.with(|mut store| {
+      let table = &store.get().table;
+      let a = table.get(&fd)?;
+      let b = table.get(&other)?;
+      let (a, b) =
+        (rustix::fs::fstat(&a.resource)?, rustix::fs::fstat(&b.resource)?);
+      Ok(a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+    })
   }
 
   async fn metadata_hash(
     accessor: &Accessor<T, Self>,
     fd: Handle<Descriptor>,
   ) -> Fs<MetadataHashValue> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok(
-      rustix::fs::fstat(&descriptor.resource)
-        .map(|stat| hash(&stat))
-        .map_err(errno),
-    )
+    settle().await;
+    accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      Ok(
+        rustix::fs::fstat(&descriptor.resource)
+          .map(|stat| hash(&stat))
+          .map_err(errno),
+      )
+    })
   }
 
   async fn metadata_hash_at(
@@ -858,27 +977,31 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     path_flags: PathFlags,
     at: String,
   ) -> Fs<MetadataHashValue> {
-    let descriptor = get(accessor, &fd).await?;
-    Ok((|| {
-      let dir = descriptor.dir()?;
-      rustix::fs::statat(dir, path(&at)?, at_flags(path_flags))
-        .map(|stat| hash(&stat))
-        .map_err(errno)
-    })())
+    settle().await;
+    accessor.with(|mut store| {
+      let descriptor = store.get().table.get(&fd)?;
+      Ok((|| {
+        let dir = descriptor.dir()?;
+        let at = resolve_path(&at)?;
+        rustix::fs::statat(dir, at.as_ref(), at_flags(path_flags))
+          .map(|stat| hash(&stat))
+          .map_err(errno)
+      })())
+    })
   }
 }
 
 /// Pipes the guest's stream into a file.
 fn write<T: Send + 'static>(
   mut host: Access<T, LioWasi>,
-  descriptor: Descriptor,
+  resource: Resource,
+  writable: bool,
   data: StreamReader<u8>,
   to: impl FnOnce(Resource) -> WriteTo,
 ) -> wasmtime::Result<FutureReader<Result<(), ErrorCode>>> {
-  let writable = descriptor.flags.contains(DescriptorFlags::WRITE);
   let lending = host.get().lending.clone();
   let (mut writer, status) =
-    ByteWriter::new(to(descriptor.resource), fs_error, nothing, lending);
+    ByteWriter::new(to(resource), fs_error, nothing, lending);
   // The system may have opened it for writing for its own reasons (to
   // create it, or to cut it short), so the guest's own flags are what say.
   if !writable {
@@ -893,7 +1016,7 @@ mod tests {
   use super::*;
 
   fn resolved(guest: &str) -> Option<String> {
-    path(guest).ok().map(|path| path.into_string().unwrap())
+    path(guest.to_owned()).ok().map(|path| path.into_string().unwrap())
   }
 
   #[test]
@@ -910,18 +1033,21 @@ mod tests {
   #[test]
   fn a_path_that_leaves_its_directory_is_refused() {
     for leaves in ["..", "a/../..", "../a", "/a", "/"] {
-      assert!(matches!(path(leaves), Err(ErrorCode::NotPermitted)), "{leaves}");
+      assert!(
+        matches!(path(leaves.to_owned()), Err(ErrorCode::NotPermitted)),
+        "{leaves}"
+      );
     }
-    assert!(matches!(path(""), Err(ErrorCode::NoEntry)));
+    assert!(matches!(path(String::new()), Err(ErrorCode::NoEntry)));
   }
 
   #[test]
   fn a_link_a_guest_makes_stores_no_parent_step() {
-    assert!(link_target(".").is_ok());
-    assert!(link_target("a/b").is_ok());
+    assert!(link_target(String::from(".")).is_ok());
+    assert!(link_target(String::from("a/b")).is_ok());
     for leaves in ["..", "a/..", "a/../b", "/etc"] {
       assert!(
-        matches!(link_target(leaves), Err(ErrorCode::NotPermitted)),
+        matches!(link_target(leaves.to_owned()), Err(ErrorCode::NotPermitted)),
         "{leaves}"
       );
     }

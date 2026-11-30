@@ -150,6 +150,7 @@ impl OpModel for Copy {
   type Item = io::Result<u64>;
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+    // Bounded by the source's chunks: a pass with no progress returns.
     loop {
       // Something finished or started: go around again, so that what
       // started is submitted and what it unblocked can start.

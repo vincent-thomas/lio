@@ -960,6 +960,8 @@ pub unsafe extern "C" fn lio_interval(
     .with_lio(&unsafe { handle(lio) }.inner)
     .send();
   std::thread::spawn(move || {
+    // Runs as long as the interval does: the loop ends when the driver
+    // drops the sender.
     while let Ok(res) = receiver.recv() {
       callback(errno_result(res));
     }
@@ -1543,6 +1545,7 @@ pub unsafe extern "C" fn lio_spawn(
     }
     let mut out = Vec::new();
     let mut i = 0;
+    // Bounded by the caller's array, which the contract says ends in null.
     loop {
       let ptr = unsafe { *ptrs.add(i) };
       if ptr.is_null() {
@@ -1643,74 +1646,77 @@ mod sockaddr_tests {
         3,
       )),
     ] {
-      let len = match addr {
-        SocketAddr::V4(_) => mem::size_of::<libc::sockaddr_in>(),
-        SocketAddr::V6(_) => mem::size_of::<libc::sockaddr_in6>(),
-      };
-      let storage = std_socketaddr_into_libc(addr);
-      let mut bytes = vec![0u8; len + 1];
-      // SAFETY: Both byte ranges are valid and do not overlap.
-      unsafe {
-        ptr::copy_nonoverlapping(
-          (&raw const storage).cast::<u8>(),
-          bytes.as_mut_ptr().add(1),
-          len,
-        );
-      }
-      let raw = unsafe { bytes.as_ptr().add(1) }.cast::<libc::sockaddr>();
-      assert_eq!(
-        sockaddr_to_socketaddr(raw, len as libc::socklen_t),
-        Some(addr)
-      );
-      let family_end = mem::offset_of!(libc::sockaddr, sa_family)
-        + mem::size_of::<libc::sa_family_t>();
-      for short in [0, family_end - 1, family_end, len - 1] {
-        assert_eq!(sockaddr_to_socketaddr(raw, short as libc::socklen_t), None);
-      }
-      assert_eq!(
-        sockaddr_to_socketaddr(ptr::null(), len as libc::socklen_t),
-        None
-      );
-
-      // The bind FFI path must reject truncated addresses before accessing the
-      // handle or fd, and preserve its EINVAL callback contract.
-      INVALID_ADDR_RESULT.store(PENDING, Ordering::SeqCst);
-      unsafe {
-        lio_bind(
-          ptr::null_mut(),
-          -1,
-          raw,
-          (len - 1) as _,
-          invalid_addr_callback,
-        )
-      };
-      assert_eq!(INVALID_ADDR_RESULT.load(Ordering::SeqCst), -libc::EINVAL);
-      INVALID_ADDR_RESULT.store(PENDING, Ordering::SeqCst);
-      unsafe {
-        lio_connect(
-          ptr::null_mut(),
-          -1,
-          raw,
-          (len - 1) as _,
-          invalid_addr_callback,
-        )
-      };
-      assert_eq!(INVALID_ADDR_RESULT.load(Ordering::SeqCst), -libc::EINVAL);
-      INVALID_ADDR_RESULT.store(PENDING, Ordering::SeqCst);
-      unsafe {
-        lio_sendto(
-          ptr::null_mut(),
-          -1,
-          ptr::null_mut(),
-          0,
-          0,
-          raw,
-          (len - 1) as _,
-          invalid_sendto_callback,
-        )
-      };
-      assert_eq!(INVALID_ADDR_RESULT.load(Ordering::SeqCst), -libc::EINVAL);
+      short_and_unaligned_addresses_parse(addr);
     }
+  }
+
+  /// Parses `addr` from an unaligned copy, and rejects every truncation of
+  /// it, both directly and through the FFI calls that take an address.
+  fn short_and_unaligned_addresses_parse(addr: SocketAddr) {
+    let len = match addr {
+      SocketAddr::V4(_) => mem::size_of::<libc::sockaddr_in>(),
+      SocketAddr::V6(_) => mem::size_of::<libc::sockaddr_in6>(),
+    };
+    let storage = std_socketaddr_into_libc(addr);
+    let mut bytes = vec![0u8; len + 1];
+    // SAFETY: Both byte ranges are valid and do not overlap.
+    unsafe {
+      ptr::copy_nonoverlapping(
+        (&raw const storage).cast::<u8>(),
+        bytes.as_mut_ptr().add(1),
+        len,
+      );
+    }
+    let raw = unsafe { bytes.as_ptr().add(1) }.cast::<libc::sockaddr>();
+    assert_eq!(sockaddr_to_socketaddr(raw, len as libc::socklen_t), Some(addr));
+    let family_end = mem::offset_of!(libc::sockaddr, sa_family)
+      + mem::size_of::<libc::sa_family_t>();
+    for short in [0, family_end - 1, family_end, len - 1] {
+      assert_eq!(sockaddr_to_socketaddr(raw, short as libc::socklen_t), None);
+    }
+    assert_eq!(
+      sockaddr_to_socketaddr(ptr::null(), len as libc::socklen_t),
+      None
+    );
+    short_and_unaligned_addresses_reject(raw, len);
+  }
+
+  /// The address FFI paths must reject a truncated address before accessing
+  /// the handle or fd, and keep their EINVAL callback contract.
+  fn short_and_unaligned_addresses_reject(
+    raw: *const libc::sockaddr,
+    len: usize,
+  ) {
+    INVALID_ADDR_RESULT.store(PENDING, Ordering::SeqCst);
+    unsafe {
+      lio_bind(ptr::null_mut(), -1, raw, (len - 1) as _, invalid_addr_callback)
+    };
+    assert_eq!(INVALID_ADDR_RESULT.load(Ordering::SeqCst), -libc::EINVAL);
+    INVALID_ADDR_RESULT.store(PENDING, Ordering::SeqCst);
+    unsafe {
+      lio_connect(
+        ptr::null_mut(),
+        -1,
+        raw,
+        (len - 1) as _,
+        invalid_addr_callback,
+      )
+    };
+    assert_eq!(INVALID_ADDR_RESULT.load(Ordering::SeqCst), -libc::EINVAL);
+    INVALID_ADDR_RESULT.store(PENDING, Ordering::SeqCst);
+    unsafe {
+      lio_sendto(
+        ptr::null_mut(),
+        -1,
+        ptr::null_mut(),
+        0,
+        0,
+        raw,
+        (len - 1) as _,
+        invalid_sendto_callback,
+      )
+    };
+    assert_eq!(INVALID_ADDR_RESULT.load(Ordering::SeqCst), -libc::EINVAL);
   }
 
   #[test]
@@ -2170,11 +2176,12 @@ mod header_tests {
         None
       };
       let Some(name) = name else { continue };
-      assert!(
-        name.starts_with("lio_")
-          || matches!(name, "LIO_H" | "sockaddr" | "sockaddr_storage"),
-        "lio.h defines `{name}`, which is not part of the C API"
-      );
+      if !name.starts_with("lio_") {
+        assert!(
+          matches!(name, "LIO_H" | "sockaddr" | "sockaddr_storage"),
+          "lio.h defines `{name}`, which is not part of the C API"
+        );
+      }
     }
   }
 }

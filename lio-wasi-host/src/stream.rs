@@ -11,23 +11,30 @@
 //! has no guest range at either end. Its reads and writes keep a host
 //! buffer and one copy. [`Origin`] tells the two apart for a write.
 
+use std::any::{Any, TypeId};
+use std::cell::Cell;
 use std::future::Future;
 use std::io;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use lio::api;
-use lio::api::ops::{Read, Recv, Send as SendOp, Stat, Write};
+use lio::api::ops::{Read, Recv, Send as SendOp, Stat as StatOp, Write};
 use lio::api::resource::Resource;
-use wasmtime::StoreContextMut;
+use lio::model::{Cx, OpModel, Step};
 use wasmtime::component::{
   Destination, ReadBuffer, Source, StreamConsumer, StreamProducer,
-  StreamResult, VecBuffer, WriteBuffer,
+  StreamResult, WriteBuffer,
 };
+use wasmtime::{AsContextMut, StoreContextMut};
 
+use crate::bindings::wasi::filesystem::types::ErrorCode as FsError;
 use crate::gather::{GATHER, Gathered, GatheredRef};
-use crate::io::{Guess, Op, op};
-use crate::lend::{LendingRef, Lent, StreamLease, count};
+use crate::io::{Guess, Op, fs_error, op};
+use crate::lend::{LendingRef, Lent, Stat, StreamLease, bump};
+use crate::local::Local;
 
 /// The most one operation reads or writes.
 const MAX_IO: usize = 1 << 20;
@@ -48,8 +55,8 @@ pub(crate) enum ReadFrom {
 enum Reading {
   /// Into the guest's own range.
   Lent,
-  Read(Op<Read<Vec<u8>>>),
-  Recv(Op<Recv<Vec<u8>>>),
+  Read(Box<Op<Read<Vec<u8>>>>),
+  Recv(Box<Op<Recv<Vec<u8>>>>),
 }
 
 /// The host end of a `stream<u8>` the guest reads.
@@ -134,15 +141,231 @@ impl<E: Ends> Drop for ByteReader<E> {
   }
 }
 
+/// A reusable byte buffer handed to wasmtime for host-to-host streams.
+///
+/// Unlike [`wasmtime::component::Destination::as_direct`], handing this to
+/// [`Destination::set_buffer`] neither zero-fills nor copies the bytes, and
+/// [`Destination::take_buffer`] hands the allocation back once the consumer
+/// has read it.
+#[derive(Default)]
+pub(crate) struct ByteBuf {
+  buf: Vec<u8>,
+  pos: usize,
+}
+
+impl ByteBuf {
+  fn from_vec(buf: Vec<u8>) -> Self {
+    Self { buf, pos: 0 }
+  }
+
+  fn into_empty_vec(mut self) -> Vec<u8> {
+    self.buf.clear();
+    self.buf
+  }
+}
+
+// SAFETY: `self.buf[self.pos..]` holds fully initialized `u8` values.
+unsafe impl WriteBuffer<u8> for ByteBuf {
+  fn remaining(&self) -> &[u8] {
+    &self.buf[self.pos..]
+  }
+
+  fn skip(&mut self, count: usize) {
+    assert!(count <= self.remaining().len());
+    self.pos += count;
+  }
+
+  fn take(&mut self, count: usize, fun: &mut dyn FnMut(&[MaybeUninit<u8>])) {
+    assert!(count <= self.remaining().len());
+    let start = self.pos;
+    self.pos += count;
+    // SAFETY: `MaybeUninit<u8>` has the same layout as `u8` and all bytes
+    // in `self.buf[start..self.pos]` are initialized.
+    let slice = unsafe {
+      std::slice::from_raw_parts(
+        self.buf.as_ptr().add(start).cast::<MaybeUninit<u8>>(),
+        count,
+      )
+    };
+    fun(slice);
+  }
+}
+
+/// An idle file-backed [`ByteReader`], extracted via
+/// [`StreamProducer::try_into`] so file-to-file streams copy directly through
+/// lio without copying bytes through wasmtime's pipe buffer.
+pub(crate) struct FileSource<E: Ends> {
+  pub(crate) file: Resource,
+  pub(crate) offset: u64,
+  pub(crate) status: Sender<E>,
+}
+
+/// Copies directly from one file descriptor to another through lio, reusing
+/// one buffer with no intermediate copies.
+struct FileCopy {
+  from: Resource,
+  from_offset: u64,
+  to: Resource,
+  to_offset: u64,
+  state: CopyState,
+  read_status: Option<Sender<FsError>>,
+  write_status: Option<Sender<FsError>>,
+}
+
+enum CopyState {
+  Reading(lio::api::Io<Read<Vec<u8>>>),
+  Writing(lio::api::Io<Write<Vec<u8>>>),
+  Done,
+}
+
+impl FileCopy {
+  fn finish(&mut self, read: Result<(), FsError>, write: Result<(), FsError>) {
+    self.state = CopyState::Done;
+    if let Some(status) = self.read_status.take() {
+      status.send(read);
+    }
+    if let Some(status) = self.write_status.take() {
+      status.send(write);
+    }
+  }
+}
+
+impl Drop for FileCopy {
+  fn drop(&mut self) {
+    if let Some(status) = self.read_status.take() {
+      status.send(Ok(()));
+    }
+    if let Some(status) = self.write_status.take() {
+      status.send(Ok(()));
+    }
+  }
+}
+
+impl OpModel for FileCopy {
+  type Item = ();
+
+  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<()> {
+    loop {
+      match &mut self.state {
+        CopyState::Reading(read) => {
+          let (result, buf) = lio::ready!(read.poll(cx));
+          match result {
+            Ok(0) => {
+              self.finish(Ok(()), Ok(()));
+              return Step::Done(());
+            }
+            Ok(n) => {
+              self.from_offset += n as u64;
+              self.state = CopyState::Writing(api::write_at(
+                &self.to,
+                buf,
+                self.to_offset,
+              ));
+            }
+            Err(error) => {
+              self.finish(Err(fs_error(&error)), Ok(()));
+              return Step::Done(());
+            }
+          }
+        }
+        CopyState::Writing(write) => {
+          let (result, mut buf) = lio::ready!(write.poll(cx));
+          match result {
+            Ok(n) if n > 0 && n < buf.len() => {
+              self.to_offset += n as u64;
+              buf.drain(..n);
+              self.state = CopyState::Writing(api::write_at(
+                &self.to,
+                buf,
+                self.to_offset,
+              ));
+            }
+            Ok(n) if n == buf.len() => {
+              self.to_offset += n as u64;
+              buf.clear();
+              self.state = CopyState::Reading(api::read_at(
+                &self.from,
+                buf,
+                self.from_offset,
+              ));
+            }
+            Ok(_) => {
+              let err = fs_error(&io::Error::from(io::ErrorKind::WriteZero));
+              self.finish(Ok(()), Err(err));
+              return Step::Done(());
+            }
+            Err(error) => {
+              self.finish(Ok(()), Err(fs_error(&error)));
+              return Step::Done(());
+            }
+          }
+        }
+        CopyState::Done => return Step::Done(()),
+      }
+    }
+  }
+}
+
+/// A direct file-to-file copy still in flight on lio. Dropping it stops the
+/// copy so it cannot outlive its store.
+pub(crate) struct CopyTask {
+  done: Rc<Cell<bool>>,
+  task: Option<lio::model::Task>,
+}
+
+impl CopyTask {
+  pub(crate) fn is_done(&self) -> bool {
+    self.done.get()
+  }
+}
+
+impl Drop for CopyTask {
+  fn drop(&mut self) {
+    if !self.done.get()
+      && let Some(task) = self.task.take()
+    {
+      task.cancel();
+    }
+  }
+}
+
+/// Starts a direct file-to-file copy on lio and returns the writer's status
+/// plus a cancellation guard if the copy did not finish synchronously.
+pub(crate) fn copy_file(
+  source: FileSource<FsError>,
+  to: Resource,
+  to_offset: u64,
+) -> (Status<FsError>, Option<Local<CopyTask>>) {
+  let (write_status, ended) = channel();
+  let buf = Vec::with_capacity(MAX_IO);
+  let state =
+    CopyState::Reading(api::read_at(&source.file, buf, source.offset));
+  let copy = FileCopy {
+    from: source.file,
+    from_offset: source.offset,
+    to,
+    to_offset,
+    state,
+    read_status: Some(source.status),
+    write_status: Some(write_status),
+  };
+  let done = Rc::new(Cell::new(false));
+  let finished = Rc::clone(&done);
+  let task = api::run(copy).when_done(move |()| finished.set(true));
+  let active =
+    (!done.get()).then(|| Local::new(CopyTask { done, task: Some(task) }));
+  (ended, active)
+}
+
 impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
   type Item = u8;
-  type Buffer = VecBuffer<u8>;
+  type Buffer = ByteBuf;
 
   fn poll_produce<'a>(
     self: Pin<&mut Self>,
     cx: &mut Context<'_>,
     mut store: StoreContextMut<'a, D>,
-    dst: Destination<'a, Self::Item, Self::Buffer>,
+    mut dst: Destination<'a, Self::Item, Self::Buffer>,
     finish: bool,
   ) -> Poll<wasmtime::Result<StreamResult>> {
     let me = self.get_mut();
@@ -159,8 +382,96 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
       }));
     }
 
+    // Host consumer: deliver bytes straight via `ByteBuf`, avoiding
+    // `Destination::as_direct`'s zero-fill and copy.
+    if wanted.is_none() {
+      if me.given < me.buf.len() {
+        let buf = std::mem::take(&mut me.buf);
+        let pos = me.given;
+        me.given = 0;
+        dst.set_buffer(ByteBuf { buf, pos });
+        return Poll::Ready(Ok(StreamResult::Completed));
+      }
+      if me.status.is_none() {
+        return Poll::Ready(Ok(StreamResult::Dropped));
+      }
+      let starting = me.reading.is_none();
+      if starting
+        && matches!(me.from, ReadFrom::File(..))
+        && crate::gather::poll_settled(cx).is_pending()
+      {
+        return if finish {
+          Poll::Ready(Ok(StreamResult::Cancelled))
+        } else {
+          Poll::Pending
+        };
+      }
+      if starting {
+        let likely = me.guess.likely();
+        me.tried = false;
+        bump(Stat::ReadsCopied);
+        let mut buf = std::mem::take(&mut me.buf);
+        buf.clear();
+        me.given = 0;
+        if buf.capacity() < MAX_IO {
+          let recycled = dst.take_buffer().into_empty_vec();
+          buf = if recycled.capacity() >= MAX_IO {
+            recycled
+          } else {
+            Vec::with_capacity(MAX_IO)
+          };
+        }
+        me.reading = Some(match &me.from {
+          ReadFrom::File(file, offset) => Reading::Read(Box::new(
+            op(api::read_at(file, buf, *offset)).likely(likely),
+          )),
+          ReadFrom::Cursor(file) => {
+            Reading::Read(Box::new(op(api::read(file, buf)).likely(likely)))
+          }
+          ReadFrom::Socket(socket) => Reading::Recv(Box::new(
+            op(api::recv(socket, buf, None)).likely(likely),
+          )),
+        });
+      }
+      let polled = match &mut me.reading {
+        Some(Reading::Read(read)) => Pin::new(&mut **read).poll(cx),
+        Some(Reading::Recv(recv)) => Pin::new(&mut **recv).poll(cx),
+        Some(Reading::Lent) | None => unreachable!("a host read was started"),
+      };
+      let (result, buf) = match polled {
+        Poll::Ready(done) => done,
+        Poll::Pending if finish => {
+          return Poll::Ready(Ok(StreamResult::Cancelled));
+        }
+        Poll::Pending => return Poll::Pending,
+      };
+      me.reading = None;
+      return match result {
+        Ok(0) => {
+          me.buf = buf;
+          me.buf.clear();
+          me.end(Ok(()));
+          Poll::Ready(Ok(StreamResult::Dropped))
+        }
+        Ok(read) => {
+          if let ReadFrom::File(_, offset) = &mut me.from {
+            *offset += read as u64;
+          }
+          dst.set_buffer(ByteBuf::from_vec(buf));
+          Poll::Ready(Ok(StreamResult::Completed))
+        }
+        Err(error) => {
+          me.buf = buf;
+          me.buf.clear();
+          let error = (me.error)(&error);
+          me.end(Err(error));
+          Poll::Ready(Ok(StreamResult::Dropped))
+        }
+      };
+    }
+
     let size = wanted.unwrap_or(MAX_IO).min(MAX_IO);
-    let mut direct = dst.as_direct(store, size);
+    let mut direct = dst.as_direct(store, 0);
 
     if me.given == me.buf.len() {
       if me.status.is_none() {
@@ -181,63 +492,80 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
       if starting {
         let likely = me.guess.likely();
         me.tried = false;
-        me.reading = Some(match (&me.lending, wanted) {
-          (Some(lending), Some(_)) => {
-            // Only the range's address is kept: lio makes its own
-            // reference to it, and this one must not be alive then.
-            let room = direct.remaining()?;
-            let len = room.len().min(MAX_IO);
-            let room = room.as_mut_ptr();
-            // SAFETY: `room` is the buffer of the guest read this poll is
-            // for, on a `crate::Store`. Below, the read is reported over
-            // only once the lease is `Ready`.
-            let done = unsafe {
-              match &me.from {
-                ReadFrom::File(file, offset) => {
-                  lending.read(&mut me.lease, room, len, |buf| {
-                    api::read_at(file, buf, *offset)
-                  })
-                }
-                ReadFrom::Cursor(file) => {
-                  lending
-                    .read(&mut me.lease, room, len, |buf| api::read(file, buf))
-                }
-                ReadFrom::Socket(socket) => {
-                  lending.read(&mut me.lease, room, len, |buf| {
-                    api::recv(socket, buf, None)
-                  })
-                }
-              }
-            };
-            // Most are done already. One that is not is given the chance
-            // to finish within this call, and remembered with the store.
-            if !done {
-              me.tried = crate::exec::drive(likely);
-              me.lease.track();
-            }
-            Reading::Lent
-          }
-          _ => {
-            count(|stats| stats.reads_copied += 1);
-            let mut buf = std::mem::take(&mut me.buf);
-            buf.clear();
-            me.given = 0;
-            if buf.capacity() < size {
-              buf = Vec::with_capacity(size);
-            }
+        if let Some(lending) = &me.lending {
+          // Only the range's address is kept: lio makes its own
+          // reference to it, and this one must not be alive then.
+          let room = direct.remaining()?;
+          let len = room.len().min(MAX_IO);
+          let room = room.as_mut_ptr();
+          // SAFETY: `room` is the buffer of the guest read this poll is
+          // for, on a `crate::Store`. Below, the read is reported over
+          // only once the lease is `Ready`.
+          let done = unsafe {
             match &me.from {
-              ReadFrom::File(file, offset) => Reading::Read(
-                op(api::read_at(file, buf, *offset)).likely(likely),
-              ),
+              ReadFrom::File(file, offset) => {
+                lending.read(&mut me.lease, room, len, |buf| {
+                  api::read_at(file, buf, *offset)
+                })
+              }
               ReadFrom::Cursor(file) => {
-                Reading::Read(op(api::read(file, buf)).likely(likely))
+                lending
+                  .read(&mut me.lease, room, len, |buf| api::read(file, buf))
               }
               ReadFrom::Socket(socket) => {
-                Reading::Recv(op(api::recv(socket, buf, None)).likely(likely))
+                lending.read(&mut me.lease, room, len, |buf| {
+                  api::recv(socket, buf, None)
+                })
               }
             }
+          };
+          if let Some(lent) = done {
+            me.guess.record(true);
+            return Poll::Ready(Ok(match lent {
+              Lent::Done(Ok(0)) => {
+                me.end(Ok(()));
+                StreamResult::Dropped
+              }
+              Lent::Done(Ok(read)) => {
+                direct.mark_written(read);
+                if let ReadFrom::File(_, offset) = &mut me.from {
+                  *offset += read as u64;
+                }
+                StreamResult::Completed
+              }
+              Lent::Done(Err(error)) => {
+                let error = (me.error)(&error);
+                me.end(Err(error));
+                StreamResult::Dropped
+              }
+              Lent::Cancelled => StreamResult::Cancelled,
+            }));
           }
-        });
+          // One that did not finish as it started is given the chance to
+          // finish within this call, and remembered with the store.
+          me.tried = crate::exec::drive(likely);
+          me.lease.track();
+          me.reading = Some(Reading::Lent);
+        } else {
+          bump(Stat::ReadsCopied);
+          let mut buf = std::mem::take(&mut me.buf);
+          buf.clear();
+          me.given = 0;
+          if buf.capacity() < size {
+            buf = Vec::with_capacity(size);
+          }
+          me.reading = Some(match &me.from {
+            ReadFrom::File(file, offset) => Reading::Read(Box::new(
+              op(api::read_at(file, buf, *offset)).likely(likely),
+            )),
+            ReadFrom::Cursor(file) => {
+              Reading::Read(Box::new(op(api::read(file, buf)).likely(likely)))
+            }
+            ReadFrom::Socket(socket) => Reading::Recv(Box::new(
+              op(api::recv(socket, buf, None)).likely(likely),
+            )),
+          });
+        }
       }
       let polled = match &mut me.reading {
         Some(Reading::Lent) => {
@@ -275,8 +603,8 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
             Lent::Cancelled => StreamResult::Cancelled,
           }));
         }
-        Some(Reading::Read(read)) => Pin::new(read).poll(cx),
-        Some(Reading::Recv(recv)) => Pin::new(recv).poll(cx),
+        Some(Reading::Read(read)) => Pin::new(&mut **read).poll(cx),
+        Some(Reading::Recv(recv)) => Pin::new(&mut **recv).poll(cx),
         None => unreachable!("a read was just started"),
       };
       let (result, buf) = match polled {
@@ -317,6 +645,27 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
     me.given += count;
     Poll::Ready(Ok(StreamResult::Completed))
   }
+
+  fn try_into(
+    mut me: Pin<Box<Self>>,
+    buffer: Self::Buffer,
+    ty: TypeId,
+  ) -> Result<Box<dyn Any>, (Pin<Box<Self>>, Self::Buffer)> {
+    if ty == TypeId::of::<FileSource<E>>()
+      && me.reading.is_none()
+      && me.given == me.buf.len()
+      && buffer.remaining().is_empty()
+      && me.status.is_some()
+      && let ReadFrom::File(ref file, offset) = me.from
+    {
+      let file = file.clone();
+      let Some(status) = me.status.take() else {
+        unreachable!("status was checked above");
+      };
+      return Ok(Box::new(FileSource { file, offset, status }));
+    }
+    Err((me, buffer))
+  }
 }
 
 /// Where a [`ByteWriter`] writes to.
@@ -333,11 +682,11 @@ pub(crate) enum WriteTo {
 
 enum Writing {
   /// Finding the end of the file an append goes to.
-  Size(Op<Stat>),
+  Size(Box<Op<StatOp>>),
   /// From the guest's own range.
   Lent,
-  Write(Op<Write<Vec<u8>>>),
-  Send(Op<SendOp<Vec<u8>>>),
+  Write(Box<Op<Write<Vec<u8>>>>),
+  Send(Box<Op<SendOp<Vec<u8>>>>),
 }
 
 /// Asks wasmtime whose bytes a write holds, without taking any.
@@ -480,12 +829,12 @@ impl<E: Ends> Drop for ByteWriter<E> {
     match (self.gathered.take(), self.status.take()) {
       (Some(gathered), Some(status)) => {
         let error = self.error;
-        gathered.end(Box::new(move |failed| {
+        gathered.end(move |failed| {
           status.send(failed.map_or(Ok(()), |failed| Err(error(&failed))));
-        }));
+        });
       }
       // It failed already, and said so.
-      (Some(gathered), None) => gathered.end(Box::new(|_| {})),
+      (Some(gathered), None) => gathered.end(|_| {}),
       (None, Some(status)) => status.send(Ok(())),
       (None, None) => {}
     }
@@ -493,10 +842,15 @@ impl<E: Ends> Drop for ByteWriter<E> {
   }
 }
 
+enum StartedWrite {
+  Done(io::Result<usize>),
+  InFlight(Writing),
+}
+
 impl<E: Ends> ByteWriter<E> {
   /// Starts the write of `data`: from the guest's range if it is one, from
   /// a copy otherwise. An append has its file's size in `end`.
-  fn start(&mut self, data: &[u8], end: Option<u64>) -> Writing {
+  fn start(&mut self, data: &[u8], end: Option<u64>) -> StartedWrite {
     let data = &data[..data.len().min(MAX_IO)];
     let likely = self.guess.likely();
     self.tried = false;
@@ -518,7 +872,9 @@ impl<E: Ends> ByteWriter<E> {
               .write(stream, data, len, |buf| api::write_at(file, buf, end))
           }
           (WriteTo::Append(file), None) => {
-            return Writing::Size(op(api::fstat(file)));
+            return StartedWrite::InFlight(Writing::Size(Box::new(op(
+              api::fstat(file),
+            ))));
           }
           (WriteTo::Cursor(file), _) => {
             lending.write(stream, data, len, |buf| api::write(file, buf))
@@ -528,35 +884,42 @@ impl<E: Ends> ByteWriter<E> {
           }
         }
       };
-      // Most are done already. One that is not is given the chance to
-      // finish within this call, and remembered with the store.
-      if !done {
-        self.tried = crate::exec::drive(likely);
-        self.lease.track();
+      if let Some(lent) = done {
+        let result = match lent {
+          Lent::Done(result) => result,
+          Lent::Cancelled => Err(io::Error::from(io::ErrorKind::Interrupted)),
+        };
+        return StartedWrite::Done(result);
       }
-      return Writing::Lent;
+      // One that did not finish as it started is given the chance to finish
+      // within this call, and remembered with the store.
+      self.tried = crate::exec::drive(likely);
+      self.lease.track();
+      return StartedWrite::InFlight(Writing::Lent);
     }
     if let (WriteTo::Append(file), None) = (&self.to, end) {
-      return Writing::Size(op(api::fstat(file)));
+      return StartedWrite::InFlight(Writing::Size(Box::new(op(api::fstat(
+        file,
+      )))));
     }
-    count(|stats| stats.writes_copied += 1);
+    bump(Stat::WritesCopied);
     let mut buf = std::mem::take(&mut self.buf);
     buf.clear();
     buf.extend_from_slice(data);
-    match (&self.to, end) {
-      (WriteTo::File(file, offset), _) => {
-        Writing::Write(op(api::write_at(file, buf, *offset)).likely(likely))
-      }
-      (WriteTo::Append(file), end) => Writing::Write(
+    StartedWrite::InFlight(match (&self.to, end) {
+      (WriteTo::File(file, offset), _) => Writing::Write(Box::new(
+        op(api::write_at(file, buf, *offset)).likely(likely),
+      )),
+      (WriteTo::Append(file), end) => Writing::Write(Box::new(
         op(api::write_at(file, buf, end.unwrap_or(0))).likely(likely),
-      ),
+      )),
       (WriteTo::Cursor(file), _) => {
-        Writing::Write(op(api::write(file, buf)).likely(likely))
+        Writing::Write(Box::new(op(api::write(file, buf)).likely(likely)))
       }
       (WriteTo::Socket(socket), _) => {
-        Writing::Send(op(api::send(socket, buf, None)).likely(likely))
+        Writing::Send(Box::new(op(api::send(socket, buf, None)).likely(likely)))
       }
-    }
+    })
   }
 }
 
@@ -578,21 +941,14 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
     if let Some(error) = me.gathered.as_ref().and_then(|g| g.take_error()) {
       return me.fail(&error);
     }
-    if me.writing.is_none() && me.guest.is_none() {
-      me.guest = match me.lending {
-        Some(_) => Origin::of(&mut src, &mut store)?,
-        None => Some(false),
-      };
-    }
-    let mut src = src.as_direct(store);
-
     if me.writing.is_none() {
-      let data = src.remaining()?;
-      // A write of nothing asks whether the stream is writable.
-      if data.is_empty() {
-        return Poll::Ready(Ok(StreamResult::Completed));
-      }
       if let WriteTo::File(file, offset) = &mut me.to {
+        let mut direct = src.reborrow().as_direct(store.as_context_mut());
+        let data = direct.remaining()?;
+        // A write of nothing asks whether the stream is writable.
+        if data.is_empty() {
+          return Poll::Ready(Ok(StreamResult::Completed));
+        }
         if data.len() < GATHER {
           let gathered = me
             .gathered
@@ -608,7 +964,7 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
           let len = data.len();
           gathered.push(*offset, data);
           *offset += len as u64;
-          src.mark_read(len);
+          direct.mark_read(len);
           return Poll::Ready(Ok(StreamResult::Completed));
         }
         // A large one goes straight from the guest, after what was
@@ -616,6 +972,21 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
         if let Some(gathered) = &me.gathered {
           gathered.flush();
         }
+      }
+      if me.guest.is_none() {
+        me.guest = match me.lending {
+          Some(_) => Origin::of(&mut src, &mut store)?,
+          None => Some(false),
+        };
+      }
+    }
+    let mut src = src.as_direct(store);
+
+    if me.writing.is_none() {
+      let data = src.remaining()?;
+      // A write of nothing asks whether the stream is writable.
+      if data.is_empty() {
+        return Poll::Ready(Ok(StreamResult::Completed));
       }
       // An append finds the end of the file, with every gathered write in
       // it.
@@ -628,12 +999,25 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
           Poll::Pending
         };
       }
-      me.writing = Some(me.start(data, None));
-      if let (true, Some(Writing::Lent), Some(lease)) =
-        (me.tried, &me.writing, me.lease.get())
-      {
-        let done = lease.is_done();
-        me.guess.record(done);
+      match me.start(data, None) {
+        StartedWrite::Done(Ok(written)) => {
+          me.guess.record(true);
+          src.mark_read(written);
+          if let WriteTo::File(_, offset) = &mut me.to {
+            *offset += written as u64;
+          }
+          return Poll::Ready(Ok(StreamResult::Completed));
+        }
+        StartedWrite::Done(Err(error)) => return me.fail(&error),
+        StartedWrite::InFlight(writing) => {
+          me.writing = Some(writing);
+          if let (true, Some(Writing::Lent), Some(lease)) =
+            (me.tried, &me.writing, me.lease.get())
+          {
+            let done = lease.is_done();
+            me.guess.record(done);
+          }
+        }
       }
     }
 
@@ -641,10 +1025,15 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
     // on their way. `finish` waits for it like any other poll.
     loop {
       let result = match &mut me.writing {
-        Some(Writing::Size(stat)) => match Pin::new(stat).poll(cx) {
+        Some(Writing::Size(stat)) => match Pin::new(&mut **stat).poll(cx) {
           Poll::Ready(Ok(stat)) => {
-            me.writing = Some(me.start(src.remaining()?, Some(stat.size)));
-            continue;
+            match me.start(src.remaining()?, Some(stat.size)) {
+              StartedWrite::Done(result) => result,
+              StartedWrite::InFlight(writing) => {
+                me.writing = Some(writing);
+                continue;
+              }
+            }
           }
           Poll::Ready(Err(error)) => return me.fail(&error),
           Poll::Pending => return Poll::Pending,
@@ -662,14 +1051,14 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
             Poll::Pending => return Poll::Pending,
           }
         }
-        Some(Writing::Write(write)) => match Pin::new(write).poll(cx) {
+        Some(Writing::Write(write)) => match Pin::new(&mut **write).poll(cx) {
           Poll::Ready((result, buf)) => {
             me.buf = buf;
             result
           }
           Poll::Pending => return Poll::Pending,
         },
-        Some(Writing::Send(send)) => match Pin::new(send).poll(cx) {
+        Some(Writing::Send(send)) => match Pin::new(&mut **send).poll(cx) {
           Poll::Ready((result, buf)) => {
             me.buf = buf;
             result

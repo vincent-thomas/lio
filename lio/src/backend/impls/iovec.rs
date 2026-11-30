@@ -7,29 +7,29 @@
 use std::ptr::NonNull;
 
 use crate::backend::op::ByteSpan;
-use crate::buf::MAX_IOV_COUNT;
+use crate::buf::IOV_COUNT_MAX;
 
 /// Copy `count` spans starting at `first` into a native iovec array.
 ///
-/// Returns `None` when `count` is greater than [`MAX_IOV_COUNT`]. The
+/// Returns `None` when `count` is greater than [`IOV_COUNT_MAX`]. The
 /// pointer is not read in that case. Unused slots stay null and zero-length.
 ///
 /// # Safety
 ///
-/// When `count` is at most [`MAX_IOV_COUNT`], `first` must point at `count`
+/// When `count` is at most [`IOV_COUNT_MAX`], `first` must point at `count`
 /// live spans. Each span's address stays valid for as long as the returned
 /// iovecs are used.
 pub(crate) unsafe fn fill_iovecs<B: ByteSpan>(
   first: NonNull<B>,
   count: usize,
-) -> Option<[libc::iovec; MAX_IOV_COUNT]> {
-  if count > MAX_IOV_COUNT {
+) -> Option<[libc::iovec; IOV_COUNT_MAX]> {
+  if count > IOV_COUNT_MAX {
     return None;
   }
   // SAFETY: `count` is in range, and the caller guarantees that many live spans.
   let spans = unsafe { std::slice::from_raw_parts(first.as_ptr(), count) };
   let mut native =
-    [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; MAX_IOV_COUNT];
+    [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; IOV_COUNT_MAX];
   for (dst, src) in native.iter_mut().zip(spans.iter()) {
     dst.iov_base = src.bytes_ptr().cast();
     dst.iov_len = src.bytes_len();
@@ -78,7 +78,7 @@ mod tests {
   fn rejects_a_list_past_the_native_array() {
     let raw = RawBuf::empty();
     // SAFETY: a count past the array is rejected before the pointer is read.
-    let got = unsafe { fill_iovecs(NonNull::from(&raw), MAX_IOV_COUNT + 1) };
+    let got = unsafe { fill_iovecs(NonNull::from(&raw), IOV_COUNT_MAX + 1) };
     assert!(got.is_none());
   }
 

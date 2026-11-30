@@ -224,6 +224,7 @@ mod immediate_sockets {
     socket.set_nonblocking(true).unwrap();
     peer.set_nonblocking(true).unwrap();
     let fill = [1u8; 4096];
+    // The socket's buffer bounds it: each write fills more of it.
     loop {
       match socket.write(&fill) {
         Ok(n) => assert!(n > 0),
@@ -241,6 +242,7 @@ mod immediate_sockets {
     assert_eq!(backend.backend().parked.len(), 1);
     assert_eq!(backend.in_flight(), 1, "nothing was reported");
     let mut drain = [0u8; 8192];
+    // What was written bounds it: each read takes more of it.
     loop {
       match peer.read(&mut drain) {
         Ok(n) => assert!(n > 0),
@@ -264,7 +266,7 @@ mod immediate_sockets {
 
     let (socket, mut peer) = pair(true);
     peer.write_all(b"hello").unwrap();
-    let mut buffers = [[0u8; 4]; crate::buf::MAX_IOV_COUNT + 1];
+    let mut buffers = [[0u8; 4]; crate::buf::IOV_COUNT_MAX + 1];
     let raws: Vec<RawBufMut<'static>> = buffers
       .iter_mut()
       // SAFETY: the buffers outlive every use of the backend below.
@@ -377,7 +379,7 @@ mod immediate_sockets {
 /// The OS watches a descriptor from the first operation that waits on it
 /// until it is closed. These check that no operation waits forever for it.
 mod persistent_registrations {
-  use super::super::{Interest, MAX_SPIN, Poller};
+  use super::super::{Interest, Poller, SPIN_MAX};
   use crate::api::resource::Resource;
   use crate::backend::Tracked;
   use crate::backend::op::{
@@ -695,7 +697,8 @@ mod persistent_registrations {
     // It was there at once: the next wait looks for a while before it
     // sleeps, never longer than the limit.
     let spin = backend.backend().spin;
-    assert!(!spin.is_zero() && spin <= MAX_SPIN, "{spin:?}");
+    assert!(!spin.is_zero(), "{spin:?}");
+    assert!(spin <= SPIN_MAX, "{spin:?}");
   }
 
   #[test]
@@ -1140,10 +1143,9 @@ pub fn test_simultaneous_read_write<P: ReadinessPoll>(
 
   // Check that we got both interests signaled
   let interest = P::event_interest(&events[0]);
-  assert!(
-    interest.is_readable() || interest.is_writable(),
-    "Should have at least one interest"
-  );
+  if !interest.is_readable() {
+    assert!(interest.is_writable(), "Should have at least one interest");
+  }
 
   Ok(())
 }
@@ -1169,10 +1171,12 @@ pub fn test_peer_closed<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let interest = P::event_interest(&events[0]);
   // Different platforms may report this differently (readable, error, or hangup)
   // At minimum we should get some event
-  assert!(
-    interest.is_readable() || interest.is_writable(),
-    "Should get some interest signaled on peer close"
-  );
+  if !interest.is_readable() {
+    assert!(
+      interest.is_writable(),
+      "Should get some interest signaled on peer close"
+    );
+  }
 
   Ok(())
 }

@@ -251,6 +251,7 @@ struct Polling<'a>(&'a Lio);
 impl Polling<'_> {
   /// The poll is over, with the driver borrowed.
   fn leave(self, inner: &mut LioInner) {
+    assert!(inner.polling > 0, "driver: a poll ended that never began");
     inner.polling -= 1;
     std::mem::forget(self);
   }
@@ -279,6 +280,10 @@ pub(crate) enum Attempt {
 /// The sequence number of a slot's first operation.
 const FIRST_OP: u64 = 1;
 
+// A slot that has held no operation is at sequence number 0, which no
+// ticket may name.
+const _: () = assert!(FIRST_OP > 0);
+
 /// How many operations one poll of a model may have finished as they are
 /// started. See [`Lio::finish_started`].
 const STARTED_PER_POLL: u32 = 32;
@@ -301,7 +306,10 @@ impl OpRef {
   fn resolved(&self) -> Option<(u64, u64)> {
     match self {
       OpRef::Finished | OpRef::Unplaced(_) => None,
-      OpRef::At { id, seq } => Some((*id, *seq)),
+      OpRef::At { id, seq } => {
+        assert!(*seq >= FIRST_OP, "driver: a ticket names no operation");
+        Some((*id, *seq))
+      }
       OpRef::Queued(token) => token.at.get(),
     }
   }
@@ -327,6 +335,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 /// How long one wait of that shutdown blocks before the driver asks again.
 const SHUTDOWN_STEP: Duration = Duration::from_millis(10);
 
+// The backend is asked more than once before the driver gives up on it.
+const _: () = assert!(SHUTDOWN_STEP.as_nanos() < SHUTDOWN_GRACE.as_nanos());
+
 impl LioInner {
   /// Whether a new submission has to queue: one is queued already, or
   /// every slot is taken.
@@ -346,6 +357,8 @@ impl LioInner {
     // backend, not time the driver took to ask.
     let mut deadline = None;
     let mut held = Vec::new();
+    // Bounded by the grace: once the deadline has passed, the round that
+    // finds an operation still held returns.
     loop {
       // Completions the driver never routed hold a share of their
       // operations' leases. Nothing reads them any more.
@@ -371,6 +384,8 @@ impl LioInner {
       }
       let mut timeout = remaining.min(SHUTDOWN_STEP);
       // Then whatever else is ready, so the next round asks about less.
+      // Bounded by the backend: each pass that goes round took at least one
+      // completion, and it reports each operation it holds once.
       loop {
         if self.io.wait(Some(timeout), &mut self.completed).is_err() {
           return;
@@ -739,6 +754,7 @@ impl Lio {
     inner: &mut LioInner,
     make: impl FnOnce(&mut Bump) -> Task,
   ) -> u64 {
+    assert!(!inner.store.is_full(), "driver: a model was started in no slot");
     let make = |arena: &mut Bump| Registration::with_task(make(arena));
     let inserted =
       inner.store.insert_submitting(make, |_id, _reg, _lease, insert| {
@@ -760,6 +776,8 @@ impl Lio {
   /// Polls the models that have something to do.
   fn poll_woken(&self) {
     let mut inner = self.inner.borrow_mut();
+    // Bounded by the work the models make: each round polls what the last
+    // one woke, and goes round only when a slot went back.
     loop {
       let mut freed = false;
       // One at a time: a poll may run the driver, which polls the rest.
@@ -814,7 +832,13 @@ impl Lio {
       Begun::Poll(raw) => (raw, false),
       Begun::Drop(raw) => (raw, true),
     };
+    assert!(
+      inner.store.get_mut(id).is_some(),
+      "driver: polled slot {id}, which is not taken"
+    );
     let polling = Self::enter_poll(self, &mut inner);
+    // Bounded by the model: it goes round only when it was woken during its
+    // own poll, or asked to stop, and a model that is dropped is finished.
     loop {
       drop(inner);
       let finished = if dropping {
@@ -836,7 +860,14 @@ impl Lio {
       let Some(reg) = inner_ref.store.get_mut(id) else {
         panic!("driver: slot {id} was given back while its model was busy");
       };
-      match reg.end_poll(finished) {
+      let after = reg.end_poll(finished);
+      if finished {
+        assert!(
+          matches!(after, AfterPoll::Finished),
+          "driver: the model in slot {id} finished and is still running"
+        );
+      }
+      match after {
         AfterPoll::Again => {}
         AfterPoll::Cancelled => dropping = true,
         AfterPoll::Pending => {
@@ -943,6 +974,7 @@ impl Lio {
       Self::enter_poll(self, &mut inner)
     };
     let mut cx = Cx::detached(self);
+    // Bounded by the model: only a stream's item goes round.
     loop {
       match model.drive(&mut cx) {
         Turn::Pending => {
@@ -999,6 +1031,10 @@ impl Lio {
       inner.started_left = STARTED_PER_POLL;
     }
     inner.polling += 1;
+    assert!(
+      inner.started_left <= STARTED_PER_POLL,
+      "driver: a poll has more results to give than its share"
+    );
     Polling(lio)
   }
 
@@ -1046,6 +1082,10 @@ impl Lio {
   /// [`finish_started`](Self::finish_started).
   pub(crate) fn attempt(&self, op: &crate::backend::op::Op) -> Attempt {
     let mut inner = self.inner.borrow_mut();
+    assert!(
+      inner.polling > 0,
+      "driver: an operation was offered outside a poll"
+    );
     if inner.started_left == 0 {
       return Attempt::NotOffered;
     }
@@ -1067,6 +1107,10 @@ impl Lio {
   /// that they wait for the next run like any other, so a model whose
   /// operations never wait still lets the rest of the program run.
   fn finish_started(&self, mut inner: RefMut<'_, LioInner>, id: u64) -> bool {
+    assert!(
+      inner.polling > 0,
+      "driver: an operation was started outside a poll"
+    );
     if inner.started_left == 0 {
       return false;
     }
@@ -1117,6 +1161,7 @@ impl Lio {
       let step_bump = io.arena(id);
       step_bump.reset();
       let seq = place(reg, step_bump, id);
+      assert!(seq >= FIRST_OP, "driver: an operation was started as none");
       let mut abort = AbortOp { reg, armed: true };
       let AbortOp { reg, armed } = &mut abort;
       reg.with_action(&mut |action| {
@@ -1146,6 +1191,10 @@ impl Lio {
     place: impl PlaceOp,
     attempted: bool,
   ) -> u64 {
+    assert!(
+      !inner.store.is_full(),
+      "driver: an operation was started in no slot"
+    );
     let LioInner { io, store, time, .. } = inner;
     let inserted = store.insert_submitting(
       |_arena| Registration::vacant(),
@@ -1154,7 +1203,12 @@ impl Lio {
         // arena any more.
         let step_bump = io.arena(id);
         step_bump.reset();
-        place(reg, step_bump, waiter.unwrap_or(id));
+        let seq = place(reg, step_bump, waiter.unwrap_or(id));
+        // What callers of a fresh slot hand out as its operation.
+        assert_eq!(
+          seq, FIRST_OP,
+          "driver: a fresh slot's operation is not its first"
+        );
         reg.with_action(&mut |action| {
           // After this, a panic must not free the operation's memory: the
           // table has a copy of its addresses. A panic while building
@@ -1272,6 +1326,15 @@ impl Lio {
       inner.is_full(),
       "driver: queued a submission while a slot is free"
     );
+    if let Some(token) = &token {
+      assert!(token.at.get().is_none(), "driver: queued a submission twice");
+    }
+    if let Some(home) = home {
+      assert!(
+        inner.store.get_mut(home).is_some(),
+        "driver: queued an operation for a model in no slot"
+      );
+    }
     inner.overflow.push_back(Queued { init: Box::new(init), token, home });
   }
 
@@ -1282,7 +1345,17 @@ impl Lio {
     token: Option<Rc<QueueToken>>,
     at: (u64, u64),
   ) {
+    assert!(at.1 >= FIRST_OP, "driver: a submission left the queue as none");
+    assert!(
+      inner.store.get_mut(at.0).is_some(),
+      "driver: a submission left the queue for slot {}, which is not taken",
+      at.0
+    );
     let Some(token) = token else { return };
+    assert!(
+      token.at.get().is_none(),
+      "driver: a submission left the queue twice"
+    );
     token.at.set(Some(at));
     if let Some(waiter) = token.waiter.take()
       && let Some(reg) = inner.store.get_mut(at.0)
@@ -1305,12 +1378,19 @@ impl Lio {
   #[cold]
   #[inline(never)]
   fn start_queued_at_home(inner: &mut LioInner, home: u64) {
+    assert!(
+      inner.store.get_mut(home).is_some(),
+      "driver: slot {home} takes an operation, but is not taken"
+    );
     // A backend that still holds the lease may still use the memory of the
     // operation that was here.
     if inner.store.lease_held(home) {
       return;
     }
-    loop {
+    // Each pass takes a submission out of the queue, so it is over by the
+    // time the queue has none left.
+    let queued_count = inner.overflow.len();
+    for _ in 0..queued_count {
       let waiting =
         inner.overflow.iter().position(|queued| queued.home == Some(home));
       let Some(queued) = waiting.and_then(|at| inner.overflow.remove(at))
@@ -1362,6 +1442,10 @@ impl Lio {
       let removed = inner.store.remove_in_place(id);
       assert!(removed, "driver: retired slot {id}, which is not taken");
     }
+    assert!(
+      inner.store.get_mut(id).is_none(),
+      "driver: slot {id} still resolves after it was retired"
+    );
     Self::assert_retired_slots_tracked(inner);
   }
 
@@ -1417,9 +1501,16 @@ impl Lio {
     if inner.overflow.is_empty() && inner.capacity_waiters.is_empty() {
       return Vec::new();
     }
-    while !inner.store.is_full()
-      && let Some(queued) = inner.overflow.pop_front()
-    {
+    // Each pass takes a submission out of the queue, and starting one
+    // queues nothing.
+    let queued_count = inner.overflow.len();
+    for _ in 0..queued_count {
+      if inner.store.is_full() {
+        break;
+      }
+      let Some(queued) = inner.overflow.pop_front() else {
+        unreachable!("driver: a queued submission left the queue unstarted");
+      };
       if queued.token.as_ref().is_some_and(|token| token.abandoned.get()) {
         inner.abandoned.push(queued);
         continue;
@@ -1427,6 +1518,12 @@ impl Lio {
       let Queued { init, token, .. } = queued;
       let at = init(inner, None);
       Self::left_the_queue(inner, token, at);
+    }
+    if !inner.store.is_full() {
+      assert!(
+        inner.overflow.is_empty(),
+        "driver: a submission waits in the queue while a slot is free"
+      );
     }
     if inner.store.is_full() {
       Vec::new()
@@ -1509,6 +1606,8 @@ impl Lio {
   /// Each registration waiting in `dying` is dropped, and its slot released,
   /// before anything else is woken.
   fn bury_and_wake(&self) {
+    // Bounded by the registrations to drop: each pass that goes round drops
+    // one. Dropping one may retire others (its tickets cancel), which follow.
     loop {
       let mut inner = self.inner.borrow_mut();
       if !inner.abandoned.is_empty() {
@@ -1559,51 +1658,59 @@ impl Lio {
     mut inner: RefMut<'a, LioInner>,
     timeout: Option<Duration>,
   ) -> io::Result<(usize, Vec<Waker>, bool)> {
-    let inner_ref = &mut *inner;
+    Self::wait_for_ready(&mut inner, timeout)?;
+    let processed;
+    (inner, processed) = self.route_ready(inner);
+    let waiters = Self::release_capacity(&mut inner);
+    // Whether this run left something to drop or a model to poll, which
+    // happens with the driver not borrowed.
+    let unfinished = !inner.dying.is_empty()
+      || !inner.abandoned.is_empty()
+      || !inner.woken.is_empty();
+    Ok((processed, waiters, unfinished))
+  }
 
-    // A wait that a timer cut short and that brought nothing is waited
-    // again, for what is left of the caller's timeout: the timer was not due
-    // yet (the clock only knew no timer was due before then).
+  /// Waits on the backend for a run, up to `timeout`, and queues what it
+  /// reports and the timers that fire. With work queued already, it only
+  /// looks, without waiting.
+  ///
+  /// A wait that a timer cut short and that brought nothing is waited
+  /// again, for what is left of the caller's timeout: the timer was not due
+  /// yet (the clock only knew no timer was due before then).
+  fn wait_for_ready(
+    inner: &mut LioInner,
+    timeout: Option<Duration>,
+  ) -> io::Result<()> {
     let started = timeout.filter(|t| !t.is_zero()).map(|_| Instant::now());
     let mut left = timeout;
     // Work already queued is ready now; don't block on the backend first.
     // A wait does not take it out of the queue, so it holds for every pass.
-    let queued = !inner_ref.ready_io.is_empty()
-      || !inner_ref.ready_timers.is_empty()
-      || !inner_ref.woken.is_empty();
+    let queued = !inner.ready_io.is_empty()
+      || !inner.ready_timers.is_empty()
+      || !inner.woken.is_empty();
+    // Bounded by the caller's timeout and the next timer's deadline: a pass
+    // goes round only when it brought nothing before that deadline.
     loop {
+      if !queued {
+        // Only a pass that brought nothing goes round.
+        assert!(inner.ready_io.is_empty(), "driver: waited with work queued");
+        assert!(
+          inner.ready_timers.is_empty(),
+          "driver: waited with a fired timer queued"
+        );
+      }
       let effective_timeout = if queued {
         Some(Duration::ZERO)
       } else {
-        inner_ref.time.wait_timeout(left)
+        inner.time.wait_timeout(left)
       };
-
-      inner_ref.completed.clear();
-      let (io, completed) = (&mut inner_ref.io, &mut inner_ref.completed);
-      let waited = io.wait(effective_timeout, completed);
-      // Queue what the backend reported even if it then failed, so those
-      // operations are not lost.
-      // Moved in one copy: a `VecDeque` takes a `Vec` as it is, and `append`
-      // copies the block where `extend` would step through it. The emptied
-      // buffer, with its capacity, is the next wait's.
-      let mut reported =
-        VecDeque::from(std::mem::take(&mut inner_ref.completed));
-      inner_ref.ready_io.append(&mut reported);
-      inner_ref.completed = reported.into();
-      waited?;
-
-      let before = inner_ref.ready_timers.len();
-      let ready_timers = &mut inner_ref.ready_timers;
-      // `for_each` takes the expiry iterator's `fold`, which skips the
-      // per-timer staleness check when no fired timer went stale; `extend`
-      // would step it with `next`.
-      inner_ref.time.poll_expired().for_each(|id| ready_timers.push_back(id));
-
+      let before = inner.ready_timers.len();
+      Self::collect_ready(inner, effective_timeout)?;
       if queued {
         break; // It did not wait.
       }
       let brought =
-        !inner_ref.ready_io.is_empty() || inner_ref.ready_timers.len() > before;
+        !inner.ready_io.is_empty() || inner.ready_timers.len() > before;
       if brought || effective_timeout == left {
         break;
       }
@@ -1620,15 +1727,51 @@ impl Lio {
         }
       };
     }
-    let resource_close = inner_ref.resource_close;
+    Ok(())
+  }
 
-    // Route what is queued now, not what nested runs queue meanwhile, so
-    // handlers that keep producing work cannot keep this run going forever.
-    let mut budget = inner_ref.ready_io.len() + inner_ref.ready_timers.len();
+  /// One wait of [`wait_for_ready`](Self::wait_for_ready): waits on the
+  /// backend for up to `timeout`, then queues what it reported and the
+  /// timers that fired.
+  #[inline]
+  fn collect_ready(
+    inner: &mut LioInner,
+    timeout: Option<Duration>,
+  ) -> io::Result<()> {
+    inner.completed.clear();
+    let (io, completed) = (&mut inner.io, &mut inner.completed);
+    let waited = io.wait(timeout, completed);
+    // Queue what the backend reported even if it then failed, so those
+    // operations are not lost.
+    // Moved in one copy: a `VecDeque` takes a `Vec` as it is, and `append`
+    // copies the block where `extend` would step through it. The emptied
+    // buffer, with its capacity, is the next wait's.
+    let mut reported = VecDeque::from(std::mem::take(&mut inner.completed));
+    inner.ready_io.append(&mut reported);
+    inner.completed = reported.into();
+    waited?;
+
+    let ready_timers = &mut inner.ready_timers;
+    // `for_each` takes the expiry iterator's `fold`, which skips the
+    // per-timer staleness check when no fired timer went stale; `extend`
+    // would step it with `next`.
+    inner.time.poll_expired().for_each(|id| ready_timers.push_back(id));
+    Ok(())
+  }
+
+  /// Routes the completions and fired timers queued when it starts, not
+  /// what nested runs queue meanwhile, so handlers that keep producing work
+  /// cannot keep a run going forever. Returns the borrow, taken again, and
+  /// how many registrations it reached.
+  fn route_ready<'a>(
+    &'a self,
+    mut inner: RefMut<'a, LioInner>,
+  ) -> (RefMut<'a, LioInner>, usize) {
+    let resource_close = inner.resource_close;
+    let budget = inner.ready_io.len() + inner.ready_timers.len();
     let mut batch = Batch { lio: self, current: None };
     let mut processed = 0;
-    while budget > 0 {
-      budget -= 1;
+    for _ in 0..budget {
       let (id, completion, timer) = if let Some(c) = inner.ready_io.pop_front()
       {
         let completion =
@@ -1646,13 +1789,8 @@ impl Lio {
         processed += 1;
       }
     }
-    let waiters = Self::release_capacity(&mut inner);
-    // Whether this run left something to drop or a model to poll, which
-    // happens with the driver not borrowed.
-    let unfinished = !inner.dying.is_empty()
-      || !inner.abandoned.is_empty()
-      || !inner.woken.is_empty();
-    Ok((processed, waiters, unfinished))
+    assert!(processed <= budget, "driver: a run routed more than was queued");
+    (inner, processed)
   }
 
   /// Routes one completion to its registration, releasing `inner` only while
@@ -1830,6 +1968,8 @@ impl Drop for ReleaseSlot<'_> {
       );
       return;
     };
+    // Counted before the guard was made, so this holds while unwinding too.
+    assert!(inner.burying > 0, "driver: released a slot nobody buried");
     inner.store.release(self.slot);
     inner.burying -= 1;
     if !panicking {
@@ -3278,7 +3418,8 @@ mod tests {
       Sleep::new(Duration::from_millis(2)),
     ));
     lio.spawn(both, move |(first, second)| {
-      assert!(first.is_ok() && second.is_ok());
+      assert!(first.is_ok());
+      assert!(second.is_ok());
       count.set(count.get() + 1);
       true
     });

@@ -41,8 +41,8 @@ use crate::backend::{
   impls::unix_ops,
   impls::unix_stat::{file_stat_from_raw, file_type_from_dirent_dtype},
   op::{
-    DirEntryRef, MsgRecv, MsgSend, Op, ReadDirResult, RecvFlags, WriteFlags,
-    is_valid_file_offset,
+    DirEntryRef, MsgRecv, MsgSend, Op, ReadDirResult, RecvFlags, SendFlags,
+    WriteFlags, is_valid_file_offset,
   },
 };
 mod fd_map;
@@ -129,7 +129,7 @@ pub(crate) trait ReadinessPoll {
 }
 
 type LoweredMsg = (
-  [libc::iovec; crate::buf::MAX_IOV_COUNT],
+  [libc::iovec; crate::buf::IOV_COUNT_MAX],
   libc::msghdr,
   Option<(libc::sockaddr_storage, libc::socklen_t)>,
 );
@@ -176,6 +176,16 @@ impl Events {
     // SAFETY: The caller guarantees that the first `len` elements have been initialized
     // by the OS's wait() call. We've verified len <= capacity above.
     unsafe { self.events.set_len(len) }
+  }
+
+  /// How many events the last wait took are left to handle.
+  fn len(&self) -> usize {
+    self.events.len()
+  }
+
+  /// Whether every event the last wait took has been handled.
+  fn is_empty(&self) -> bool {
+    self.events.is_empty()
   }
 
   /// The next event: its key, and what the kernel says is ready.
@@ -233,6 +243,15 @@ struct Registration {
   /// there has the OS look again. An operation that finds the descriptor
   /// not ready takes the direction out.
   unreported: Interest,
+  /// Directions where a non-blocking poll recently found a parked operation
+  /// ready immediately, so trying the syscall before parking is likely to
+  /// succeed without paying for a poller wait. Cleared on `EAGAIN`.
+  speculate: Interest,
+  /// Consecutive speculative reads that returned `EAGAIN`, used to back off
+  /// before probing again.
+  read_misses: u8,
+  /// Non-blocking ready polls left to skip before setting `speculate` again.
+  read_skip: u8,
   readers: VecDeque<OpKey>,
   writers: VecDeque<OpKey>,
 }
@@ -245,6 +264,9 @@ impl Registration {
       key,
       watched: Interest::NONE,
       unreported: Interest::NONE,
+      speculate: Interest::NONE,
+      read_misses: 0,
+      read_skip: 0,
       readers: VecDeque::new(),
       writers: VecDeque::new(),
     }
@@ -308,14 +330,14 @@ pub struct Poller {
 
 /// The longest a wait looks for events before it sleeps: about the time a
 /// reply takes to come back over loopback, with room to spare.
-const MAX_SPIN: Duration = Duration::from_micros(50);
+const SPIN_MAX: Duration = Duration::from_micros(50);
 
 /// Waits for events into `events`, for at most `timeout`.
 ///
 /// Falling asleep and being woken costs more than a reply that is about to
 /// come takes to arrive. So a wait that may sleep first looks without
 /// sleeping, for up to `spin`, and sleeps only if nothing came. `spin`
-/// follows what the waits find: a wait that had events within [`MAX_SPIN`]
+/// follows what the waits find: a wait that had events within [`SPIN_MAX`]
 /// has the next one look for half as long again as this one took, and one
 /// that did not has the next sleep at once. An idle descriptor set never
 /// spins, and no wait outlasts its timeout.
@@ -335,6 +357,7 @@ fn look_then_sleep(
   let look = timeout.map_or(*spin, |timeout| timeout.min(*spin));
   let mut count = 0;
   if !look.is_zero() {
+    // Time bounds it: it ends once `look`, at most the timeout, has passed.
     loop {
       count = sys.wait(events.as_buf(), Some(Duration::ZERO))?;
       if count > 0 || started.elapsed() >= look {
@@ -347,8 +370,8 @@ fn look_then_sleep(
     count = sys.wait(events.as_buf(), left)?;
   }
   let took = started.elapsed();
-  *spin = if count > 0 && took <= MAX_SPIN {
-    (took + took / 2).min(MAX_SPIN)
+  *spin = if count > 0 && took <= SPIN_MAX {
+    (took + took / 2).min(SPIN_MAX)
   } else {
     Duration::ZERO
   };
@@ -443,7 +466,12 @@ impl Poller {
     let Registration { readers, writers, unreported, .. } = registration;
     let queue = if interest.is_writable() { writers } else { readers };
     let mut left = bytes.filter(|_| interest.is_readable());
-    while let Some(&key) = queue.front() {
+    // The queue's length bounds it: each pass takes one operation off the
+    // queue, or returns. Running one adds none.
+    for _ in 0..queue.len() {
+      let Some(&key) = queue.front() else {
+        unreachable!("one operation is taken a pass, of as many as wait");
+      };
       let Some(op) = parked.get(key) else {
         queue.pop_front();
         continue;
@@ -461,6 +489,7 @@ impl Poller {
       parked.take(key);
       report(done, key, result);
     }
+    assert!(queue.is_empty(), "every waiting operation was run");
     // What was there was read, and what came after is another event.
     if left != Some(0) {
       *unreported |= interest;
@@ -482,28 +511,45 @@ impl Poller {
   /// Whether `op`, a read, would find its descriptor not ready, or an event
   /// is on its way to say it is: trying it first would only cost a system
   /// call. Anything else is tried.
-  fn event_due(&self, op: &Op) -> bool {
+  ///
+  /// Also returns whether a speculative `Op::Recv` currently has non-zero miss
+  /// backoff that should be cleared if it succeeds.
+  fn check_event_due(&self, op: &Op) -> (bool, bool) {
     // An offset is for a file, which never waits: it is tried, and fails
     // there on anything else.
     if matches!(
       op,
       Op::Read { offset: Some(_), .. } | Op::Write { offset: Some(_), .. }
     ) {
-      return false;
+      return (false, false);
     }
     let Some((resource, interest)) = Self::waits_on(op) else {
-      return false;
+      return (false, false);
     };
     // A read is what finds an empty descriptor: a send almost always has
     // room, and looking its descriptor up would cost every send.
     if !interest.is_readable() {
-      return false;
+      return (false, false);
     }
-    self.registrations.get(&resource.as_raw_fd()).is_some_and(|registration| {
-      registration.is_for(resource)
-        && registration.watched.contains(interest)
-        && !registration.unreported.contains(interest)
-    })
+    let may_speculate = matches!(op, Op::Recv { .. });
+    match self.registrations.get(&resource.as_raw_fd()) {
+      Some(registration)
+        if registration.is_for(resource)
+          && registration.watched.contains(interest)
+          && !registration.unreported.contains(interest) =>
+      {
+        if may_speculate && registration.speculate.contains(interest) {
+          (false, registration.read_misses > 0)
+        } else {
+          (true, false)
+        }
+      }
+      _ => (false, false),
+    }
+  }
+
+  fn event_due(&self, op: &Op) -> bool {
+    self.check_event_due(op).0
   }
 
   /// Records that `op` found its descriptor not ready: if it becomes ready,
@@ -517,6 +563,21 @@ impl Poller {
       && registration.is_for(resource)
     {
       registration.unreported = registration.unreported.without(interest);
+      if interest.is_readable() && registration.speculate.contains(interest) {
+        registration.speculate = registration.speculate.without(interest);
+        registration.read_misses = (registration.read_misses + 1).min(6);
+        registration.read_skip = (1u8 << registration.read_misses) - 1;
+      }
+    }
+  }
+
+  /// Resets speculative read backoff once a probe succeeds.
+  fn reset_read_backoff(&mut self, op: &Op) {
+    if let Op::Recv { fd, .. } = op
+      && let Some(registration) = self.registrations.get_mut(&fd.as_raw_fd())
+      && registration.is_for(fd)
+    {
+      registration.read_misses = 0;
     }
   }
 
@@ -587,6 +648,81 @@ impl Poller {
     }
   }
 
+  /// Hands one event from a wait to the operations waiting on its
+  /// descriptor: each direction it names runs that direction's queue.
+  /// `nonblocking` says the wait did not block, which lets a reader found
+  /// ready at once turn on speculative receives.
+  #[inline]
+  fn wait_event(
+    &mut self,
+    event: PoppedEvent,
+    nonblocking: bool,
+    done: &mut Done<'_>,
+  ) {
+    let PoppedEvent { key, ready, refused, bytes } = event;
+    let Some(fd) = key_fd(key) else {
+      return; // Not a descriptor's key.
+    };
+    let Some(registration) = self.registrations.get_mut(&fd) else {
+      return;
+    };
+    if registration.key != key {
+      return; // From a registration for a descriptor closed since.
+    }
+    if let Some(errno) = refused {
+      self.wait_refused(fd, errno, done);
+      return;
+    }
+    // An event that names a direction nobody waits for (a hang-up, say)
+    // still has to reach whoever is waiting.
+    let readers = ready.is_readable()
+      || (registration.writers.is_empty() && !registration.readers.is_empty());
+    let writers = ready.is_writable()
+      || (registration.readers.is_empty() && !registration.writers.is_empty());
+    // A count is of what this event reports as readable.
+    let bytes = bytes.filter(|_| ready.is_readable());
+    if readers {
+      let had_readers = !registration.readers.is_empty();
+      Self::serve(registration, Interest::READ, bytes, &mut self.parked, done);
+      // A non-blocking poll found a parked reader ready right away: data was
+      // already waiting, so let subsequent receives try once before parking,
+      // subject to backoff if recent probes hit `EAGAIN`.
+      if nonblocking && had_readers && registration.readers.is_empty() {
+        if registration.read_skip > 0 {
+          registration.read_skip -= 1;
+        } else {
+          registration.speculate |= Interest::READ;
+        }
+      }
+    }
+    if writers {
+      Self::serve(registration, Interest::WRITE, None, &mut self.parked, done);
+    }
+  }
+
+  /// Runs every operation waiting on `fd` now: the OS will not watch it,
+  /// and said so with `errno` in a wait, as `park` finds out at once from a
+  /// poller that registers at once. Such a descriptor never makes an
+  /// operation wait. One that would is reported with `errno`.
+  fn wait_refused(&mut self, fd: RawFd, errno: i32, done: &mut Done<'_>) {
+    let Some(registration) = self.registrations.remove(&fd) else {
+      unreachable!("the event's registration was found just now");
+    };
+    let Some(sys) = self.sys.as_ref() else {
+      unreachable!("a wait has checked the poller was initialized");
+    };
+    let _ = sys.delete(fd);
+    for key in registration.readers.into_iter().chain(registration.writers) {
+      if let Some(op) = self.parked.take(key) {
+        let mut result = Self::exec_op(&op);
+        if Self::would_block(result) {
+          result = -(errno as isize);
+        }
+        report(done, key, result);
+      }
+    }
+  }
+
   fn set_fd_cloexec(fd: RawFd) -> io::Result<()> {
     let flags = syscall!(fcntl(fd, libc::F_GETFD))?;
     syscall!(fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC))?;
@@ -651,15 +787,7 @@ impl Poller {
     out: &mut [DirEntryRef],
   ) -> io::Result<ReadDirResult> {
     let dir = if opaque.is_null() {
-      let dup_fd = syscall!(dup(fd))?;
-
-      // SAFETY: `dup_fd` is a valid duplicated directory descriptor.
-      let dir = unsafe { libc::fdopendir(dup_fd) };
-      if dir.is_null() {
-        let err = io::Error::last_os_error();
-        let _ = syscall!(close(dup_fd));
-        return Err(err);
-      }
+      let dir = Self::read_dir_open(fd)?;
       *opaque = dir.cast();
       // SAFETY: `drop_readdir_state` frees the state this backend allocated.
       *opaque_drop = Some(unsafe {
@@ -670,80 +798,7 @@ impl Poller {
       opaque.cast()
     };
 
-    let result = (|| {
-      let mut written = 0usize;
-      let mut raw_written = 0usize;
-      let mut eof = false;
-      loop {
-        // A full batch ends here, before the stream moves: the next call
-        // carries on from this entry, and reports the end if there is none.
-        if written == out.len() {
-          break;
-        }
-        // An entry that does not fit is handed back by seeking to where it
-        // started. `telldir` records every position it returns for the life
-        // of the stream, and on some systems searches them all on each
-        // call, so it is asked only once a name could overflow what is left
-        // of `raw`. No name is longer than a `dirent`.
-        let tight =
-          raw.len() - raw_written < std::mem::size_of::<libc::dirent>();
-        let pos = if tight {
-          // SAFETY: `dir` is a valid `DIR*` stream owned by this function.
-          let pos = unsafe { libc::telldir(dir) };
-          if pos < 0 {
-            return Err(io::Error::last_os_error());
-          }
-          Some(pos)
-        } else {
-          None
-        };
-        // `readdir` reports an error only through errno.
-        clear_errno();
-
-        // SAFETY: `dir` is a valid `DIR*` stream owned by this function.
-        let entry = unsafe { libc::readdir(dir) };
-        if entry.is_null() {
-          let err = io::Error::last_os_error();
-          if err.raw_os_error().unwrap_or(0) == 0 {
-            eof = true;
-            break;
-          }
-          return Err(err);
-        }
-
-        // SAFETY: `readdir` returned a valid directory entry whose `d_name`
-        // is NUL-terminated for the lifetime of this iteration.
-        let name =
-          unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }
-            .to_bytes();
-        if name == b"." || name == b".." {
-          continue;
-        }
-
-        if raw_written + name.len() > raw.len() {
-          let Some(pos) = pos else {
-            unreachable!("a name longer than a directory entry")
-          };
-          // SAFETY: `pos` came from `telldir(dir)` on the same directory stream.
-          unsafe {
-            libc::seekdir(dir, pos);
-          }
-          break;
-        }
-        raw[raw_written..raw_written + name.len()].copy_from_slice(name);
-        out[written] = DirEntryRef {
-          name_offset: raw_written as u32,
-          name_len: name.len() as u16,
-          // SAFETY: `entry` is valid for this iteration.
-          file_type: file_type_from_dirent_dtype(unsafe { (*entry).d_type }),
-          ino: Some(Self::dirent_ino(entry)),
-        };
-        raw_written += name.len();
-        written += 1;
-      }
-      Ok(ReadDirResult { entries: written, raw_written, eof })
-    })();
-
+    let result = Self::read_dir_batch(dir, raw, out);
     match result {
       Ok(entries) => {
         if entries.eof {
@@ -765,6 +820,102 @@ impl Poller {
         Err(err)
       }
     }
+  }
+
+  /// Opens a directory stream on a duplicate of `fd`, so that closing the
+  /// stream leaves `fd` open. The caller owns the stream.
+  fn read_dir_open(fd: RawFd) -> io::Result<*mut libc::DIR> {
+    let dup_fd = syscall!(dup(fd))?;
+    // SAFETY: `dup_fd` is a valid duplicated directory descriptor.
+    let dir = unsafe { libc::fdopendir(dup_fd) };
+    if dir.is_null() {
+      let err = io::Error::last_os_error();
+      let _ = syscall!(close(dup_fd));
+      return Err(err);
+    }
+    Ok(dir)
+  }
+
+  /// Reads the entries `dir` has next into `out`, their names into `raw`,
+  /// until either is full or the stream ends. It leaves the stream where
+  /// the next call carries on.
+  fn read_dir_batch(
+    dir: *mut libc::DIR,
+    raw: &mut [u8],
+    out: &mut [DirEntryRef],
+  ) -> io::Result<ReadDirResult> {
+    let mut written = 0usize;
+    let mut raw_written = 0usize;
+    // A full batch ends here, before the stream moves: the next call
+    // carries on from this entry, and reports the end if there is none.
+    // Each pass writes an entry, skips `.` or `..`, or ends: `out` and the
+    // length of the stream bound it.
+    while written < out.len() {
+      // An entry that does not fit is handed back by seeking to where it
+      // started. `telldir` records every position it returns for the life
+      // of the stream, and on some systems searches them all on each
+      // call, so it is asked only once a name could overflow what is left
+      // of `raw`. No name is longer than a `dirent`.
+      let tight = raw.len() - raw_written < std::mem::size_of::<libc::dirent>();
+      let position = if tight { Some(Self::read_dir_tell(dir)?) } else { None };
+      let Some(entry) = Self::read_dir_next(dir)? else {
+        return Ok(ReadDirResult { entries: written, raw_written, eof: true });
+      };
+      // SAFETY: `readdir` returned a valid directory entry whose `d_name`
+      // is NUL-terminated for the lifetime of this iteration.
+      let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }
+        .to_bytes();
+      if name == b"." || name == b".." {
+        continue;
+      }
+      if raw_written + name.len() > raw.len() {
+        let Some(position) = position else {
+          unreachable!("a name longer than a directory entry")
+        };
+        // SAFETY: `position` came from `telldir(dir)` on the same stream.
+        unsafe { libc::seekdir(dir, position) };
+        break;
+      }
+      raw[raw_written..raw_written + name.len()].copy_from_slice(name);
+      out[written] = DirEntryRef {
+        name_offset: raw_written as u32,
+        name_len: name.len() as u16,
+        // SAFETY: `entry` is valid for this iteration.
+        file_type: file_type_from_dirent_dtype(unsafe { (*entry).d_type }),
+        ino: Some(Self::dirent_ino(entry)),
+      };
+      raw_written += name.len();
+      written += 1;
+    }
+    Ok(ReadDirResult { entries: written, raw_written, eof: false })
+  }
+
+  /// Where `dir` stands, for `seekdir` to hand an entry back to it.
+  fn read_dir_tell(dir: *mut libc::DIR) -> io::Result<libc::c_long> {
+    // SAFETY: `dir` is a valid `DIR*` stream owned by the caller.
+    let position = unsafe { libc::telldir(dir) };
+    if position < 0 {
+      return Err(io::Error::last_os_error());
+    }
+    Ok(position)
+  }
+
+  /// The entry `dir` has next, or `None` at its end. `readdir` reports an
+  /// error only through errno, which is cleared first to tell the two apart.
+  fn read_dir_next(
+    dir: *mut libc::DIR,
+  ) -> io::Result<Option<*const libc::dirent>> {
+    clear_errno();
+    // SAFETY: `dir` is a valid `DIR*` stream owned by the caller.
+    let entry = unsafe { libc::readdir(dir) };
+    if !entry.is_null() {
+      return Ok(Some(entry.cast_const()));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error().unwrap_or(0) == 0 {
+      return Ok(None);
+    }
+    Err(err)
   }
 
   fn lower_recv_msg(msg: &MsgRecv) -> Option<LoweredMsg> {
@@ -1094,7 +1245,7 @@ impl Poller {
   }
 
   /// `offset` as the system's, when it is a valid one. An offset past
-  /// [`MAX_FILE_OFFSET`](crate::backend::op::MAX_FILE_OFFSET) is not: it
+  /// [`FILE_OFFSET_MAX`](crate::backend::op::FILE_OFFSET_MAX) is not: it
   /// is left for [`validate_op`](Self::validate_op) to refuse.
   #[inline]
   fn seek_offset(offset: u64) -> Option<libc::off_t> {
@@ -1129,18 +1280,24 @@ impl Poller {
       Op::Recv { .. } => {}
       // One buffer, the common case: sent without asking the descriptor
       // anything first.
-      Op::Send { fd, msg, flags }
-        if msg.buf_count.get() == 1 && msg.to.is_none() =>
-      {
+      Op::Send { fd, msg, flags } if Self::send_is_plain(msg) => {
         // SAFETY: the message's one buffer stays live until this call
         // returns.
         let buf = unsafe { msg.bufs.as_ref() };
-        return match Self::send_one(
-          fd.as_raw_fd(),
-          buf.ptr.as_ptr(),
-          buf.len,
-          crate::backend::native::send_flags(*flags),
-        ) {
+        let os_flags = crate::backend::native::send_flags(*flags);
+        let result = match msg.to {
+          None => {
+            Self::send_one(fd.as_raw_fd(), buf.ptr.as_ptr(), buf.len, os_flags)
+          }
+          Some(to) => Self::sendto_one(
+            fd.as_raw_fd(),
+            buf.ptr.as_ptr(),
+            buf.len,
+            os_flags,
+            to,
+          ),
+        };
+        return match result {
           Some(result) => Now::Done(result),
           None => Now::NotReady,
         };
@@ -1191,6 +1348,7 @@ impl Poller {
       return Some(sent);
     }
     let mut done = sent as usize;
+    // `len` bounds it: each pass sends at least one more byte, or ends.
     while done < len {
       // SAFETY: `done` is within the buffer, which stays live for the
       // call.
@@ -1206,226 +1364,89 @@ impl Poller {
     Some(done as isize)
   }
 
-  fn exec_op_with_socket_flags(op: &Op, socket_flags: i32) -> isize {
-    use crate::backend::op::Op;
+  /// Sends one buffer to `to` without waiting, like [`send_one`](Self::send_one).
+  fn sendto_one(
+    fd: RawFd,
+    bytes: *const u8,
+    len: usize,
+    flags: i32,
+    to: std::net::SocketAddr,
+  ) -> Option<isize> {
+    let (storage, addrlen) =
+      crate::backend::impls::sockaddr::socket_addr_to_storage(to);
+    let addr = (&storage as *const libc::sockaddr_storage).cast();
+    let sent = syscall!(raw sendto(
+      fd,
+      bytes.cast(),
+      len,
+      flags | libc::MSG_DONTWAIT,
+      addr,
+      addrlen
+    ));
+    if sent == EAGAIN_NEG || sent == EWOULDBLOCK_NEG {
+      return None;
+    }
+    if sent < 0 || sent as usize >= len {
+      return Some(sent);
+    }
+    let mode = syscall!(raw fcntl(fd, libc::F_GETFL));
+    if mode < 0 || mode & libc::O_NONBLOCK as isize != 0 {
+      return Some(sent);
+    }
+    let mut done = sent as usize;
+    // `len` bounds it: each pass sends at least one more byte, or ends.
+    while done < len {
+      // SAFETY: `done` is within the buffer, which stays live for the call.
+      let rest = unsafe { bytes.add(done) };
+      let more =
+        syscall!(raw sendto(fd, rest.cast(), len - done, flags, addr, addrlen));
+      if more <= 0 {
+        break;
+      }
+      done += more as usize;
+    }
+    Some(done as isize)
+  }
 
+  /// Performs `op` on this thread, with `socket_flags` added to a receive's
+  /// or a send's own flags. Returns what [`exec_op`](Self::exec_op) does.
+  fn exec_op_with_socket_flags(op: &Op, socket_flags: i32) -> isize {
     match op {
       // One region, the common case, is a plain read: no array of regions
       // to build, and a cheaper call than the vectored one.
       Op::Read { fd, iovecs, iov_count: 1, offset, flags: _ } => {
-        // SAFETY: the op's one region stays live until this call returns.
-        let region = unsafe { iovecs.as_ref() };
-        Self::do_read(
-          fd.as_raw_fd(),
-          region.bytes_ptr().cast(),
-          region.bytes_len(),
-          *offset,
-        )
+        Self::exec_read_one(fd.as_raw_fd(), *iovecs, *offset)
       }
-
       Op::Read { fd, iovecs, iov_count, offset, flags: _ } => {
-        // SAFETY: the op's descriptor array stays live until this syscall returns.
-        let Some(native_iovecs) = (unsafe {
-          crate::backend::impls::iovec::fill_iovecs(*iovecs, *iov_count)
-        }) else {
-          return -(libc::EINVAL as isize);
-        };
-        Self::do_readv(
-          fd.as_raw_fd(),
-          native_iovecs.as_ptr(),
-          *iov_count,
-          *offset,
-        )
+        Self::exec_read_vectored(fd.as_raw_fd(), *iovecs, *iov_count, *offset)
       }
-
       Op::Write { fd, iovecs, iov_count: 1, offset, flags } => {
-        // SAFETY: the op's one region stays live until this call returns.
-        let region = unsafe { iovecs.as_ref() };
-        let one = libc::iovec {
-          iov_base: region.bytes_ptr().cast(),
-          iov_len: region.bytes_len(),
-        };
-        Self::do_writev(fd.as_raw_fd(), &raw const one, 1, *offset, *flags)
+        Self::exec_write_one(fd.as_raw_fd(), *iovecs, *offset, *flags)
       }
-
       Op::Write { fd, iovecs, iov_count, offset, flags } => {
-        // SAFETY: the op's descriptor array stays live until this syscall returns.
-        let Some(native_iovecs) = (unsafe {
-          crate::backend::impls::iovec::fill_iovecs(*iovecs, *iov_count)
-        }) else {
-          return -(libc::EINVAL as isize);
-        };
-        Self::do_writev(
-          fd.as_raw_fd(),
-          native_iovecs.as_ptr(),
-          *iov_count,
-          *offset,
-          *flags,
-        )
+        let fd = fd.as_raw_fd();
+        Self::exec_write_vectored(fd, *iovecs, *iov_count, *offset, *flags)
       }
-
       // One buffer and no address to report, the common case, is a plain
       // receive: no message header to build, and a cheaper call.
-      Op::Recv { fd, msg, flags }
-        if msg.buf_count.get() == 1 && msg.from.is_none() =>
-      {
-        // SAFETY: the message's one buffer stays live until this call
-        // returns.
-        let buf = unsafe { msg.bufs.as_ref() };
-        syscall!(raw recv(
-          fd.as_raw_fd(),
-          buf.ptr.as_ptr().cast(),
-          buf.len,
-          crate::backend::native::recv_flags(*flags) | socket_flags
-        ))
+      Op::Recv { fd, msg, flags } if Self::recv_is_plain(msg) => {
+        Self::exec_recv_one(fd.as_raw_fd(), msg, *flags, socket_flags)
       }
-
       Op::Recv { fd, msg, flags } => {
-        let fd = fd.as_raw_fd();
-        let Some((mut iovecs, mut hdr, mut addr)) = Self::lower_recv_msg(msg)
-        else {
-          return -(libc::EINVAL as isize);
-        };
-        hdr.msg_iov = iovecs.as_mut_ptr();
-        hdr.msg_iovlen = msg.buf_count.get() as _;
-        if let Some((storage, len)) = addr.as_mut() {
-          hdr.msg_name = (storage as *mut libc::sockaddr_storage).cast();
-          hdr.msg_namelen = *len;
-        }
-        let result = syscall!(raw recvmsg(fd, &mut hdr, crate::backend::native::recv_flags(*flags) | socket_flags));
-        if result >= 0
-          && let (Some(out), Some((storage, len))) = (msg.from, addr.as_ref())
-          && let Ok(addr) =
-            sockaddr::socket_addr_buf_from_storage(storage, *len)
-        {
-          unsafe {
-            *out.as_ptr() = addr;
-          }
-        }
-        result
+        Self::exec_recv_msg(fd.as_raw_fd(), msg, *flags, socket_flags)
       }
-
-      // As for a receive: one buffer and no address to send to.
-      Op::Send { fd, msg, flags }
-        if msg.buf_count.get() == 1 && msg.to.is_none() =>
-      {
-        // SAFETY: the message's one buffer stays live until this call
-        // returns.
-        let buf = unsafe { msg.bufs.as_ref() };
-        syscall!(raw send(
-          fd.as_raw_fd(),
-          buf.ptr.as_ptr().cast(),
-          buf.len,
-          crate::backend::native::send_flags(*flags) | socket_flags
-        ))
+      Op::Send { fd, msg, flags } if Self::send_is_plain(msg) => {
+        Self::exec_send_one(fd.as_raw_fd(), msg, *flags, socket_flags)
       }
-
       Op::Send { fd, msg, flags } => {
-        let fd = fd.as_raw_fd();
-        let Some((mut iovecs, mut hdr, mut addr)) = Self::lower_send_msg(msg)
-        else {
-          return -(libc::EINVAL as isize);
-        };
-        hdr.msg_iov = iovecs.as_mut_ptr();
-        hdr.msg_iovlen = msg.buf_count.get() as _;
-        if let Some((storage, len)) = addr.as_mut() {
-          hdr.msg_name = (storage as *mut libc::sockaddr_storage).cast();
-          hdr.msg_namelen = *len;
-        }
-        syscall!(raw sendmsg(fd, &mut hdr, crate::backend::native::send_flags(*flags) | socket_flags))
+        Self::exec_send_msg(fd.as_raw_fd(), msg, *flags, socket_flags)
       }
-
-      Op::Accept { fd, addr } => {
-        let fd = fd.as_raw_fd();
-        // SAFETY: `sockaddr_storage` is POD and may be zero-initialized.
-        let mut storage =
-          unsafe { std::mem::zeroed::<libc::sockaddr_storage>() };
-        let mut len =
-          std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        let result = syscall!(raw accept(fd, (&mut storage as *mut libc::sockaddr_storage).cast(), &mut len));
-        if result >= 0 {
-          let accepted_fd = result as RawFd;
-          if let Err(err) = Self::configure_socket_fd(accepted_fd) {
-            let _ = syscall!(raw close(accepted_fd));
-            return neg_errno(&err);
-          }
-          match sockaddr::socket_addr_buf_from_storage(&storage, len) {
-            Ok(peer) => {
-              // SAFETY: `addr` points to caller-provided writable peer storage.
-              unsafe { *addr.as_ptr() = peer }
-            }
-            Err(err) => {
-              let _ = syscall!(raw close(accepted_fd));
-              return neg_errno(&err);
-            }
-          }
-        }
-        result
-      }
-
-      Op::Connect { fd, .. } => {
-        let fd = fd.as_raw_fd();
-        let mut err: i32 = 0;
-        let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-        let ret = syscall!(raw getsockopt(
-          fd,
-          libc::SOL_SOCKET,
-          libc::SO_ERROR,
-          (&mut err as *mut i32).cast(),
-          &mut len,
-        ));
-
-        if ret < 0 {
-          ret
-        } else if err == 0 {
-          0
-        } else {
-          -(err as isize)
-        }
-      }
-
+      Op::Accept { fd, addr } => Self::exec_accept(fd.as_raw_fd(), *addr),
+      Op::Connect { fd, .. } => Self::exec_connect(fd.as_raw_fd()),
       Op::OpenAt { dir_fd, path, flags, mode } => {
-        match crate::backend::native::open_flags(*flags) {
-          Ok(flags) => syscall!(raw openat(
-            dir_fd.as_raw_fd(),
-            path.as_ptr(),
-            flags,
-            libc::c_uint::from(crate::backend::native::file_mode(*mode)),
-          )),
-          Err(errno) => -(errno as isize),
-        }
+        Self::exec_open_at(dir_fd.as_raw_fd(), path, *flags, *mode)
       }
-      Op::Stat { target, out } => {
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let result = match target {
-          crate::backend::op::StatTarget::Path {
-            dir_fd,
-            path,
-            follow_symlinks,
-          } => {
-            let flags =
-              if *follow_symlinks { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-            syscall!(raw fstatat(
-              dir_fd.as_raw_fd(),
-              path.as_ptr(),
-              stat.as_mut_ptr(),
-              flags,
-            ))
-          }
-          crate::backend::op::StatTarget::Fd { fd } => {
-            syscall!(raw fstat(fd.as_raw_fd(), stat.as_mut_ptr()))
-          }
-        };
-        if result >= 0 {
-          // SAFETY: successful `fstatat`/`fstat` initialized `stat`.
-          let stat = unsafe { stat.assume_init() };
-          // SAFETY: `out` points to caller-provided writable result storage.
-          unsafe {
-            *out.as_ptr() = file_stat_from_raw(&stat);
-          }
-        }
-        result
-      }
+      Op::Stat { target, out } => Self::exec_stat(target, *out),
       Op::ReadDir { .. } => {
         unix_ops::read_dir(op, Self::read_dir_entries_readdir)
       }
@@ -1439,65 +1460,388 @@ impl Poller {
         unix_ops::mkdirat(dir_fd, path, *mode)
       }
       Op::LinkAt { kind, source_dir_fd, source_path, new_dir_fd, new_path } => {
-        unix_ops::linkat(
-          *kind,
-          source_dir_fd,
-          source_path,
-          new_dir_fd,
-          new_path,
-        )
+        let (source_dir, new_dir) = (source_dir_fd, new_dir_fd);
+        unix_ops::linkat(*kind, source_dir, source_path, new_dir, new_path)
       }
       Op::ReadlinkAt { dir_fd, path, buf, buf_len } => {
         unix_ops::readlinkat(dir_fd, path, *buf, *buf_len)
       }
       Op::GetCwd { out } => unix_ops::getcwd(*out),
       Op::Spawn { spec } => unix_ops::spawn(spec),
-
       Op::Socket { domain, ty, proto } => {
-        match sockaddr::socket_to_raw(*domain, *ty, *proto) {
-          Ok((domain, ty, proto)) => {
-            let result = syscall!(raw socket(domain, ty, proto));
-            if result < 0 {
-              result
-            } else {
-              let fd = result as RawFd;
-              if let Err(err) = Self::configure_socket_fd(fd) {
-                let _ = syscall!(raw close(fd));
-                neg_errno(&err)
-              } else {
-                result
-              }
-            }
-          }
-          Err(errno) => -(errno as isize),
-        }
+        Self::exec_socket(*domain, *ty, *proto)
       }
-      Op::Bind { fd, addr } => match sockaddr::socket_addr_buf_to_storage(addr)
-      {
-        Ok((storage, len)) => syscall!(raw bind(
-          fd.as_raw_fd(),
-          (&storage as *const libc::sockaddr_storage).cast(),
-          len
-        )),
-        Err(err) => neg_errno(&err),
-      },
+      Op::Bind { fd, addr } => Self::exec_bind(fd.as_raw_fd(), addr),
       Op::Listen { fd, backlog } => {
         syscall!(raw listen(fd.as_raw_fd(), *backlog))
       }
-      Op::Shutdown { fd, how } => {
-        let how = match how {
-          crate::backend::op::ShutdownHow::Read => libc::SHUT_RD,
-          crate::backend::op::ShutdownHow::Write => libc::SHUT_WR,
-          crate::backend::op::ShutdownHow::Both => libc::SHUT_RDWR,
-        };
-        syscall!(raw shutdown(fd.as_raw_fd(), how))
-      }
-      Op::Fsync { fd } => {
-        syscall!(raw fsync(fd.as_raw_fd()))
-      }
-
+      Op::Shutdown { fd, how } => Self::exec_shutdown(fd.as_raw_fd(), *how),
+      Op::Fsync { fd } => syscall!(raw fsync(fd.as_raw_fd())),
       Op::Nop => 0,
     }
+  }
+
+  /// Reads into an operation's one region at `iovecs`: no array of regions
+  /// to build.
+  #[inline]
+  fn exec_read_one(
+    fd: RawFd,
+    iovecs: std::ptr::NonNull<crate::backend::op::RawBufMut<'static>>,
+    offset: Option<u64>,
+  ) -> isize {
+    // SAFETY: the op's one region stays live until this call returns.
+    let region = unsafe { iovecs.as_ref() };
+    Self::do_read(fd, region.bytes_ptr().cast(), region.bytes_len(), offset)
+  }
+
+  /// Reads into an operation's `iov_count` regions at `iovecs`, lowered to
+  /// the system's array of them. Too many regions is `EINVAL`.
+  #[inline]
+  fn exec_read_vectored(
+    fd: RawFd,
+    iovecs: std::ptr::NonNull<crate::backend::op::RawBufMut<'static>>,
+    iov_count: usize,
+    offset: Option<u64>,
+  ) -> isize {
+    // SAFETY: the op's descriptor array stays live until this syscall returns.
+    let Some(native_iovecs) =
+      (unsafe { crate::backend::impls::iovec::fill_iovecs(iovecs, iov_count) })
+    else {
+      return -(libc::EINVAL as isize);
+    };
+    Self::do_readv(fd, native_iovecs.as_ptr(), iov_count, offset)
+  }
+
+  /// Writes an operation's one region at `iovecs`, as a one-entry array
+  /// on the stack.
+  #[inline]
+  fn exec_write_one(
+    fd: RawFd,
+    iovecs: std::ptr::NonNull<crate::backend::op::RawBuf<'static>>,
+    offset: Option<u64>,
+    flags: WriteFlags,
+  ) -> isize {
+    // SAFETY: the op's one region stays live until this call returns.
+    let region = unsafe { iovecs.as_ref() };
+    let one = libc::iovec {
+      iov_base: region.bytes_ptr().cast(),
+      iov_len: region.bytes_len(),
+    };
+    Self::do_writev(fd, &raw const one, 1, offset, flags)
+  }
+
+  /// Writes an operation's `iov_count` regions at `iovecs`, lowered to the
+  /// system's array of them. Too many regions is `EINVAL`.
+  #[inline]
+  fn exec_write_vectored(
+    fd: RawFd,
+    iovecs: std::ptr::NonNull<crate::backend::op::RawBuf<'static>>,
+    iov_count: usize,
+    offset: Option<u64>,
+    flags: WriteFlags,
+  ) -> isize {
+    // SAFETY: the op's descriptor array stays live until this syscall returns.
+    let Some(native_iovecs) =
+      (unsafe { crate::backend::impls::iovec::fill_iovecs(iovecs, iov_count) })
+    else {
+      return -(libc::EINVAL as isize);
+    };
+    Self::do_writev(fd, native_iovecs.as_ptr(), iov_count, offset, flags)
+  }
+
+  /// Whether `msg` is one buffer: the common case, which a plain `recv` or
+  /// `recvfrom` takes, with no message header or iovec array to build.
+  #[inline]
+  fn recv_is_plain(msg: &MsgRecv) -> bool {
+    msg.buf_count.get() == 1
+  }
+
+  /// Whether `msg` is one buffer: the common case, which a plain `send` or
+  /// `sendto` takes, with no message header or iovec array to build.
+  #[inline]
+  fn send_is_plain(msg: &MsgSend) -> bool {
+    msg.buf_count.get() == 1
+  }
+
+  /// Receives into `msg`'s one buffer with a plain `recv`, or `recvfrom`
+  /// when `msg` asks for the sender's address: no message header to build.
+  /// `socket_flags` are added to the system's `flags`.
+  #[inline]
+  fn exec_recv_one(
+    fd: RawFd,
+    msg: &MsgRecv,
+    flags: RecvFlags,
+    socket_flags: i32,
+  ) -> isize {
+    assert_eq!(msg.buf_count.get(), 1, "a plain receive has one buffer");
+    let flags = crate::backend::native::recv_flags(flags) | socket_flags;
+    // SAFETY: the message's one buffer stays live until this call returns.
+    let buf = unsafe { msg.bufs.as_ref() };
+    let Some(out) = msg.from else {
+      return syscall!(raw recv(fd, buf.ptr.as_ptr().cast(), buf.len, flags));
+    };
+    // SAFETY: `sockaddr_storage` is POD and may be zero-initialized.
+    let mut storage = unsafe { std::mem::zeroed::<libc::sockaddr_storage>() };
+    let mut len =
+      std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let result = syscall!(raw recvfrom(
+      fd,
+      buf.ptr.as_ptr().cast(),
+      buf.len,
+      flags,
+      (&mut storage as *mut libc::sockaddr_storage).cast(),
+      &mut len
+    ));
+    if result >= 0
+      && let Ok(addr) = sockaddr::socket_addr_buf_from_storage(&storage, len)
+    {
+      // SAFETY: `out` points to operation-owned output storage.
+      unsafe {
+        *out.as_ptr() = addr;
+      }
+    }
+    result
+  }
+
+  /// Receives into `msg` with `recvmsg`, and stores the sender's address
+  /// where `msg` asks for it. `socket_flags` are added to the system's
+  /// `flags`.
+  #[inline]
+  fn exec_recv_msg(
+    fd: RawFd,
+    msg: &MsgRecv,
+    flags: RecvFlags,
+    socket_flags: i32,
+  ) -> isize {
+    let flags = crate::backend::native::recv_flags(flags) | socket_flags;
+    let Some((mut iovecs, mut hdr, mut addr)) = Self::lower_recv_msg(msg)
+    else {
+      return -(libc::EINVAL as isize);
+    };
+    hdr.msg_iov = iovecs.as_mut_ptr();
+    hdr.msg_iovlen = msg.buf_count.get() as _;
+    if let Some((storage, len)) = addr.as_mut() {
+      hdr.msg_name = (storage as *mut libc::sockaddr_storage).cast();
+      hdr.msg_namelen = *len;
+    }
+    let result = syscall!(raw recvmsg(fd, &mut hdr, flags));
+    if result >= 0
+      && let (Some(out), Some((storage, len))) = (msg.from, addr.as_ref())
+      && let Ok(addr) = sockaddr::socket_addr_buf_from_storage(storage, *len)
+    {
+      // SAFETY: `out` points to caller-provided writable address storage.
+      unsafe {
+        *out.as_ptr() = addr;
+      }
+    }
+    result
+  }
+
+  /// Sends `msg`'s one buffer with a plain `send`, or `sendto` when `msg`
+  /// names an address: no message header to build. `socket_flags` are added
+  /// to the system's `flags`.
+  #[inline]
+  fn exec_send_one(
+    fd: RawFd,
+    msg: &MsgSend,
+    flags: SendFlags,
+    socket_flags: i32,
+  ) -> isize {
+    assert_eq!(msg.buf_count.get(), 1, "a plain send has one buffer");
+    let flags = crate::backend::native::send_flags(flags) | socket_flags;
+    // SAFETY: the message's one buffer stays live until this call returns.
+    let buf = unsafe { msg.bufs.as_ref() };
+    let Some(to) = msg.to else {
+      return syscall!(raw send(fd, buf.ptr.as_ptr().cast(), buf.len, flags));
+    };
+    let (storage, addrlen) =
+      crate::backend::impls::sockaddr::socket_addr_to_storage(to);
+    syscall!(raw sendto(
+      fd,
+      buf.ptr.as_ptr().cast(),
+      buf.len,
+      flags,
+      (&storage as *const libc::sockaddr_storage).cast(),
+      addrlen
+    ))
+  }
+
+  /// Sends `msg` with `sendmsg`, to the address it names if it names one.
+  /// `socket_flags` are added to the system's `flags`.
+  #[inline]
+  fn exec_send_msg(
+    fd: RawFd,
+    msg: &MsgSend,
+    flags: SendFlags,
+    socket_flags: i32,
+  ) -> isize {
+    let flags = crate::backend::native::send_flags(flags) | socket_flags;
+    let Some((mut iovecs, mut hdr, mut addr)) = Self::lower_send_msg(msg)
+    else {
+      return -(libc::EINVAL as isize);
+    };
+    hdr.msg_iov = iovecs.as_mut_ptr();
+    hdr.msg_iovlen = msg.buf_count.get() as _;
+    if let Some((storage, len)) = addr.as_mut() {
+      hdr.msg_name = (storage as *mut libc::sockaddr_storage).cast();
+      hdr.msg_namelen = *len;
+    }
+    syscall!(raw sendmsg(fd, &mut hdr, flags))
+  }
+
+  /// Accepts a connection on `fd`, made close-on-exec and nonblocking, and
+  /// stores the peer's address at `addr`. The new descriptor is closed
+  /// again if either fails.
+  fn exec_accept(
+    fd: RawFd,
+    addr: std::ptr::NonNull<crate::backend::op::SocketAddrBuf>,
+  ) -> isize {
+    // SAFETY: `sockaddr_storage` is POD and may be zero-initialized.
+    let mut storage = unsafe { std::mem::zeroed::<libc::sockaddr_storage>() };
+    let mut len =
+      std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let result = syscall!(raw accept(fd, (&mut storage as *mut libc::sockaddr_storage).cast(), &mut len));
+    if result < 0 {
+      return result;
+    }
+    let accepted_fd = result as RawFd;
+    if let Err(err) = Self::configure_socket_fd(accepted_fd) {
+      let _ = syscall!(raw close(accepted_fd));
+      return neg_errno(&err);
+    }
+    match sockaddr::socket_addr_buf_from_storage(&storage, len) {
+      Ok(peer) => {
+        // SAFETY: `addr` points to caller-provided writable peer storage.
+        unsafe { *addr.as_ptr() = peer }
+      }
+      Err(err) => {
+        let _ = syscall!(raw close(accepted_fd));
+        return neg_errno(&err);
+      }
+    }
+    result
+  }
+
+  /// How the connect under way on `fd` ended: its socket's pending error,
+  /// which the poller waited for it to be writable to read.
+  fn exec_connect(fd: RawFd) -> isize {
+    let mut err: i32 = 0;
+    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+    let ret = syscall!(raw getsockopt(
+      fd,
+      libc::SOL_SOCKET,
+      libc::SO_ERROR,
+      (&mut err as *mut i32).cast(),
+      &mut len,
+    ));
+    if ret < 0 {
+      ret
+    } else if err == 0 {
+      0
+    } else {
+      -(err as isize)
+    }
+  }
+
+  /// Opens `path` relative to `dir_fd`. Flags the system has no word for
+  /// are refused with the errno [`open_flags`] gives.
+  ///
+  /// [`open_flags`]: crate::backend::native::open_flags
+  fn exec_open_at(
+    dir_fd: RawFd,
+    path: &std::ffi::CStr,
+    flags: crate::backend::op::OpenFlags,
+    mode: crate::backend::op::FileMode,
+  ) -> isize {
+    match crate::backend::native::open_flags(flags) {
+      Ok(flags) => syscall!(raw openat(
+        dir_fd,
+        path.as_ptr(),
+        flags,
+        libc::c_uint::from(crate::backend::native::file_mode(mode)),
+      )),
+      Err(errno) => -(errno as isize),
+    }
+  }
+
+  /// Stats what `target` names and, when that succeeds, stores the result
+  /// at `out`.
+  fn exec_stat(
+    target: &crate::backend::op::StatTarget,
+    out: std::ptr::NonNull<crate::backend::op::FileStat>,
+  ) -> isize {
+    use crate::backend::op::StatTarget;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let result = match target {
+      StatTarget::Path { dir_fd, path, follow_symlinks } => {
+        let flags =
+          if *follow_symlinks { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+        syscall!(raw fstatat(
+          dir_fd.as_raw_fd(),
+          path.as_ptr(),
+          stat.as_mut_ptr(),
+          flags,
+        ))
+      }
+      StatTarget::Fd { fd } => {
+        syscall!(raw fstat(fd.as_raw_fd(), stat.as_mut_ptr()))
+      }
+    };
+    if result >= 0 {
+      // SAFETY: successful `fstatat`/`fstat` initialized `stat`.
+      let stat = unsafe { stat.assume_init() };
+      // SAFETY: `out` points to caller-provided writable result storage.
+      unsafe {
+        *out.as_ptr() = file_stat_from_raw(&stat);
+      }
+    }
+    result
+  }
+
+  /// Makes a socket, close-on-exec and nonblocking. It is closed again if
+  /// either fails.
+  fn exec_socket(
+    domain: crate::backend::op::SockDomain,
+    ty: crate::backend::op::SockType,
+    proto: crate::backend::op::SockProto,
+  ) -> isize {
+    let (domain, ty, proto) = match sockaddr::socket_to_raw(domain, ty, proto) {
+      Ok(raw) => raw,
+      Err(errno) => return -(errno as isize),
+    };
+    let result = syscall!(raw socket(domain, ty, proto));
+    if result < 0 {
+      return result;
+    }
+    let fd = result as RawFd;
+    if let Err(err) = Self::configure_socket_fd(fd) {
+      let _ = syscall!(raw close(fd));
+      return neg_errno(&err);
+    }
+    result
+  }
+
+  /// Binds `fd` to `addr`, lowered to the system's address.
+  fn exec_bind(fd: RawFd, addr: &crate::backend::op::SocketAddrBuf) -> isize {
+    match sockaddr::socket_addr_buf_to_storage(addr) {
+      Ok((storage, len)) => syscall!(raw bind(
+        fd,
+        (&storage as *const libc::sockaddr_storage).cast(),
+        len
+      )),
+      Err(err) => neg_errno(&err),
+    }
+  }
+
+  /// Shuts down `how` much of the connection on `fd`.
+  fn exec_shutdown(fd: RawFd, how: crate::backend::op::ShutdownHow) -> isize {
+    use crate::backend::op::ShutdownHow;
+    let how = match how {
+      ShutdownHow::Read => libc::SHUT_RD,
+      ShutdownHow::Write => libc::SHUT_WR,
+      ShutdownHow::Both => libc::SHUT_RDWR,
+    };
+    syscall!(raw shutdown(fd, how))
   }
 }
 
@@ -1520,14 +1864,23 @@ impl IoBackend for Poller {
       return unsafe { offered.finish(result) };
     }
     // One that is not valid is left for `start` to refuse.
-    if Self::validate_op(op).is_some() || self.event_due(op) {
+    if Self::validate_op(op).is_some() {
+      return offered.decline();
+    }
+    let (due, has_backoff) = self.check_event_due(op);
+    if due {
       return offered.decline();
     }
     match Self::perform_now(op) {
       // SAFETY: the call was made on this thread and has returned, so
       // nothing uses the operation's addresses any more, and the result is
       // the system call's own.
-      Now::Done(result) => unsafe { offered.finish(result) },
+      Now::Done(result) => {
+        if has_backoff {
+          self.reset_read_backoff(op);
+        }
+        unsafe { offered.finish(result) }
+      }
       Now::NotReady => {
         self.found_not_ready(op);
         offered.decline()
@@ -1614,81 +1967,24 @@ impl IoBackend for Poller {
       return Ok(());
     }
 
+    let nonblocking = timeout == Some(Duration::ZERO);
     // Immediate socket completions must not starve previously registered I/O.
     // Poll pending readiness too, without blocking delivery of ready results.
     let timeout = if reported { Some(Duration::ZERO) } else { timeout };
 
-    // Borrows only the field, unlike `sys()`: the loop below updates
-    // `parked` while `sys` is live.
     let Some(sys) = self.sys.as_ref() else {
       panic!("Poller not initialized: the driver calls init first");
     };
-
     look_then_sleep(sys, &mut self.events, &mut self.spin, timeout)?;
 
-    while let Some(PoppedEvent { key, ready, refused, bytes }) =
-      self.events.pop_event()
-    {
-      let Some(fd) = key_fd(key) else {
-        continue; // Not a descriptor's key.
+    // The events the wait took bound it: one is handled each pass.
+    for _ in 0..self.events.len() {
+      let Some(event) = self.events.pop_event() else {
+        unreachable!("one event is taken a pass, of as many as there are");
       };
-      let Some(registration) = self.registrations.get_mut(&fd) else {
-        continue;
-      };
-      if registration.key != key {
-        continue; // From a registration for a descriptor closed since.
-      }
-      if let Some(errno) = refused {
-        // The OS will not watch this descriptor, as `park` finds out at
-        // once from a poller that registers at once. Such a descriptor
-        // never makes an operation wait, so its operations run now.
-        let Some(registration) = self.registrations.remove(&fd) else {
-          continue;
-        };
-        let _ = sys.delete(fd);
-        for key in registration.readers.into_iter().chain(registration.writers)
-        {
-          if let Some(op) = self.parked.take(key) {
-            let mut result = Self::exec_op(&op);
-            if Self::would_block(result) {
-              result = -(errno as isize);
-            }
-            report(done, key, result);
-          }
-        }
-        continue;
-      }
-
-      // An event that names a direction nobody waits for (a hang-up, say)
-      // still has to reach whoever is waiting.
-      let readers = ready.is_readable()
-        || (registration.writers.is_empty()
-          && !registration.readers.is_empty());
-      let writers = ready.is_writable()
-        || (registration.readers.is_empty()
-          && !registration.writers.is_empty());
-      // A count is of what this event reports as readable.
-      let bytes = bytes.filter(|_| ready.is_readable());
-      if readers {
-        Self::serve(
-          registration,
-          Interest::READ,
-          bytes,
-          &mut self.parked,
-          done,
-        );
-      }
-      if writers {
-        Self::serve(
-          registration,
-          Interest::WRITE,
-          None,
-          &mut self.parked,
-          done,
-        );
-      }
+      self.wait_event(event, nonblocking, done);
     }
-
+    assert!(self.events.is_empty(), "every event was handled");
     Ok(())
   }
 

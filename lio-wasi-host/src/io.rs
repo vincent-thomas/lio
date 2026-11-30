@@ -97,6 +97,7 @@ impl Guess {
   pub(crate) fn record(&mut self, finished_at_once: bool) {
     if finished_at_once {
       self.misses = 0;
+      self.skip = 0;
     } else {
       self.misses = (self.misses + 1).min(6);
       self.skip = (1u8 << self.misses) - 1;

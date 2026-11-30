@@ -41,13 +41,15 @@ impl OpStore {
 
   /// Creates a new OpStore with the specified capacity.
   pub fn with_capacity(cap: usize) -> OpStore {
-    OpStore {
+    let store = OpStore {
       slots: SlotPool::with_capacity(cap, || StoreSlot {
         registration: MaybeUninit::uninit(),
         model_bump: Bump::new(),
         lease: Keep::new(),
       }),
-    }
+    };
+    assert_eq!(store.is_full(), cap == 0, "a new store has all its slots free");
+    store
   }
 
   /// Inserts an operation built using the slot's model-lifetime bump arena.
@@ -264,6 +266,7 @@ impl OpStore {
         std::ptr::drop_in_place(
           (*slots).state_mut(slot_idx).registration.as_mut_ptr(),
         );
+        (*slots).assert_free(slot_idx);
       }
       return None;
     }
@@ -273,7 +276,9 @@ impl OpStore {
     std::mem::forget(guard);
     // SAFETY: `slots` still points at this store's pool, and the slot is the
     // free one `peek_free` returned.
-    unsafe { (*slots).commit(slot_idx) };
+    let committed = unsafe { (*slots).commit(slot_idx) };
+    // Paired with `pending_key`: `submit` was handed the id that resolves.
+    assert_eq!(committed, key, "the slot was committed under another key");
     Some(id)
   }
 
@@ -388,7 +393,8 @@ mod tests {
     let third = store.insert_with(dummy_stored_op);
     let mut held = Vec::new();
     store.leases_held(&mut held);
-    assert!(held.is_empty() && !store.any_lease_held());
+    assert!(held.is_empty());
+    assert!(!store.any_lease_held());
 
     let share = |store: &mut OpStore, id| {
       store.with_slot(id, |_, lease| lease.clone()).unwrap()
@@ -398,7 +404,8 @@ mod tests {
     store.leases_held(&mut held);
     assert_eq!(held, [first, second]);
     assert!(store.any_lease_held());
-    assert!(store.lease_held(second) && !store.lease_held(third));
+    assert!(store.lease_held(second));
+    assert!(!store.lease_held(third));
 
     // Detached, `second` stops resolving, and its lease still counts.
     let detached = store.detach(second).unwrap();
@@ -414,7 +421,8 @@ mod tests {
     drop(second_share);
     held.clear();
     store.leases_held(&mut held);
-    assert!(held.is_empty() && !store.any_lease_held());
+    assert!(held.is_empty());
+    assert!(!store.any_lease_held());
 
     store.release(detached.slot);
     drop(detached.registration);

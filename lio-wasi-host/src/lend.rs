@@ -86,6 +86,7 @@ impl<T: 'static> Store<T> {
       lent: Cell::new(0),
       live: RefCell::new(Vec::new()),
       spare: RefCell::new(Vec::new()),
+      probe: Cell::new(None),
       closed: Cell::new(false),
     }));
     ctx(&mut data).lending = Some(lending.clone());
@@ -137,17 +138,41 @@ impl<T: 'static> Drop for Store<T> {
   }
 }
 
+struct StatsCells {
+  reads_lent: Cell<usize>,
+  reads_copied: Cell<usize>,
+  writes_lent: Cell<usize>,
+  writes_copied: Cell<usize>,
+  writes_gathered: Cell<usize>,
+  flushes: Cell<usize>,
+}
+
+impl StatsCells {
+  const fn new() -> Self {
+    Self {
+      reads_lent: Cell::new(0),
+      reads_copied: Cell::new(0),
+      writes_lent: Cell::new(0),
+      writes_copied: Cell::new(0),
+      writes_gathered: Cell::new(0),
+      flushes: Cell::new(0),
+    }
+  }
+
+  fn snapshot(&self) -> Stats {
+    Stats {
+      reads_lent: self.reads_lent.get(),
+      reads_copied: self.reads_copied.get(),
+      writes_lent: self.writes_lent.get(),
+      writes_copied: self.writes_copied.get(),
+      writes_gathered: self.writes_gathered.get(),
+      flushes: self.flushes.get(),
+    }
+  }
+}
+
 thread_local! {
-  static STATS: Cell<Stats> = const {
-    Cell::new(Stats {
-      reads_lent: 0,
-      reads_copied: 0,
-      writes_lent: 0,
-      writes_copied: 0,
-      writes_gathered: 0,
-      flushes: 0,
-    })
-  };
+  static STATS: StatsCells = const { StatsCells::new() };
 }
 
 /// How many stream reads and writes this thread's host has done each way.
@@ -169,16 +194,33 @@ pub struct Stats {
 
 /// The counts so far, on this thread.
 pub fn stats() -> Stats {
-  STATS.with(Cell::get)
+  STATS.with(StatsCells::snapshot)
 }
 
-/// Counts one read or write.
+/// Which counter [`bump`] increments.
+#[derive(Clone, Copy)]
+pub(crate) enum Stat {
+  ReadsLent,
+  ReadsCopied,
+  WritesLent,
+  WritesCopied,
+  WritesGathered,
+  Flushes,
+}
+
+/// Increments one counter on this thread.
 #[inline]
-pub(crate) fn count(which: impl FnOnce(&mut Stats)) {
+pub(crate) fn bump(which: Stat) {
   STATS.with(|stats| {
-    let mut now = stats.get();
-    which(&mut now);
-    stats.set(now);
+    let cell = match which {
+      Stat::ReadsLent => &stats.reads_lent,
+      Stat::ReadsCopied => &stats.reads_copied,
+      Stat::WritesLent => &stats.writes_lent,
+      Stat::WritesCopied => &stats.writes_copied,
+      Stat::WritesGathered => &stats.writes_gathered,
+      Stat::Flushes => &stats.flushes,
+    };
+    cell.set(cell.get() + 1);
   });
 }
 
@@ -194,6 +236,9 @@ pub(crate) struct Lending {
   live: RefCell<Vec<Weak<Lease>>>,
   /// Leases of streams that are gone, for the next streams.
   spare: RefCell<Vec<Rc<Lease>>>,
+  /// One reusable lease tried before giving a stream one of its own: ops
+  /// that finish synchronously return it here and leave `StreamLease` empty.
+  probe: Cell<Option<LeaseRef>>,
   /// The store is going: nothing is kept for a next stream.
   closed: Cell<bool>,
 }
@@ -227,11 +272,11 @@ impl Lending {
     room: *mut u8,
     len: usize,
     start: impl FnOnce(GuestBuf) -> Io<M>,
-  ) -> bool
+  ) -> Option<Lent>
   where
     M: OpModel<Item = (io::Result<usize>, GuestBuf)> + 'static,
   {
-    count(|stats| stats.reads_lent += 1);
+    bump(Stat::ReadsLent);
     self.lend(stream, room, len, 0, start)
   }
 
@@ -248,14 +293,32 @@ impl Lending {
     data: *const u8,
     len: usize,
     start: impl FnOnce(GuestBuf) -> Io<M>,
-  ) -> bool
+  ) -> Option<Lent>
   where
     M: OpModel<Item = (io::Result<usize>, GuestBuf)> + 'static,
   {
-    count(|stats| stats.writes_lent += 1);
+    bump(Stat::WritesLent);
     // The buffer is only ever read through this pointer: a write uses
     // `IoBuf::as_slice`, never `IoBufMut`.
     self.lend(stream, data.cast_mut(), len, len, start)
+  }
+
+  fn take_lease(self: &Rc<Self>) -> LeaseRef {
+    if let Some(probe) = self.probe.take() {
+      return probe;
+    }
+    let spare = self.spare.borrow_mut().pop();
+    LeaseRef(Local::new(spare.unwrap_or_else(|| {
+      Rc::new(Lease {
+        flags: Cell::new(RELEASED),
+        count: Cell::new(0),
+        tracked: Cell::new(false),
+        error: Cell::new(None),
+        task: Cell::new(None),
+        waker: Cell::new(None),
+        lending: Rc::clone(self),
+      })
+    })))
   }
 
   fn lend<M>(
@@ -265,25 +328,15 @@ impl Lending {
     len: usize,
     filled: usize,
     start: impl FnOnce(GuestBuf) -> Io<M>,
-  ) -> bool
+  ) -> Option<Lent>
   where
     M: OpModel<Item = (io::Result<usize>, GuestBuf)> + 'static,
   {
-    let lease = stream.0.get_or_insert_with(|| {
-      // One a stream that is gone left behind, or a new one.
-      let spare = self.spare.borrow_mut().pop();
-      LeaseRef(Local::new(spare.unwrap_or_else(|| {
-        Rc::new(Lease {
-          flags: Cell::new(RELEASED),
-          count: Cell::new(0),
-          tracked: Cell::new(false),
-          error: Cell::new(None),
-          task: Cell::new(None),
-          waker: Cell::new(None),
-          lending: Rc::clone(self),
-        })
-      })))
-    });
+    let owned = stream.0.is_none();
+    let lease = match stream.0.take() {
+      Some(lease) => lease,
+      None => self.take_lease(),
+    };
     // The stream's last operation is over: its buffer came back before the
     // stream was told so.
     assert!(
@@ -302,11 +355,18 @@ impl Lending {
       },
     );
     // Only one still in flight can be stopped. Most are done already.
-    let done = lease.flags.get() & RELEASED != 0;
-    if !done {
-      lease.task.set(Some(task));
+    if lease.flags.get() & RELEASED != 0 {
+      let result = lease.take_done();
+      if owned && !self.closed.get() {
+        self.probe.set(Some(lease));
+      } else if !owned {
+        stream.0 = Some(lease);
+      }
+      return Some(result);
     }
-    done
+    lease.task.set(Some(task));
+    stream.0 = Some(lease);
+    None
   }
 
   fn cancel_all(&self) {
@@ -320,6 +380,7 @@ impl Lending {
   /// lease holds its store's lending, which would otherwise never be freed.
   fn close(&self) {
     self.closed.set(true);
+    self.probe.set(None);
     let spare = std::mem::take(&mut *self.spare.borrow_mut());
     drop(spare);
   }
@@ -394,17 +455,20 @@ impl StreamLease {
 impl Drop for StreamLease {
   fn drop(&mut self) {
     let Some(LeaseRef(lease)) = self.0.take() else { return };
-    let lending = &lease.lending;
+    let lease = lease.into_inner();
     // Not in flight, and nothing else holds it: the next stream can have
     // it.
     let idle = Rc::strong_count(&lease) == 1
       && lease.flags.get() & RELEASED != 0
-      && !lending.closed.get();
-    if idle && lending.spare.borrow().len() < SPARE {
-      lease.error.set(None);
-      lease.waker.set(None);
-      let lending = Rc::clone(lending);
-      lending.spare.borrow_mut().push(Rc::clone(&lease));
+      && !lease.lending.closed.get();
+    if idle {
+      let lending = Rc::clone(&lease.lending);
+      let mut spare = lending.spare.borrow_mut();
+      if spare.len() < SPARE {
+        lease.error.set(None);
+        lease.waker.set(None);
+        spare.push(lease);
+      }
     }
   }
 }
@@ -432,23 +496,10 @@ impl Lease {
     }
   }
 
-  /// Whether the kernel is done with the range, and how the operation
-  /// ended.
-  ///
-  /// With `finish`, the operation is asked to stop first. It is still
-  /// `Pending` until the kernel has let go. A read the kernel finished
-  /// before the stop reached it reports the bytes it wrote.
-  pub(crate) fn poll(&self, cx: &mut Context<'_>, finish: bool) -> Poll<Lent> {
-    if finish {
-      self.cancel();
-    }
+  fn take_done(&self) -> Lent {
     let flags = self.flags.get();
-    if flags & RELEASED == 0 {
-      self.waker.set(Some(cx.waker().clone()));
-      return Poll::Pending;
-    }
     let count = self.count.get();
-    Poll::Ready(if flags & FAILED != 0 {
+    if flags & FAILED != 0 {
       let error = self.error.take();
       Lent::Done(Err(error.unwrap_or_else(|| io::Error::other("lost error"))))
     } else if flags & DONE != 0 || count > 0 {
@@ -459,7 +510,26 @@ impl Lease {
       Lent::Done(Err(io::Error::other(
         "the driver dropped a read it had not finished",
       )))
-    })
+    }
+  }
+
+  /// Whether the kernel is done with the range, and how the operation
+  /// ended.
+  ///
+  /// With `finish`, the operation is asked to stop first. It is still
+  /// `Pending` until the kernel has let go. A read the kernel finished
+  /// before the stop reached it reports the bytes it wrote.
+  pub(crate) fn poll(&self, cx: &mut Context<'_>, finish: bool) -> Poll<Lent> {
+    if finish {
+      self.cancel();
+    }
+    if self.flags.get() & RELEASED == 0 {
+      let prev = self.waker.take();
+      let keep = prev.as_ref().is_some_and(|w| w.will_wake(cx.waker()));
+      self.waker.set(if keep { prev } else { Some(cx.waker().clone()) });
+      return Poll::Pending;
+    }
+    Poll::Ready(self.take_done())
   }
 
   /// Whether the operation has already ended.

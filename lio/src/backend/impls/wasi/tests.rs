@@ -75,7 +75,10 @@ fn shut_down(backend: &mut Tracked<Wasi>, ids: &[u64]) -> Vec<(u64, isize)> {
 
 /// Flushes and waits until `id` completes. Returns its result.
 fn finish(backend: &mut Tracked<Wasi>, id: u64) -> isize {
-  loop {
+  // Each wait brings at least one completion, and the first brings every
+  // one already reported, so one more wait than there are operations in
+  // flight is enough.
+  for _ in 0..=backend.in_flight() {
     let done = wait(backend, None);
     assert!(!done.is_empty(), "nothing in flight, but {id} never completed");
     if let Some((_, result)) = done.iter().find(|(done, _)| *done == id) {
@@ -83,6 +86,24 @@ fn finish(backend: &mut Tracked<Wasi>, id: u64) -> isize {
       return *result;
     }
   }
+  panic!("{id} never completed")
+}
+
+/// Waits until `count` operations complete. Returns them, ordered by id.
+fn wait_for(backend: &mut Tracked<Wasi>, count: usize) -> Vec<(u64, isize)> {
+  let mut done = Vec::new();
+  // Each wait brings at least one completion, so `count` waits are enough.
+  for _ in 0..count {
+    if done.len() >= count {
+      break;
+    }
+    let more = wait(backend, None);
+    assert!(!more.is_empty(), "nothing in flight, but only {done:?} completed");
+    done.extend(more);
+  }
+  assert_eq!(done.len(), count, "completions: {done:?}");
+  done.sort_unstable();
+  done
 }
 
 /// Runs one operation to its result.
@@ -169,14 +190,66 @@ fn pair(
     2,
     BorrowedOp::connect(client.clone(), socket_addr_into_buf(addr)),
   );
-  let mut done = Vec::new();
-  while done.len() < 2 {
-    done.extend(wait(backend, None));
-  }
-  done.sort_unstable();
+  let done = wait_for(backend, 2);
   assert_eq!(done[1], (2, 0), "connect failed");
   let server = own(backend, done[0].1);
   (listener, client, server)
+}
+
+/// How many of `count` connects to `addr` succeed.
+///
+/// Each client stays open in `open`, so a queued connection keeps its
+/// place. A connect that does not finish is cancelled.
+fn connects(
+  backend: &mut Tracked<Wasi>,
+  addr: SocketAddr,
+  count: u64,
+  open: &mut Vec<Resource>,
+) -> usize {
+  let mut clients = Vec::with_capacity(count as usize);
+  for _ in 0..count {
+    clients.push(tcp_socket(backend, SockDomain::IPV4));
+  }
+  let ids: Vec<u64> = (1..=count).collect();
+  for (id, client) in ids.iter().zip(&clients) {
+    push(
+      backend,
+      *id,
+      BorrowedOp::connect(client.clone(), socket_addr_into_buf(addr)),
+    );
+  }
+  open.extend(clients);
+
+  let start = Instant::now();
+  let mut quiet = Instant::now();
+  let mut done = Vec::new();
+  while done.len() < ids.len() && start.elapsed() < Duration::from_secs(2) {
+    let batch = wait(backend, Some(Duration::from_millis(50)));
+    if batch.is_empty() {
+      let connected = done.iter().any(|(_, result)| *result == 0);
+      if connected && quiet.elapsed() >= Duration::from_millis(200) {
+        break;
+      }
+      continue;
+    }
+    quiet = Instant::now();
+    done.extend(batch);
+  }
+  let pending: Vec<u64> = ids
+    .into_iter()
+    .filter(|id| !done.iter().any(|(done_id, _)| done_id == id))
+    .collect();
+  let mut succeeded = done.iter().filter(|(_, result)| *result == 0).count();
+  if !pending.is_empty() {
+    let stopped = shut_down(backend, &pending);
+    assert_eq!(
+      stopped.len(),
+      pending.len(),
+      "a connect stayed in flight: {stopped:?}"
+    );
+    succeeded += stopped.iter().filter(|(_, result)| *result == 0).count();
+  }
+  succeeded
 }
 
 fn send(backend: &mut Tracked<Wasi>, to: &Resource, data: &[u8]) -> isize {
@@ -230,11 +303,7 @@ fn a_batch_completes_each_registration_under_its_own_id() {
       mode(),
     ),
   );
-  let mut done = Vec::new();
-  while done.len() < 3 {
-    done.extend(wait(&mut backend, None));
-  }
-  done.sort_unstable();
+  let done = wait_for(&mut backend, 3);
   assert_eq!(done, [(1, 0), (2, 0), (3, fail(libc::ENOENT))]);
   assert!(std::fs::metadata(format!("{root}/made")).unwrap().is_dir());
 }
@@ -321,7 +390,7 @@ fn an_offset_past_the_limit_is_invalid() {
   let flags = OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE;
   let raw = open(&mut backend, &format!("{root}/data"), flags);
   let file = own(&backend, raw);
-  let past = Some(crate::backend::op::MAX_FILE_OFFSET + 1);
+  let past = Some(crate::backend::op::FILE_OFFSET_MAX + 1);
 
   let mut buf = [0u8; 4];
   let bufs = [RawBufMut::from_mut(&mut buf)];
@@ -437,11 +506,7 @@ fn cursor_reads_in_one_batch_each_get_their_own_part() {
     2,
     BorrowedOp::read(file.clone(), &second_bufs, None, ReadFlags::empty()),
   );
-  let mut done = Vec::new();
-  while done.len() < 2 {
-    done.extend(wait(&mut backend, None));
-  }
-  done.sort_unstable();
+  let done = wait_for(&mut backend, 2);
   assert_eq!(done, [(1, 3), (2, 3)]);
   assert_eq!((&first, &second), (b"abc", b"def"));
 }
@@ -550,11 +615,7 @@ fn a_cancelled_accept_completes_once_and_the_listener_still_accepts() {
     6,
     BorrowedOp::connect(client, socket_addr_into_buf(addr)),
   );
-  let mut done = Vec::new();
-  while done.len() < 2 {
-    done.extend(wait(&mut backend, None));
-  }
-  done.sort_unstable();
+  let done = wait_for(&mut backend, 2);
   assert!(done[0].1 >= FIRST_ID as isize, "accept failed: {done:?}");
   assert_eq!(done[1], (6, 0));
   drop(own(&backend, done[0].1));
@@ -610,11 +671,7 @@ fn cancelling_a_receive_waiting_its_turn_leaves_the_one_ahead() {
     3,
     BorrowedOp::send(client, &bufs, None, SendFlags::empty()),
   );
-  let mut done = Vec::new();
-  while done.len() < 2 {
-    done.extend(wait(&mut backend, None));
-  }
-  done.sort_unstable();
+  let done = wait_for(&mut backend, 2);
   assert_eq!(done, [(1, 3), (3, 3)]);
 }
 
@@ -652,7 +709,8 @@ fn cancelling_everything_stops_everything_in_flight() {
       (4, 0)
     ]
   );
-  assert!(backend.backend().ops.is_empty() && backend.in_flight() == 0);
+  assert!(backend.backend().ops.is_empty());
+  assert_eq!(backend.in_flight(), 0);
   assert_eq!(backend.backend().steps.outstanding(), 0);
   assert!(poll(&mut backend).is_empty(), "each is reported once");
 }
@@ -671,6 +729,56 @@ fn dropping_the_backend_stops_what_is_in_flight() {
   // The host is told to stop before the operations' memory goes away.
   drop(backend);
   assert!(ORPHANS.with(|orphans| orphans.borrow().is_empty()));
+}
+
+#[test]
+fn a_cancel_sticks_when_the_write_step_has_already_ended() {
+  let mut backend = backend();
+  let root = scratch("cancel-ended");
+  let raw = open(
+    &mut backend,
+    &format!("{root}/out"),
+    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+  );
+  let file = own(&backend, raw);
+  let parts = [RawBuf::new(b"wxyz")];
+  push(
+    &mut backend,
+    7,
+    BorrowedOp::write(file.clone(), &parts, None, WriteFlags::empty()),
+  );
+
+  // The bytes are already in the stream. The status step has not started:
+  // the data step sits in `ended`, not in flight. A cancel has to follow
+  // that step. Otherwise the next wait starts the status and leaves it
+  // running.
+  let steps = &backend.backend().steps;
+  assert!(
+    steps.waiting.is_empty(),
+    "the data step should have finished before the wait"
+  );
+  assert_eq!(
+    steps.ended.len(),
+    1,
+    "the data step should have finished before the wait"
+  );
+  backend.cancel(7);
+  assert!(
+    backend.backend().ops.is_empty(),
+    "the cancel left a step for the next wait to continue"
+  );
+  assert_eq!(backend.backend().steps.outstanding(), 0);
+  // The write had already finished by the time the cancel reached it.
+  assert_eq!(poll(&mut backend), [(7, 4)]);
+  assert!(poll(&mut backend).is_empty(), "the write is reported once");
+
+  // The lane is free, so a later write still runs.
+  let parts = [RawBuf::new(b"ok")];
+  let written = run(
+    &mut backend,
+    BorrowedOp::write(file, &parts, None, WriteFlags::empty()),
+  );
+  assert_eq!(written, 2);
 }
 
 #[test]
@@ -714,6 +822,41 @@ fn cancelling_follows_operations_through_their_later_steps() {
 }
 
 // ─────────────────────────────── resources ──────────────────────────────────
+
+#[test]
+fn a_second_listen_changes_the_backlog() {
+  let mut backend = backend();
+  let socket = tcp_socket(&mut backend, SockDomain::IPV4);
+  let bound = run(
+    &mut backend,
+    BorrowedOp::bind(socket.clone(), socket_addr_into_buf(loopback())),
+  );
+  assert_eq!(bound, 0);
+  // A backlog of 1 cannot take every connect. The queue stays full
+  // until a later listen raises it.
+  assert_eq!(run(&mut backend, BorrowedOp::listen(socket.clone(), 1)), 0);
+  let addr = local(&socket);
+
+  let mut open = Vec::new();
+  let filled = connects(&mut backend, addr, 8, &mut open);
+  assert!(
+    (1..8).contains(&filled),
+    "a backlog of 1 queued {filled} of 8 connects"
+  );
+
+  assert_eq!(run(&mut backend, BorrowedOp::listen(socket.clone(), 32)), 0);
+  let more = connects(&mut backend, addr, 8, &mut open);
+  assert!(more > 0, "a second listen left the backlog full");
+
+  // The first listener is still the one that accepts.
+  let mut peer = SocketAddrBuf::unspecified();
+  let accepted = run(&mut backend, BorrowedOp::accept(socket, &mut peer));
+  assert!(
+    accepted >= FIRST_ID as isize,
+    "the first listener no longer accepts: {accepted}"
+  );
+  drop(own(&backend, accepted));
+}
 
 #[test]
 fn closing_a_listener_frees_its_port() {

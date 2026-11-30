@@ -64,9 +64,10 @@ use crate::backend::impls::sockaddr::{
 use crate::backend::native::CWD as CWD_HANDLE;
 use crate::backend::op::{
   ByteSpan, DirEntryRef, FileStat, FileType, LinkKind, MsgRecv, MsgSend, Op,
-  OpaqueDropFn, OpenFlags, ReadDirResult, RecvFlags, SendFlags, ShutdownHow,
+  OpaqueDropFn, OpenFlags, RawBuf, RawBufMut, ReadDirResult, ReadFlags,
+  RecvFlags, SendFlags, ShutdownHow, SockDomain, SockProto, SockType,
   SocketAddrBuf, SocketAddrFamily, SpawnSpec, StatTarget, UnlinkKind,
-  is_valid_file_offset,
+  WriteFlags, is_valid_file_offset,
 };
 use crate::backend::{Done, IoBackend, OpKey, PerOp, Queued, Started};
 
@@ -81,7 +82,7 @@ const BLOCKING_KEY: usize = usize::MAX - 1;
 const ACCEPT_ADDR_LEN: usize = mem::size_of::<Storage>() + 16;
 
 /// How many completion entries one `GetQueuedCompletionStatusEx` call reaps.
-const MAX_ENTRIES: usize = 256;
+const ENTRIES_MAX: usize = 256;
 
 type ConnectExFn = unsafe extern "system" fn(
   ws::SOCKET,
@@ -250,6 +251,8 @@ impl BlockingPool {
   fn shutdown(&mut self) {
     self.shutting_down.store(true, Ordering::SeqCst);
     self.jobs = None;
+    // Bounded by the workers: with the queue closed and their blocking I/O
+    // cancelled, each one returns.
     while self.workers.iter().any(|w| !w.is_finished()) {
       for worker in &self.workers {
         if !worker.is_finished() {
@@ -272,6 +275,8 @@ fn worker_loop(
   shutting_down: &AtomicBool,
   #[cfg(test)] refuse_posts: &AtomicUsize,
 ) {
+  // Runs for the pool's lifetime: it ends when `BlockingPool::shutdown`
+  // closes the queue (or another worker panicked holding the lock).
   loop {
     let job = match rx.lock() {
       Ok(rx) => rx.recv(),
@@ -491,42 +496,10 @@ impl Iocp {
     match op {
       Op::Nop => Some(0),
       Op::Read { fd, iovecs, iov_count, offset, flags } => {
-        // SAFETY: the op model keeps `iov_count` buffers alive until done.
-        let bufs =
-          unsafe { std::slice::from_raw_parts(iovecs.as_ptr(), iov_count) };
-        if !is_valid_file_offset(offset) {
-          return Some(neg(ERROR_INVALID_PARAMETER));
-        }
-        if !flags.is_empty() {
-          return Some(neg(ERROR_NOT_SUPPORTED));
-        }
-        if probe_socket(socket_of(&fd)).is_ok() {
-          let bufs = bufs.iter().map(|b| (b.bytes_ptr(), b.bytes_len()));
-          return self.start_recv(key, &fd, bufs, 0, None);
-        }
-        if let Err(code) = check_handle(handle_of(&fd)) {
-          return Some(code);
-        }
-        self.offload(key, Op::Read { fd, iovecs, iov_count, offset, flags })
+        self.submit_read(key, fd, iovecs, iov_count, offset, flags)
       }
       Op::Write { fd, iovecs, iov_count, offset, flags } => {
-        // SAFETY: the op model keeps `iov_count` buffers alive until done.
-        let bufs =
-          unsafe { std::slice::from_raw_parts(iovecs.as_ptr(), iov_count) };
-        if !is_valid_file_offset(offset) {
-          return Some(neg(ERROR_INVALID_PARAMETER));
-        }
-        if !flags.is_empty() {
-          return Some(neg(ERROR_NOT_SUPPORTED));
-        }
-        if probe_socket(socket_of(&fd)).is_ok() {
-          let bufs = bufs.iter().map(|b| (b.bytes_ptr(), b.bytes_len()));
-          return self.start_send(key, &fd, bufs, 0, None);
-        }
-        if let Err(code) = check_handle(handle_of(&fd)) {
-          return Some(code);
-        }
-        self.offload(key, Op::Write { fd, iovecs, iov_count, offset, flags })
+        self.submit_write(key, fd, iovecs, iov_count, offset, flags)
       }
       Op::Recv { fd, msg, flags } => {
         let socket = socket_of(&fd);
@@ -547,38 +520,9 @@ impl Iocp {
       Op::Accept { fd, addr } => self.start_accept(key, &fd, addr),
       Op::Connect { fd, addr } => self.start_connect(key, &fd, &addr),
       Op::Socket { domain, ty, proto } => {
-        Some(match socket_to_raw(domain, ty, proto) {
-          Ok((domain, ty, proto)) => {
-            // SAFETY: plain socket creation; no pointers are passed.
-            let socket = unsafe {
-              ws::WSASocketW(
-                domain,
-                ty,
-                proto,
-                ptr::null(),
-                0,
-                ws::WSA_FLAG_OVERLAPPED | ws::WSA_FLAG_NO_HANDLE_INHERIT,
-              )
-            };
-            if socket == ws::INVALID_SOCKET {
-              last_wsa_error()
-            } else {
-              socket as isize
-            }
-          }
-          Err(code) => -(code as isize),
-        })
+        Some(submit_socket(domain, ty, proto))
       }
-      Op::Bind { fd, addr } => Some(match socket_addr_buf_to_storage(&addr) {
-        Ok((storage, len)) => {
-          // SAFETY: `storage` holds a valid address of `len` bytes.
-          let rc = unsafe {
-            ws::bind(socket_of(&fd), (&storage as *const Storage).cast(), len)
-          };
-          if rc == 0 { 0 } else { last_wsa_error() }
-        }
-        Err(err) => io_error(err),
-      }),
+      Op::Bind { fd, addr } => Some(submit_bind(&fd, &addr)),
       Op::Listen { fd, backlog } => {
         // SAFETY: no pointers are passed.
         let rc = unsafe { ws::listen(socket_of(&fd), backlog) };
@@ -606,6 +550,66 @@ impl Iocp {
       | Op::GetCwd { .. }
       | Op::Spawn { .. } => self.offload(key, op),
     }
+  }
+
+  /// Starts a `Read`: overlapped on a socket, on the blocking pool for any
+  /// other handle. Split out of `submit` so each op's routing reads alone.
+  fn submit_read(
+    &mut self,
+    key: OpKey,
+    fd: Resource,
+    iovecs: NonNull<RawBufMut<'static>>,
+    iov_count: usize,
+    offset: Option<u64>,
+    flags: ReadFlags,
+  ) -> Option<isize> {
+    // SAFETY: the op model keeps `iov_count` buffers alive until done.
+    let bufs =
+      unsafe { std::slice::from_raw_parts(iovecs.as_ptr(), iov_count) };
+    if !is_valid_file_offset(offset) {
+      return Some(neg(ERROR_INVALID_PARAMETER));
+    }
+    if !flags.is_empty() {
+      return Some(neg(ERROR_NOT_SUPPORTED));
+    }
+    if probe_socket(socket_of(&fd)).is_ok() {
+      let bufs = bufs.iter().map(|b| (b.bytes_ptr(), b.bytes_len()));
+      return self.start_recv(key, &fd, bufs, 0, None);
+    }
+    if let Err(code) = check_handle(handle_of(&fd)) {
+      return Some(code);
+    }
+    self.offload(key, Op::Read { fd, iovecs, iov_count, offset, flags })
+  }
+
+  /// Starts a `Write`: overlapped on a socket, on the blocking pool for any
+  /// other handle. The mirror of `submit_read`.
+  fn submit_write(
+    &mut self,
+    key: OpKey,
+    fd: Resource,
+    iovecs: NonNull<RawBuf<'static>>,
+    iov_count: usize,
+    offset: Option<u64>,
+    flags: WriteFlags,
+  ) -> Option<isize> {
+    // SAFETY: the op model keeps `iov_count` buffers alive until done.
+    let bufs =
+      unsafe { std::slice::from_raw_parts(iovecs.as_ptr(), iov_count) };
+    if !is_valid_file_offset(offset) {
+      return Some(neg(ERROR_INVALID_PARAMETER));
+    }
+    if !flags.is_empty() {
+      return Some(neg(ERROR_NOT_SUPPORTED));
+    }
+    if probe_socket(socket_of(&fd)).is_ok() {
+      let bufs = bufs.iter().map(|b| (b.bytes_ptr(), b.bytes_len()));
+      return self.start_send(key, &fd, bufs, 0, None);
+    }
+    if let Err(code) = check_handle(handle_of(&fd)) {
+      return Some(code);
+    }
+    self.offload(key, Op::Write { fd, iovecs, iov_count, offset, flags })
   }
 
   /// Hands an operation to the blocking pool; its result arrives through the
@@ -929,42 +933,58 @@ impl Iocp {
         bytes as isize
       }
       AsyncKind::Accept { accepted, out, .. } => {
-        let listener = state.socket;
-        // SAFETY: `listener` is a valid `SOCKET` value to copy from.
-        let rc = unsafe {
-          ws::setsockopt(
-            *accepted,
-            ws::SOL_SOCKET,
-            ws::SO_UPDATE_ACCEPT_CONTEXT,
-            (&listener as *const ws::SOCKET).cast(),
-            mem::size_of::<ws::SOCKET>() as i32,
-          )
-        };
-        if rc != 0 {
-          return last_wsa_error();
-        }
-        if let Ok((storage, len)) = peer_addr(*accepted)
-          && let Ok(addr) = socket_addr_buf_from_storage(&storage, len)
-        {
-          // SAFETY: `out` is op-owned output storage.
-          unsafe { out.as_ptr().write(addr) };
-        }
-        mem::replace(accepted, ws::INVALID_SOCKET) as isize
+        Self::finish_accept(state.socket, accepted, *out)
       }
-      AsyncKind::Connect => {
-        // SAFETY: no option value is passed.
-        let rc = unsafe {
-          ws::setsockopt(
-            state.socket,
-            ws::SOL_SOCKET,
-            ws::SO_UPDATE_CONNECT_CONTEXT,
-            ptr::null(),
-            0,
-          )
-        };
-        if rc != 0 { last_wsa_error() } else { 0 }
-      }
+      AsyncKind::Connect => Self::finish_connect(state.socket),
     }
+  }
+
+  /// Completes an `AcceptEx` on `listener`: gives the accepted socket its
+  /// listener's context, reports the peer address, and hands the socket out
+  /// (so dropping the state no longer closes it). Split out of `finish`.
+  fn finish_accept(
+    listener: ws::SOCKET,
+    accepted: &mut ws::SOCKET,
+    out: NonNull<SocketAddrBuf>,
+  ) -> isize {
+    // `finish` runs once per operation, and only it hands the socket out.
+    assert_ne!(*accepted, ws::INVALID_SOCKET, "accepted socket handed out");
+    // SAFETY: `listener` is a valid `SOCKET` value to copy from.
+    let rc = unsafe {
+      ws::setsockopt(
+        *accepted,
+        ws::SOL_SOCKET,
+        ws::SO_UPDATE_ACCEPT_CONTEXT,
+        (&listener as *const ws::SOCKET).cast(),
+        mem::size_of::<ws::SOCKET>() as i32,
+      )
+    };
+    if rc != 0 {
+      return last_wsa_error();
+    }
+    if let Ok((storage, len)) = peer_addr(*accepted)
+      && let Ok(addr) = socket_addr_buf_from_storage(&storage, len)
+    {
+      // SAFETY: `out` is op-owned output storage.
+      unsafe { out.as_ptr().write(addr) };
+    }
+    mem::replace(accepted, ws::INVALID_SOCKET) as isize
+  }
+
+  /// Completes a `ConnectEx` on `socket` by giving it its connected context,
+  /// which `getpeername` and `shutdown` need. Split out of `finish`.
+  fn finish_connect(socket: ws::SOCKET) -> isize {
+    // SAFETY: no option value is passed.
+    let rc = unsafe {
+      ws::setsockopt(
+        socket,
+        ws::SOL_SOCKET,
+        ws::SO_UPDATE_CONNECT_CONTEXT,
+        ptr::null(),
+        0,
+      )
+    };
+    if rc != 0 { last_wsa_error() } else { 0 }
   }
 
   /// Dequeues completion packets, waiting up to `timeout` ms for the first.
@@ -980,12 +1000,12 @@ impl Iocp {
     mut done: Option<&mut Done<'_>>,
   ) -> io::Result<bool> {
     let mut removed = 0u32;
-    // SAFETY: `entries` has room for `MAX_ENTRIES` entries.
+    // SAFETY: `entries` has room for `ENTRIES_MAX` entries.
     let ok = unsafe {
       GetQueuedCompletionStatusEx(
         self.port,
         self.entries.as_mut_ptr(),
-        MAX_ENTRIES as u32,
+        ENTRIES_MAX as u32,
         &mut removed,
         timeout,
         FALSE,
@@ -998,6 +1018,9 @@ impl Iocp {
         code => Err(io::Error::from_raw_os_error(code as i32)),
       };
     }
+    // The kernel fills at most the `ENTRIES_MAX` entries it was given, which
+    // bounds the loop below.
+    assert!(removed as usize <= ENTRIES_MAX, "more entries than asked for");
     // SAFETY: the kernel initialized the first `removed` entries.
     unsafe { self.entries.set_len(removed as usize) };
     for entry in mem::take(&mut self.entries) {
@@ -1005,13 +1028,7 @@ impl Iocp {
         // SAFETY: workers post `Box<BlockingDone>` pointers under this key.
         let posted =
           unsafe { Box::from_raw(entry.lpOverlapped.cast::<BlockingDone>()) };
-        self.blocking_in_flight -= 1;
-        let BlockingDone { result, key } = *posted;
-        if let Some(done) = done.as_deref_mut() {
-          // SAFETY: the worker finished the job before it posted this, so
-          // nothing uses the operation's addresses. The result is the job's.
-          unsafe { done.complete(key, result) };
-        }
+        self.reap_blocking(*posted, done.as_deref_mut());
         continue;
       }
       if entry.lpCompletionKey == NOTIFY_KEY || entry.lpOverlapped.is_null() {
@@ -1023,38 +1040,68 @@ impl Iocp {
       }
       // SAFETY: `ptr` came from `Box::into_raw` in `track` and the kernel is
       // done with it.
-      let mut state = unsafe { Box::from_raw(ptr) };
-      let key = state.key;
-      self.by_key.take(key);
-      if state.aborted_with_another() {
-        let rc = Self::issue_recv(&mut state);
-        // Back in flight, unless it could not be started again.
-        if let Some(result) = self.track(state, rc == 0)
-          && let Some(done) = done.as_deref_mut()
-        {
-          // SAFETY: the kernel refused to start the operation again, so it
-          // has none of its addresses. An error claims nothing.
-          unsafe { done.complete(key, result) };
-        }
-        continue;
+      let state = unsafe { Box::from_raw(ptr) };
+      self.reap_overlapped(state, done.as_deref_mut());
+    }
+    self.entries = Vec::with_capacity(ENTRIES_MAX);
+    Ok(true)
+  }
+
+  /// Reports a result a pool worker posted. Split out of `reap`.
+  #[inline]
+  fn reap_blocking(
+    &mut self,
+    posted: BlockingDone,
+    done: Option<&mut Done<'_>>,
+  ) {
+    // Every posted result is for a job `offload` counted.
+    assert!(self.blocking_in_flight > 0, "blocking result without a job");
+    self.blocking_in_flight -= 1;
+    let BlockingDone { result, key } = posted;
+    if let Some(done) = done {
+      // SAFETY: the worker finished the job before it posted this, so
+      // nothing uses the operation's addresses. The result is the job's.
+      unsafe { done.complete(key, result) };
+    }
+  }
+
+  /// Reports an overlapped operation the kernel finished with, or starts a
+  /// receive again that another one's cancellation aborted. `state` is no
+  /// longer in `in_flight`. Split out of `reap`.
+  #[inline]
+  fn reap_overlapped(
+    &mut self,
+    mut state: Box<Overlapped>,
+    done: Option<&mut Done<'_>>,
+  ) {
+    let key = state.key;
+    self.by_key.take(key);
+    if state.aborted_with_another() {
+      let rc = Self::issue_recv(&mut state);
+      // Back in flight, unless it could not be started again.
+      if let Some(result) = self.track(state, rc == 0)
+        && let Some(done) = done
+      {
+        // SAFETY: the kernel refused to start the operation again, so it
+        // has none of its addresses. An error claims nothing.
+        unsafe { done.complete(key, result) };
       }
-      let asked_to_stop = state.cancelled;
-      let result = self.finish(state);
-      let Some(done) = done.as_deref_mut() else {
-        continue;
-      };
-      // SAFETY: this is the operation's own completion packet, so the
-      // kernel is done with its memory, and the result is the kernel's.
-      unsafe {
-        if asked_to_stop && result == neg(ERROR_OPERATION_ABORTED) {
-          done.cancelled(key, result)
-        } else {
-          done.complete(key, result)
-        }
+      return;
+    }
+    let asked_to_stop = state.cancelled;
+    let result = self.finish(state);
+    let Some(done) = done else {
+      return;
+    };
+    // SAFETY: this is the operation's own completion packet, so the
+    // kernel is done with its memory, and the result is the kernel's.
+    unsafe {
+      if asked_to_stop && result == neg(ERROR_OPERATION_ABORTED) {
+        done.cancelled(key, result)
+      } else {
+        done.complete(key, result)
       }
     }
-    self.entries = Vec::with_capacity(MAX_ENTRIES);
-    Ok(true)
   }
 }
 
@@ -1100,6 +1147,7 @@ impl Iocp {
     // Cancelled operations still post a packet; drain them so the kernel is
     // done with their memory before it is freed.
     let deadline = Instant::now() + DRAIN_GRACE;
+    // Bounded by `deadline`: each pass waits at most the time left.
     while !self.in_flight.is_empty() {
       let remaining = deadline.saturating_duration_since(Instant::now());
       if remaining.is_zero() {
@@ -1110,7 +1158,9 @@ impl Iocp {
         break;
       }
     }
-    // Free results the workers posted that were never reaped.
+    // Free results the workers posted that were never reaped. Bounded by
+    // the packets queued: the workers have stopped, and each pass dequeues
+    // at least one.
     while self.reap(0, None).unwrap_or(false) {}
   }
 }
@@ -1143,7 +1193,7 @@ impl IoBackend for Iocp {
     }
     self.in_flight = HashSet::with_capacity(cap);
     self.by_key = PerOp::new(cap);
-    self.entries = Vec::with_capacity(MAX_ENTRIES);
+    self.entries = Vec::with_capacity(ENTRIES_MAX);
     Ok(())
   }
 
@@ -1203,6 +1253,8 @@ impl IoBackend for Iocp {
     // waiting for the remainder so callers never wake before their deadline,
     // as with epoll/kqueue.
     let deadline = Instant::now() + timeout;
+    // Bounded by `deadline`: each pass waits for the time left, and the
+    // last one, with none left, returns.
     loop {
       let remaining = deadline.saturating_duration_since(Instant::now());
       let ms =
@@ -1223,6 +1275,9 @@ fn run_blocking(op: Op) -> isize {
   blocking_result(op).unwrap_or(neg(ERROR_NOT_SUPPORTED))
 }
 
+/// Runs an operation on a pool worker and returns its raw result, or `None`
+/// when it has no blocking form. Operations on paths are in
+/// `blocking_path_result`.
 fn blocking_result(op: Op) -> Option<isize> {
   match op {
     Op::Read { fd, iovecs, iov_count, offset, .. } => {
@@ -1282,6 +1337,15 @@ fn blocking_result(op: Op) -> Option<isize> {
         Err(err) => io_error(err),
       })
     }
+    op => blocking_path_result(op),
+  }
+}
+
+/// Runs a path, link, working-directory or spawn operation for
+/// `blocking_result`, which keeps the operations on open handles. `None`
+/// for an operation that has no blocking form.
+fn blocking_path_result(op: Op) -> Option<isize> {
+  match op {
     Op::UnlinkAt { dir_fd, path, kind } => Some(
       resolve(&dir_fd, &path)
         .and_then(|path| match kind {
@@ -1330,6 +1394,47 @@ fn blocking_result(op: Op) -> Option<isize> {
     }),
     Op::Spawn { spec } => Some(spawn(&spec).unwrap_or_else(io_error)),
     _ => None,
+  }
+}
+
+/// Creates an overlapped, non-inheritable socket for `Op::Socket`. Split out
+/// of `Iocp::submit`; it completes at once, so it returns the raw result.
+fn submit_socket(domain: SockDomain, ty: SockType, proto: SockProto) -> isize {
+  match socket_to_raw(domain, ty, proto) {
+    Ok((domain, ty, proto)) => {
+      // SAFETY: plain socket creation; no pointers are passed.
+      let socket = unsafe {
+        ws::WSASocketW(
+          domain,
+          ty,
+          proto,
+          ptr::null(),
+          0,
+          ws::WSA_FLAG_OVERLAPPED | ws::WSA_FLAG_NO_HANDLE_INHERIT,
+        )
+      };
+      if socket == ws::INVALID_SOCKET {
+        last_wsa_error()
+      } else {
+        socket as isize
+      }
+    }
+    Err(code) => -(code as isize),
+  }
+}
+
+/// Binds `fd` to `addr` for `Op::Bind`. Split out of `Iocp::submit`; it
+/// completes at once, so it returns the raw result.
+fn submit_bind(fd: &Resource, addr: &SocketAddrBuf) -> isize {
+  match socket_addr_buf_to_storage(addr) {
+    Ok((storage, len)) => {
+      // SAFETY: `storage` holds a valid address of `len` bytes.
+      let rc = unsafe {
+        ws::bind(socket_of(fd), (&storage as *const Storage).cast(), len)
+      };
+      if rc == 0 { 0 } else { last_wsa_error() }
+    }
+    Err(err) => io_error(err),
   }
 }
 
@@ -1517,6 +1622,8 @@ fn transfer_once(
 
 fn final_path(handle: HANDLE) -> io::Result<PathBuf> {
   let mut buf = vec![0u16; 512];
+  // Bounded by the path's length: a retry grows `buf` to the length the
+  // kernel asked for, so only a path renamed meanwhile retries again.
   loop {
     // SAFETY: `buf` is valid for `buf.len()` UTF-16 units.
     let len = unsafe {
@@ -1669,6 +1776,7 @@ fn read_dir(
   let mut written = 0;
   let mut raw_written = 0;
   let mut eof = false;
+  // Bounded by `out.len()`: each pass fills one entry or ends the loop.
   loop {
     let (name, file_type) = match state.pending.take() {
       Some(entry) => entry,

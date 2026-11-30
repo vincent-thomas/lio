@@ -43,6 +43,16 @@ impl<T> Local<T> {
   fn check(&self) {
     assert!(self.home == here(), "a value of the host's thread left it");
   }
+
+  /// Takes the inner value out, checking the thread once instead of on both
+  /// access and drop.
+  #[inline]
+  pub(crate) fn into_inner(self) -> T {
+    self.check();
+    let this = std::mem::ManuallyDrop::new(self);
+    // SAFETY: `this` will not be dropped, so `value` is moved out once.
+    unsafe { std::ptr::read(&this.value) }
+  }
 }
 
 impl<T> Deref for Local<T> {
@@ -66,7 +76,8 @@ impl<T> DerefMut for Local<T> {
 impl<T: Clone> Clone for Local<T> {
   #[inline]
   fn clone(&self) -> Self {
-    Self::new((**self).clone())
+    self.check();
+    Self { value: self.value.clone(), home: self.home }
   }
 }
 

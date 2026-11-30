@@ -37,7 +37,7 @@
 ///   successful submissions must eventually transfer the exact total byte count
 /// - pending reads remain pending until data arrives
 /// - EOF returns exact `0`
-/// - an offset past `MAX_FILE_OFFSET` (`i64::MAX`) returns exact raw
+/// - an offset past `FILE_OFFSET_MAX` (`i64::MAX`) returns exact raw
 ///   `-EINVAL`; it is never truncated, wrapped or taken as the current
 ///   position
 /// - unsupported flags return exact raw `-ENOTSUP`
@@ -51,7 +51,7 @@
 ///   submissions must eventually transfer the exact total byte count
 /// - vectored success may return short positive byte counts, but repeated
 ///   successful submissions must eventually transfer the exact total byte count
-/// - an offset past `MAX_FILE_OFFSET` (`i64::MAX`) returns exact raw
+/// - an offset past `FILE_OFFSET_MAX` (`i64::MAX`) returns exact raw
 ///   `-EINVAL`; it is never truncated, wrapped or taken as the current
 ///   position
 /// - unsupported flags return exact raw `-ENOTSUP`

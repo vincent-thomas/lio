@@ -2,7 +2,9 @@ use super::*;
 use crate::api::resource::Resource;
 use crate::backend::Tracked;
 use crate::backend::op::{BorrowedOp, RawBufMut, ReadFlags};
+use std::cell::RefCell;
 use std::os::fd::{FromRawFd, IntoRawFd};
+use std::rc::Rc;
 
 mod contract {
   lio_test::test_io_backend!(
@@ -73,61 +75,66 @@ fn workloads<T>(mut build: impl FnMut(bool) -> T) -> (T, T) {
   }
 }
 
+/// What `trace_read_batches` measures of the driver's calls into the
+/// backend.
+#[derive(Default)]
+struct Stats {
+  waits: usize,
+  wait_ns: u128,
+  flush_ns: u128,
+  chunks: Vec<usize>,
+}
+
+/// An `IoUring` that adds the time of each call, and the completions each
+/// `wait` brought, to `stats`.
+struct Observed {
+  inner: IoUring,
+  stats: Rc<RefCell<Stats>>,
+}
+
+impl IoBackend for Observed {
+  fn init(&mut self, cap: usize) -> io::Result<()> {
+    self.inner.init(cap)
+  }
+  fn start(
+    &mut self,
+    op: Queued<'_>,
+    bump: &mut Bump,
+    done: &mut Done<'_>,
+  ) -> Started {
+    let t = Instant::now();
+    let started = self.inner.start(op, bump, done);
+    self.stats.borrow_mut().flush_ns += t.elapsed().as_nanos();
+    started
+  }
+  fn wait(
+    &mut self,
+    timeout: Option<Duration>,
+    done: &mut Done<'_>,
+  ) -> io::Result<()> {
+    let before = done.waiting();
+    let t = Instant::now();
+    let result = self.inner.wait(timeout, done);
+    let elapsed = t.elapsed().as_nanos();
+    let mut stats = self.stats.borrow_mut();
+    stats.waits += 1;
+    stats.wait_ns += elapsed;
+    stats.chunks[done.waiting() - before] += 1;
+    result
+  }
+
+  fn resource_close(&self) -> crate::api::resource::ResourceClose {
+    self.inner.resource_close()
+  }
+
+  fn cancel(&mut self, key: OpKey, done: &mut Done<'_>) {
+    self.inner.cancel(key, done)
+  }
+}
+
 #[test]
 #[ignore = "isolated diagnostic workload for tracing; not a performance assertion"]
 fn trace_read_batches() {
-  use std::cell::RefCell;
-  use std::rc::Rc;
-  #[derive(Default)]
-  struct Stats {
-    waits: usize,
-    wait_ns: u128,
-    flush_ns: u128,
-    chunks: Vec<usize>,
-  }
-  struct Observed {
-    inner: IoUring,
-    stats: Rc<RefCell<Stats>>,
-  }
-  impl IoBackend for Observed {
-    fn init(&mut self, cap: usize) -> io::Result<()> {
-      self.inner.init(cap)
-    }
-    fn start(
-      &mut self,
-      op: Queued<'_>,
-      bump: &mut Bump,
-      done: &mut Done<'_>,
-    ) -> Started {
-      let t = Instant::now();
-      let started = self.inner.start(op, bump, done);
-      self.stats.borrow_mut().flush_ns += t.elapsed().as_nanos();
-      started
-    }
-    fn wait(
-      &mut self,
-      timeout: Option<Duration>,
-      done: &mut Done<'_>,
-    ) -> io::Result<()> {
-      let before = done.waiting();
-      let t = Instant::now();
-      let result = self.inner.wait(timeout, done);
-      let elapsed = t.elapsed().as_nanos();
-      let mut stats = self.stats.borrow_mut();
-      stats.waits += 1;
-      stats.wait_ns += elapsed;
-      stats.chunks[done.waiting() - before] += 1;
-      result
-    }
-
-    fn resource_close(&self) -> crate::api::resource::ResourceClose {
-      self.inner.resource_close()
-    }
-
-    fn cancel(&mut self, key: OpKey, done: &mut Done<'_>) {
-      self.inner.cancel(key, done)
-    }
-  }
   let depth: usize =
     std::env::var("LIO_DIAG_DEPTH").unwrap_or("32".into()).parse().unwrap();
   let batches: usize =
@@ -319,7 +326,7 @@ fn read_with_more_iovecs_than_the_native_array_is_rejected() {
   });
   let mut backend = Tracked::new(IoUring::new());
   backend.init(8).unwrap();
-  let mut buffers = [[0u8; 4]; crate::buf::MAX_IOV_COUNT + 1];
+  let mut buffers = [[0u8; 4]; crate::buf::IOV_COUNT_MAX + 1];
   let raws: Vec<RawBufMut<'static>> = buffers
     .iter_mut()
     // SAFETY: the buffers outlive every use of the backend below.

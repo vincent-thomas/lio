@@ -306,6 +306,7 @@ impl<'a> Cx<'a> {
   fn take<T>(&mut self, ticket: &mut Ticket<T>) -> Option<T> {
     // The backend performed it as it was offered.
     if let Some(out) = ticket.done.take() {
+      assert!(!ticket.taken, "a ticket's result was taken twice");
       ticket.taken = true;
       return Some(out);
     }
@@ -322,6 +323,10 @@ impl<'a> Cx<'a> {
         {
           // Taken below, if the backend finished it as it started.
           (ticket.op, _) = self.lio.submit_op(task, place, false);
+          assert!(
+            !matches!(ticket.op, OpRef::Unplaced(_)),
+            "an operation was started for a model in a slot, and not placed"
+          );
         }
         task
       }
@@ -514,6 +519,12 @@ impl<'a> Cx<'a> {
       };
       return Ticket::done(out);
     }
+    // Only a ticket made with its result stands for an operation that is
+    // over.
+    assert!(
+      !matches!(op, OpRef::Finished),
+      "driver: an operation not delivered at its submit is over"
+    );
     Ticket {
       op,
       lio: self.lio.downgrade(),
@@ -642,18 +653,20 @@ where
   let mut on_item = on_item;
   // Polled here first: a model that is done once the backend has performed
   // what it started never needs a slot.
-  let spawned = match lio.trial(model, &mut on_item) {
-    Trial::Finished => Spawned::Done,
-    Trial::Waiting(model, Some(home)) => Lio::adopt(
-      home,
-      move |arena| Registration::running_task(arena, model, on_item),
-      None,
-    ),
+  match lio.trial(model, &mut on_item) {
+    Trial::Finished => Task { lio: WeakLio::none(), spawned: Spawned::Done },
+    Trial::Waiting(model, Some(home)) => Task {
+      lio: lio.downgrade(),
+      spawned: Lio::adopt(
+        home,
+        move |arena| Registration::running_task(arena, model, on_item),
+        None,
+      ),
+    },
     Trial::Waiting(model, None) | Trial::Skipped(model) => {
-      lio.spawn(model, on_item)
+      Task { lio: lio.downgrade(), spawned: lio.spawn(model, on_item) }
     }
-  };
-  Task { lio: lio.downgrade(), spawned }
+  }
 }
 
 /// The future of a model: what an [`Io`](crate::api::Io) turns into. It
@@ -680,6 +693,57 @@ enum RunState<M: OpModel> {
   Done,
 }
 
+impl<M> Run<M>
+where
+  M: OpModel + Unpin + 'static,
+{
+  /// Starts the model of an idle future, which the driver has a slot for:
+  /// polls it here first, and moves it into a slot if it has to wait.
+  /// Returns what [`poll`](Future::poll) returns when that settles it.
+  fn poll_idle(&mut self, cx: &mut Context<'_>) -> Option<Poll<M::Item>> {
+    let RunState::Idle(lio, model) =
+      std::mem::replace(&mut self.state, RunState::Done)
+    else {
+      unreachable!("a future that was idle is not");
+    };
+    // Polled here first: a model that is done once the backend has
+    // performed what it started never needs a slot.
+    let mut item = None;
+    let trial = lio.trial(model, &mut |got| {
+      item = Some(got);
+      // One item is all a future takes.
+      false
+    });
+    let spawned = match trial {
+      Trial::Finished => {
+        return Some(match item {
+          Some(item) => Poll::Ready(item),
+          // A model that ended with no item leaves its future waiting.
+          None => {
+            self.state = RunState::Empty;
+            Poll::Pending
+          }
+        });
+      }
+      Trial::Waiting(model, Some(home)) => {
+        let spawned = Lio::adopt(
+          home,
+          move |arena| Registration::awaited_task(arena, model),
+          Some(cx.waker()),
+        );
+        self.state = RunState::Running(Task { lio: lio.downgrade(), spawned });
+        // The waker is in the slot.
+        return Some(Poll::Pending);
+      }
+      Trial::Waiting(model, None) | Trial::Skipped(model) => {
+        lio.spawn_awaited(model, cx.waker())
+      }
+    };
+    self.state = RunState::Running(Task { lio: lio.downgrade(), spawned });
+    None
+  }
+}
+
 impl<M> Future for Run<M>
 where
   M: OpModel + Unpin + 'static,
@@ -694,46 +758,9 @@ where
         lio.wait_for_capacity(cx.waker());
         return Poll::Pending;
       }
-      let RunState::Idle(lio, model) =
-        std::mem::replace(&mut this.state, RunState::Done)
-      else {
-        unreachable!("a future that was idle is not");
-      };
-      // Polled here first: a model that is done once the backend has
-      // performed what it started never needs a slot.
-      let mut item = None;
-      let trial = lio.trial(model, &mut |got| {
-        item = Some(got);
-        // One item is all a future takes.
-        false
-      });
-      let spawned = match trial {
-        Trial::Finished => {
-          return match item {
-            Some(item) => Poll::Ready(item),
-            // A model that ended with no item leaves its future waiting.
-            None => {
-              this.state = RunState::Empty;
-              Poll::Pending
-            }
-          };
-        }
-        Trial::Waiting(model, Some(home)) => {
-          let spawned = Lio::adopt(
-            home,
-            move |arena| Registration::awaited_task(arena, model),
-            Some(cx.waker()),
-          );
-          this.state =
-            RunState::Running(Task { lio: lio.downgrade(), spawned });
-          // The waker is in the slot.
-          return Poll::Pending;
-        }
-        Trial::Waiting(model, None) | Trial::Skipped(model) => {
-          lio.spawn_awaited(model, cx.waker())
-        }
-      };
-      this.state = RunState::Running(Task { lio: lio.downgrade(), spawned });
+      if let Some(settled) = this.poll_idle(cx) {
+        return settled;
+      }
       // Its item may be in the slot already: asked for below.
     }
     match &this.state {
