@@ -63,11 +63,6 @@ struct NativeMsgState {
   hdr: libc::msghdr,
 }
 
-#[derive(Debug)]
-struct NativePathState {
-  path1: CPath,
-}
-
 impl NativeMsgState {
   fn from_recv(msg: &crate::backend::op::MsgRecv) -> Option<Self> {
     // SAFETY: `MsgRecv` points at `buf_count` live `MsgBufMut` entries for
@@ -178,45 +173,18 @@ struct NativeSocketState {
   kind: NativeSocketKind,
 }
 
-#[derive(Debug)]
-struct NativeStatState {
-  statx: lio_uring::statx,
-  out: std::ptr::NonNull<crate::backend::op::FileStat>,
-  path: Option<CPath>,
-}
-
-impl NativeStatState {
-  fn new(out: std::ptr::NonNull<crate::backend::op::FileStat>) -> Self {
-    // SAFETY: `statx` is a POD output struct written by the kernel before
-    // being read during finalize.
-    Self { statx: unsafe { mem::zeroed() }, out, path: None }
-  }
-
-  fn with_path(
-    out: std::ptr::NonNull<crate::backend::op::FileStat>,
-    path: CPath,
-  ) -> Self {
-    // SAFETY: `statx` is a POD output struct written by the kernel before
-    // being read during finalize.
-    Self { statx: unsafe { mem::zeroed() }, out, path: Some(path) }
-  }
-
-  fn finalize(&self) {
-    let file_type = file_type_from_mode(self.statx.stx_mode as u32);
-
-    // SAFETY: `out` was provided by the caller as writable output storage and
-    // remains valid until the operation is finalized.
-    unsafe {
-      *self.out.as_ptr() = crate::backend::op::FileStat {
-        file_type,
-        size: self.statx.stx_size,
-        permissions: (self.statx.stx_mode as u32) & 0o7777,
-        mode: self.statx.stx_mode as u32,
-        nlink: self.statx.stx_nlink as u64,
-        uid: self.statx.stx_uid,
-        gid: self.statx.stx_gid,
-      };
-    }
+/// What `statx` reported, as a [`FileStat`](crate::backend::op::FileStat).
+fn file_stat_from_statx(
+  statx: &lio_uring::statx,
+) -> crate::backend::op::FileStat {
+  crate::backend::op::FileStat {
+    file_type: file_type_from_mode(statx.stx_mode as u32),
+    size: statx.stx_size,
+    permissions: (statx.stx_mode as u32) & 0o7777,
+    mode: statx.stx_mode as u32,
+    nlink: statx.stx_nlink as u64,
+    uid: statx.stx_uid,
+    gid: statx.stx_gid,
   }
 }
 
@@ -240,35 +208,25 @@ impl NativeSocketState {
   }
 }
 
-/// A NUL-terminated path the operation holds.
-#[derive(Debug, Clone, Copy)]
-struct CPath(NonNull<libc::c_char>);
-
-impl CPath {
-  fn as_ptr(self) -> *const libc::c_char {
-    self.0.as_ptr()
-  }
-}
-
 #[derive(Debug, Clone, Copy)]
 enum LoweredState {
   Plain,
-  SingleMsg { ptr: NonNull<u8>, len: u32 },
+  SingleMsg {
+    ptr: NonNull<u8>,
+    len: u32,
+  },
   Rw(NonNull<NativeRwState>),
   Msg(NonNull<NativeMsgState>),
   Socket(NonNull<NativeSocketState>),
-  Stat(NonNull<NativeStatState>),
-  Path(NonNull<NativePathState>),
+  /// Performed on this thread: see `stat_here`.
+  Stat,
+  /// Read in place: a `CString` keeps its bytes where they are when it
+  /// moves, and the operation that holds it is kept until the kernel
+  /// reports the request.
+  Path,
 }
 
 impl LoweredState {
-  /// Where the kernel reads `path`: in place. A `CString` keeps its bytes
-  /// where they are when it moves, and the operation that holds it is kept
-  /// until the kernel reports the request.
-  fn c_path(path: &std::ffi::CStr) -> CPath {
-    CPath(NonNull::from(path).cast())
-  }
-
   fn lower_in(op: &Op, arena: &Bump, single_socket: bool) -> io::Result<Self> {
     Ok(match op {
       Op::Read { iovecs, iov_count, .. } => {
@@ -319,26 +277,12 @@ impl LoweredState {
       Op::Connect { addr, .. } | Op::Bind { addr, .. } => Self::Socket(
         NonNull::from(arena.alloc(NativeSocketState::from_addr(addr)?)),
       ),
-      Op::Stat { target, out } => {
-        let state = match target {
-          crate::backend::op::StatTarget::Path { path, .. } => {
-            let path_cstr = Self::c_path(path);
-            NativeStatState::with_path(*out, path_cstr)
-          }
-          crate::backend::op::StatTarget::Fd { .. } => {
-            NativeStatState::new(*out)
-          }
-        };
-        Self::Stat(NonNull::from(arena.alloc(state)))
-      }
-      Op::OpenAt { path, .. }
-      | Op::UnlinkAt { path, .. }
-      | Op::MkdirAt { path, .. }
-      | Op::RenameAt { old_path: path, .. }
-      | Op::LinkAt { source_path: path, .. } => {
-        let path1 = Self::c_path(path);
-        Self::Path(NonNull::from(arena.alloc(NativePathState { path1 })))
-      }
+      Op::Stat { .. } => Self::Stat,
+      Op::OpenAt { .. }
+      | Op::UnlinkAt { .. }
+      | Op::MkdirAt { .. }
+      | Op::RenameAt { .. }
+      | Op::LinkAt { .. } => Self::Path,
       _ => Self::Plain,
     })
   }
@@ -374,14 +318,10 @@ impl LoweredState {
         // and remains valid until submission finishes.
         IoUring::create_socket_entry(op, unsafe { state.as_ref() })
       }
-      Self::Stat(_) => {
+      Self::Stat => {
         unreachable!("a stat is performed on this thread, not on the ring")
       }
-      Self::Path(state) => {
-        // SAFETY: `state` points into the bump arena backing this lowered op
-        // and remains valid until submission finishes.
-        IoUring::create_path_entry(op, unsafe { state.as_ref() })
-      }
+      Self::Path => IoUring::create_path_entry(op),
     }
   }
 
@@ -1024,10 +964,10 @@ impl IoUring {
     }
   }
 
-  fn create_path_entry(op: &Op, state: &NativePathState) -> Entry {
+  fn create_path_entry(op: &Op) -> Entry {
     match op {
-      Op::OpenAt { dir_fd, flags, mode, .. } => {
-        OpenAt::new(dir_fd.as_raw_fd(), state.path1.as_ptr())
+      Op::OpenAt { dir_fd, path, flags, mode } => {
+        OpenAt::new(dir_fd.as_raw_fd(), path.as_ptr())
           // Invalid flags were rejected by `validate_op`.
           .flags(crate::backend::native::open_flags(*flags).unwrap_or(0))
           .mode(crate::backend::native::file_mode(*mode))
@@ -1164,17 +1104,16 @@ impl IoUring {
   /// where the system call itself takes well under one. So a stat is made
   /// here, like the other path operations that are. A lookup of something
   /// the kernel has not cached waits on this thread.
-  fn stat_here(op: &Op, state: &mut NativeStatState) -> isize {
-    let Op::Stat { target, .. } = op else {
-      unreachable!("stat state belongs to a stat op")
+  fn stat_here(op: &Op) -> isize {
+    let Op::Stat { target, out } = op else {
+      unreachable!("stat_here is given a stat op")
     };
     let (dir, path, flags) = match target {
       crate::backend::op::StatTarget::Path {
-        dir_fd, follow_symlinks, ..
+        dir_fd,
+        path,
+        follow_symlinks,
       } => {
-        let Some(path) = state.path.as_ref() else {
-          unreachable!("path-based stat must have path cstring");
-        };
         let flags =
           if *follow_symlinks { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
         (dir_fd.as_raw_fd(), path.as_ptr(), flags)
@@ -1183,8 +1122,9 @@ impl IoUring {
         (fd.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH)
       }
     };
+    let mut statx = mem::MaybeUninit::<lio_uring::statx>::uninit();
     // SAFETY: `path` is a NUL-terminated string that outlives the call, and
-    // `state.statx` is writable storage of the size the kernel fills.
+    // `statx` is writable storage of the size the kernel fills.
     let result = unsafe {
       libc::syscall(
         libc::SYS_statx,
@@ -1192,13 +1132,15 @@ impl IoUring {
         path,
         flags,
         STATX_BASIC_STATS,
-        &raw mut state.statx,
+        statx.as_mut_ptr(),
       )
     };
     if result < 0 {
       return -(crate::backend::impls::syscall::last_os_error_code() as isize);
     }
-    state.finalize();
+    // SAFETY: a successful `statx` filled `statx`, and `out` is the
+    // operation's output storage, valid until it is reported.
+    unsafe { *out.as_ptr() = file_stat_from_statx(statx.assume_init_ref()) };
     0
   }
 
@@ -1210,18 +1152,16 @@ impl IoUring {
   /// made here instead, as `stat_here` makes a stat, and waits on this
   /// thread when the file system has to. `None` is an open of something
   /// that exists, which `try_here` asks for without waiting.
-  fn path_here(op: &Op, state: &NativePathState) -> Option<isize> {
+  fn path_here(op: &Op) -> Option<isize> {
     Some(match op {
-      Op::OpenAt { dir_fd, flags, mode, .. } => {
+      Op::OpenAt { dir_fd, path, flags, mode } => {
         // Invalid flags were rejected by `validate_op`.
         let flags = crate::backend::native::open_flags(*flags).ok()?;
         if flags & (libc::O_CREAT | libc::O_TRUNC) == 0 {
           return None;
         }
         let mode = libc::c_uint::from(crate::backend::native::file_mode(*mode));
-        // The path is NUL-terminated, from the arena `state` is in, which
-        // outlives the call.
-        syscall!(raw openat(dir_fd.as_raw_fd(), state.path1.as_ptr(), flags, mode))
+        syscall!(raw openat(dir_fd.as_raw_fd(), path.as_ptr(), flags, mode))
       }
       Op::UnlinkAt { dir_fd, path, kind } => {
         unix_ops::unlinkat(dir_fd, path, *kind)
@@ -1308,20 +1248,20 @@ impl IoUring {
         };
         (sent >= 0).then_some(sent)
       }
-      (Op::OpenAt { dir_fd, flags, .. }, LoweredState::Path(state)) => {
+      (Op::OpenAt { dir_fd, path, flags, .. }, LoweredState::Path) => {
         // Invalid flags were rejected by `validate_op`.
         let flags = crate::backend::native::open_flags(*flags).ok()?;
         // SAFETY: `open_how` is plain data, valid when zeroed.
         let mut how: libc::open_how = unsafe { mem::zeroed() };
         how.flags = flags as u64;
         how.resolve = libc::RESOLVE_CACHED;
-        // SAFETY: `state` points into the step arena, its path is a
-        // NUL-terminated string, and `how` is the size passed.
+        // SAFETY: the path is a NUL-terminated string, and `how` is the
+        // size passed.
         let opened = unsafe {
           libc::syscall(
             libc::SYS_openat2,
             dir_fd.as_raw_fd(),
-            state.as_ref().path1.as_ptr(),
+            path.as_ptr(),
             &raw const how,
             mem::size_of::<libc::open_how>(),
           )
@@ -1335,14 +1275,13 @@ impl IoUring {
   /// What this thread can do for the operation itself: `path_here`, then
   /// `try_here`.
   fn here(tries: &mut Tries, op: &Op, lowered: LoweredState) -> Option<isize> {
-    if let LoweredState::Path(state) = &lowered {
-      // SAFETY: `state` points into an arena that outlives this call.
-      if let Some(result) = Self::path_here(op, unsafe { state.as_ref() }) {
-        if let Op::OpenAt { .. } = op {
-          tries.opened(result, false);
-        }
-        return Some(result);
+    if let LoweredState::Path = lowered
+      && let Some(result) = Self::path_here(op)
+    {
+      if let Op::OpenAt { .. } = op {
+        tries.opened(result, false);
       }
+      return Some(result);
     }
     Self::try_here(tries, op, lowered)
   }
@@ -1513,11 +1452,7 @@ impl IoBackend for IoUring {
       {
         self.scratch.reset();
         match LoweredState::lower_in(op, &self.scratch, self.single_socket) {
-          Ok(LoweredState::Stat(mut state)) => {
-            // SAFETY: `state` points into the scratch arena, which this
-            // call does not reset again, and nothing else refers to it.
-            Some(Self::stat_here(op, unsafe { state.as_mut() }))
-          }
+          Ok(LoweredState::Stat) => Some(Self::stat_here(op)),
           Ok(lowered) => Self::here(&mut self.tries, op, lowered),
           Err(_) => None,
         }
@@ -1575,11 +1510,8 @@ impl IoBackend for IoUring {
       return started;
     }
 
-    if let LoweredState::Stat(mut state) = lowered {
-      // SAFETY: `state` points into the step arena, which outlives this
-      // call, and nothing else refers to it.
-      let result = Self::stat_here(op, unsafe { state.as_mut() });
-      Self::finish_here(done, key, result);
+    if let LoweredState::Stat = lowered {
+      Self::finish_here(done, key, Self::stat_here(op));
       return started;
     }
 
