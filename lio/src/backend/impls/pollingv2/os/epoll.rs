@@ -1,8 +1,5 @@
 use super::super::{Interest, ReadinessPoll};
-use super::{NOTIFY_KEY, WHEEL_TIMER_KEY};
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 use std::{io, ptr};
@@ -45,14 +42,6 @@ fn epoll_pwait2_raw(
 pub struct OsPoller {
   /// File descriptor for the epoll instance.
   epoll_fd: OwnedFd,
-  /// Wakes a wait from elsewhere. Watched edge-triggered from the start,
-  /// and read only when it has been reported.
-  notifier: Notifier,
-
-  /// File descriptor for the timing wheel's kernel timer.
-  #[cfg(not(target_os = "redox"))]
-  wheel_timer_fd: Option<OwnedFd>,
-
   /// Marker to make this type `!Send`
   _not_send: PhantomData<*const ()>,
 }
@@ -66,43 +55,10 @@ impl OsPoller {
       // SAFETY: fd is valid, just returned successfully from epoll_create1
       unsafe { OwnedFd::from_raw_fd(fd) }
     };
-
-    // // Create notifier (uses pipe for portability)
-    let notifier = Notifier::new()?;
-
-    #[cfg(not(target_os = "redox"))]
-    let wheel_timer_fd = {
-      let fd: RawFd =
-        syscall!(timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC))?;
-      // SAFETY: fd is valid, just returned successfully from timerfd_create
-      unsafe { OwnedFd::from_raw_fd(fd) }
-    };
-
-    let epoll = Self {
-      epoll_fd,
-      notifier,
-
-      #[cfg(not(target_os = "redox"))]
-      wheel_timer_fd: Some(wheel_timer_fd),
-
-      _not_send: PhantomData,
-    };
-
-    #[cfg(not(target_os = "redox"))]
-    if let Some(ref wheel_timer_fd) = epoll.wheel_timer_fd {
-      // Register the wheel timer fd - initially with no interest (disarmed)
-      epoll.add(wheel_timer_fd.as_raw_fd(), WHEEL_TIMER_KEY, Interest::NONE)?;
-    }
-
-    epoll.add(
-      epoll.notifier.as_fd().as_raw_fd(),
-      NOTIFY_KEY,
-      Interest::READ,
-    )?;
-
-    Ok(epoll)
+    Ok(Self { epoll_fd, _not_send: PhantomData })
   }
 }
+
 impl OsPoller {
   /// Has epoll watch `fd` for `interest`, edge-triggered, as `operation`
   /// says: adding the descriptor or changing what it is watched for.
@@ -132,16 +88,6 @@ impl OsPoller {
     ))?;
 
     Ok(())
-  }
-}
-
-impl Drop for OsPoller {
-  fn drop(&mut self) {
-    #[cfg(not(target_os = "redox"))]
-    if let Some(wheel_timer_fd) = self.wheel_timer_fd.take() {
-      let _ = self.delete(wheel_timer_fd.as_fd().as_raw_fd());
-    }
-    let _ = self.delete(self.notifier.as_fd().as_raw_fd());
   }
 }
 
@@ -192,7 +138,6 @@ impl ReadinessPoll for OsPoller {
       })
     });
 
-    // Wait for I/O events.
     let n = epoll_pwait2_raw(
       self.epoll_fd.as_raw_fd(),
       events.as_mut_ptr(),
@@ -201,23 +146,7 @@ impl ReadinessPoll for OsPoller {
       ptr::null(),
     )?;
 
-    // Filter out internal NOTIFY_KEY and WHEEL_TIMER_KEY events before
-    // returning to caller. A notification is cleared once reported: the
-    // next one is another edge.
-    let mut write_idx = 0;
-    for read_idx in 0..n as usize {
-      let key = events[read_idx].u64;
-      if key == NOTIFY_KEY {
-        self.notifier.clear();
-      } else if key != WHEEL_TIMER_KEY {
-        if write_idx != read_idx {
-          events[write_idx] = events[read_idx];
-        }
-        write_idx += 1;
-      }
-    }
-
-    Ok(write_idx)
+    Ok(n as usize)
   }
 
   fn event_key(event: &Self::NativeEvent) -> u64 {
@@ -243,134 +172,6 @@ impl ReadinessPoll for OsPoller {
       (true, false) => Interest::READ,
       (false, true) => Interest::WRITE,
       (false, false) => Interest::READ, // Fallback, shouldn't happen
-    }
-  }
-}
-
-enum Notifier {
-  /// The primary notifier, using eventfd.
-  #[cfg(not(target_os = "redox"))]
-  EventFd(OwnedFd),
-
-  /// The fallback notifier, using a pipe.
-  Pipe {
-    /// The read end of the pipe.
-    read_pipe: OwnedFd,
-
-    /// The write end of the pipe.
-    #[allow(dead_code)]
-    write_pipe: OwnedFd,
-  },
-}
-
-impl AsFd for Notifier {
-  fn as_fd(&self) -> BorrowedFd<'_> {
-    match self {
-      #[cfg(not(target_os = "redox"))]
-      Notifier::EventFd(fd) => fd.as_fd(),
-      Notifier::Pipe { read_pipe: read, .. } => read.as_fd(),
-    }
-  }
-}
-
-fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-  let mut result = MaybeUninit::<[OwnedFd; 2]>::uninit();
-  match syscall!(pipe2(result.as_mut_ptr().cast::<_>(), libc::O_CLOEXEC)) {
-    Ok(_) => {
-      // SAFETY: pipe2 succeeded, so result is now initialized with two valid fds
-      let [read, write] = unsafe { result.assume_init() };
-      Ok((read, write))
-    }
-    Err(_) => {
-      use libc::{F_GETFD, F_SETFD, FD_CLOEXEC};
-      syscall!(pipe(result.as_mut_ptr().cast::<_>()))?;
-      // SAFETY: pipe succeeded, so result is now initialized with two valid fds
-      let [read, write] = unsafe { result.assume_init() };
-
-      let flags = syscall!(fcntl(read.as_raw_fd(), F_GETFD))?;
-      syscall!(fcntl(read.as_raw_fd(), F_SETFD, flags | FD_CLOEXEC))?;
-
-      let flags = syscall!(fcntl(write.as_raw_fd(), F_GETFD))?;
-      syscall!(fcntl(write.as_raw_fd(), F_SETFD, flags | FD_CLOEXEC))?;
-
-      Ok((read, write))
-    }
-  }
-}
-
-impl Notifier {
-  fn new() -> io::Result<Self> {
-    // Skip eventfd for testing if necessary.
-    #[cfg(not(target_os = "redox"))]
-    {
-      // Try to create an eventfd.
-      match syscall!(eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK)) {
-        Ok(fd) => {
-          // SAFETY: fd is valid, just returned successfully from eventfd
-          let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-          return Ok(Notifier::EventFd(owned));
-        }
-
-        Err(_err) => {}
-      }
-    }
-
-    let (read, write) = pipe()?;
-    let flags = syscall!(fcntl(read.as_raw_fd(), libc::F_GETFL))?;
-    syscall!(fcntl(read.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK))?;
-
-    Ok(Notifier::Pipe { read_pipe: read, write_pipe: write })
-  }
-
-  #[allow(dead_code)]
-  fn notify(&self) {
-    match self {
-      #[cfg(not(target_os = "redox"))]
-      Self::EventFd(fd) => {
-        let buf: [u8; 8] = 1u64.to_ne_bytes();
-        let _ = syscall!(write(
-          fd.as_raw_fd(),
-          buf.as_ptr().cast::<libc::c_void>(),
-          buf.len()
-        ));
-      }
-
-      Self::Pipe { write_pipe, .. } => {
-        let buf = [0; 1];
-        syscall!(write(
-          write_pipe.as_raw_fd(),
-          buf.as_ptr().cast::<libc::c_void>(),
-          buf.len()
-        ))
-        .ok();
-      }
-    }
-  }
-
-  /// Clear the notification.
-  fn clear(&self) {
-    match self {
-      #[cfg(not(target_os = "redox"))]
-      Self::EventFd(fd) => {
-        const SIZE: usize = 8;
-        let mut buf = [0u8; SIZE];
-        let _ = syscall!(read(
-          fd.as_raw_fd(),
-          buf.as_mut_ptr().cast::<libc::c_void>(),
-          SIZE
-        ));
-      }
-
-      Self::Pipe { read_pipe, .. } => {
-        const SIZE: usize = 1024;
-        while syscall!(read(
-          read_pipe.as_raw_fd(),
-          [0u8; SIZE].as_mut_ptr().cast::<libc::c_void>(),
-          SIZE
-        ))
-        .is_ok()
-        {}
-      }
     }
   }
 }

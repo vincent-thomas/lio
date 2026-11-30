@@ -67,7 +67,6 @@ pub struct OsPoller {
   /// on its own. They are handed out by the next wait, as it would have
   /// reported them.
   refused: RefCell<Vec<libc::kevent>>,
-  notify: notify::Notify,
   /// Marker to make this type `!Send`
   _not_send: PhantomData<*const ()>,
 }
@@ -81,53 +80,13 @@ impl OsPoller {
     let kqueue_fd = unsafe { OwnedFd::from_raw_fd(syscall!(kqueue())?) };
     syscall!(fcntl(kqueue_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC))?;
 
-    let kqueue = Self {
+    Ok(Self {
       kq_fd: kqueue_fd,
       registered_fds: RefCell::new(FdMap::default()),
       pending: RefCell::new(Vec::new()),
       refused: RefCell::new(Vec::new()),
-      notify: notify::Notify::new()?,
       _not_send: PhantomData,
-    };
-
-    kqueue.notify.register(&kqueue)?;
-
-    Ok(kqueue)
-  }
-
-  fn submit_changes(
-    &self,
-    changelist: &[<Self as ReadinessPoll>::NativeEvent],
-  ) -> io::Result<()> {
-    let changes = changelist;
-    let nchanges = changes.len();
-
-    let mut eventlist: Vec<<Self as ReadinessPoll>::NativeEvent> =
-      Vec::with_capacity(nchanges);
-
-    let spare = eventlist.spare_capacity_mut();
-    let nevents = spare.len();
-
-    syscall!(kevent(
-      self.kq_fd.as_raw_fd(),
-      changes.as_ptr(),
-      nchanges as libc::c_int,
-      spare.as_mut_ptr().cast(),
-      nevents as libc::c_int,
-      ptr::null(),
-    ))?;
-
-    for ev in &eventlist {
-      if (ev.flags & libc::EV_ERROR) != 0 {
-        let err_code = ev.data as i32;
-        if err_code != 0 && err_code != libc::ENOENT && err_code != libc::EPIPE
-        {
-          return Err(io::Error::from_raw_os_error(err_code));
-        }
-      }
-    }
-
-    Ok(())
+    })
   }
 
   /// The change that has the kernel watch `fd` with `filter`, reporting
@@ -557,152 +516,5 @@ mod utils {
   /// Used when deleting non-existent fd interests - should not error
   pub fn is_not_found_error(err: &io::Error) -> bool {
     err.raw_os_error() == Some(libc::ENOENT)
-  }
-}
-
-#[cfg(any(
-  target_os = "freebsd",
-  target_os = "dragonfly",
-  target_vendor = "apple",
-))]
-mod notify {
-  use super::*;
-  use crate::backend::impls::pollingv2::os::NOTIFY_KEY;
-  use std::io;
-
-  /// A notification pipe.
-  ///
-  /// This implementation uses `EVFILT_USER` to avoid allocating a pipe.
-  #[derive(Debug)]
-  pub(super) struct Notify;
-
-  impl Notify {
-    /// Creates a new notification pipe.
-    pub(super) fn new() -> io::Result<Self> {
-      Ok(Self)
-    }
-
-    /// Registers this notification pipe in the `Poller`.
-    pub(super) fn register(&self, poller: &OsPoller) -> io::Result<()> {
-      // Register an EVFILT_USER event.
-      // IMPORTANT: ident must match what notify() uses to trigger the event
-      let kev = super::make_kevent(
-        NOTIFY_KEY as libc::uintptr_t,
-        libc::EVFILT_USER,
-        libc::EV_ADD | libc::EV_RECEIPT | libc::EV_CLEAR,
-        0,
-        0,
-        NOTIFY_KEY as *mut _,
-      );
-      poller.submit_changes(std::slice::from_ref(&kev))
-    }
-
-    /// Notifies the `Poller`.
-    #[cfg(test)]
-    #[expect(
-      dead_code,
-      reason = "Only used by backend-specific tests on some targets"
-    )]
-    pub(super) fn notify(&self, poller: &OsPoller) -> io::Result<()> {
-      // Trigger the EVFILT_USER event.
-      let mut kev = super::make_kevent(
-        0,
-        libc::EVFILT_USER,
-        libc::EV_ADD | libc::EV_RECEIPT,
-        0,
-        0,
-        NOTIFY_KEY as *mut _,
-      );
-      kev.fflags = libc::NOTE_TRIGGER;
-      poller.submit_changes(std::slice::from_ref(&kev))?;
-
-      Ok(())
-    }
-  }
-}
-
-#[cfg(not(any(
-  target_os = "freebsd",
-  target_os = "dragonfly",
-  target_vendor = "apple",
-)))]
-mod notify {
-  use super::Poller;
-  use crate::{Event, NOTIFY_KEY, PollMode};
-  use std::io::{self, prelude::*};
-  #[cfg(feature = "tracing")]
-  use std::os::unix::io::BorrowedFd;
-  use std::os::unix::{
-    io::{AsFd, AsRawFd},
-    net::UnixStream,
-  };
-
-  /// A notification pipe.
-  ///
-  /// This implementation uses a pipe to send notifications.
-  #[derive(Debug)]
-  pub(super) struct Notify {
-    /// The read end of the pipe.
-    read_stream: UnixStream,
-
-    /// The write end of the pipe.
-    write_stream: UnixStream,
-  }
-
-  impl Notify {
-    /// Creates a new notification pipe.
-    pub(super) fn new() -> io::Result<Self> {
-      let (read_stream, write_stream) = UnixStream::pair()?;
-      read_stream.set_nonblocking(true)?;
-      write_stream.set_nonblocking(true)?;
-
-      Ok(Self { read_stream, write_stream })
-    }
-
-    /// Registers this notification pipe in the `Poller`.
-    pub(super) fn register(&self, poller: &Poller) -> io::Result<()> {
-      // Register the read end of this pipe.
-      unsafe {
-        poller.add(
-          self.read_stream.as_raw_fd(),
-          Event::readable(NOTIFY_KEY),
-          PollMode::Oneshot,
-        )
-      }
-    }
-
-    /// Reregister this notification pipe in the `Poller`.
-    pub(super) fn reregister(&self, poller: &Poller) -> io::Result<()> {
-      // Clear out the notification.
-      while (&self.read_stream).read(&mut [0; 64]).is_ok() {}
-
-      // Reregister the read end of this pipe.
-      poller.modify(
-        self.read_stream.as_fd(),
-        Event::readable(NOTIFY_KEY),
-        PollMode::Oneshot,
-      )
-    }
-
-    /// Notifies the `Poller`.
-    #[allow(clippy::unused_io_amount)]
-    pub(super) fn notify(&self, _poller: &Poller) -> io::Result<()> {
-      // Write to the write end of the pipe
-      (&self.write_stream).write(&[1])?;
-
-      Ok(())
-    }
-
-    /// Deregisters this notification pipe from the `Poller`.
-    pub(super) fn deregister(&self, poller: &Poller) -> io::Result<()> {
-      // Deregister the read end of the pipe.
-      poller.delete(self.read_stream.as_fd())
-    }
-
-    /// Whether this raw file descriptor is associated with this pipe.
-    #[cfg(feature = "tracing")]
-    pub(super) fn has_fd(&self, fd: BorrowedFd<'_>) -> bool {
-      self.read_stream.as_raw_fd() == fd.as_raw_fd()
-    }
   }
 }
