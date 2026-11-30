@@ -328,6 +328,13 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 const SHUTDOWN_STEP: Duration = Duration::from_millis(10);
 
 impl LioInner {
+  /// Whether a new submission has to queue: one is queued already, or
+  /// every slot is taken.
+  #[inline]
+  fn is_full(&self) -> bool {
+    !self.overflow.is_empty() || self.store.is_full()
+  }
+
   /// Asks the backend to finish everything it has not reported, and waits
   /// up to [`SHUTDOWN_GRACE`] for those completions.
   ///
@@ -547,7 +554,10 @@ impl Lio {
     M: Drive + 'static,
     F: FnMut(M::Item) -> bool + 'static,
   {
-    self.spawn_in(move |arena| Registration::running(arena, model, sink), None)
+    self.spawn_in(
+      move |arena| Registration::running_task(arena, model, sink),
+      None,
+    )
   }
 
   /// Runs `model` for a future: its item waits in the slot until
@@ -562,7 +572,10 @@ impl Lio {
   where
     M: Drive + 'static,
   {
-    self.spawn_in(move |arena| Registration::awaited(arena, model), Some(waker))
+    self.spawn_in(
+      move |arena| Registration::awaited_task(arena, model),
+      Some(waker),
+    )
   }
 
   /// The item of a model started with
@@ -668,12 +681,12 @@ impl Lio {
   /// `mail` is what wakes the future of a model that runs for one.
   fn spawn_in(
     &self,
-    make: impl FnOnce(&mut Bump) -> Registration + 'static,
+    make: impl FnOnce(&mut Bump) -> Task + 'static,
     mail: Option<&Waker>,
   ) -> Spawned {
     let mut inner = self.inner.borrow_mut();
     // Queued submissions go first.
-    if !inner.overflow.is_empty() || inner.store.is_full() {
+    if inner.is_full() {
       let token = Rc::new(QueueToken::default());
       let mail = mail.cloned();
       let start = move |inner: &mut LioInner, _home: Option<u64>| {
@@ -712,16 +725,11 @@ impl Lio {
   /// Stops a model started with [`spawn`](Self::spawn): it is dropped, and
   /// what it has in flight is cancelled.
   pub(crate) fn cancel(&self, spawned: &Spawned) {
-    let id = match spawned {
-      Spawned::Done => None,
-      Spawned::Now(id) => Some(*id),
-      Spawned::Queued(token) => {
-        // Still queued: it never starts.
-        token.abandon();
-        token.id()
-      }
-    };
-    if let Some(id) = id {
+    if let Spawned::Queued(token) = spawned {
+      // Still queued: it never starts.
+      token.abandon();
+    }
+    if let Some(id) = spawned.id() {
       self.cancel_task(id);
     }
   }
@@ -729,8 +737,9 @@ impl Lio {
   /// Moves a model into a free slot. The store must have one.
   fn insert_task(
     inner: &mut LioInner,
-    make: impl FnOnce(&mut Bump) -> Registration,
+    make: impl FnOnce(&mut Bump) -> Task,
   ) -> u64 {
+    let make = |arena: &mut Bump| Registration::with_task(make(arena));
     let inserted =
       inner.store.insert_submitting(make, |_id, _reg, _lease, insert| {
         insert.keep_on_panic()
@@ -867,9 +876,9 @@ impl Lio {
     }
   }
 
-  /// Starts an operation for the model in slot `task`: moves `state`, the
-  /// memory the operation uses, into a slot, and submits what `action`
-  /// builds from it. `complete` reads the result out of that memory.
+  /// Starts an operation for the model in slot `task`: `place` moves the
+  /// memory the operation uses into a slot and records the operation
+  /// there, and what it records is submitted.
   ///
   /// The operation goes into the model's own slot when that holds none, and
   /// otherwise into a slot of its own, waiting for one over capacity.
@@ -904,7 +913,7 @@ impl Lio {
     if let Some(home) = *home {
       return self.submit_at(inner, home, place, attempted);
     }
-    if !inner.overflow.is_empty() || inner.store.is_full() {
+    if inner.is_full() {
       // Queued, it could get the slot its model then waits for.
       return (OpRef::Unplaced(Some(Box::new(place))), false);
     }
@@ -928,7 +937,7 @@ impl Lio {
   ) -> Trial<'_, M> {
     let polling = {
       let mut inner = self.inner.borrow_mut();
-      if !inner.overflow.is_empty() || inner.store.is_full() {
+      if inner.is_full() {
         return Trial::Skipped(model);
       }
       Self::enter_poll(self, &mut inner)
@@ -1007,7 +1016,7 @@ impl Lio {
       }
       Err(place) => place,
     };
-    if !inner.overflow.is_empty() || inner.store.is_full() {
+    if inner.is_full() {
       let token = Rc::new(QueueToken::default());
       let start = move |inner: &mut LioInner, home: Option<u64>| {
         let Some(home) = home else {
@@ -1089,7 +1098,7 @@ impl Lio {
   }
 
   /// Starts an operation in slot `id`, which is taken already. Gives
-  /// `state` back when that slot cannot hold another operation right now.
+  /// `place` back when that slot cannot hold another operation right now.
   fn start_in_slot<P: PlaceOp>(
     inner: &mut LioInner,
     id: u64,
@@ -1193,11 +1202,7 @@ impl Lio {
     // one operation the caller's `submit_op` started, whose result is `Out`.
     let out = unsafe { reg.take::<Out>(seq, waiter) }?;
     let spent = reg.is_spent();
-    if spent {
-      Self::retire(inner_ref, id);
-    } else {
-      Self::start_waiting_at_home(inner_ref, id);
-    }
+    Self::settle(inner_ref, id, spent);
     drop(inner);
     if spent {
       self.bury_and_wake();
@@ -1245,11 +1250,7 @@ impl Lio {
       let Some(reg) = inner.store.get_mut(id) else { return };
       reg.end_drop();
       let spent = reg.is_spent();
-      if spent {
-        Self::retire(inner, id);
-      } else {
-        Self::start_waiting_at_home(inner, id);
-      }
+      Self::settle(inner, id, spent);
       spent
     };
     if spent {
@@ -1268,7 +1269,7 @@ impl Lio {
     home: Option<u64>,
   ) {
     assert!(
-      !inner.overflow.is_empty() || inner.store.is_full(),
+      inner.is_full(),
       "driver: queued a submission while a slot is free"
     );
     inner.overflow.push_back(Queued { init: Box::new(init), token, home });
@@ -1327,6 +1328,17 @@ impl Lio {
     }
   }
 
+  /// The operation in slot `id` is done with: a `spent` slot is retired,
+  /// and any other waits at home again.
+  #[inline]
+  fn settle(inner: &mut LioInner, id: u64, spent: bool) {
+    if spent {
+      Self::retire(inner, id);
+    } else {
+      Self::start_waiting_at_home(inner, id);
+    }
+  }
+
   /// Gives back slot `id`, which is spent.
   #[inline]
   fn retire(inner: &mut LioInner, id: u64) {
@@ -1382,7 +1394,7 @@ impl Lio {
   /// [`Io::send_with`]: crate::api::Io::send_with
   pub fn is_full(&self) -> bool {
     let inner = self.inner.borrow();
-    !inner.overflow.is_empty() || inner.store.is_full()
+    inner.is_full()
   }
 
   /// Wakes `waker` once a slot frees up.
@@ -1391,7 +1403,7 @@ impl Lio {
     // Only freeing a slot wakes the waiters, so with one free already
     // nothing ever would.
     assert!(
-      !inner.overflow.is_empty() || inner.store.is_full(),
+      inner.is_full(),
       "driver: waiting for capacity while a slot is free"
     );
     if !inner.capacity_waiters.iter().any(|w| w.will_wake(waker)) {
@@ -1446,8 +1458,8 @@ impl Lio {
   /// Run the event loop with a timeout.
   ///
   /// Waits for at least one operation to complete or until the timeout expires,
-  /// whichever comes first. Returns `Ok(true)` if completions were processed,
-  /// `Ok(false)` if the timeout expired with no completions.
+  /// whichever comes first. Returns how many completions were processed: 0
+  /// when the timeout expired with none.
   #[inline]
   pub fn run_timeout(&self, timeout: Duration) -> io::Result<usize> {
     self.run_inner(Some(timeout))

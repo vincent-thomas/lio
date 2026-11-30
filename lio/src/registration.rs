@@ -164,9 +164,7 @@ pub(crate) enum Mail<T> {
 }
 
 pub(crate) struct Task {
-  payload: *mut (),
-  poll_fn: fn(*mut (), &mut Cx<'_>) -> bool,
-  drop_fn: fn(*mut ()),
+  raw: RawTask,
   /// The model is being polled, or dropped, further up the stack.
   busy: bool,
   /// An operation finished while the model was busy: poll once more.
@@ -189,6 +187,20 @@ pub(crate) struct RawTask {
   payload: *mut (),
   poll_fn: fn(*mut (), &mut Cx<'_>) -> bool,
   drop_fn: fn(*mut ()),
+}
+
+impl Task {
+  fn new(raw: RawTask, held: bool) -> Self {
+    Self {
+      raw,
+      busy: false,
+      woken: false,
+      notified: false,
+      cancelled: false,
+      finished: false,
+      held,
+    }
+  }
 }
 
 impl RawTask {
@@ -357,20 +369,16 @@ impl Registration {
     }
   }
 
-  /// A slot that runs `model`, passing every item it produces to `sink`
-  /// until the model is done or `sink` returns `false`.
-  pub(crate) fn running<M, F>(arena: &mut Bump, model: M, sink: F) -> Self
-  where
-    M: Drive + 'static,
-    F: FnMut(M::Item) -> bool + 'static,
-  {
+  /// A slot that runs `task`: see [`running_task`](Self::running_task) and
+  /// [`awaited_task`](Self::awaited_task).
+  pub(crate) fn with_task(task: Task) -> Self {
     let mut registration = Self::vacant();
-    registration.task = Some(Self::running_task(arena, model, sink));
+    registration.task = Some(task);
     registration
   }
 
-  /// The model of [`running`](Self::running), for a slot that has one
-  /// already: see [`adopt`](Self::adopt).
+  /// A model that runs `model`, passing every item it produces to `sink`
+  /// until the model is done or `sink` returns `false`.
   pub(crate) fn running_task<M, F>(arena: &mut Bump, model: M, sink: F) -> Task
   where
     M: Drive + 'static,
@@ -378,36 +386,20 @@ impl Registration {
   {
     let payload: &mut TaskPayload<M, F> =
       arena.alloc(TaskPayload { model: Some(model), sink: Some(sink) });
-    Task {
+    let raw = RawTask {
       payload: (payload as *mut TaskPayload<M, F>).cast(),
       poll_fn: Self::poll_impl::<M, F>,
       drop_fn: Self::drop_task_impl::<M, F>,
-      busy: false,
-      woken: false,
-      notified: false,
-      cancelled: false,
-      finished: false,
-      held: false,
-    }
+    };
+    Task::new(raw, false)
   }
 
-  /// A slot that runs `model` for a future: the model's item waits in the
+  /// A model that runs `model` for a future: the model's item waits in its
   /// slot for that future. Nothing wakes it until
   /// [`arm_mail`](Self::arm_mail) says what does.
   ///
   /// The slot is held until [`take_mail`](Self::take_mail) has returned the
   /// item or [`release_mail`](Self::release_mail) was called.
-  pub(crate) fn awaited<M>(arena: &mut Bump, model: M) -> Self
-  where
-    M: Drive + 'static,
-  {
-    let mut registration = Self::vacant();
-    registration.task = Some(Self::awaited_task(arena, model));
-    registration
-  }
-
-  /// The model of [`awaited`](Self::awaited), for a slot that has one
-  /// already: see [`adopt`](Self::adopt).
   pub(crate) fn awaited_task<M>(arena: &mut Bump, model: M) -> Task
   where
     M: Drive + 'static,
@@ -416,17 +408,12 @@ impl Registration {
       mailbox: Mailbox { item: None, waker: None },
       model: Some(model),
     });
-    Task {
+    let raw = RawTask {
       payload: (payload as *mut AwaitedPayload<M>).cast(),
       poll_fn: Self::poll_awaited_impl::<M>,
       drop_fn: Self::drop_awaited_impl::<M>,
-      busy: false,
-      woken: false,
-      notified: false,
-      cancelled: false,
-      finished: false,
-      held: true,
-    }
+    };
+    Task::new(raw, true)
   }
 
   fn poll_awaited_impl<M: Drive>(payload: *mut (), cx: &mut Cx<'_>) -> bool {
@@ -492,7 +479,7 @@ impl Registration {
     // SAFETY: a held task's payload is an `AwaitedPayload`, which is
     // `repr(C)` and starts with its mailbox's waker, whatever its item is.
     // Nothing else refers to the mailbox: see `take_mail`.
-    let before = unsafe { &mut *task.payload.cast::<Option<Waker>>() };
+    let before = unsafe { &mut *task.raw.payload.cast::<Option<Waker>>() };
     assert!(before.is_none(), "a future's slot was armed twice");
     *before = Some(waker);
   }
@@ -512,7 +499,7 @@ impl Registration {
     // is `repr(C)` with a `Mailbox<T>` first, and nothing else refers to
     // the mailbox: whoever polls the model holds no reference to it while
     // other code runs.
-    let mailbox = unsafe { &mut *task.payload.cast::<Mailbox<T>>() };
+    let mailbox = unsafe { &mut *task.raw.payload.cast::<Mailbox<T>>() };
     if let Some(item) = mailbox.item.take() {
       task.held = false;
       // Nothing drops what is left in a slot that is no longer held: a
@@ -545,7 +532,7 @@ impl Registration {
     };
     task.held = false;
     // SAFETY: as in `take_mail`.
-    let mailbox = unsafe { &mut *task.payload.cast::<Mailbox<T>>() };
+    let mailbox = unsafe { &mut *task.raw.payload.cast::<Mailbox<T>>() };
     (mailbox.item.take(), mailbox.waker.take())
   }
 
@@ -617,11 +604,7 @@ impl Registration {
     }
     task.busy = true;
     task.woken = false;
-    Some(RawTask {
-      payload: task.payload,
-      poll_fn: task.poll_fn,
-      drop_fn: task.drop_fn,
-    })
+    Some(task.raw)
   }
 
   /// Ends a poll. Returns what to do next.
@@ -658,11 +641,7 @@ impl Registration {
       return None;
     }
     task.busy = true;
-    Some(RawTask {
-      payload: task.payload,
-      poll_fn: task.poll_fn,
-      drop_fn: task.drop_fn,
-    })
+    Some(task.raw)
   }
 
   /// A poll unwound. The model is in an unknown state: it is dropped, not
@@ -1044,7 +1023,7 @@ impl Drop for Registration {
     if let Some(task) = self.task.take()
       && (!task.finished || task.held)
     {
-      (task.drop_fn)(task.payload);
+      (task.raw.drop_fn)(task.raw.payload);
     }
   }
 }
@@ -1103,7 +1082,11 @@ mod tests {
     assert!(!Registration::vacant().notify(), "no model to poll");
 
     let mut arena = Bump::new();
-    let mut reg = Registration::running(&mut arena, Now, |()| true);
+    let mut reg = Registration::with_task(Registration::running_task(
+      &mut arena,
+      Now,
+      |()| true,
+    ));
     assert!(!reg.is_spent(), "its model has not run");
     assert!(reg.notify());
     assert!(!reg.notify(), "queued already");

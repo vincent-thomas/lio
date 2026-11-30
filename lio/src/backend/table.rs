@@ -248,16 +248,9 @@ impl<'a> Queued<'a> {
   }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
-  Vacant,
-  /// Given to the backend, which has not reported it.
-  Started,
-}
-
 impl Entry {
   fn vacant() -> Self {
-    Self { generation: 0, state: State::Vacant, id: 0, keep: None }
+    Self { generation: 0, id: 0, keep: None }
   }
 }
 
@@ -265,9 +258,9 @@ impl Entry {
 struct Entry {
   /// Counts the operations this slot has held. Part of their keys.
   generation: u32,
-  state: State,
   id: u64,
-  /// The operation's lease, while the slot is not vacant.
+  /// The operation's lease, while the backend has it and has not reported
+  /// it. `None` is a vacant slot.
   keep: Option<Keep>,
 }
 
@@ -288,13 +281,12 @@ impl Done<'_> {
     let Some(entry) = self.entries.get_mut(key.slot()) else {
       return;
     };
-    if entry.generation != key.generation() || entry.state != State::Started {
+    if entry.generation != key.generation() {
       return;
     }
     let Some(keep) = entry.keep.take() else {
-      unreachable!("table: a started operation holds its lease");
+      return;
     };
-    entry.state = State::Vacant;
     *self.live -= 1;
     self.ready.push(OpCompleted {
       registration_id: entry.id,
@@ -776,7 +768,7 @@ impl<B: IoBackend> Tracked<B> {
     let slot = self.slot_of(id);
     let entry = &mut self.entries[slot];
     assert!(
-      entry.state == State::Vacant,
+      entry.keep.is_none(),
       "IoBackend: pushed operation {id} while operation {} is still in flight \
        in its slot",
       entry.id
@@ -800,7 +792,6 @@ impl<B: IoBackend> Tracked<B> {
     entry.generation = entry.generation.wrapping_add(1);
     // From here on it is the backend's, unless the backend refuses it. One
     // the backend panics on stays that way: its memory is kept.
-    entry.state = State::Started;
     entry.keep = Some(keep);
     let key = OpKey::new(slot as u32, entry.generation);
     let id = entry.id;
@@ -865,7 +856,7 @@ impl<B: IoBackend> Tracked<B> {
     let Some(entry) = self.entries.get_mut(slot) else {
       return;
     };
-    if entry.id != id || entry.state != State::Started {
+    if entry.id != id || entry.keep.is_none() {
       return;
     }
     let key = OpKey::new(slot as u32, entry.generation);

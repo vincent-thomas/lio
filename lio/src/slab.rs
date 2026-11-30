@@ -153,11 +153,7 @@ impl<T> SlotPool<T> {
   /// `slot_idx` is not a free slot.
   #[inline]
   pub(crate) fn commit(&mut self, slot_idx: u32) -> SlabKey {
-    assert_eq!(
-      self.at(slot_idx).status,
-      Status::Free,
-      "slot pool: allocated slot {slot_idx}, which is not free"
-    );
+    self.assert_free(slot_idx);
     if self.free_head == slot_idx {
       self.free_head = self.at(slot_idx).next_free;
     } else {
@@ -176,20 +172,8 @@ impl<T> SlotPool<T> {
 
   /// The key a free slot will have once [`commit`](Self::commit)ted.
   #[inline]
-  pub(crate) fn pending_key(&self, slot_idx: u32) -> SlabKey {
-    let Some(slot) = self.slot_ref(slot_idx) else {
-      unreachable!("slot pool: no slot at index {slot_idx}");
-    };
-    SlabKey { slot: slot_idx, generation: slot.generation }
-  }
-
-  #[inline]
-  fn slot_ref(&self, index: u32) -> Option<&Slot<T>> {
-    let index = index as usize;
-    match index.checked_sub(self.slots.len()) {
-      None => Some(&self.slots[index]),
-      Some(spare) => self.spares.get(spare).map(|spare| &**spare),
-    }
+  pub(crate) fn pending_key(&mut self, slot_idx: u32) -> SlabKey {
+    SlabKey { slot: slot_idx, generation: self.at(slot_idx).generation }
   }
 
   /// Allocates a slot after `init` has prepared its state.
@@ -364,7 +348,7 @@ impl<T> SlotPool<T> {
   /// Whether `allocate` would succeed.
   #[inline]
   pub(crate) fn has_free_slot(&self) -> bool {
-    self.free_head != u32::MAX || self.next_slot < self.capacity
+    self.peek_free().is_some()
   }
 
   #[cfg(test)]
