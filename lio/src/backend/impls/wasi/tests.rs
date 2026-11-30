@@ -179,6 +179,62 @@ fn pair(
   (listener, client, server)
 }
 
+/// How many of `count` connects to `addr` succeed.
+///
+/// Each client stays open in `open`, so a queued connection keeps its
+/// place. A connect that does not finish is cancelled.
+fn connects(
+  backend: &mut Tracked<Wasi>,
+  addr: SocketAddr,
+  count: u64,
+  open: &mut Vec<Resource>,
+) -> usize {
+  let mut clients = Vec::with_capacity(count as usize);
+  for _ in 0..count {
+    clients.push(tcp_socket(backend, SockDomain::IPV4));
+  }
+  let ids: Vec<u64> = (1..=count).collect();
+  for (id, client) in ids.iter().zip(&clients) {
+    push(
+      backend,
+      *id,
+      BorrowedOp::connect(client.clone(), socket_addr_into_buf(addr)),
+    );
+  }
+  open.extend(clients);
+
+  let start = Instant::now();
+  let mut quiet = Instant::now();
+  let mut done = Vec::new();
+  while done.len() < ids.len() && start.elapsed() < Duration::from_secs(2) {
+    let batch = wait(backend, Some(Duration::from_millis(50)));
+    if batch.is_empty() {
+      let connected = done.iter().any(|(_, result)| *result == 0);
+      if connected && quiet.elapsed() >= Duration::from_millis(200) {
+        break;
+      }
+      continue;
+    }
+    quiet = Instant::now();
+    done.extend(batch);
+  }
+  let pending: Vec<u64> = ids
+    .into_iter()
+    .filter(|id| !done.iter().any(|(done_id, _)| done_id == id))
+    .collect();
+  let mut succeeded = done.iter().filter(|(_, result)| *result == 0).count();
+  if !pending.is_empty() {
+    let stopped = shut_down(backend, &pending);
+    assert_eq!(
+      stopped.len(),
+      pending.len(),
+      "a connect stayed in flight: {stopped:?}"
+    );
+    succeeded += stopped.iter().filter(|(_, result)| *result == 0).count();
+  }
+  succeeded
+}
+
 fn send(backend: &mut Tracked<Wasi>, to: &Resource, data: &[u8]) -> isize {
   let bufs = [BorrowedMsgBuf::from_slice(data)];
   run(backend, BorrowedOp::send(to.clone(), &bufs, None, SendFlags::empty()))
@@ -714,6 +770,41 @@ fn cancelling_follows_operations_through_their_later_steps() {
 }
 
 // ─────────────────────────────── resources ──────────────────────────────────
+
+#[test]
+fn a_second_listen_changes_the_backlog() {
+  let mut backend = backend();
+  let socket = tcp_socket(&mut backend, SockDomain::IPV4);
+  let bound = run(
+    &mut backend,
+    BorrowedOp::bind(socket.clone(), socket_addr_into_buf(loopback())),
+  );
+  assert_eq!(bound, 0);
+  // A backlog of 1 cannot take every connect. The queue stays full
+  // until a later listen raises it.
+  assert_eq!(run(&mut backend, BorrowedOp::listen(socket.clone(), 1)), 0);
+  let addr = local(&socket);
+
+  let mut open = Vec::new();
+  let filled = connects(&mut backend, addr, 8, &mut open);
+  assert!(
+    (1..8).contains(&filled),
+    "a backlog of 1 queued {filled} of 8 connects"
+  );
+
+  assert_eq!(run(&mut backend, BorrowedOp::listen(socket.clone(), 32)), 0);
+  let more = connects(&mut backend, addr, 8, &mut open);
+  assert!(more > 0, "a second listen left the backlog full");
+
+  // The first listener is still the one that accepts.
+  let mut peer = SocketAddrBuf::unspecified();
+  let accepted = run(&mut backend, BorrowedOp::accept(socket, &mut peer));
+  assert!(
+    accepted >= FIRST_ID as isize,
+    "the first listener no longer accepts: {accepted}"
+  );
+  drop(own(&backend, accepted));
+}
 
 #[test]
 fn closing_a_listener_frees_its_port() {
