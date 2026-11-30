@@ -494,6 +494,52 @@ impl LioUring {
     }
   }
 
+  /// Turns one queued submission into a nop, if the kernel has not read it.
+  ///
+  /// Without submission-queue polling the kernel reads the queue only during
+  /// `enter`, and `khead` is how far that got. Entries from there to the
+  /// tail are still ours to overwrite: the next enter sees the nop, which
+  /// names no buffer. `now` is the `user_data` of that nop.
+  ///
+  /// Returns whether an entry with `user_data` was found and replaced.
+  /// A ring with submission-queue polling is left alone: the kernel thread
+  /// may be reading it.
+  pub fn replace_unconsumed_with_nop(
+    &mut self,
+    user_data: u64,
+    now: u64,
+  ) -> bool {
+    if self.is_sqpoll() {
+      return false;
+    }
+    // SAFETY: this thread is not inside `enter`, and it is the only thread
+    // with the ring. The kernel has finished any earlier enter, so `khead`
+    // is the first entry it has not read.
+    let head = unsafe { *self.ring.sq.khead };
+    let tail = self.ring.sq.sqe_tail;
+    let mask = self.ring.sq.ring_mask;
+    let shift = usize::from(self.flags & bindings::IORING_SETUP_SQE128 != 0);
+    let mut index = head;
+    while index != tail {
+      // SAFETY: `index` is inside the live queue, and the mask keeps the
+      // offset inside `sqes`.
+      let sqe = unsafe {
+        &mut *self.ring.sq.sqes.add(((index & mask) as usize) << shift)
+      };
+      if sqe.user_data == user_data {
+        // SAFETY: the entry is plain data. Zero drops any pointer it held,
+        // then it is a nop: `fd` -1, no buffer.
+        unsafe { core::ptr::write(sqe, core::mem::zeroed()) };
+        sqe.opcode = operation::Nop::CODE;
+        sqe.fd = -1;
+        sqe.user_data = now;
+        return true;
+      }
+      index = index.wrapping_add(1);
+    }
+    false
+  }
+
   // ==================== Completion methods ====================
 
   /// Wait for and retrieve the next completion.

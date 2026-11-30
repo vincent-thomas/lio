@@ -40,6 +40,8 @@ const LINUX_DIRENT64_NAME_OFFSET: usize = 19;
 type CurrentDirent<'a> = (u64, u8, usize, &'a [u8]);
 
 #[cfg(test)]
+mod cancel_tests;
+#[cfg(test)]
 mod deferred_tests;
 #[cfg(test)]
 mod single_socket_tests;
@@ -385,6 +387,10 @@ pub struct IoUring {
   deferred_completions: bool,
   /// The requests the ring has, by the key that is their `user_data`.
   pending: PerOp<PendingOp>,
+  /// Cancels that had no submission-queue slot. Tried again from `cancel`
+  /// and `wait`. Dropping one would leave its operation in flight until
+  /// shutdown.
+  deferred: Vec<OpKey>,
   /// What an operation is lowered to while it is attempted: nothing in it
   /// outlives the attempt.
   scratch: Bump,
@@ -1370,6 +1376,109 @@ impl IoUring {
     usize::try_from(moved).ok()
   }
 
+  /// Asks the kernel to stop `key`, or reports it when that request cannot
+  /// be queued.
+  ///
+  /// A submission the kernel has not read is replaced with a nop and
+  /// reported here: nothing of the original request is left for the kernel.
+  /// One the kernel already has stays pending until its own completion,
+  /// which is `-ECANCELED` once an `AsyncCancel` is queued. Ready
+  /// completions are taken first, so a full completion queue cannot pin
+  /// the submission queue. If there is still no slot, the cancel is
+  /// remembered for the next `cancel` or `wait`.
+  fn drive_cancel(&mut self, key: OpKey, done: &mut Done<'_>) {
+    if !self.pending.contains(key) {
+      self.forget_cancel(key);
+      return;
+    }
+    if self.withdraw_unconsumed(key, done) || self.push_cancel(key) {
+      self.forget_cancel(key);
+      return;
+    }
+    // The submission queue is full. Completions the kernel is holding
+    // stop it from taking more. Take those, hand over what is queued,
+    // and try again.
+    self.reap_ready(done);
+    self.submit_queued();
+    self.reap_ready(done);
+    if !self.pending.contains(key) {
+      self.forget_cancel(key);
+      return;
+    }
+    if self.withdraw_unconsumed(key, done) || self.push_cancel(key) {
+      self.forget_cancel(key);
+      return;
+    }
+    self.note_cancel(key);
+  }
+
+  /// Reports `key` and drops its submission, when the kernel has not read
+  /// that submission yet.
+  fn withdraw_unconsumed(&mut self, key: OpKey, done: &mut Done<'_>) -> bool {
+    if !self.ring().replace_unconsumed_with_nop(key.as_u64(), CANCEL_USER_DATA)
+    {
+      return false;
+    }
+    self.pending.take(key);
+    // SAFETY: the submission was still in the queue and is a nop now. The
+    // kernel has not read the original request, so nothing uses its
+    // addresses. The result is the cancellation error, and it is negative.
+    unsafe { done.cancelled(key, -(libc::ECANCELED as isize)) };
+    true
+  }
+
+  /// Pushes an `AsyncCancel` for `key`. The caller submits it.
+  fn push_cancel(&mut self, key: OpKey) -> bool {
+    let entry = AsyncCancel::new(key.as_u64()).build();
+    // SAFETY: a cancellation request references no memory.
+    let pushed = unsafe { self.ring().push(entry, CANCEL_USER_DATA) };
+    if pushed.is_ok() {
+      self.needs_submit = true;
+    }
+    pushed.is_ok()
+  }
+
+  /// Submits what is queued so the kernel can free a submission slot.
+  fn submit_queued(&mut self) {
+    let submitted = self.ring().submit();
+    let room = self.ring().sq_space_left() > 0;
+    self.needs_submit = match submitted {
+      // Taken. A cancel pushed afterwards sets the flag again.
+      Ok(_) if room => false,
+      // Still queued, or the enter failed after the tail was published.
+      // The next submit has to try the enter again.
+      Ok(_) | Err(_) => true,
+    };
+  }
+
+  /// Reports completions the ring already holds.
+  fn reap_ready(&mut self, done: &mut Done<'_>) {
+    while let Ok(Some(completion)) = self.ring().try_wait() {
+      self.reap(completion.user_data(), completion.result(), Some(&mut *done));
+    }
+  }
+
+  fn note_cancel(&mut self, key: OpKey) {
+    if !self.deferred.contains(&key) {
+      self.deferred.push(key);
+    }
+  }
+
+  fn forget_cancel(&mut self, key: OpKey) {
+    self.deferred.retain(|queued| *queued != key);
+  }
+
+  /// Queues cancels that did not fit in the submission queue last time.
+  fn retry_deferred(&mut self, done: &mut Done<'_>) {
+    if self.deferred.is_empty() {
+      return;
+    }
+    let keys = mem::take(&mut self.deferred);
+    for key in keys {
+      self.drive_cancel(key, done);
+    }
+  }
+
   /// Makes the system call of an operation that never goes on the ring.
   fn execute_immediate(op: &Op) -> Option<isize> {
     Some(match op {
@@ -1557,22 +1666,10 @@ impl IoBackend for IoUring {
     started
   }
 
-  fn cancel(&mut self, key: OpKey, _done: &mut Done<'_>) {
-    if !self.pending.contains(key) {
-      return;
-    }
-    // The kernel may be using the op's buffers: it stays pending, and its
-    // own completion (`-ECANCELED`, or its result if it won the race)
-    // finishes it as usual.
-    let ring = self.ring();
-    if ring.sq_space_left() == 0 && ring.submit().is_err() {
-      return; // The operation completes on its own instead.
-    }
-    let entry = AsyncCancel::new(key.as_u64()).build();
-    // SAFETY: a cancellation request references no memory.
-    if unsafe { ring.push(entry, CANCEL_USER_DATA) }.is_ok() {
-      self.needs_submit = true;
-    }
+  fn cancel(&mut self, key: OpKey, done: &mut Done<'_>) {
+    self.drive_cancel(key, done);
+    // A cancel queued earlier may fit in the room this call made.
+    self.retry_deferred(done);
   }
 
   fn wait(
@@ -1582,6 +1679,11 @@ impl IoBackend for IoUring {
   ) -> io::Result<()> {
     // What was performed at `start` is ready already: the ring is not
     // looked at until the driver has taken that.
+    if done.waiting() > 0 {
+      return Ok(());
+    }
+    // A cancel that found the submission queue full is still owed.
+    self.retry_deferred(done);
     if done.waiting() > 0 {
       return Ok(());
     }
