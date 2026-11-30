@@ -36,6 +36,7 @@ use crate::backend::op::ByteSpan;
 use crate::backend::{
   Attempted, Done, IoBackend, Offered, OpKey, PerOp, Queued, Started,
   impls::pollingv2::interest::Interest,
+  impls::unix_ops,
   impls::unix_stat::{file_stat_from_raw, file_type_from_dirent_dtype},
   op::{
     DirEntryRef, MsgRecv, MsgSend, Op, ReadDirResult, RecvFlags, WriteFlags,
@@ -772,16 +773,6 @@ impl Poller {
     }
   }
 
-  fn read_dir_entries(
-    fd: RawFd,
-    opaque: &mut *mut (),
-    opaque_drop: &mut Option<crate::backend::op::OpaqueDropFn>,
-    raw: &mut [u8],
-    out: &mut [DirEntryRef],
-  ) -> io::Result<ReadDirResult> {
-    Self::read_dir_entries_readdir(fd, opaque, opaque_drop, raw, out)
-  }
-
   fn lower_socket_addr(
     addr: &crate::backend::op::SocketAddrBuf,
   ) -> io::Result<(libc::sockaddr_storage, libc::socklen_t)> {
@@ -1454,147 +1445,32 @@ impl Poller {
         }
         result
       }
-      Op::ReadDir {
-        fd,
-        raw_buf,
-        raw_cap,
-        entries,
-        entries_cap,
-        opaque,
-        opaque_drop,
-        out,
-      } => {
-        // SAFETY: `raw_buf` points to `raw_cap` writable bytes.
-        let raw =
-          unsafe { std::slice::from_raw_parts_mut(raw_buf.as_ptr(), *raw_cap) };
-        // SAFETY: `entries` points to `entries_cap` writable `DirEntryRef`s.
-        let entries = unsafe {
-          std::slice::from_raw_parts_mut(entries.as_ptr(), *entries_cap)
-        };
-        // SAFETY: `opaque` references backend-owned continuation state.
-        let opaque = unsafe { &mut *opaque.as_ptr() };
-        // SAFETY: `opaque_drop` references backend-owned continuation state.
-        let opaque_drop = unsafe { &mut *opaque_drop.as_ptr() };
-        match Self::read_dir_entries(
-          fd.as_raw_fd(),
-          opaque,
-          opaque_drop,
-          raw,
-          entries,
-        ) {
-          Ok(result) => {
-            // SAFETY: `out` points to caller-provided writable result storage.
-            unsafe {
-              *out.as_ptr() = result;
-            }
-            0
-          }
-          Err(err) => -(err.raw_os_error().unwrap_or(libc::EINVAL) as isize),
-        }
+      Op::ReadDir { .. } => {
+        unix_ops::read_dir(op, Self::read_dir_entries_readdir)
       }
       Op::UnlinkAt { dir_fd, path, kind } => {
-        let flags = match kind {
-          crate::backend::op::UnlinkKind::File => 0,
-          crate::backend::op::UnlinkKind::Directory => libc::AT_REMOVEDIR,
-        };
-        syscall!(raw unlinkat(dir_fd.as_raw_fd(), path.as_ptr(), flags))
+        unix_ops::unlinkat(dir_fd, path, *kind)
       }
       Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path } => {
-        syscall!(raw renameat(
-          old_dir_fd.as_raw_fd(),
-          old_path.as_ptr(),
-          new_dir_fd.as_raw_fd(),
-          new_path.as_ptr(),
-        ))
+        unix_ops::renameat(old_dir_fd, old_path, new_dir_fd, new_path)
       }
       Op::MkdirAt { dir_fd, path, mode } => {
-        syscall!(raw mkdirat(
-          dir_fd.as_raw_fd(),
-          path.as_ptr(),
-          crate::backend::native::file_mode(*mode),
-        ))
+        unix_ops::mkdirat(dir_fd, path, *mode)
       }
       Op::LinkAt { kind, source_dir_fd, source_path, new_dir_fd, new_path } => {
-        match kind {
-          crate::backend::op::LinkKind::Hard => {
-            syscall!(raw linkat(
-              source_dir_fd.as_raw_fd(),
-              source_path.as_ptr(),
-              new_dir_fd.as_raw_fd(),
-              new_path.as_ptr(),
-              0,
-            ))
-          }
-          crate::backend::op::LinkKind::Soft => {
-            syscall!(raw symlinkat(
-              source_path.as_ptr(),
-              new_dir_fd.as_raw_fd(),
-              new_path.as_ptr(),
-            ))
-          }
-        }
+        unix_ops::linkat(
+          *kind,
+          source_dir_fd,
+          source_path,
+          new_dir_fd,
+          new_path,
+        )
       }
       Op::ReadlinkAt { dir_fd, path, buf, buf_len } => {
-        syscall!(raw readlinkat(
-          dir_fd.as_raw_fd(),
-          path.as_ptr(),
-          buf.as_ptr().cast::<libc::c_char>(),
-          *buf_len,
-        ))
+        unix_ops::readlinkat(dir_fd, path, *buf, *buf_len)
       }
-      Op::GetCwd { out } => match std::env::current_dir() {
-        Ok(cwd) => {
-          // SAFETY: `out` points to operation-owned output storage.
-          unsafe { out.as_ptr().write(cwd.into_os_string()) };
-          0
-        }
-        Err(err) => -(err.raw_os_error().unwrap_or(libc::EINVAL) as isize),
-      },
-      #[cfg(unix)]
-      Op::Spawn { spec } => {
-        unsafe extern "C" {
-          static mut environ: *mut *mut libc::c_char;
-        }
-
-        let path = &spec.program;
-        let mut argv_ptrs: Vec<*mut libc::c_char> = spec
-          .args
-          .iter()
-          .map(|arg| arg.as_ptr().cast_mut())
-          .chain(std::iter::once(std::ptr::null_mut()))
-          .collect();
-        let mut env_ptrs = spec.env.as_ref().map(|env| {
-          env
-            .iter()
-            .map(|var| var.as_ptr().cast_mut())
-            .chain(std::iter::once(std::ptr::null_mut()))
-            .collect::<Vec<_>>()
-        });
-
-        let mut pid: libc::pid_t = 0;
-        let envp = env_ptrs
-          .as_mut()
-          .map(|vars| vars.as_mut_ptr().cast_const())
-          .unwrap_or_else(|| {
-            // SAFETY: `environ` is libc's process-global environment vector.
-            // Mutating it while another thread reads it is ruled out by the
-            // contract of `std::env::set_var`/`remove_var`, which are
-            // `unsafe` in Rust 2024 for exactly this reason.
-            unsafe { environ as *const *mut libc::c_char }
-          });
-        // SAFETY: native C strings and pointer arrays remain alive for this call.
-        let result = unsafe {
-          libc::posix_spawn(
-            &mut pid,
-            path.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            argv_ptrs.as_mut_ptr().cast_const(),
-            envp,
-          )
-        };
-        if result != 0 { -(result as isize) } else { pid as isize }
-      }
+      Op::GetCwd { out } => unix_ops::getcwd(*out),
+      Op::Spawn { spec } => unix_ops::spawn(spec),
 
       Op::Socket { domain, ty, proto } => {
         match crate::backend::impls::sockaddr::socket_to_raw(
