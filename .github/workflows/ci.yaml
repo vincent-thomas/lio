@@ -29,6 +29,9 @@ jobs:
       - name: no-debug-assert
         run: mise run no-debug-assert
 
+      - name: no-compound-assert
+        run: mise run no-compound-assert
+
   # Licenses, bans, and sources. The graph is the same on every OS, so
   # once. Advisories run nightly (deep.yaml).
   deny:

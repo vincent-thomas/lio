@@ -708,7 +708,8 @@ fn cancelling_everything_stops_everything_in_flight() {
       (4, 0)
     ]
   );
-  assert!(backend.backend().ops.is_empty() && backend.in_flight() == 0);
+  assert!(backend.backend().ops.is_empty());
+  assert_eq!(backend.in_flight(), 0);
   assert_eq!(backend.backend().steps.outstanding(), 0);
   assert!(poll(&mut backend).is_empty(), "each is reported once");
 }
@@ -752,7 +753,12 @@ fn a_cancel_sticks_when_the_write_step_has_already_ended() {
   // running.
   let steps = &backend.backend().steps;
   assert!(
-    steps.waiting.is_empty() && steps.ended.len() == 1,
+    steps.waiting.is_empty(),
+    "the data step should have finished before the wait"
+  );
+  assert_eq!(
+    steps.ended.len(),
+    1,
     "the data step should have finished before the wait"
   );
   backend.cancel(7);
