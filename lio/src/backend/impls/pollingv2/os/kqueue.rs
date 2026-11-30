@@ -262,6 +262,32 @@ impl OsPoller {
     *pending = changes;
   }
 
+  /// Moves the refusals kept from an earlier submission into the front of
+  /// `events`, as many as fit, and says how many. The rest wait for the
+  /// next wait.
+  fn wait_carried(&self, events: &mut [libc::kevent]) -> usize {
+    let mut refused = self.refused.borrow_mut();
+    let carried = refused.len().min(events.len());
+    for (slot, event) in events.iter_mut().zip(refused.drain(..carried)) {
+      *slot = event;
+    }
+    carried
+  }
+
+  /// Records the filters a wait's `events` say the kernel refused: a
+  /// refused filter never took.
+  fn wait_disarm(&self, events: &[libc::kevent]) {
+    let mut registered = self.registered_fds.borrow_mut();
+    if registered.is_empty() {
+      return;
+    }
+    for event in events {
+      if Self::event_error(event).is_some() {
+        Self::disarm(&mut registered, event);
+      }
+    }
+  }
+
   /// Drops what is queued or kept for `fd`.
   fn drop_changes(&self, fd: RawFd) {
     self.pending.borrow_mut().retain(|change| !Self::is_for(change, fd));
@@ -330,14 +356,7 @@ impl ReadinessPoll for OsPoller {
 
     // What the kernel refused earlier is reported first, and then there is
     // something to report without waiting.
-    let carried = {
-      let mut refused = self.refused.borrow_mut();
-      let carried = refused.len().min(events.len());
-      for (slot, event) in events.iter_mut().zip(refused.drain(..carried)) {
-        *slot = event;
-      }
-      carried
-    };
+    let carried = self.wait_carried(events);
     let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     let timeout_ptr = if carried > 0 { &raw const zero } else { timeout_ptr };
     let room = &mut events[carried..];
@@ -379,18 +398,10 @@ impl ReadinessPoll for OsPoller {
       room.len()
     );
 
-    // A refused filter never took.
-    let mut registered = self.registered_fds.borrow_mut();
-    if !registered.is_empty() {
-      for event in &room[..n] {
-        if Self::event_error(event).is_some() {
-          Self::disarm(&mut registered, event);
-        }
-      }
-    }
-
+    self.wait_disarm(&room[..n]);
     Ok(carried + n)
   }
+
   fn event_key(event: &Self::NativeEvent) -> u64 {
     event.udata as u64
   }

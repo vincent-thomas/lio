@@ -75,7 +75,10 @@ fn shut_down(backend: &mut Tracked<Wasi>, ids: &[u64]) -> Vec<(u64, isize)> {
 
 /// Flushes and waits until `id` completes. Returns its result.
 fn finish(backend: &mut Tracked<Wasi>, id: u64) -> isize {
-  loop {
+  // Each wait brings at least one completion, and the first brings every
+  // one already reported, so one more wait than there are operations in
+  // flight is enough.
+  for _ in 0..=backend.in_flight() {
     let done = wait(backend, None);
     assert!(!done.is_empty(), "nothing in flight, but {id} never completed");
     if let Some((_, result)) = done.iter().find(|(done, _)| *done == id) {
@@ -83,6 +86,24 @@ fn finish(backend: &mut Tracked<Wasi>, id: u64) -> isize {
       return *result;
     }
   }
+  panic!("{id} never completed")
+}
+
+/// Waits until `count` operations complete. Returns them, ordered by id.
+fn wait_for(backend: &mut Tracked<Wasi>, count: usize) -> Vec<(u64, isize)> {
+  let mut done = Vec::new();
+  // Each wait brings at least one completion, so `count` waits are enough.
+  for _ in 0..count {
+    if done.len() >= count {
+      break;
+    }
+    let more = wait(backend, None);
+    assert!(!more.is_empty(), "nothing in flight, but only {done:?} completed");
+    done.extend(more);
+  }
+  assert_eq!(done.len(), count, "completions: {done:?}");
+  done.sort_unstable();
+  done
 }
 
 /// Runs one operation to its result.
@@ -169,11 +190,7 @@ fn pair(
     2,
     BorrowedOp::connect(client.clone(), socket_addr_into_buf(addr)),
   );
-  let mut done = Vec::new();
-  while done.len() < 2 {
-    done.extend(wait(backend, None));
-  }
-  done.sort_unstable();
+  let done = wait_for(backend, 2);
   assert_eq!(done[1], (2, 0), "connect failed");
   let server = own(backend, done[0].1);
   (listener, client, server)
@@ -286,11 +303,7 @@ fn a_batch_completes_each_registration_under_its_own_id() {
       mode(),
     ),
   );
-  let mut done = Vec::new();
-  while done.len() < 3 {
-    done.extend(wait(&mut backend, None));
-  }
-  done.sort_unstable();
+  let done = wait_for(&mut backend, 3);
   assert_eq!(done, [(1, 0), (2, 0), (3, fail(libc::ENOENT))]);
   assert!(std::fs::metadata(format!("{root}/made")).unwrap().is_dir());
 }
@@ -493,11 +506,7 @@ fn cursor_reads_in_one_batch_each_get_their_own_part() {
     2,
     BorrowedOp::read(file.clone(), &second_bufs, None, ReadFlags::empty()),
   );
-  let mut done = Vec::new();
-  while done.len() < 2 {
-    done.extend(wait(&mut backend, None));
-  }
-  done.sort_unstable();
+  let done = wait_for(&mut backend, 2);
   assert_eq!(done, [(1, 3), (2, 3)]);
   assert_eq!((&first, &second), (b"abc", b"def"));
 }
@@ -606,11 +615,7 @@ fn a_cancelled_accept_completes_once_and_the_listener_still_accepts() {
     6,
     BorrowedOp::connect(client, socket_addr_into_buf(addr)),
   );
-  let mut done = Vec::new();
-  while done.len() < 2 {
-    done.extend(wait(&mut backend, None));
-  }
-  done.sort_unstable();
+  let done = wait_for(&mut backend, 2);
   assert!(done[0].1 >= FIRST_ID as isize, "accept failed: {done:?}");
   assert_eq!(done[1], (6, 0));
   drop(own(&backend, done[0].1));
@@ -666,11 +671,7 @@ fn cancelling_a_receive_waiting_its_turn_leaves_the_one_ahead() {
     3,
     BorrowedOp::send(client, &bufs, None, SendFlags::empty()),
   );
-  let mut done = Vec::new();
-  while done.len() < 2 {
-    done.extend(wait(&mut backend, None));
-  }
-  done.sort_unstable();
+  let done = wait_for(&mut backend, 2);
   assert_eq!(done, [(1, 3), (3, 3)]);
 }
 
