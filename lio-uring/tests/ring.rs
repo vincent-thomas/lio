@@ -106,6 +106,22 @@ fn test_sq_space_restored_after_submit() {
   assert_eq!(ring.sq_space_left(), initial);
 }
 
+#[test]
+fn replace_unconsumed_submission_with_nop() {
+  let mut ring = LioUring::new(4).unwrap();
+  unsafe { ring.push(Nop::new().build(), 7) }.unwrap();
+  assert!(ring.replace_unconsumed_with_nop(7, 9));
+  ring.submit().unwrap();
+  let completion = ring.wait().unwrap();
+  assert_eq!(completion.user_data(), 9);
+  assert_eq!(completion.result(), 0);
+
+  unsafe { ring.push(Nop::new().build(), 3) }.unwrap();
+  ring.submit().unwrap();
+  ring.wait().unwrap();
+  assert!(!ring.replace_unconsumed_with_nop(3, 4));
+}
+
 // ============================================================================
 // Completion Queue Tests
 // ============================================================================
