@@ -12,10 +12,12 @@
 //! buffer and one copy. [`Origin`] tells the two apart for a write.
 
 use std::any::{Any, TypeId};
+use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use lio::api;
@@ -32,6 +34,7 @@ use crate::bindings::wasi::filesystem::types::ErrorCode as FsError;
 use crate::gather::{GATHER, Gathered, GatheredRef};
 use crate::io::{Guess, Op, fs_error, op};
 use crate::lend::{LendingRef, Lent, Stat, StreamLease, bump};
+use crate::local::Local;
 
 /// The most one operation reads or writes.
 const MAX_IO: usize = 1 << 20;
@@ -303,12 +306,36 @@ impl OpModel for FileCopy {
   }
 }
 
-/// Starts a direct file-to-file copy on lio and returns the writer's status.
+/// A direct file-to-file copy still in flight on lio. Dropping it stops the
+/// copy so it cannot outlive its store.
+pub(crate) struct CopyTask {
+  done: Rc<Cell<bool>>,
+  task: Option<lio::model::Task>,
+}
+
+impl CopyTask {
+  pub(crate) fn is_done(&self) -> bool {
+    self.done.get()
+  }
+}
+
+impl Drop for CopyTask {
+  fn drop(&mut self) {
+    if !self.done.get()
+      && let Some(task) = self.task.take()
+    {
+      task.cancel();
+    }
+  }
+}
+
+/// Starts a direct file-to-file copy on lio and returns the writer's status
+/// plus a cancellation guard if the copy did not finish synchronously.
 pub(crate) fn copy_file(
   source: FileSource<FsError>,
   to: Resource,
   to_offset: u64,
-) -> Status<FsError> {
+) -> (Status<FsError>, Option<Local<CopyTask>>) {
   let (write_status, ended) = channel();
   let buf = Vec::with_capacity(MAX_IO);
   let state =
@@ -322,8 +349,12 @@ pub(crate) fn copy_file(
     read_status: Some(source.status),
     write_status: Some(write_status),
   };
-  let _task = api::run(copy).when_done(|()| {});
-  ended
+  let done = Rc::new(Cell::new(false));
+  let finished = Rc::clone(&done);
+  let task = api::run(copy).when_done(move |()| finished.set(true));
+  let active =
+    (!done.get()).then(|| Local::new(CopyTask { done, task: Some(task) }));
+  (ended, active)
 }
 
 impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
