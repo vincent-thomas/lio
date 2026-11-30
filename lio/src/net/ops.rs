@@ -5,14 +5,14 @@
 //! [models](crate::model) and are used internally by the networking API.
 //!
 //! Most users will not need to use these types directly, as they are returned by methods
-//! on [`Socket`], [`TcpListener`], and [`TcpSocket`].
+//! on [`Socket`], [`TcpListener`], and [`TcpStream`].
 //!
 //! # Available Operations
 //!
-//! - [`SocketAccept`]: Accept operation that returns a [`Socket`]
+//! - [`Accept`]: Accept operation that returns a [`Socket`] or a [`TcpStream`]
 //! - [`SocketNew`]: Socket creation operation that returns a [`Socket`]
 //! - [`TcpBindListener`]: Socket-create/bind/listen operation that returns a [`TcpListener`]
-//! - [`TcpConnectSocket`]: Socket-create/connect operation that returns a [`TcpSocket`]
+//! - [`TcpStreamConnect`]: Socket-create/connect operation that returns a [`TcpStream`]
 //! - [`UdpBindSocket`]: Socket-create/bind operation that returns a [`UdpSocket`]
 //! - [`UdpConnectSocket`]: Socket-create/connect operation that returns a [`UdpSocket`]
 //! - [`BindListener`] / [`StreamConnect`]: generic create/bind/listen and
@@ -21,7 +21,6 @@
 
 use std::{io, marker::PhantomData, net::SocketAddr};
 
-#[allow(unused_imports)] // TcpListener used in doc links
 use crate::{
   api::{
     ops,
@@ -39,29 +38,37 @@ fn ip_domain(addr: &SocketAddr) -> SockDomain {
   if addr.is_ipv4() { SockDomain::IPV4 } else { SockDomain::IPV6 }
 }
 
-/// Accept operation specialized for [`Socket`].
+/// Accept operation that returns the accepted connection as a `T`.
 ///
 /// This type wraps the low-level [`Accept`](crate::api::ops::Accept) operation and adapts
-/// its result to return a [`Socket`] instead of a raw [`Resource`](crate::api::resource::Resource).
+/// its result to return a `T` instead of a raw [`Resource`](crate::api::resource::Resource).
 ///
-/// You typically won't create this directly; it's returned by [`Socket::accept()`](crate::net::Socket::accept).
-pub struct SocketAccept {
+/// You typically won't create this directly; it's returned by [`Socket::accept()`](crate::net::Socket::accept)
+/// and [`TcpListener::accept()`](crate::net::TcpListener::accept).
+pub struct Accept<T> {
   inner: ops::Accept,
+  _stream: PhantomData<fn() -> T>,
 }
 
-impl SocketAccept {
+/// Accept operation that returns a [`Socket`].
+pub type SocketAccept = Accept<Socket>;
+
+/// Accept operation that returns a [`TcpStream`].
+pub type TcpAccept = Accept<TcpStream>;
+
+impl<T> Accept<T> {
   pub(crate) fn new(res: Resource) -> Self {
-    Self { inner: ops::Accept::new(res) }
+    Self { inner: ops::Accept::new(res), _stream: PhantomData }
   }
 }
 
-impl OpModel for SocketAccept {
-  type Item = io::Result<(Socket, SocketAddr)>;
+impl<T: FromResource + 'static> OpModel for Accept<T> {
+  type Item = io::Result<(T, SocketAddr)>;
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
     Step::Done(
       ready!(self.inner.poll(cx))
-        .map(|(resource, addr)| (Socket::from_resource(resource), addr)),
+        .map(|(resource, addr)| (T::from_resource(resource), addr)),
     )
   }
 }
@@ -91,27 +98,6 @@ impl OpModel for SocketNew {
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
     Step::Done(ready!(self.inner.poll(cx)).map(Socket::from_resource))
-  }
-}
-
-pub struct TcpAccept {
-  inner: ops::Accept,
-}
-
-impl TcpAccept {
-  pub(crate) fn new(res: Resource) -> Self {
-    Self { inner: ops::Accept::new(res) }
-  }
-}
-
-impl OpModel for TcpAccept {
-  type Item = io::Result<(TcpStream, SocketAddr)>;
-
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    Step::Done(
-      ready!(self.inner.poll(cx))
-        .map(|(resource, addr)| (TcpStream::from_resource(resource), addr)),
-    )
   }
 }
 
@@ -258,6 +244,9 @@ pub struct StreamConnect<T> {
 /// Socket-create/connect operation that returns a [`TcpStream`].
 pub type TcpStreamConnect = StreamConnect<TcpStream>;
 
+/// Socket-create/connect operation that returns a [`UdpSocket`].
+pub type UdpConnectSocket = StreamConnect<UdpSocket>;
+
 impl TcpStreamConnect {
   pub(crate) fn new(addr: SocketAddr) -> Self {
     Self {
@@ -280,6 +269,20 @@ impl StreamConnect<UnixStream> {
         SockType::STREAM,
         SockProto::DEFAULT,
         addr,
+      ),
+      _stream: PhantomData,
+    }
+  }
+}
+
+impl UdpConnectSocket {
+  pub(crate) fn new(addr: SocketAddr) -> Self {
+    Self {
+      inner: Connecting::new(
+        ip_domain(&addr),
+        SockType::DGRAM,
+        SockProto::DEFAULT,
+        socket_addr_into_buf(addr),
       ),
       _stream: PhantomData,
     }
@@ -367,30 +370,5 @@ impl OpModel for UdpBindSocket {
         }
       }
     }
-  }
-}
-
-pub struct UdpConnectSocket {
-  inner: Connecting,
-}
-
-impl UdpConnectSocket {
-  pub(crate) fn new(addr: SocketAddr) -> Self {
-    Self {
-      inner: Connecting::new(
-        ip_domain(&addr),
-        SockType::DGRAM,
-        SockProto::DEFAULT,
-        socket_addr_into_buf(addr),
-      ),
-    }
-  }
-}
-
-impl OpModel for UdpConnectSocket {
-  type Item = io::Result<UdpSocket>;
-
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    Step::Done(ready!(self.inner.poll(cx)).map(UdpSocket::from_resource))
   }
 }

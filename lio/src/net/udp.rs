@@ -5,7 +5,6 @@ use crate::{
     ShutdownHow,
     io::Io,
     ops::{Recv, RecvFrom, Send, Shutdown},
-    resource::{AsResource, FromResource, IntoResource, Resource},
   },
   buf,
   net::ops::{UdpBindSocket, UdpConnectSocket},
@@ -26,23 +25,7 @@ use super::socket::Socket;
 /// return them on completion.
 pub struct UdpSocket(Socket);
 
-impl IntoResource for UdpSocket {
-  fn into_resource(self) -> Resource {
-    self.0.into_resource()
-  }
-}
-
-impl AsResource for UdpSocket {
-  fn as_resource(&self) -> &Resource {
-    self.0.as_resource()
-  }
-}
-
-impl FromResource for UdpSocket {
-  fn from_resource(resource: Resource) -> Self {
-    Self(Socket::from_resource(resource))
-  }
-}
+resource_newtype!(UdpSocket(Socket));
 
 impl UdpSocket {
   /// Creates a UDP socket bound to the specified local address.

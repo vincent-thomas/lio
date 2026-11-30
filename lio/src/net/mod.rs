@@ -12,9 +12,9 @@
 //!
 //! - [`Socket`]: Low-level async socket wrapper for socket-level operations
 //! - [`TcpListener`]: High-level TCP server for accepting incoming connections
-//! - [`TcpSocket`]: High-level TCP client/server connection
+//! - [`TcpStream`]: High-level TCP client/server connection
 //! - [`UdpSocket`]: High-level UDP socket for datagram send/receive
-//! - [`ops`]: Low-level async operations (advanced users only)
+//! - `ops`: Low-level async operations (advanced users only)
 //!
 //! # Async Design
 //!
@@ -22,12 +22,12 @@
 //! For example:
 //!
 //! ```rust,ignore
-//! use lio::net::{TcpSocket, TcpListener};
+//! use lio::net::{TcpStream, TcpListener};
 //!
 //! async fn example() -> std::io::Result<()> {
 //!     let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
 //!
-//!     let socket = TcpSocket::connect(addr).await?;
+//!     let socket = TcpStream::connect(addr).await?;
 //!     let data = b"Hello, world!".to_vec();
 //!     let (result, data) = socket.send(data).await;
 //!     result?;
@@ -73,7 +73,7 @@
 //! # Unix Domain Sockets
 //!
 //! Unix domain sockets are supported on Unix-like platforms via the `unix`
-//! feature. See the [`unix`](unix) module for details.
+//! feature. See [`UnixListener`] and [`UnixStream`] for details.
 //!
 //! # See Also
 //!

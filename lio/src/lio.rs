@@ -123,9 +123,6 @@ struct LioInner {
   /// Registrations removed while the driver was borrowed, to be dropped
   /// once it is not (see [`Lio::bury`]). Their slots stay reserved until then.
   dying: Vec<Detached>,
-  /// Slot indices reused across [`Lio::bury_and_wake`] so releasing a batch
-  /// does not allocate.
-  released_slots: Vec<u32>,
   /// Registrations taken from `dying` and being dropped right now; their
   /// slots are released once they are gone.
   burying: usize,
@@ -150,7 +147,6 @@ struct LioInner {
   started_left: u32,
   /// How many models are being polled, one inside another.
   polling: u32,
-  profile: Option<LioProfile>,
 }
 
 /// Starts what was waiting for a slot. Runs with the driver borrowed.
@@ -324,75 +320,6 @@ impl QueueToken {
   }
 }
 
-#[derive(Debug, Default)]
-struct LioProfile {
-  run_inner_calls: usize,
-  completions_returned: usize,
-  stale_completions: usize,
-  timer_expirations: usize,
-  remove_count: usize,
-  next_deadline_time: Duration,
-  wait_time: Duration,
-  completion_loop_time: Duration,
-  completion_store_lookup_time: Duration,
-  completion_on_completion_time: Duration,
-  completion_is_finished_time: Duration,
-  timer_poll_time: Duration,
-  timer_loop_time: Duration,
-  remove_time: Duration,
-}
-
-impl LioProfile {
-  fn count_timer_expirations(&mut self, before: usize, after: usize) {
-    self.timer_expirations += after - before;
-  }
-
-  fn count_stale_completion(&mut self) {
-    self.stale_completions += 1;
-  }
-
-  fn count_remove(&mut self) {
-    self.remove_count += 1;
-  }
-
-  fn end_completion_loop(&mut self, started: Option<Instant>) {
-    if let Some(started) = started {
-      self.completion_loop_time += started.elapsed();
-    }
-  }
-
-  fn merge(&mut self, run: &LioProfile) {
-    self.run_inner_calls += 1;
-    self.completions_returned += run.completions_returned;
-    self.stale_completions += run.stale_completions;
-    self.timer_expirations += run.timer_expirations;
-    self.remove_count += run.remove_count;
-    self.next_deadline_time += run.next_deadline_time;
-    self.wait_time += run.wait_time;
-    self.completion_loop_time += run.completion_loop_time;
-    self.completion_store_lookup_time += run.completion_store_lookup_time;
-    self.completion_on_completion_time += run.completion_on_completion_time;
-    self.completion_is_finished_time += run.completion_is_finished_time;
-    self.timer_poll_time += run.timer_poll_time;
-    self.timer_loop_time += run.timer_loop_time;
-    self.remove_time += run.remove_time;
-  }
-}
-
-/// Times `$body` into `$stats.$field` when `$profile` (a const) is set.
-macro_rules! timed {
-  ($profile:expr, $stats:expr, $field:ident, $body:expr) => {{
-    if $profile {
-      let started = Instant::now();
-      let value = $body;
-      $stats.$field += started.elapsed();
-      value
-    } else {
-      $body
-    }
-  }};
-}
-
 /// How long a dropped driver waits for its backend to report what is still
 /// in flight, before it leaks that memory instead.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
@@ -483,27 +410,6 @@ impl Drop for LioInner {
         std::mem::forget(arenas);
       }
     }
-
-    let Some(profile) = &self.profile else {
-      return;
-    };
-    eprintln!(
-      "\nlio-profile run_inner_calls={} completions_returned={} stale_completions={} timer_expirations={} remove_count={} next_deadline_ms={:.3} wait_ms={:.3} completion_loop_ms={:.3} completion_store_lookup_ms={:.3} completion_on_completion_ms={:.3} completion_is_finished_ms={:.3} timer_poll_ms={:.3} timer_loop_ms={:.3} remove_ms={:.3}",
-      profile.run_inner_calls,
-      profile.completions_returned,
-      profile.stale_completions,
-      profile.timer_expirations,
-      profile.remove_count,
-      profile.next_deadline_time.as_secs_f64() * 1000.0,
-      profile.wait_time.as_secs_f64() * 1000.0,
-      profile.completion_loop_time.as_secs_f64() * 1000.0,
-      profile.completion_store_lookup_time.as_secs_f64() * 1000.0,
-      profile.completion_on_completion_time.as_secs_f64() * 1000.0,
-      profile.completion_is_finished_time.as_secs_f64() * 1000.0,
-      profile.timer_poll_time.as_secs_f64() * 1000.0,
-      profile.timer_loop_time.as_secs_f64() * 1000.0,
-      profile.remove_time.as_secs_f64() * 1000.0,
-    );
   }
 }
 
@@ -550,6 +456,7 @@ impl Lio {
     self.inner.borrow_mut().time.resume();
   }
 
+  #[cfg(test)]
   pub(crate) fn advance_time_by_ticks(&self, ticks: u64) {
     self.inner.borrow_mut().time.advance_by_ticks(ticks);
   }
@@ -618,7 +525,6 @@ impl Lio {
       ready_io: VecDeque::with_capacity(cap),
       ready_timers: VecDeque::new(),
       dying: Vec::with_capacity(cap),
-      released_slots: Vec::with_capacity(cap),
       burying: 0,
       leaked: 0,
       overflow: VecDeque::new(),
@@ -627,7 +533,6 @@ impl Lio {
       capacity_waiters: Vec::new(),
       started_left: 0,
       polling: 0,
-      profile: std::env::var_os("LIO_PROFILE").map(|_| LioProfile::default()),
     };
     Ok(Self { inner: Rc::new(RefCell::new(inner)) })
   }
@@ -1556,11 +1461,7 @@ impl Lio {
     {
       return Ok(0);
     }
-    let ran = if inner.profile.is_some() {
-      self.run_with::<true>(inner, timeout)
-    } else {
-      self.run_with::<false>(inner, timeout)
-    };
+    let ran = self.run_with(inner, timeout);
     // After an error, what this run removed is still dropped. After a run
     // that left nothing behind, there is nothing to do.
     if ran.as_ref().map_or(true, |ran| ran.2) {
@@ -1593,9 +1494,8 @@ impl Lio {
   /// borrowed. Each slot is released only after its registration is gone: the
   /// registration points into the slot's arenas, which reuse would reset.
   ///
-  /// One borrow drains every registration waiting in `dying`. A single one is
-  /// dropped and its slot released before anything else is woken. Several are
-  /// dropped first, then their slots are released together.
+  /// Each registration waiting in `dying` is dropped, and its slot released,
+  /// before anything else is woken.
   fn bury_and_wake(&self) {
     loop {
       let mut inner = self.inner.borrow_mut();
@@ -1607,7 +1507,7 @@ impl Lio {
         drop(abandoned);
         inner = self.inner.borrow_mut();
       }
-      if inner.dying.is_empty() {
+      let Some(Detached { registration, slot }) = inner.dying.pop() else {
         // Slots given back since the last time may be wanted.
         let waiters = Self::release_capacity(&mut inner);
         drop(inner);
@@ -1615,57 +1515,13 @@ impl Lio {
           waker.wake();
         }
         return;
-      }
-      if inner.dying.len() == 1 {
-        let Some(Detached { registration, slot }) = inner.dying.pop() else {
-          unreachable!(
-            "driver: dying reported one registration and did not have one"
-          );
-        };
-        inner.burying += 1;
-        drop(inner);
-        {
-          // Released even if the drop panics.
-          let _release = ReleaseSlot { lio: self, slot };
-          drop(registration);
-        }
-      } else {
-        // One borrow drains every registration removed so far. Drops happen
-        // below, with the driver not borrowed. Slots are released after
-        // those drops, in one borrow, unless a drop panics.
-        let pending = std::mem::take(&mut inner.dying);
-        let slots = std::mem::take(&mut inner.released_slots);
-        inner.burying += pending.len();
-        drop(inner);
-        let mut batch = BuryBatch { lio: self, pending, slots, dropping: None };
-        // Only a result that could not be read leaves a registration here,
-        // so there are never many: their slots go back in one borrow.
-        while let Some(Detached { registration, slot }) = batch.pending.pop() {
-          batch.dropping = Some(slot);
-          drop(registration);
-          batch.dropping = None;
-          batch.slots.push(slot);
-        }
-        self.release_buried_slots(&mut batch.slots);
-        let waiters = {
-          let mut inner = self.inner.borrow_mut();
-          // Hand the buffers back. A nested bury may already have retired
-          // something into the fresh `dying` queue; keep those.
-          let spare_dying = std::mem::take(&mut batch.pending);
-          if inner.dying.is_empty() {
-            inner.dying = spare_dying;
-          }
-          inner.released_slots = std::mem::take(&mut batch.slots);
-          Self::release_capacity(&mut inner)
-        };
-        // Slots are released and the buffers are back in the driver.
-        // Skipping `Drop` avoids that out-of-line call on the path that
-        // already finished.
-        std::mem::forget(batch);
-        for waker in waiters {
-          waker.wake();
-        }
-        continue;
+      };
+      inner.burying += 1;
+      drop(inner);
+      {
+        // Released even if the drop panics.
+        let _release = ReleaseSlot { lio: self, slot };
+        drop(registration);
       }
 
       // Scheduling queued submissions may remove ops without a first action,
@@ -1680,33 +1536,17 @@ impl Lio {
     }
   }
 
-  /// Releases slots whose registrations were just dropped. One borrow covers
-  /// the whole chunk. `burying` already counts these slots.
-  #[inline]
-  fn release_buried_slots(&self, slots: &mut Vec<u32>) {
-    if slots.is_empty() {
-      return;
-    }
-    let mut inner = self.inner.borrow_mut();
-    for slot in slots.drain(..) {
-      inner.store.release(slot);
-      inner.burying -= 1;
-    }
-    Lio::assert_retired_slots_tracked(&inner);
-  }
-
   /// One driver turn.
   ///
   /// Submitting and waiting run under the borrow. Routing completions holds
   /// it only for bookkeeping: each handler runs with it released, because
   /// handlers run user code (callbacks, and wakers that may poll inline)
   /// which may schedule, drop or drive operations on this `Lio`.
-  fn run_with<'a, const PROFILE: bool>(
+  fn run_with<'a>(
     &'a self,
     mut inner: RefMut<'a, LioInner>,
     timeout: Option<Duration>,
   ) -> io::Result<(usize, Vec<Waker>, bool)> {
-    let mut stats = LioProfile::default();
     let inner_ref = &mut *inner;
 
     // A wait that a timer cut short and that brought nothing is waited
@@ -1723,22 +1563,12 @@ impl Lio {
       let effective_timeout = if queued {
         Some(Duration::ZERO)
       } else {
-        timed!(
-          PROFILE,
-          stats,
-          next_deadline_time,
-          inner_ref.time.wait_timeout(left)
-        )
+        inner_ref.time.wait_timeout(left)
       };
 
       inner_ref.completed.clear();
       let (io, completed) = (&mut inner_ref.io, &mut inner_ref.completed);
-      let waited = timed!(
-        PROFILE,
-        stats,
-        wait_time,
-        io.wait(effective_timeout, completed)
-      );
+      let waited = io.wait(effective_timeout, completed);
       // Queue what the backend reported even if it then failed, so those
       // operations are not lost.
       // Moved in one copy: a `VecDeque` takes a `Vec` as it is, and `append`
@@ -1755,13 +1585,7 @@ impl Lio {
       // `for_each` takes the expiry iterator's `fold`, which skips the
       // per-timer staleness check when no fired timer went stale; `extend`
       // would step it with `next`.
-      timed!(
-        PROFILE,
-        stats,
-        timer_poll_time,
-        inner_ref.time.poll_expired().for_each(|id| ready_timers.push_back(id))
-      );
-      stats.count_timer_expirations(before, inner_ref.ready_timers.len());
+      inner_ref.time.poll_expired().for_each(|id| ready_timers.push_back(id));
 
       if queued {
         break; // It did not wait.
@@ -1789,7 +1613,6 @@ impl Lio {
     // Route what is queued now, not what nested runs queue meanwhile, so
     // handlers that keep producing work cannot keep this run going forever.
     let mut budget = inner_ref.ready_io.len() + inner_ref.ready_timers.len();
-    let loop_started = PROFILE.then(Instant::now);
     let mut batch = Batch { lio: self, current: None };
     let mut processed = 0;
     while budget > 0 {
@@ -1806,19 +1629,10 @@ impl Lio {
         break;
       };
       let routed;
-      (inner, routed) = self
-        .route::<PROFILE>(inner, &mut batch, id, completion, timer, &mut stats);
+      (inner, routed) = self.route(inner, &mut batch, id, completion, timer);
       if routed {
         processed += 1;
-      } else {
-        stats.count_stale_completion();
       }
-    }
-    stats.end_completion_loop(loop_started);
-
-    if PROFILE && let Some(profile) = inner.profile.as_mut() {
-      stats.completions_returned = processed;
-      profile.merge(&stats);
     }
     let waiters = Self::release_capacity(&mut inner);
     // Whether this run left something to drop or a model to poll, which
@@ -1833,24 +1647,18 @@ impl Lio {
   /// the registration's handler runs. Returns the reacquired borrow and
   /// whether the registration still existed.
   #[inline(always)]
-  fn route<'a, const PROFILE: bool>(
+  fn route<'a>(
     &'a self,
     mut inner: RefMut<'a, LioInner>,
     batch: &mut Batch<'_>,
     id: u64,
     completion: Completion,
     timer: bool,
-    stats: &mut LioProfile,
   ) -> (RefMut<'a, LioInner>, bool) {
     if timer {
       inner.time.remove(id);
     }
-    let begun = timed!(
-      PROFILE,
-      stats,
-      completion_store_lookup_time,
-      inner.store.get_mut(id).and_then(|reg| reg.begin_completion())
-    );
+    let begun = inner.store.get_mut(id).and_then(|reg| reg.begin_completion());
     let Some(raw) = begun else {
       // An earlier handler may have cancelled a sleep whose timer already
       // fired. An I/O operation, though, stays in its slot until its
@@ -1865,13 +1673,11 @@ impl Lio {
 
     drop(inner);
     batch.current = Some(id);
-    timed!(PROFILE, stats, completion_on_completion_time, {
-      // SAFETY: the registration was alive above and its operation was just
-      // marked busy, which keeps the slot from being given back. An
-      // abandoned operation's result is still read, so what it produced (an
-      // accepted socket, say) is released.
-      unsafe { raw.complete(completion) }
-    });
+    // SAFETY: the registration was alive above and its operation was just
+    // marked busy, which keeps the slot from being given back. An
+    // abandoned operation's result is still read, so what it produced (an
+    // accepted socket, say) is released.
+    unsafe { raw.complete(completion) };
     batch.current = None;
     let mut inner = self.inner.borrow_mut();
 
@@ -1896,8 +1702,7 @@ impl Lio {
       }
       None if reg.is_spent() => {
         // Dropped by `bury_and_wake` once the driver is not borrowed.
-        timed!(PROFILE, stats, remove_time, Self::retire(inner_ref, id));
-        stats.count_remove();
+        Self::retire(inner_ref, id);
       }
       // An abandoned operation of a model that is still running.
       None => Self::start_waiting_at_home(inner_ref, id),
@@ -1994,50 +1799,6 @@ impl Drop for AbortOp<'_> {
   }
 }
 
-/// Registrations drained from `dying` in one borrow.
-///
-/// Their drops run with the driver not borrowed. Slots already dropped are
-/// released together afterwards. A panic during a drop releases the slot
-/// being dropped and the ones already dropped, and puts the rest back on
-/// `dying` so a later bury drops them.
-struct BuryBatch<'a> {
-  lio: &'a Lio,
-  pending: Vec<Detached>,
-  slots: Vec<u32>,
-  dropping: Option<u32>,
-}
-
-impl Drop for BuryBatch<'_> {
-  fn drop(&mut self) {
-    let Ok(mut inner) = self.lio.inner.try_borrow_mut() else {
-      // The slots leak. Only a panic, already reporting a bug, can leave
-      // the driver borrowed here; panicking again would abort.
-      assert!(
-        std::thread::panicking(),
-        "driver: {} buried registrations are never dropped: the driver is borrowed",
-        self.pending.len()
-      );
-      return;
-    };
-    if let Some(slot) = self.dropping.take() {
-      inner.store.release(slot);
-      inner.burying -= 1;
-    }
-    for slot in self.slots.drain(..) {
-      inner.store.release(slot);
-      inner.burying -= 1;
-    }
-    let n = self.pending.len();
-    inner.burying -= n;
-    if inner.dying.is_empty() {
-      inner.dying = std::mem::take(&mut self.pending);
-    } else {
-      inner.dying.append(&mut self.pending);
-    }
-    Lio::assert_retired_slots_tracked(&inner);
-  }
-}
-
 /// Releases a buried registration's slot, also if dropping it panicked.
 struct ReleaseSlot<'a> {
   lio: &'a Lio,
@@ -2075,59 +1836,18 @@ mod lifecycle_tests;
 
 /// A [`ScriptedBackend`](crate::backend::testing::ScriptedBackend) as a test
 /// scripts it: the kernel under a driver.
-///
-/// The driver hands the backend an operation as it is submitted, so the
-/// kernel has whatever a test has submitted.
 #[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct Kernel {
-  backend: crate::backend::testing::ScriptedBackend,
-}
+pub(crate) type Kernel = crate::backend::testing::ScriptedBackend;
 
+/// A driver over a scripted backend, and its kernel.
 #[cfg(test)]
-impl Kernel {
-  /// The kernel under a driver that was made with a clone of `backend`.
-  pub(crate) fn new(backend: crate::backend::testing::ScriptedBackend) -> Self {
-    Self { backend }
-  }
-
-  /// A driver over a scripted backend, and its kernel.
-  pub(crate) fn with_lio(cap: usize) -> (Self, Lio) {
-    let backend = crate::backend::testing::ScriptedBackend::new();
-    let lio = match Lio::new_with_backend(backend.clone(), cap) {
-      Ok(lio) => lio,
-      Err(err) => panic!("a scripted backend initializes: {err}"),
-    };
-    (Self::new(backend.clone()), lio)
-  }
-
-  pub(crate) fn pushed(&self) -> Vec<u64> {
-    self.backend.pushed()
-  }
-
-  pub(crate) fn in_flight(&self) -> Vec<u64> {
-    self.backend.in_flight()
-  }
-
-  pub(crate) fn op(&self, id: u64) -> Option<crate::backend::op::Op> {
-    self.backend.op(id)
-  }
-
-  pub(crate) fn cancelled(&self) -> Vec<u64> {
-    self.backend.cancelled()
-  }
-
-  pub(crate) fn complete(&self, id: u64, result: isize) {
-    self.backend.complete(id, result);
-  }
-
-  pub(crate) fn complete_all(&self, result: isize) {
-    self.backend.complete_all(result);
-  }
-
-  pub(crate) fn set_stuck(&self, stuck: bool) {
-    self.backend.set_stuck(stuck);
-  }
+pub(crate) fn scripted_lio(cap: usize) -> (Kernel, Lio) {
+  let backend = Kernel::new();
+  let lio = match Lio::new_with_backend(backend.clone(), cap) {
+    Ok(lio) => lio,
+    Err(err) => panic!("a scripted backend initializes: {err}"),
+  };
+  (backend, lio)
 }
 
 #[cfg(test)]
@@ -2137,7 +1857,7 @@ mod tests {
   use crate::backend::{Done, OpKey, Queued, Started};
 
   fn lio(cap: usize) -> (Kernel, Lio) {
-    Kernel::with_lio(cap)
+    scripted_lio(cap)
   }
 
   #[test]
@@ -2365,6 +2085,7 @@ mod tests {
   /// A removed timer can leave its deadline as the earliest of the wheel
   /// slot it shared. Waking then brings nothing, and `run` waits on.
   #[test]
+  #[cfg(feature = "backend_impls")]
   #[cfg_attr(miri, ignore = "needs a real backend")]
   fn a_run_waits_on_past_a_removed_timer_s_deadline() {
     let lio = Lio::new(4).unwrap();
@@ -3018,7 +2739,7 @@ mod tests {
   fn every_operation_lowers_into_its_slot_s_reset_arena() {
     let backend = Lowering::default();
     let lio = Lio::new_with_backend(backend.clone(), 1).unwrap();
-    let kernel = Kernel::new(backend.inner.clone());
+    let kernel = backend.inner.clone();
     for _ in 0..2 {
       crate::api::nop().with_lio(&lio).when_done(|_| {});
       kernel.complete_all(0);

@@ -1,5 +1,5 @@
 # cargo-mutants: change lio's core bookkeeping one mutation at a time and
-# check that some test fails. Backends, the DS simulator and the C FFI are
+# check that some test fails. Backends and the C FFI are
 # left out: their behavior depends on the platform they run on, and their
 # own tests run there.
 examine_globs = [
@@ -15,8 +15,6 @@ examine_globs = [
   "lio/src/api/op.rs",
 ]
 exclude_re = [
-  # Profiling counters have no observable effect on the driver.
-  "LioProfile",
   # TICK_MS is 1, so multiplying and dividing by it are the same.
   "replace \\* with / in ticks_duration",
   # The generation sits above bit 32 and the slot below, so `|` and `^`
@@ -37,7 +35,7 @@ exclude_re = [
   "replace - with / in Clock::earliest_active_deadline",
 ]
 # Each mutant builds and runs these only: the core suites, which drive the
-# scripted backend (`model` also runs one copy on the simulated one). The real-backend integration suites barely touch the
+# scripted backend. The real-backend integration suites barely touch the
 # core and would make up most of every mutant's build and run. (Cargo args
 # reach both the build and the test step; test args only the test step.)
 additional_cargo_args = [

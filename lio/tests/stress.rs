@@ -1,5 +1,5 @@
 //! Stress tests for high-concurrency scenarios.
-
+#![cfg(feature = "backend_impls")]
 #![allow(clippy::expect_fun_call, clippy::unnecessary_mut_passed)]
 
 mod common;

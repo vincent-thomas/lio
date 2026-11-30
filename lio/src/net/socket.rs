@@ -7,7 +7,7 @@ use crate::{
     self, ShutdownHow, SockDomain, SockProto, SockType,
     io::Io,
     ops::{Bind, Connect, Listen, Recv, RecvFrom, Send, Shutdown},
-    resource::{AsResource, FromResource, IntoResource, Resource},
+    resource::Resource,
   },
   buf,
   net::ops::{SocketAccept, SocketNew},
@@ -76,23 +76,7 @@ use crate::{
 /// ```
 pub struct Socket(Resource);
 
-impl IntoResource for Socket {
-  fn into_resource(self) -> Resource {
-    self.0
-  }
-}
-
-impl AsResource for Socket {
-  fn as_resource(&self) -> &Resource {
-    &self.0
-  }
-}
-
-impl FromResource for Socket {
-  fn from_resource(resource: Resource) -> Self {
-    Self(resource)
-  }
-}
+resource_newtype!(Socket(Resource));
 
 impl Socket {
   /// Creates a new socket with the specified domain, type, and protocol.

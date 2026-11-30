@@ -151,24 +151,6 @@ where
   T: OpModel + 'static,
   D: Driver,
 {
-  // /// Block the current thread until the operation completes and return the result.
-  // ///
-  // /// # Deprecated
-  // ///
-  // /// This method is deprecated because it requires someone else to run the event loop
-  // /// (e.g., a background thread calling `lio.run()`). Use `.send()` with manual event
-  // /// loop management, or `.when_done()` for callback-based completion instead.
-  // #[inline]
-  // #[deprecated(
-  //   since = "0.4.0",
-  //   note = "wait() requires external event loop management. Use .send() with manual lio.run() calls or .when_done() instead."
-  // )]
-  // pub fn wait(self) -> T::Result
-  // where
-  //   T::Item: Send,
-  // {
-  //   self.send().recv()
-  // }
   /// Convert the operation into a channel receiver.
   ///
   /// Returns a [`Receiver`] which receives the operation result when complete.
@@ -975,7 +957,7 @@ mod tests {
   }
 
   fn scripted(cap: usize) -> (crate::driver::Kernel, Lio) {
-    crate::driver::Kernel::with_lio(cap)
+    crate::driver::scripted_lio(cap)
   }
 
   /// Counts the clones and wakes of the wakers made by [`counting_waker`].

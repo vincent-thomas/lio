@@ -162,6 +162,7 @@ impl TimeManager {
     self.clock.remove(id)
   }
 
+  #[cfg(test)]
   pub fn advance_by_ticks(&mut self, ticks: u64) {
     if ticks == 0 {
       return;

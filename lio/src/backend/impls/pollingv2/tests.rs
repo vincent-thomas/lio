@@ -412,7 +412,9 @@ mod persistent_registrations {
       let mut this = Box::new(Self {
         bytes: [0; 5],
         read: [RawBufMut::empty()],
-        recv: [MsgBufMut::empty()],
+        // SAFETY: length 0, so the address is never used. It is replaced
+        // below.
+        recv: [unsafe { MsgBufMut::from_raw_parts(NonNull::dangling(), 0) }],
       });
       let start = this.bytes.as_mut_ptr();
       // SAFETY: the region is `bytes`, boxed, which outlives the backend's

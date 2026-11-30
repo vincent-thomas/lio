@@ -6,14 +6,11 @@ use std::{
   path::{Path, PathBuf},
 };
 
-#[cfg(unix)]
-use std::os::unix::ffi::OsStringExt;
-
 use crate::api::{
-  FileMode, FileStat, FileType, OpenFlags, ReadDirBuf, UnlinkKind,
+  FileMode, FileType, OpenFlags, ReadDirBuf, UnlinkKind,
   io::Io,
   ops,
-  resource::{AsResource, FromResource, IntoResource, Resource},
+  resource::{FromResource, Resource},
 };
 use crate::model::{Cx, OpModel, Step};
 use crate::ready;
@@ -35,23 +32,7 @@ const DEFAULT_FILE_MODE: FileMode = match FileMode::from_octal(0o666) {
 /// A regular file resource opened through lio.
 pub struct File(Resource);
 
-impl IntoResource for File {
-  fn into_resource(self) -> Resource {
-    self.0
-  }
-}
-
-impl AsResource for File {
-  fn as_resource(&self) -> &Resource {
-    &self.0
-  }
-}
-
-impl FromResource for File {
-  fn from_resource(resource: Resource) -> Self {
-    Self(resource)
-  }
-}
+resource_newtype!(File(Resource));
 
 impl File {
   /// Reads from a fixed offset into the provided buffer.
@@ -84,23 +65,7 @@ impl File {
 /// An opened directory handle.
 pub struct Directory(Resource);
 
-impl IntoResource for Directory {
-  fn into_resource(self) -> Resource {
-    self.0
-  }
-}
-
-impl AsResource for Directory {
-  fn as_resource(&self) -> &Resource {
-    &self.0
-  }
-}
-
-impl FromResource for Directory {
-  fn from_resource(resource: Resource) -> Self {
-    Self(resource)
-  }
-}
+resource_newtype!(Directory(Resource));
 
 impl Directory {
   /// Opens a directory relative to the current working directory.
@@ -132,7 +97,7 @@ impl DirEntry {
   fn from_view(parent: PathBuf, view: crate::api::DirEntryView<'_>) -> Self {
     Self {
       parent,
-      file_name: os_string_from_bytes(view.name),
+      file_name: ops::os_string_from_bytes(view.name),
       file_type: view.file_type,
       ino: view.ino,
     }
@@ -483,7 +448,7 @@ const REMOVE_DIR_ALL_CONCURRENCY: usize = 16;
 /// Recursive directory-removal operation specialized to return `()`.
 ///
 /// The files of a directory are removed concurrently, up to
-/// [`REMOVE_DIR_ALL_CONCURRENCY`] at a time. Its subdirectories are removed
+/// `REMOVE_DIR_ALL_CONCURRENCY` at a time. Its subdirectories are removed
 /// one after another, so the number of open directories stays the depth of
 /// the tree.
 pub struct RemoveDirAll {
@@ -750,7 +715,9 @@ impl OpModel for ReadLink {
             self.state = ReadLinkState::reading(&self.path, next_len);
           }
           (Ok(_), buf) => {
-            return Step::Done(Ok(PathBuf::from(os_string_from_bytes(&buf))));
+            return Step::Done(Ok(PathBuf::from(ops::os_string_from_bytes(
+              &buf,
+            ))));
           }
           (Err(err), _) => return Step::Done(Err(err)),
         },
@@ -1008,21 +975,6 @@ pub fn remove_dir_all(path: std::ffi::CString) -> Io<RemoveDirAll> {
   Io::from_op(RemoveDirAll::new(path))
 }
 
-#[allow(dead_code)]
-fn _assert_file_stat(_: FileStat) {}
-
-fn os_string_from_bytes(bytes: &[u8]) -> OsString {
-  #[cfg(unix)]
-  {
-    OsString::from_vec(bytes.to_vec())
-  }
-
-  #[cfg(not(unix))]
-  {
-    OsString::from(String::from_utf8_lossy(bytes).into_owned())
-  }
-}
-
 /// `None` if the path contains a NUL byte.
 fn path_to_cstring(path: &std::path::Path) -> Option<CString> {
   CString::new(path.as_os_str().as_encoded_bytes()).ok()
@@ -1080,7 +1032,6 @@ mod open_options_tests {
 
     let backend = ScriptedBackend::new();
     let lio = crate::Lio::new_with_backend(backend.clone(), 1).unwrap();
-    let backend = crate::driver::Kernel::new(backend);
     let result = Rc::new(RefCell::new(None));
     let out = Rc::clone(&result);
     OpenOptions::new()

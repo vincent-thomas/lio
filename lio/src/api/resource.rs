@@ -194,7 +194,7 @@ fn close_owned(raw: RawResource) {
 impl ResourceClose {
   /// Closes nothing.
   ///
-  /// A simulation uses this. The descriptor is not an OS resource.
+  /// For a backend whose descriptors are not OS resources.
   pub const fn noop() -> Self {
     Self { close: noop_close }
   }
@@ -296,7 +296,7 @@ impl Resource {
 
   /// Names this resource without keeping it open.
   #[cfg_attr(
-    not(unix),
+    any(not(unix), not(feature = "backend_impls")),
     allow(dead_code, reason = "used by the readiness poller")
   )]
   pub(crate) fn downgrade(&self) -> WeakResource {
@@ -312,13 +312,13 @@ impl Resource {
 /// the resource's allocation does too, so no other resource can take its
 /// address.
 #[cfg_attr(
-  not(unix),
+  any(not(unix), not(feature = "backend_impls")),
   allow(dead_code, reason = "used by the readiness poller")
 )]
 pub(crate) struct WeakResource(std::sync::Weak<InnerResource>);
 
 #[cfg_attr(
-  not(unix),
+  any(not(unix), not(feature = "backend_impls")),
   allow(dead_code, reason = "used by the readiness poller")
 )]
 impl WeakResource {

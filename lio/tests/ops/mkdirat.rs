@@ -10,17 +10,8 @@ mod common;
 use lio::{
   Lio,
   api::{self, resource::Resource},
-  backend::ds::{DSBackend, DSConfig},
 };
 use std::ffi::CString;
-
-fn new_ds_lio() -> Lio {
-  Lio::new_with_backend(
-    DSBackend::with_config(DSConfig { fault_every: 0, ..DSConfig::default() }),
-    64,
-  )
-  .unwrap()
-}
 
 fn stat_path(
   lio: &mut Lio,
@@ -49,10 +40,8 @@ fn unlink_dir(lio: &mut Lio, path: CString) {
 
 #[test]
 fn test_mkdirat_basic() {
-  let mut lio = new_ds_lio();
-  let path =
-    CString::new(format!("/tmp/lio_test_mkdirat_{}", std::process::id()))
-      .unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("mkdirat");
 
   mkdir(&mut lio, path.clone()).expect("mkdirat should succeed");
 
@@ -64,20 +53,13 @@ fn test_mkdirat_basic() {
 
 #[test]
 fn test_mkdirat_existing_path_fails() {
-  let mut lio = new_ds_lio();
-  let path = CString::new(format!(
-    "/tmp/lio_test_mkdirat_existing_{}",
-    std::process::id()
-  ))
-  .unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let path = common::temp_cpath("mkdirat_existing");
 
   mkdir(&mut lio, path.clone()).unwrap();
 
   let result = mkdir(&mut lio, path.clone());
-  assert_eq!(
-    result.unwrap_err().raw_os_error(),
-    Some(lio::backend::ds::errno::EEXIST)
-  );
+  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
 
   unlink_dir(&mut lio, path);
 }

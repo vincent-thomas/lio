@@ -18,7 +18,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["backend_impls"]
-nightly = []
 unstable_ffi = ["dep:cbindgen"]
 high = []
 backend_impls = ["dep:lio-uring", "dep:lio-wasi"]
@@ -44,6 +43,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_Storage_FileSystem",    # ReadFile, WriteFile, CreateFileW
   "Win32_Networking_WinSock",    # WSARecv, WSASend, AcceptEx, ConnectEx
   "Win32_Security",              # Security attributes for file operations
+  "Win32_Media",                 # timeBeginPeriod, timeEndPeriod
 ] }
 
 [build-dependencies]
@@ -62,7 +62,15 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "io-
 
 [[example]]
 name = "tour"
-required-features = ["high"]
+required-features = ["high", "backend_impls"]
+
+[[example]]
+name = "curl"
+required-features = ["backend_impls"]
+
+[[example]]
+name = "sleep_accuracy"
+required-features = ["backend_impls"]
 
 [[bench]]
 name = "bookkeeping"
@@ -71,7 +79,9 @@ harness = false
 [[bench]]
 name = "backends"
 harness = false
+required-features = ["backend_impls"]
 
 [[bench]]
 name = "vs_tokio"
 harness = false
+required-features = ["backend_impls"]

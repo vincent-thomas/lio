@@ -546,6 +546,7 @@ impl<'a> RawBufMut<'a> {
 unsafe impl Send for RawBufMut<'_> {}
 
 /// Pointer and length shared by the portable buffer descriptors.
+#[cfg_attr(not(feature = "backend_impls"), allow(dead_code))]
 pub(crate) trait ByteSpan {
   fn bytes_ptr(&self) -> *mut u8;
   fn bytes_len(&self) -> usize;
@@ -639,11 +640,6 @@ impl MsgBufMut {
   #[inline]
   pub const fn is_empty(self) -> bool {
     self.len == 0
-  }
-
-  #[inline]
-  pub(crate) const fn empty() -> Self {
-    Self { ptr: NonNull::dangling(), len: 0 }
   }
 
   /// # Safety
@@ -786,7 +782,10 @@ impl OpaqueDrop {
   /// `call(ptr)` drops the allocation `ptr` owns, and it is the only drop of
   /// that allocation.
   // The WASI backend keeps a listing with its directory, not in this slot.
-  #[cfg_attr(target_os = "wasi", allow(dead_code))]
+  #[cfg_attr(
+    any(target_os = "wasi", not(feature = "backend_impls")),
+    allow(dead_code)
+  )]
   pub(crate) const unsafe fn new(call: unsafe fn(*mut ())) -> Self {
     Self { call }
   }
@@ -1269,49 +1268,6 @@ fn descriptor_list<T>(bufs: &[T]) -> (NonNull<T>, usize) {
   (ptr, count)
 }
 
-/// Scratch a [`BorrowedOp::recv_buf`] or [`BorrowedOp::recv_from_buf`] fills
-/// with descriptors of the buffer being received into.
-pub struct RecvSlots {
-  bufs: [MsgBufMut; crate::buf::MAX_IOV_COUNT],
-  count: usize,
-}
-
-impl RecvSlots {
-  /// Empty scratch. [`BorrowedOp::recv_buf`] fills it.
-  pub fn new() -> Self {
-    Self { bufs: [MsgBufMut::empty(); crate::buf::MAX_IOV_COUNT], count: 0 }
-  }
-}
-
-impl Default for RecvSlots {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-/// Scratch a [`BorrowedOp::send_buf`] fills with descriptors of the bytes
-/// being sent.
-pub struct SendSlots {
-  bufs: [MsgBuf; crate::buf::MAX_IOV_COUNT],
-  count: usize,
-}
-
-impl SendSlots {
-  /// Empty scratch. [`BorrowedOp::send_buf`] fills it.
-  pub fn new() -> Self {
-    // SAFETY: length 0 means the dangling address is never read. `send_buf`
-    // overwrites every descriptor it submits.
-    let empty = unsafe { MsgBuf::from_raw_parts(NonNull::dangling(), 0) };
-    Self { bufs: [empty; crate::buf::MAX_IOV_COUNT], count: 0 }
-  }
-}
-
-impl Default for SendSlots {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
 fn branded<'b>(op: Op) -> BorrowedOp<'b> {
   BorrowedOp { op: ManuallyDrop::new(op), owned: true, _lt: PhantomData }
 }
@@ -1403,41 +1359,6 @@ impl<'a> BorrowedOp<'a> {
     branded(Op::Write { fd, iovecs, iov_count, offset, flags })
   }
 
-  /// Receives into `buf`, recording the descriptors in `slots`.
-  ///
-  /// # Panics
-  ///
-  /// Panics if `buf` exposes no regions. A message needs at least one
-  /// descriptor.
-  pub fn recv_buf<B: crate::buf::IoBufMutVec>(
-    fd: Resource,
-    buf: &'a mut B,
-    slots: &'a mut RecvSlots,
-    flags: RecvFlags,
-  ) -> Self {
-    fill_recv_slots(buf, slots);
-    let msg = MsgRecv::new(&slots.bufs[..slots.count]);
-    branded(Op::Recv { fd, msg, flags })
-  }
-
-  /// Receives into `buf` and writes the sender address to `from`.
-  ///
-  /// # Panics
-  ///
-  /// As [`recv_buf`](Self::recv_buf).
-  pub fn recv_from_buf<B: crate::buf::IoBufMutVec>(
-    fd: Resource,
-    buf: &'a mut B,
-    slots: &'a mut RecvSlots,
-    from: &'a mut SocketAddrBuf,
-    flags: RecvFlags,
-  ) -> Self {
-    fill_recv_slots(buf, slots);
-    let msg =
-      MsgRecv::with_from(&slots.bufs[..slots.count], NonNull::from(from));
-    branded(Op::Recv { fd, msg, flags })
-  }
-
   /// Receives into `bufs`. Each descriptor borrows the bytes it names.
   ///
   /// # Panics
@@ -1449,23 +1370,6 @@ impl<'a> BorrowedOp<'a> {
     flags: RecvFlags,
   ) -> Self {
     branded(Op::Recv { fd, msg: MsgRecv::new(as_msg_buf_mut(bufs)), flags })
-  }
-
-  /// Sends `buf`, recording the descriptors in `slots`.
-  ///
-  /// # Panics
-  ///
-  /// Panics if `buf` exposes no regions.
-  pub fn send_buf<B: crate::buf::IoBufVec>(
-    fd: Resource,
-    buf: &'a B,
-    slots: &'a mut SendSlots,
-    to: Option<SocketAddr>,
-    flags: SendFlags,
-  ) -> Self {
-    fill_send_slots(buf, slots);
-    let msg = MsgSend::new(&slots.bufs[..slots.count], to);
-    branded(Op::Send { fd, msg, flags })
   }
 
   /// Sends `bufs`. Each descriptor borrows the bytes it names.
@@ -1684,38 +1588,4 @@ fn as_msg_buf_mut<'a>(bufs: &'a [BorrowedMsgBufMut<'a>]) -> &'a [MsgBufMut] {
 
 fn nonnull_mut<T>(buf: &mut [T]) -> NonNull<T> {
   if buf.is_empty() { NonNull::dangling() } else { NonNull::from(&mut buf[0]) }
-}
-
-fn fill_recv_slots(
-  buf: &mut impl crate::buf::IoBufMutVec,
-  slots: &mut RecvSlots,
-) {
-  let mut regions = crate::buf::IoSlicesMut::new();
-  buf.bufs_mut(&mut regions);
-  let count = regions.len();
-  assert!(count > 0, "recv requires at least one buffer");
-  for (slot, region) in slots.bufs.iter_mut().zip(regions) {
-    let len = region.len();
-    let ptr = NonNull::from(region).cast();
-    // SAFETY: `region` borrows `buf`, and the `BorrowedOp` this fills borrows
-    // both `buf` and `slots` until the backend is finished with the op. The
-    // pointer stays inside that allocation; `len` is the region's length.
-    *slot = unsafe { MsgBufMut::from_raw_parts(ptr, len) };
-  }
-  slots.count = count;
-}
-
-fn fill_send_slots(buf: &impl crate::buf::IoBufVec, slots: &mut SendSlots) {
-  let count = buf.buf_count().min(crate::buf::MAX_IOV_COUNT);
-  assert!(count > 0, "send requires at least one buffer");
-  for (slot, bytes) in slots.bufs.iter_mut().zip((0..count).map(|i| buf.buf(i)))
-  {
-    // SAFETY: `bytes` borrows `buf`, and the `BorrowedOp` this fills borrows
-    // `buf` and `slots` for the submission. The descriptor only copies the
-    // address and length.
-    *slot = unsafe {
-      MsgBuf::from_raw_parts(NonNull::from(bytes).cast(), bytes.len())
-    };
-  }
-  slots.count = count;
 }

@@ -12,9 +12,8 @@ use bumpalo::Bump;
 use lio_uring::{
   Entry, Errno, LioUring, SqeFlags,
   operation::{
-    Accept, AsyncCancel, Bind, Connect, Fsync, LinkAt, Listen, MkDirAt, Nop,
-    OpenAt, Readv, Recv, RecvMsg, RenameAt, Send, SendMsg, Shutdown, Socket,
-    SymlinkAt, UnlinkAt, Writev,
+    Accept, AsyncCancel, Bind, Connect, Fsync, Listen, Nop, OpenAt, Readv,
+    Recv, RecvMsg, Send, SendMsg, Shutdown, Socket, Writev,
   },
 };
 
@@ -452,7 +451,6 @@ pub struct IoUring {
   deferred_completions: bool,
   /// The requests the ring has, by the key that is their `user_data`.
   pending: PerOp<PendingOp>,
-  profile: Option<IoUringProfile>,
   /// What an operation is lowered to while it is attempted: nothing in it
   /// outlives the attempt.
   scratch: Bump,
@@ -625,35 +623,9 @@ impl ColdFiles {
   }
 }
 
-#[derive(Debug, Default)]
-struct IoUringProfile {
-  started_ops: usize,
-  refused_ops: usize,
-  nop_ops: usize,
-  immediate_ops: usize,
-  submitted_ops: usize,
-  lower_time: Duration,
-  immediate_time: Duration,
-  push_time: Duration,
-}
-
 impl Drop for IoUring {
   fn drop(&mut self) {
     self.drain_in_flight();
-    let Some(profile) = &self.profile else {
-      return;
-    };
-    eprintln!(
-      "io_uring-profile started_ops={} refused_ops={} nop_ops={} immediate_ops={} submitted_ops={} lower_ms={:.3} immediate_ms={:.3} push_ms={:.3}",
-      profile.started_ops,
-      profile.refused_ops,
-      profile.nop_ops,
-      profile.immediate_ops,
-      profile.submitted_ops,
-      profile.lower_time.as_secs_f64() * 1000.0,
-      profile.immediate_time.as_secs_f64() * 1000.0,
-      profile.push_time.as_secs_f64() * 1000.0,
-    );
   }
 }
 
@@ -1067,53 +1039,9 @@ impl IoUring {
           .mode(crate::backend::native::file_mode(*mode))
           .build()
       }
-      Op::UnlinkAt { dir_fd, kind, .. } => {
-        let flags = match kind {
-          crate::backend::op::UnlinkKind::File => 0,
-          crate::backend::op::UnlinkKind::Directory => libc::AT_REMOVEDIR,
-        };
-        UnlinkAt::new(dir_fd.as_raw_fd(), state.path1.as_ptr())
-          .flags(flags)
-          .build()
-      }
-      Op::RenameAt { old_dir_fd, new_dir_fd, .. } => {
-        let Some(path2) = state.path2.as_ref() else {
-          unreachable!("RenameAt must have path2");
-        };
-        RenameAt::new(
-          old_dir_fd.as_raw_fd(),
-          state.path1.as_ptr(),
-          new_dir_fd.as_raw_fd(),
-          path2.as_ptr(),
-        )
-        .build()
-      }
-      Op::MkdirAt { dir_fd, mode, .. } => {
-        MkDirAt::new(dir_fd.as_raw_fd(), state.path1.as_ptr())
-          .mode(crate::backend::native::file_mode(*mode))
-          .build()
-      }
-      Op::LinkAt { kind, source_dir_fd, new_dir_fd, .. } => {
-        let Some(path2) = state.path2.as_ref() else {
-          unreachable!("LinkAt must have path2");
-        };
-        match kind {
-          LinkKind::Hard => LinkAt::new(
-            source_dir_fd.as_raw_fd(),
-            state.path1.as_ptr(),
-            new_dir_fd.as_raw_fd(),
-            path2.as_ptr(),
-          )
-          .build(),
-          LinkKind::Soft => SymlinkAt::new(
-            new_dir_fd.as_raw_fd(),
-            state.path1.as_ptr(),
-            path2.as_ptr(),
-          )
-          .build(),
-        }
-      }
-      _ => unreachable!("create_path_entry called with non-path operation"),
+      // `path_here` performs every other path operation before it would
+      // reach the ring.
+      _ => unreachable!("only an open reaches the ring as a path operation"),
     }
   }
 
@@ -1779,8 +1707,6 @@ impl IoBackend for IoUring {
       self.ring().supports_opcodes(&[Send::CODE, Recv::CODE]);
     self.needs_submit = false;
     self.pending = PerOp::new(cap);
-    self.profile =
-      std::env::var_os("LIO_PROFILE").map(|_| IoUringProfile::default());
     Ok(())
   }
 
@@ -1790,25 +1716,13 @@ impl IoBackend for IoUring {
     step_bump: &mut Bump,
     done: &mut Done<'_>,
   ) -> Started {
-    let profiling = self.profile.is_some();
-    if let Some(profile) = self.profile.as_mut() {
-      profile.started_ops += 1;
-    }
-
-    let lower_started = profiling.then(Instant::now);
     let lowered =
       LoweredState::lower_in(queued.as_op(), step_bump, self.single_socket);
-    if let (Some(started), Some(profile)) = (lower_started, &mut self.profile) {
-      profile.lower_time += started.elapsed();
-    }
     let refused = match &lowered {
       Err(err) => Some(-(err.raw_os_error().unwrap_or(libc::EIO) as isize)),
       Ok(_) => Self::validate_op(queued.as_op()),
     };
     let (Ok(lowered), None) = (lowered, refused) else {
-      if let Some(profile) = self.profile.as_mut() {
-        profile.refused_ops += 1;
-      }
       return queued.refuse(refused.unwrap_or(-(libc::EIO as isize)));
     };
 
@@ -1816,17 +1730,11 @@ impl IoBackend for IoUring {
     let attempted = queued.was_attempted();
     let (started, key, op) = queued.begin();
     if matches!(op, Op::Nop) {
-      if let Some(profile) = self.profile.as_mut() {
-        profile.nop_ops += 1;
-      }
       Self::finish_here(done, key, 0);
       return started;
     }
 
     if let LoweredState::Stat(mut state) = lowered {
-      if let Some(profile) = self.profile.as_mut() {
-        profile.immediate_ops += 1;
-      }
       // SAFETY: `state` points into the step arena, which outlives this
       // call, and nothing else refers to it.
       let result = Self::stat_here(op, unsafe { state.as_mut() });
@@ -1836,24 +1744,11 @@ impl IoBackend for IoUring {
 
     if !attempted && let Some(result) = Self::here(&mut self.tries, op, lowered)
     {
-      if let Some(profile) = self.profile.as_mut() {
-        profile.immediate_ops += 1;
-      }
       Self::finish_here(done, key, result);
       return started;
     }
 
-    let immediate_started = profiling.then(Instant::now);
-    let immediate = Self::execute_immediate(op);
-    if let (Some(started), Some(profile)) =
-      (immediate_started, &mut self.profile)
-    {
-      profile.immediate_time += started.elapsed();
-    }
-    if let Some(result) = immediate {
-      if let Some(profile) = self.profile.as_mut() {
-        profile.immediate_ops += 1;
-      }
+    if let Some(result) = Self::execute_immediate(op) {
       let result = match result {
         Ok(value) => value,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
@@ -1862,7 +1757,6 @@ impl IoBackend for IoUring {
       return started;
     }
 
-    let push_started = profiling.then(Instant::now);
     lowered.prepare();
     // An open reaches the ring only when its try missed the kernel's path
     // cache (see `Tries`). The ring would look in that cache again before
@@ -1891,12 +1785,6 @@ impl IoBackend for IoUring {
     let op = mem::replace(op, Op::Nop);
     self.pending.insert(key, PendingOp { op, lowered });
     self.needs_submit = true;
-    if let Some(profile) = self.profile.as_mut() {
-      profile.submitted_ops += 1;
-      if let Some(started) = push_started {
-        profile.push_time += started.elapsed();
-      }
-    }
     started
   }
 

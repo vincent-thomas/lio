@@ -7,7 +7,7 @@
 ///
 /// ```ignore
 /// doc_op! {
-///     // Optional: short one-sentence description
+///     // Required: short one-sentence description
 ///     short: "Brief description.",
 ///
 ///     // Optional: syscall reference
@@ -76,17 +76,6 @@
 /// }
 /// // Generates: "Waits for a specified duration."
 /// ```
-///
-/// No short, no syscall (passthrough):
-/// ```ignore
-/// doc_op! {
-///     /// Custom documentation here.
-///     pub fn custom_fn() -> io::Result<()> {
-///         // implementation
-///     }
-/// }
-/// // Generates: Just the user's docs
-/// ```
 macro_rules! doc_op {
     // Variant 1: With short description, syscall, and doc link
     (
@@ -123,34 +112,6 @@ macro_rules! doc_op {
     ) => {
         #[doc = $short]
         #[inline]
-        $($rest)*
-    };
-
-    // Variant 4: With syscall and doc link (no short)
-    (
-        syscall: $syscall:literal,
-        doc_link: $url:literal,
-
-        $($rest:tt)*
-    ) => {
-        #[doc = concat!("\n\nEquivalent to the [`", $syscall, "`](", $url, ") syscall.\n")]
-        $($rest)*
-    };
-
-    // Variant 5: With syscall only (no link, no short)
-    (
-        syscall: $syscall:literal,
-
-        $($rest:tt)*
-    ) => {
-        #[doc = concat!("\n\nEquivalent to the `", $syscall, "` syscall.\n")]
-        $($rest)*
-    };
-
-    // Variant 6: No syscall, no short - just pass through
-    (
-        $($rest:tt)*
-    ) => {
         $($rest)*
     };
 }
@@ -198,6 +159,10 @@ macro_rules! action_lent {
 /// until it is polled, and the [`Cx`](crate::model::Cx) method that then
 /// starts it.
 ///
+/// `= cx.method` names that method. `= status Op::X { .. }` stands for a
+/// method that only submits that op, which points at no memory, and
+/// reports whether it succeeded.
+///
 /// The generated type is an [`OpModel`](crate::model::OpModel) whose `poll`
 /// calls that method.
 macro_rules! leaf {
@@ -206,6 +171,23 @@ macro_rules! leaf {
     [$($generics:tt)*] $vis:vis struct $name:ident $(<$param:ident>)? (
       $($arg:ident : $ty:ty),* $(,)?
     ) -> $item:ty = cx.$method:ident
+  ) => {
+    leaf!(@type [$(#[$meta])*] [$($generics)*] $vis $name [$($param)?]
+      [$($arg: $ty),*] $item, |cx| cx.$method($($arg),*));
+  };
+  (
+    $(#[$meta:meta])*
+    [$($generics:tt)*] $vis:vis struct $name:ident $(<$param:ident>)? (
+      $($arg:ident : $ty:ty),* $(,)?
+    ) -> $item:ty = status $op:expr
+  ) => {
+    leaf!(@type [$(#[$meta])*] [$($generics)*] $vis $name [$($param)?]
+      [$($arg: $ty),*] $item, |cx| cx.status($op));
+  };
+  (
+    @type [$(#[$meta:meta])*] [$($generics:tt)*] $vis:vis $name:ident
+    [$($param:ident)?] [$($arg:ident : $ty:ty),*] $item:ty,
+    |$cx:ident| $start:expr
   ) => {
     $(#[$meta])*
     $vis struct $name<$($generics)*> {
@@ -227,7 +209,55 @@ macro_rules! leaf {
         &mut self,
         cx: &mut $crate::model::Cx<'_>,
       ) -> $crate::model::Step<Self::Item> {
-        self.state.poll(cx, |cx, ($($arg,)*)| cx.$method($($arg),*))
+        self.state.poll(cx, |$cx, ($($arg,)*)| $start)
+      }
+    }
+  };
+}
+
+/// Implements [`IntoResource`](crate::api::resource::IntoResource),
+/// [`AsResource`](crate::api::resource::AsResource) and
+/// [`FromResource`](crate::api::resource::FromResource) for a newtype over a
+/// `Resource`, or over another newtype that has them.
+#[cfg(feature = "high")]
+macro_rules! resource_newtype {
+  ($ty:ident(Resource)) => {
+    impl crate::api::resource::IntoResource for $ty {
+      fn into_resource(self) -> crate::api::resource::Resource {
+        self.0
+      }
+    }
+
+    impl crate::api::resource::AsResource for $ty {
+      fn as_resource(&self) -> &crate::api::resource::Resource {
+        &self.0
+      }
+    }
+
+    impl crate::api::resource::FromResource for $ty {
+      fn from_resource(resource: crate::api::resource::Resource) -> Self {
+        Self(resource)
+      }
+    }
+  };
+  ($ty:ident($inner:ident)) => {
+    impl crate::api::resource::IntoResource for $ty {
+      fn into_resource(self) -> crate::api::resource::Resource {
+        crate::api::resource::IntoResource::into_resource(self.0)
+      }
+    }
+
+    impl crate::api::resource::AsResource for $ty {
+      fn as_resource(&self) -> &crate::api::resource::Resource {
+        crate::api::resource::AsResource::as_resource(&self.0)
+      }
+    }
+
+    impl crate::api::resource::FromResource for $ty {
+      fn from_resource(resource: crate::api::resource::Resource) -> Self {
+        Self(<$inner as crate::api::resource::FromResource>::from_resource(
+          resource,
+        ))
       }
     }
   };

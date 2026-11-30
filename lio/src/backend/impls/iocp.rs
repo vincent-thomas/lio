@@ -38,6 +38,9 @@ use windows_sys::Win32::Foundation::{
   ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, FALSE, GetLastError, HANDLE,
   INVALID_HANDLE_VALUE, NO_ERROR, TRUE, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Media::{
+  TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod,
+};
 use windows_sys::Win32::Networking::WinSock as ws;
 use windows_sys::Win32::Storage::FileSystem::{
   BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
@@ -292,6 +295,9 @@ pub struct Iocp {
   pool: Option<BlockingPool>,
   /// Jobs handed to the pool whose results have not been reaped yet.
   blocking_in_flight: usize,
+  /// Whether `init` raised the process's timer resolution, which `drop`
+  /// then lowers again.
+  fine_timer: bool,
 }
 
 impl Default for Iocp {
@@ -304,6 +310,7 @@ impl Default for Iocp {
       connect_ex: None,
       pool: None,
       blocking_in_flight: 0,
+      fine_timer: false,
     }
   }
 }
@@ -985,6 +992,10 @@ impl Iocp {
 
 impl Drop for Iocp {
   fn drop(&mut self) {
+    if self.fine_timer {
+      // SAFETY: pairs the `timeBeginPeriod(1)` that `init` made.
+      unsafe { timeEndPeriod(1) };
+    }
     if self.port.is_null() {
       return;
     }
@@ -1055,6 +1066,13 @@ impl IoBackend for Iocp {
       unsafe { CloseHandle(self.port) };
     }
     self.port = port;
+    // A timed wait on the port ends on a timer tick, 15.6 ms apart by
+    // default, so a timer could fire up to that late. 1 ms ticks bound it
+    // as epoll and kqueue do. Without them waits are only coarser.
+    // SAFETY: takes no pointers; `drop` makes the matching end call.
+    if !self.fine_timer && unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR {
+      self.fine_timer = true;
+    }
     self.in_flight = HashSet::with_capacity(cap);
     self.by_key = PerOp::new(cap);
     self.entries = Vec::with_capacity(MAX_ENTRIES);

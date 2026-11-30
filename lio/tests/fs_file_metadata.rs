@@ -1,4 +1,4 @@
-#![cfg(feature = "high")]
+#![cfg(all(feature = "high", feature = "backend_impls"))]
 
 use std::ffi::CString;
 
