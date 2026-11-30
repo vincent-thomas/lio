@@ -1773,14 +1773,18 @@ impl Wasi {
       if tcp.owner != self.id {
         return fail(libc::EBADF);
       }
+      // WASI rejects 0. A negative backlog is not a size.
+      let size = u64::try_from(backlog).unwrap_or(1).max(1);
       if tcp.listener.is_some() {
-        // Listening twice only changes the backlog, as on POSIX.
-        return 0;
+        // Listening twice only changes the backlog, as on POSIX. The
+        // host applies that while the socket is already listening.
+        return match tcp.socket.set_listen_backlog_size(size) {
+          Ok(()) => 0,
+          Err(error) => fail(socket_errno(&error)),
+        };
       }
       // A hint: a host that does not take it still listens.
-      let _ = tcp
-        .socket
-        .set_listen_backlog_size(u64::try_from(backlog).unwrap_or(1).max(1));
+      let _ = tcp.socket.set_listen_backlog_size(size);
       match tcp.socket.listen() {
         Ok(connections) => {
           tcp.listener = Some(self.steps.set.add_listener(connections));
