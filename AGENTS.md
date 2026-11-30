@@ -45,45 +45,77 @@ contract (`backend::op`) stays pure data.
 
 ## Tiger Style
 
-`lio` follows a subset of TigerBeetle's Tiger Style. Read
-[docs/TIGER_STYLE.md](docs/TIGER_STYLE.md) before writing code here: it is
-the original, unedited, copied from TigerBeetle at commit
+`lio` follows TigerBeetle's Tiger Style, all of it:
+[docs/TIGER_STYLE.md](docs/TIGER_STYLE.md). Read it before writing code
+here. It is the original, unedited, copied from TigerBeetle at commit
 `0aeb306561365e21b97775c729bfc439f6c16d72` under the Apache License 2.0
-([docs/TIGER_STYLE.LICENSE](docs/TIGER_STYLE.LICENSE)). Do not edit it;
-where lio departs from it, this section says so. CI enforces what it can;
-the rest is for review.
+([docs/TIGER_STYLE.LICENSE](docs/TIGER_STYLE.LICENSE)); do not edit it.
 
-- **Functions stay under 70 lines.** `clippy::too_many_lines` is denied in
-  `lio` with the threshold at 70 (`clippy.toml`). Split long functions by
-  pushing `if`s up and `for`s down: the parent keeps the branching and the
-  state changes; helpers do branch-free work and return what they computed.
-  A helper that serves one function is named after it
+The only parts that do not apply are the ones about Zig itself, listed
+below. Everything else binds new and changed code, read in Rust terms.
+Existing code that falls short is brought up to it as it is touched; the
+known gaps are listed at the end.
+
+### Does not apply (Zig only)
+
+- The Zig toolchain: `zig fmt`, `zig build`, and writing scripts in Zig.
+  Read them as `cargo fmt`, `cargo`, and scripts in Rust.
+- Zig syntax in the examples: `@This()` at the end of a struct's types,
+  `defer` placement, `@prefetch`, `!T` and `?T`.
+- Acronym capitalization (`VSRState`): Rust's naming lints want
+  `VsrState`, and the compiler wins.
+
+### In Rust terms
+
+- **Assertions:** `assert!`, `assert_eq!`, `assert_ne!`, never
+  `debug_assert!`. Compile-time assertions are
+  `const _: () = assert!(..);`. One condition per assertion; an
+  implication is `if a { assert!(b) }`. Assertions are for programmer
+  errors; anything the OS, a caller or a peer can cause is a handled
+  error. Keep them O(1) on hot paths.
+- **Function length:** at most 70 lines. Split by pushing `if`s up and
+  `for`s down; name a helper that serves one function after it
   (`submit` -> `submit_read`).
-- **Assert, and assert often.** Arguments, return values, preconditions,
-  postconditions and invariants. Pair them: check a property where it is
-  written and again where it is read. Assert the negative space too (a stale
-  key does not resolve). Assertions are for programmer errors only; anything
-  the OS, the user or a peer can cause is a handled error. Keep them O(1) on
-  hot paths. Relations between constants go in `const _: () = assert!(..);`.
-- **One condition per assertion.** `assert!(a); assert!(b);`, never
-  `assert!(a && b)` or `assert!(a || b)`: a failure must say which half
-  broke. Write an implication as `if a { assert!(b) }`.
-  `scripts/no-compound-assert.sh` (`mise run no-compound-assert`) rejects
-  compound assertions in `lio/`.
-- **Every loop is bounded.** Where a real bound exists (a capacity, a queue
-  depth, the number of states in a state machine), iterate to it and treat
-  running past it as `unreachable!`. Where the bound is outside lio (the
-  kernel, the caller, the length of a file), say so in a comment and, where
-  it means something, assert that each pass makes progress. Never invent a
-  cap that a legitimate workload could hit.
-- **Qualifiers go last in names**, most significant first: `IOV_COUNT_MAX`,
-  `FILE_OFFSET_MAX`, `deadline_ms`, not `MAX_IOV_COUNT`. No new
-  abbreviations: `count`, `index`, `length`, `source`, `target`.
+- **Bounded loops:** iterate to a real bound (a capacity, a queue depth,
+  the number of states) and treat running past it as `unreachable!`.
+  Where the bound is outside lio (the kernel, the caller, a file's
+  length), say so in a comment and assert progress where it means
+  something. Never invent a cap a legitimate workload could hit.
+- **Explicitly sized types:** `u32`/`u64` for counts, sizes, offsets and
+  ids that are stored or passed around. `usize` only where Rust demands it
+  (indexing, slice lengths), converted at that boundary.
+- **Static allocation:** allocate at startup, sized by explicit limits
+  (the driver's capacity); nothing allocates per operation after that.
+  The pluggable allocator (see Design philosophy) is how lio gets there.
+- **Passing large values:** a value over 16 bytes that is not meant to
+  be copied is passed as `&T`.
+- **Division:** show intent: `assert_eq!(a % b, 0)` before an exact
+  division, `/` for floor, `div_ceil` for ceiling.
+- **Dependencies:** none new. `libc` and `windows-sys` are the OS
+  interface, as Zig's std is for TigerBeetle.
+- **Scripts:** in Rust, not shell.
+- **Formatting:** 4-space indent, 100 columns, through `rustfmt.toml`.
 
-Not adopted, deliberately: Tiger's formatting (rustfmt stays at 2 spaces and
-80 columns), replacing `usize` (Rust indexes with it), static allocation
-(allocation is to become a pluggable interface instead, see above), zero
-dependencies, and scripts in the project's own language.
+### Enforced by CI
+
+- `clippy::too_many_lines` is denied in `lio` at 70 (`clippy.toml`).
+- `scripts/no-compound-assert.sh` (`mise run no-compound-assert`) rejects
+  `assert!(a && b)` and `assert!(a || b)` in `lio/`.
+- `scripts/no-debug-assert.sh` rejects `debug_assert!`.
+
+### Known gaps in existing code
+
+- `rustfmt.toml` is still 2 spaces and 80 columns.
+- Assertions: the core (slot pool, op table, store, registration, timer
+  wheel, driver, api layer) has had an assertion pass; the rest of the
+  crate is well under two per function.
+- `usize` is used for counts and lengths throughout.
+- lio still allocates after startup.
+- `bumpalo` is a dependency.
+- The scripts in `scripts/` are shell.
+- Not yet audited: options structs for arguments that can be mixed up,
+  callbacks last, `index`/`count`/`size` naming, comment style, and
+  splitting compound conditions outside assertions.
 
 ## Testing contract
 
