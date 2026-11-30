@@ -1,5 +1,3 @@
-mod clock;
-
 use crate::{
   Lio,
   time::{self, TimeManager},
