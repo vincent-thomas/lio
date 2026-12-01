@@ -807,6 +807,10 @@ mod tests {
           pool.has_free_slot(),
           model.live.len() + model.retired.len() < cap
         );
+        let free_count = cap - (model.live.len() + model.retired.len());
+        for need in 0..=(cap + 1) {
+          assert_eq!(pool.has_free_slots(need), need <= free_count);
+        }
         for &(key, mut value) in &model.live {
           assert!(pool.contains(key));
           assert_eq!(pool.get_mut(key), Some(&mut value));
@@ -825,6 +829,40 @@ mod tests {
       ) {
         run(cap, steps);
       }
+    }
+
+    #[test]
+    fn has_free_slots_counts_bump_and_free_list_accurately() {
+      // cap=6, allocate 3, remove 1 -> bump_free=3, free_list=1, total_free=4.
+      let mut pool: SlotPool<u32> = SlotPool::with_capacity(6, || 0);
+      let (k0, _) = pool.allocate_with(|s| *s = 0).unwrap();
+      let (k1, _) = pool.allocate_with(|s| *s = 1).unwrap();
+      let (k2, _) = pool.allocate_with(|s| *s = 2).unwrap();
+      assert!(pool.has_free_slots(3));
+      assert!(!pool.has_free_slots(4));
+      assert_eq!(pool.remove_with(k0, |s| *s), Some(0));
+      for need in 0..=4 {
+        assert!(pool.has_free_slots(need), "expected {need} free slots");
+      }
+      assert!(!pool.has_free_slots(5));
+      assert_eq!(pool.remove_with(k1, |s| *s), Some(1));
+      assert!(pool.has_free_slots(5));
+      assert!(!pool.has_free_slots(6));
+      assert_eq!(pool.remove_with(k2, |s| *s), Some(2));
+      assert!(pool.has_free_slots(6));
+      assert!(!pool.has_free_slots(7));
+
+      // Fill completely (bump_free=0), then free two via the free list.
+      let mut keys = Vec::new();
+      for i in 0..6u32 {
+        keys.push(pool.allocate_with(|s| *s = i).unwrap().0);
+      }
+      assert!(!pool.has_free_slots(1));
+      assert!(pool.has_free_slots(0));
+      pool.remove_with(keys[0], |_| ());
+      pool.remove_with(keys[1], |_| ());
+      assert!(pool.has_free_slots(2));
+      assert!(!pool.has_free_slots(3));
     }
   }
 }

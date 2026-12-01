@@ -1920,14 +1920,14 @@ impl Lio {
           (inner, _) = self.poll_begun(inner, waiter, begun);
         }
       }
-      None if !more && reg.is_spent() => {
+      None if reg.is_spent() => {
         // Dropped by `bury_and_wake` once the driver is not borrowed.
         Self::retire(inner_ref, id);
       }
       // An abandoned operation of a model that is still running (or an
-      // abandoned multishot op waiting for its terminal CQE).
-      None if !more => Self::start_waiting_at_home(inner_ref, id),
-      None => {}
+      // abandoned multishot op whose lease is still held until its terminal
+      // completion).
+      None => Self::start_waiting_at_home(inner_ref, id),
     }
     (inner, true)
   }
@@ -3758,5 +3758,244 @@ mod tests {
     backend.complete_all(0);
     lio.try_run().unwrap();
     assert!(dropped.get());
+  }
+
+  #[derive(Clone)]
+  struct MultiState {
+    direct: bool,
+    chains: bool,
+    multishot: bool,
+    slot: Option<u32>,
+    reserve: bool,
+    released: Vec<u32>,
+    closed: Vec<u32>,
+    cancelled: Vec<crate::backend::OpKey>,
+    in_flight: Vec<crate::backend::OpKey>,
+    script: Vec<(crate::backend::OpKey, isize, bool)>,
+  }
+
+  struct MultiBackend(Rc<RefCell<MultiState>>);
+
+  impl crate::backend::IoBackend for MultiBackend {
+    fn init(&mut self, _: usize) -> io::Result<()> {
+      Ok(())
+    }
+    fn resource_close(&self) -> crate::api::resource::ResourceClose {
+      crate::api::resource::ResourceClose::noop()
+    }
+    fn start(
+      &mut self,
+      op: crate::backend::Queued<'_>,
+      _: &mut Bump,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      let (started, key, _) = op.begin();
+      self.0.borrow_mut().in_flight.push(key);
+      started
+    }
+    fn cancel(
+      &mut self,
+      key: crate::backend::OpKey,
+      _: &mut crate::backend::Done<'_>,
+    ) {
+      self.0.borrow_mut().cancelled.push(key);
+    }
+    fn wait(
+      &mut self,
+      _: Option<Duration>,
+      done: &mut crate::backend::Done<'_>,
+    ) -> io::Result<()> {
+      let items = std::mem::take(&mut self.0.borrow_mut().script);
+      for (key, res, more) in items {
+        // SAFETY: tests submit `Op::Nop`, which borrows no caller memory.
+        unsafe {
+          if more {
+            done.more(key, res);
+          } else {
+            done.complete(key, res);
+          }
+        }
+      }
+      Ok(())
+    }
+    fn supports_direct_fds(&self) -> bool {
+      self.0.borrow().direct
+    }
+    fn supports_chains(&self) -> bool {
+      self.0.borrow().chains
+    }
+    fn supports_multishot_accept(&self) -> bool {
+      self.0.borrow().multishot
+    }
+    fn alloc_fixed_slot(&mut self) -> Option<u32> {
+      self.0.borrow().slot
+    }
+    fn release_fixed_slot(&mut self, slot: u32) {
+      self.0.borrow_mut().released.push(slot);
+    }
+    fn close_fixed_slot(&mut self, slot: u32) {
+      self.0.borrow_mut().closed.push(slot);
+    }
+    fn reserve_sqes(&mut self, _: usize) -> bool {
+      self.0.borrow().reserve
+    }
+  }
+
+  #[test]
+  fn lio_forwards_backend_capabilities_and_checks_free_slots() {
+    let state = Rc::new(RefCell::new(MultiState {
+      direct: true,
+      chains: true,
+      multishot: true,
+      slot: Some(7),
+      reserve: true,
+      released: Vec::new(),
+      closed: Vec::new(),
+      cancelled: Vec::new(),
+      in_flight: Vec::new(),
+      script: Vec::new(),
+    }));
+    let lio = Lio::new_with_backend(MultiBackend(state.clone()), 2).unwrap();
+    assert!(lio.supports_direct_fds());
+    assert!(lio.supports_chains());
+    assert!(lio.supports_multishot_accept());
+    assert_eq!(lio.alloc_fixed_slot(), Some(7));
+    assert!(lio.reserve_sqes(3));
+    lio.release_fixed_slot(7);
+    lio.close_fixed_slot(9);
+    assert_eq!(state.borrow().released, vec![7]);
+    assert_eq!(state.borrow().closed, vec![9]);
+
+    {
+      let mut s = state.borrow_mut();
+      s.direct = false;
+      s.chains = false;
+      s.multishot = false;
+      s.slot = None;
+      s.reserve = false;
+    }
+    assert!(!lio.supports_direct_fds());
+    assert!(!lio.supports_chains());
+    assert!(!lio.supports_multishot_accept());
+    assert_eq!(lio.alloc_fixed_slot(), None);
+    assert!(!lio.reserve_sqes(3));
+
+    // `has_free_slots` requires BOTH an empty overflow queue AND free store slots.
+    assert!(lio.has_free_slots(2));
+    assert!(!lio.has_free_slots(3));
+    let _a = lio.spawn(Nop::new(), |_| true);
+    let _b = lio.spawn(Nop::new(), |_| true);
+    let _queued = lio.spawn(Nop::new(), |_| true);
+    assert!(!lio.has_free_slots(0));
+  }
+
+  struct CancelInPlace {
+    ticket: Option<crate::model::Ticket<isize>>,
+  }
+
+  impl crate::model::OpModel for CancelInPlace {
+    type Item = isize;
+    fn poll(
+      &mut self,
+      cx: &mut crate::model::Cx<'_>,
+    ) -> crate::model::Step<Self::Item> {
+      let ticket = self.ticket.get_or_insert_with(|| {
+        let t = cx.submit((), |_| Action::nop(), |_, c| c.result());
+        t.cancel_in_flight(cx);
+        t
+      });
+      crate::model::Step::Done(crate::ready!(ticket.poll(cx)))
+    }
+  }
+
+  #[test]
+  fn cancel_op_forwards_cancellation_to_backend() {
+    let state = Rc::new(RefCell::new(MultiState {
+      direct: false,
+      chains: false,
+      multishot: false,
+      slot: None,
+      reserve: true,
+      released: Vec::new(),
+      closed: Vec::new(),
+      cancelled: Vec::new(),
+      in_flight: Vec::new(),
+      script: Vec::new(),
+    }));
+    let lio = Lio::new_with_backend(MultiBackend(state.clone()), 2).unwrap();
+    let _h = lio.spawn(CancelInPlace { ticket: None }, |_| true);
+    assert_eq!(state.borrow().in_flight.len(), 1);
+    assert_eq!(state.borrow().cancelled, state.borrow().in_flight);
+  }
+
+  struct AbandonThenQueue {
+    started: bool,
+    second: Nop,
+  }
+
+  impl crate::model::OpModel for AbandonThenQueue {
+    type Item = io::Result<()>;
+    fn poll(
+      &mut self,
+      cx: &mut crate::model::Cx<'_>,
+    ) -> crate::model::Step<Self::Item> {
+      if !self.started {
+        self.started = true;
+        let mut first = Nop::new();
+        let _ = first.poll(cx);
+        drop(first);
+      }
+      self.second.poll(cx)
+    }
+  }
+
+  #[test]
+  fn abandoned_multishot_waits_for_final_completion_before_starting_waiting_op()
+  {
+    let state = Rc::new(RefCell::new(MultiState {
+      direct: false,
+      chains: false,
+      multishot: true,
+      slot: None,
+      reserve: true,
+      released: Vec::new(),
+      closed: Vec::new(),
+      cancelled: Vec::new(),
+      in_flight: Vec::new(),
+      script: Vec::new(),
+    }));
+    let lio = Lio::new_with_backend(MultiBackend(state.clone()), 1).unwrap();
+    let done = Rc::new(Cell::new(false));
+    let done_c = done.clone();
+    lio.spawn(
+      AbandonThenQueue { started: false, second: Nop::new() },
+      move |res| {
+        res.unwrap();
+        done_c.set(true);
+        true
+      },
+    );
+
+    assert_eq!(state.borrow().in_flight.len(), 1);
+    let first_key = state.borrow().in_flight[0];
+
+    // Intermediate multishot completion (`more = true`) on an abandoned op must
+    // NOT start the waiting op at home yet.
+    state.borrow_mut().script.push((first_key, 0, true));
+    lio.try_run().unwrap();
+    assert_eq!(state.borrow().in_flight.len(), 1);
+    assert!(!done.get());
+
+    // Terminal completion (`more = false`) frees the slot and starts the
+    // waiting op at home.
+    state.borrow_mut().script.push((first_key, 0, false));
+    lio.try_run().unwrap();
+    assert_eq!(state.borrow().in_flight.len(), 2);
+    assert!(!done.get());
+
+    let second_key = state.borrow().in_flight[1];
+    state.borrow_mut().script.push((second_key, 0, false));
+    lio.try_run().unwrap();
+    assert!(done.get());
   }
 }

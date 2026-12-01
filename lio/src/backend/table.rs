@@ -1365,4 +1365,160 @@ mod tests {
     assert_eq!(state.take(keys[0]), Some(0));
     assert_eq!(state.keys().collect::<Vec<_>>(), [keys[1], keys[2]]);
   }
+
+  #[test]
+  fn submit_hints_is_plain_checks_every_field() {
+    assert!(SubmitHints::default().is_plain());
+    assert!(
+      !SubmitHints { fixed_fd: Some(0), ..Default::default() }.is_plain()
+    );
+    assert!(
+      !SubmitHints { target_slot: Some(0), ..Default::default() }.is_plain()
+    );
+    assert!(
+      !SubmitHints { link: LinkFlag::Soft, ..Default::default() }.is_plain()
+    );
+    assert!(
+      !SubmitHints { link: LinkFlag::Hard, ..Default::default() }.is_plain()
+    );
+    assert!(
+      !SubmitHints { cqe_skip_success: true, ..Default::default() }.is_plain()
+    );
+    assert!(
+      !SubmitHints { force_async: true, ..Default::default() }.is_plain()
+    );
+    assert!(!SubmitHints { force_ring: true, ..Default::default() }.is_plain());
+  }
+
+  struct Caps {
+    direct: bool,
+    chains: bool,
+    multishot: bool,
+    slot: Option<u32>,
+    reserve: bool,
+    log: std::rc::Rc<std::cell::RefCell<(Vec<u32>, Vec<u32>)>>,
+  }
+
+  impl IoBackend for Caps {
+    fn init(&mut self, _: usize) -> io::Result<()> {
+      Ok(())
+    }
+    fn resource_close(&self) -> ResourceClose {
+      ResourceClose::noop()
+    }
+    fn start(
+      &mut self,
+      op: Queued<'_>,
+      _: &mut Bump,
+      _: &mut Done<'_>,
+    ) -> Started {
+      op.begin().0
+    }
+    fn cancel(&mut self, _: OpKey, _: &mut Done<'_>) {}
+    fn wait(
+      &mut self,
+      _: Option<Duration>,
+      _: &mut Done<'_>,
+    ) -> io::Result<()> {
+      Ok(())
+    }
+    fn supports_direct_fds(&self) -> bool {
+      self.direct
+    }
+    fn supports_chains(&self) -> bool {
+      self.chains
+    }
+    fn supports_multishot_accept(&self) -> bool {
+      self.multishot
+    }
+    fn alloc_fixed_slot(&mut self) -> Option<u32> {
+      self.slot
+    }
+    fn release_fixed_slot(&mut self, slot: u32) {
+      self.log.borrow_mut().0.push(slot);
+    }
+    fn close_fixed_slot(&mut self, slot: u32) {
+      self.log.borrow_mut().1.push(slot);
+    }
+    fn reserve_sqes(&mut self, _: usize) -> bool {
+      self.reserve
+    }
+  }
+
+  #[test]
+  fn default_and_boxed_backend_capabilities_forward_accurately() {
+    let mut default_backend = Fussy::default();
+    assert!(!default_backend.supports_direct_fds());
+    assert!(!default_backend.supports_chains());
+    assert!(!default_backend.supports_multishot_accept());
+    assert_eq!(default_backend.alloc_fixed_slot(), None);
+    assert!(default_backend.reserve_sqes(4));
+
+    let log =
+      std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
+    let mut boxed_on: Box<dyn IoBackend> = Box::new(Caps {
+      direct: true,
+      chains: true,
+      multishot: true,
+      slot: Some(7),
+      reserve: true,
+      log: log.clone(),
+    });
+    assert!(boxed_on.supports_direct_fds());
+    assert!(boxed_on.supports_chains());
+    assert!(boxed_on.supports_multishot_accept());
+    assert_eq!(boxed_on.alloc_fixed_slot(), Some(7));
+    assert!(boxed_on.reserve_sqes(3));
+    boxed_on.release_fixed_slot(7);
+    boxed_on.close_fixed_slot(9);
+    assert_eq!(log.borrow().0, vec![7]);
+    assert_eq!(log.borrow().1, vec![9]);
+
+    let mut boxed_off: Box<dyn IoBackend> = Box::new(Caps {
+      direct: false,
+      chains: false,
+      multishot: false,
+      slot: None,
+      reserve: false,
+      log,
+    });
+    assert!(!boxed_off.supports_direct_fds());
+    assert!(!boxed_off.supports_chains());
+    assert!(!boxed_off.supports_multishot_accept());
+    assert_eq!(boxed_off.alloc_fixed_slot(), None);
+    assert!(!boxed_off.reserve_sqes(3));
+  }
+
+  #[test]
+  fn multishot_ready_completion_reports_has_more_and_does_not_double_count_cap()
+  {
+    let mut io = tracked(2);
+    push(&mut io, 1);
+    let (_, key1) = io.backend().begun[0];
+    let mut done = Done {
+      entries: &mut io.entries,
+      ready: &mut io.ready,
+      live: &mut io.live,
+    };
+    // SAFETY: a nop has no addresses, and 42 is an arbitrary multishot result.
+    unsafe { done.more(key1, 42) };
+    // `key1` is still live and has one non-final completion queued in `ready`;
+    // pushing a second op must still fit within capacity 2.
+    push(&mut io, 2);
+
+    let mut out = Vec::new();
+    io.wait(Some(Duration::ZERO), &mut out).unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(out[0].has_more());
+    assert_eq!(out[0].result(), 42);
+    assert_eq!(io.in_flight(), 2);
+
+    io.cancel(1);
+    io.cancel(2);
+    out.clear();
+    io.wait(Some(Duration::ZERO), &mut out).unwrap();
+    assert_eq!(out.len(), 2);
+    assert!(!out[0].has_more());
+    assert!(!out[1].has_more());
+  }
 }

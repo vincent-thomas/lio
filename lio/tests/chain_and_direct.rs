@@ -1,5 +1,7 @@
 #![cfg(feature = "backend_impls")]
 
+mod common;
+
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::io;
@@ -50,17 +52,7 @@ fn cstr(s: &str) -> CString {
 }
 
 fn open_dir_resource(path: &std::path::Path) -> Resource {
-  let file = std::fs::File::open(path).unwrap();
-  #[cfg(unix)]
-  {
-    use std::os::fd::OwnedFd;
-    Resource::from(OwnedFd::from(file))
-  }
-  #[cfg(windows)]
-  {
-    use std::os::windows::io::OwnedHandle;
-    Resource::from(OwnedHandle::from(file))
-  }
+  common::open_dir(path)
 }
 
 struct OnceModel<F, T> {
@@ -101,23 +93,7 @@ fn bind_loopback_listener(lio: &Lio) -> (Resource, SocketAddr) {
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
   run_model(lio, api::bind(&sock, addr)).unwrap();
   run_model(lio, api::listen(&sock, 64)).unwrap();
-
-  #[cfg(unix)]
-  let bound = {
-    use std::os::fd::AsRawFd;
-    let mut storage: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    let rc = unsafe {
-      libc::getsockname(
-        sock.as_raw_fd(),
-        (&raw mut storage).cast(),
-        &raw mut len,
-      )
-    };
-    assert_eq!(rc, 0);
-    let port = u16::from_be(storage.sin_port);
-    SocketAddr::from(([127, 0, 0, 1], port))
-  };
+  let bound = common::get_bound_addr(&sock);
   (sock, bound)
 }
 
