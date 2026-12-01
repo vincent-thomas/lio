@@ -138,11 +138,19 @@ impl Copy {
       Some(buf) => buf,
       None => Vec::with_capacity(len),
     };
-    ops::Read::new(self.reader.clone(), CappedBuf::new(buf, len), None)
+    ops::Read::new(
+      crate::api::resource::Descriptor::Os(self.reader.clone()),
+      CappedBuf::new(buf, len),
+      None,
+    )
   }
 
   fn write(&self, chunk: Vec<u8>) -> ops::Write<Vec<u8>> {
-    ops::Write::new(self.writer.clone(), chunk, None)
+    ops::Write::new(
+      crate::api::resource::Descriptor::Os(self.writer.clone()),
+      chunk,
+      None,
+    )
   }
 }
 

@@ -37,6 +37,32 @@ macro_rules! action_lent {
   }};
 }
 
+/// [`action_io!`] with backend [`SubmitHints`](crate::backend::SubmitHints).
+macro_rules! action_io_hinted {
+  ($op:expr, $hints:expr) => {{
+    let op = $op;
+    let hints = $hints;
+    // SAFETY: `op` points only at memory owned by the model that builds this
+    // action, or borrows nothing. The driver keeps that memory pinned until
+    // the backend reports completion.
+    let borrowed = unsafe { $crate::backend::op::BorrowedOp::from_op(op) };
+    $crate::api::op::Action::IoHinted(borrowed, hints)
+  }};
+}
+
+/// [`action_lent!`] with backend [`SubmitHints`](crate::backend::SubmitHints).
+macro_rules! action_lent_hinted {
+  ($op:expr, $hints:expr) => {{
+    let op = $op;
+    let hints = $hints;
+    // SAFETY: as for `action_lent!`. The resources `op` names are aliases of
+    // ones owned by the model that builds this action, and `op` owns nothing
+    // besides.
+    let borrowed = unsafe { $crate::backend::op::BorrowedOp::aliasing(op) };
+    $crate::api::op::Action::IoHinted(borrowed, hints)
+  }};
+}
+
 /// Declares the type of one operation: what it was asked to do, held
 /// until it is polled, and the [`Cx`](crate::model::Cx) method that then
 /// starts it.

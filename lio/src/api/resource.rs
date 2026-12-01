@@ -85,8 +85,12 @@
 //! }
 //! ```
 
+use std::cell::Cell;
 use std::io;
+use std::rc::Rc;
 use std::sync::Arc;
+
+use crate::driver::WeakLio;
 
 /// The native value behind a [`Resource`]: a file descriptor on Unix, a
 /// handle (or socket) on Windows.
@@ -692,6 +696,243 @@ impl Resource {
 impl std::fmt::Debug for Resource {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.write_str("Resource")
+  }
+}
+
+/// Internal backing of a [`DirectResource`].
+enum DirectKind {
+  /// A fixed file slot local to one [`Lio`](crate::Lio) ring.
+  Fixed { slot: u32, closed: Cell<bool>, lio: WeakLio },
+  /// Transparent fallback to an OS [`Resource`] on backends without a
+  /// fixed-file table (or when the fixed-file table is full).
+  Os(Resource),
+}
+
+struct DirectInner {
+  kind: DirectKind,
+}
+
+impl Drop for DirectInner {
+  fn drop(&mut self) {
+    if let DirectKind::Fixed { slot, closed, lio } = &self.kind
+      && !closed.get()
+      && let Some(lio) = lio.upgrade()
+    {
+      lio.close_fixed_slot(*slot);
+    }
+  }
+}
+
+/// A ring-local direct file descriptor.
+///
+/// On Linux `io_uring`, a `DirectResource` refers to a slot in the ring's
+/// registered fixed-file table (`IOSQE_FIXED_FILE`). Creating, using, and
+/// closing one bypasses the process-wide POSIX file descriptor table lock.
+///
+/// Because fixed-file slots belong to a single [`Lio`](crate::Lio) instance,
+/// `DirectResource` is `!Send` and `!Sync`, and is cheaply cloneable via
+/// single-threaded reference counting. Dropping the last clone submits an
+/// asynchronous direct close on its ring (or relies on the kernel closing the
+/// fixed-file table when the ring itself is dropped).
+///
+/// On platforms without fixed-file tables (macOS, Windows, WASI, or
+/// [`ScriptedBackend`](crate::backend::testing::ScriptedBackend)), a
+/// `DirectResource` transparently wraps a [`Resource`].
+#[derive(Clone)]
+pub struct DirectResource(Rc<DirectInner>);
+
+impl DirectResource {
+  /// Wraps a newly opened ring-local fixed file slot.
+  pub(crate) fn from_fixed_slot(slot: u32, lio: WeakLio) -> Self {
+    Self(Rc::new(DirectInner {
+      kind: DirectKind::Fixed { slot, closed: Cell::new(false), lio },
+    }))
+  }
+
+  /// Wraps a regular OS [`Resource`] as a fallback `DirectResource`.
+  pub(crate) fn from_os(resource: Resource) -> Self {
+    Self(Rc::new(DirectInner { kind: DirectKind::Os(resource) }))
+  }
+
+  /// Returns the number of strong references to this direct resource.
+  pub fn count(&self) -> usize {
+    Rc::strong_count(&self.0)
+  }
+
+  /// Whether this resource is backed by a ring-local fixed file slot
+  /// (as opposed to an OS [`Resource`] fallback).
+  pub fn is_direct(&self) -> bool {
+    matches!(self.0.kind, DirectKind::Fixed { .. })
+  }
+
+  /// Whether dropping this handle will close the underlying descriptor.
+  pub fn will_close(&self) -> bool {
+    if self.count() != 1 {
+      return false;
+    }
+    match &self.0.kind {
+      DirectKind::Fixed { closed, .. } => !closed.get(),
+      DirectKind::Os(res) => res.will_close(),
+    }
+  }
+
+  /// Returns the underlying OS [`Resource`] if this handle is using the
+  /// non-direct fallback, or `None` if it is a ring-local fixed file slot.
+  pub fn as_os_resource(&self) -> Option<&Resource> {
+    match &self.0.kind {
+      DirectKind::Os(res) => Some(res),
+      DirectKind::Fixed { .. } => None,
+    }
+  }
+
+  /// If `self` is the unique owner of an open fixed-file slot, marks it as
+  /// explicitly closed (disarming `Drop`) and returns `(slot, lio)`.
+  /// Otherwise drops `self` normally and returns `None`.
+  pub(crate) fn take_fixed_for_close(self) -> Option<(u32, WeakLio)> {
+    if Rc::strong_count(&self.0) != 1 {
+      return None;
+    }
+    match &self.0.kind {
+      DirectKind::Fixed { slot, closed, lio } if !closed.get() => {
+        closed.set(true);
+        Some((*slot, lio.clone()))
+      }
+      _ => None,
+    }
+  }
+}
+
+impl std::fmt::Debug for DirectResource {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match &self.0.kind {
+      DirectKind::Fixed { slot, .. } => {
+        f.debug_tuple("DirectResource::Fixed").field(slot).finish()
+      }
+      DirectKind::Os(_) => f.write_str("DirectResource::Os"),
+    }
+  }
+}
+
+/// An I/O descriptor that is either an OS [`Resource`] or a ring-local
+/// [`DirectResource`].
+#[derive(Clone, Debug)]
+pub enum Descriptor {
+  /// A regular OS file descriptor or handle.
+  Os(Resource),
+  /// A ring-local direct descriptor (or its OS fallback).
+  Direct(DirectResource),
+}
+
+impl Descriptor {
+  /// Returns `(fd_for_op, fixed_slot)` using an uncounted alias when backed
+  /// by an OS [`Resource`].
+  ///
+  /// # Safety
+  ///
+  /// The returned [`Resource`] must not be dropped (must be wrapped in
+  /// `action_lent!` / `BorrowedOp::aliasing`), and `self` must stay alive
+  /// until the backend finishes the operation.
+  #[inline]
+  pub(crate) unsafe fn alias_for_op(&self) -> (Resource, Option<u32>) {
+    match self {
+      Descriptor::Os(res) => {
+        // SAFETY: caller keeps `self` alive and never drops the alias.
+        (unsafe { res.alias() }, None)
+      }
+      Descriptor::Direct(direct) => match &direct.0.kind {
+        DirectKind::Os(res) => {
+          // SAFETY: caller keeps `self` alive and never drops the alias.
+          (unsafe { res.alias() }, None)
+        }
+        DirectKind::Fixed { slot, closed, .. } => {
+          let fixed = (!closed.get()).then_some(*slot);
+          // SAFETY: `INVALID` is a borrowed sentinel whose Drop does nothing;
+          // wait: we must not drop an Arc that wasn't counted, so return an
+          // owned sentinel only when not aliased! Here we use a cached
+          // thread-local invalid resource and alias it.
+          (unsafe { Self::invalid_alias() }, fixed)
+        }
+      },
+    }
+  }
+
+  /// Returns an owned `(Resource, fixed_slot)` pair for operations that own
+  /// their `Op` directly.
+  #[inline]
+  pub(crate) fn resource_for_op(&self) -> (Resource, Option<u32>) {
+    match self {
+      Descriptor::Os(res) => (res.clone(), None),
+      Descriptor::Direct(direct) => match &direct.0.kind {
+        DirectKind::Os(res) => (res.clone(), None),
+        DirectKind::Fixed { slot, closed, .. } => {
+          let fixed = (!closed.get()).then_some(*slot);
+          (Resource::invalid(), fixed)
+        }
+      },
+    }
+  }
+
+  /// Returns an uncounted alias to a thread-local [`Resource::invalid`].
+  ///
+  /// # Safety
+  ///
+  /// The returned [`Resource`] must never be dropped.
+  #[inline]
+  pub(crate) unsafe fn invalid_alias() -> Resource {
+    thread_local! {
+      static INVALID_RES: Resource = Resource::invalid();
+    }
+    INVALID_RES.with(|res| {
+      // SAFETY: `INVALID_RES` lives for the thread's lifetime, and the caller
+      // never drops the alias.
+      unsafe { res.alias() }
+    })
+  }
+}
+
+/// Trait for types that can be passed as a descriptor to [`api`](crate::api)
+/// operations.
+///
+/// Implemented automatically for every [`AsResource`] type (including
+/// [`Resource`], `File`, `TcpSocket`, `TcpListener`, etc.) as well as
+/// [`DirectResource`].
+pub trait AsDescriptor {
+  /// Converts a reference to this resource into a cloned [`Descriptor`].
+  fn to_descriptor(&self) -> Descriptor;
+}
+
+impl<T: AsResource + ?Sized> AsDescriptor for T {
+  #[inline]
+  fn to_descriptor(&self) -> Descriptor {
+    Descriptor::Os(self.as_resource().clone())
+  }
+}
+
+impl AsDescriptor for DirectResource {
+  #[inline]
+  fn to_descriptor(&self) -> Descriptor {
+    Descriptor::Direct(self.clone())
+  }
+}
+
+impl AsDescriptor for &DirectResource {
+  #[inline]
+  fn to_descriptor(&self) -> Descriptor {
+    Descriptor::Direct((*self).clone())
+  }
+}
+
+impl AsDescriptor for Descriptor {
+  #[inline]
+  fn to_descriptor(&self) -> Descriptor {
+    self.clone()
+  }
+}
+
+impl AsDescriptor for &Descriptor {
+  #[inline]
+  fn to_descriptor(&self) -> Descriptor {
+    (*self).clone()
   }
 }
 

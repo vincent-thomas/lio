@@ -1,6 +1,7 @@
 //! What the driver passes between an operation's memory and the backend.
 
 use crate::api::resource::ResourceClose;
+use crate::backend::SubmitHints;
 use crate::backend::op::BorrowedOp;
 #[cfg(test)]
 use crate::backend::op::Op;
@@ -94,6 +95,8 @@ pub struct CompletionFlags(u32);
 impl CompletionFlags {
   /// The completion is a timer firing, not a backend result.
   pub const TIMER: Self = Self(1 << 4);
+  /// Intermediate completion of a multishot operation that remains in flight.
+  pub const MORE: Self = Self(1 << 5);
 
   pub const fn empty() -> Self {
     Self(0)
@@ -106,6 +109,7 @@ impl CompletionFlags {
 
 // Every set of flags contains the empty one: a flag must be a bit.
 const _: () = assert!(CompletionFlags::TIMER.0 != CompletionFlags::empty().0);
+const _: () = assert!(CompletionFlags::MORE.0 != CompletionFlags::empty().0);
 
 /// What one operation asks the driver to do.
 ///
@@ -113,6 +117,7 @@ const _: () = assert!(CompletionFlags::TIMER.0 != CompletionFlags::empty().0);
 /// directly by `Lio`'s timer machinery.
 pub enum Action<'a> {
   Io(BorrowedOp<'a>),
+  IoHinted(BorrowedOp<'a>, SubmitHints),
   Sleep(Duration),
 }
 
@@ -143,7 +148,7 @@ impl<'a> Action<'a> {
   /// The submitted operation, when this action is I/O.
   pub fn as_op(&self) -> Option<&Op> {
     match self {
-      Action::Io(op) => Some(op.as_op()),
+      Action::Io(op) | Action::IoHinted(op, _) => Some(op.as_op()),
       Action::Sleep(_) => None,
     }
   }

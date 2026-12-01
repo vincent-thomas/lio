@@ -1,5 +1,5 @@
 use crate::{
-  api::op::{Action, Completion},
+  api::op::{Action, Completion, CompletionFlags},
   backend::{
     IoBackend, OpCompleted, Tracked,
     store::{Detached, OpStore},
@@ -468,6 +468,62 @@ impl WeakLio {
 impl Lio {
   pub(crate) fn downgrade(&self) -> WeakLio {
     WeakLio { inner: Rc::downgrade(&self.inner) }
+  }
+
+  #[inline]
+  pub(crate) fn supports_direct_fds(&self) -> bool {
+    self.inner.borrow().io.backend().supports_direct_fds()
+  }
+
+  #[inline]
+  pub(crate) fn supports_chains(&self) -> bool {
+    self.inner.borrow().io.backend().supports_chains()
+  }
+
+  #[inline]
+  pub(crate) fn supports_multishot_accept(&self) -> bool {
+    self.inner.borrow().io.backend().supports_multishot_accept()
+  }
+
+  #[inline]
+  pub(crate) fn has_free_slots(&self, count: usize) -> bool {
+    let inner = self.inner.borrow();
+    inner.overflow.is_empty() && inner.store.has_free_slots(count)
+  }
+
+  #[inline]
+  pub(crate) fn alloc_fixed_slot(&self) -> Option<u32> {
+    self.inner.borrow_mut().io.backend_mut().alloc_fixed_slot()
+  }
+
+  #[inline]
+  pub(crate) fn release_fixed_slot(&self, slot: u32) {
+    if let Ok(mut inner) = self.inner.try_borrow_mut() {
+      inner.io.backend_mut().release_fixed_slot(slot);
+    }
+  }
+
+  #[inline]
+  pub(crate) fn close_fixed_slot(&self, slot: u32) {
+    if let Ok(mut inner) = self.inner.try_borrow_mut() {
+      inner.io.backend_mut().close_fixed_slot(slot);
+    }
+  }
+
+  #[inline]
+  pub(crate) fn reserve_sqes(&self, count: usize) -> bool {
+    self.inner.borrow_mut().io.backend_mut().reserve_sqes(count)
+  }
+
+  /// Requests early cancellation of an in-flight operation without abandoning
+  /// its ticket, so the caller can still receive the cancelled completion and
+  /// recover any owned buffers.
+  pub(crate) fn cancel_op(&self, op: &OpRef) {
+    let Some((id, _seq)) = op.resolved() else {
+      return;
+    };
+    let mut inner = self.inner.borrow_mut();
+    inner.io.cancel(id);
   }
 
   pub(crate) fn pause_time(&self) {
@@ -1172,6 +1228,9 @@ impl Lio {
         *armed = false;
         match action {
           Action::Io(op) => io.push_model(id, op, lease.clone(), attempted),
+          Action::IoHinted(op, hints) => {
+            io.push_model_hinted(id, op, hints, lease.clone(), attempted)
+          }
           Action::Sleep(duration) => time.schedule(id, duration),
         }
       });
@@ -1217,6 +1276,9 @@ impl Lio {
           insert.keep_on_panic();
           match action {
             Action::Io(op) => io.push_model(id, op, lease.clone(), attempted),
+            Action::IoHinted(op, hints) => {
+              io.push_model_hinted(id, op, hints, lease.clone(), attempted)
+            }
             Action::Sleep(duration) => time.schedule(id, duration),
           }
         });
@@ -1771,19 +1833,25 @@ impl Lio {
     let mut batch = Batch { lio: self, current: None };
     let mut processed = 0;
     for _ in 0..budget {
-      let (id, completion, timer) = if let Some(c) = inner.ready_io.pop_front()
-      {
-        let completion =
-          Completion::new(c.result()).with_resource_close(resource_close);
-        (c.registration_id(), completion, false)
-      } else if let Some(id) = inner.ready_timers.pop_front() {
-        (id, TimeManager::fired_completion(), true)
-      } else {
-        // A nested run routed the rest.
-        break;
-      };
+      let (id, completion, timer, more) =
+        if let Some(c) = inner.ready_io.pop_front() {
+          let flags = if c.has_more() {
+            CompletionFlags::MORE
+          } else {
+            CompletionFlags::empty()
+          };
+          let completion = Completion::with_flags(c.result(), flags)
+            .with_resource_close(resource_close);
+          (c.registration_id(), completion, false, c.has_more())
+        } else if let Some(id) = inner.ready_timers.pop_front() {
+          (id, TimeManager::fired_completion(), true, false)
+        } else {
+          // A nested run routed the rest.
+          break;
+        };
       let routed;
-      (inner, routed) = self.route(inner, &mut batch, id, completion, timer);
+      (inner, routed) =
+        self.route(inner, &mut batch, id, completion, timer, more);
       if routed {
         processed += 1;
       }
@@ -1803,6 +1871,7 @@ impl Lio {
     id: u64,
     completion: Completion,
     timer: bool,
+    more: bool,
   ) -> (RefMut<'a, LioInner>, bool) {
     if timer {
       inner.time.remove(id);
@@ -1834,7 +1903,9 @@ impl Lio {
     let Some(reg) = inner_ref.store.get_mut(id) else {
       panic!("driver: slot {id} was given back while its result was read");
     };
-    match reg.end_completion() {
+    let next =
+      if more { reg.end_multi_completion() } else { reg.end_completion() };
+    match next {
       // The model that was waiting for it takes it now. A model that is
       // busy further up the stack is polled again when it is not.
       Some(waiter) => {
@@ -1849,12 +1920,14 @@ impl Lio {
           (inner, _) = self.poll_begun(inner, waiter, begun);
         }
       }
-      None if reg.is_spent() => {
+      None if !more && reg.is_spent() => {
         // Dropped by `bury_and_wake` once the driver is not borrowed.
         Self::retire(inner_ref, id);
       }
-      // An abandoned operation of a model that is still running.
-      None => Self::start_waiting_at_home(inner_ref, id),
+      // An abandoned operation of a model that is still running (or an
+      // abandoned multishot op waiting for its terminal CQE).
+      None if !more => Self::start_waiting_at_home(inner_ref, id),
+      None => {}
     }
     (inner, true)
   }

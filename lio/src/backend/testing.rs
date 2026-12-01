@@ -37,7 +37,7 @@ use bumpalo::Bump;
 use crate::api::resource::ResourceClose;
 use crate::backend::op::{MsgBuf, MsgBufMut, Op};
 use crate::backend::{
-  Attempted, Done, IoBackend, Offered, OpKey, Queued, Started,
+  Attempted, Done, IoBackend, Offered, OpKey, Queued, Started, SubmitHints,
 };
 
 /// The byte [`ScriptedBackend`] writes into the buffers it fills.
@@ -410,10 +410,21 @@ impl<B: IoBackend> Checked<B> {
     let result = call(&mut self.inner, done);
     assert!(done.waiting() >= before, "reports are only ever added");
     for reported in &done.reported()[before..] {
-      // The table reports only what it started, and each of those once.
+      // The table reports only what it started, and each of those once
+      // (multishot ops stay in flight while `has_more()` is true).
       let id = reported.registration_id();
-      let was_in_flight = self.in_flight.remove(&id);
-      assert!(was_in_flight, "contract: operation {id} reported, not started");
+      if reported.has_more() {
+        assert!(
+          self.in_flight.contains(&id),
+          "contract: multishot operation {id} reported, not started"
+        );
+      } else {
+        let was_in_flight = self.in_flight.remove(&id);
+        assert!(
+          was_in_flight,
+          "contract: operation {id} reported, not started"
+        );
+      }
     }
     result
   }
@@ -470,6 +481,60 @@ impl<B: IoBackend> IoBackend for Checked<B> {
   ) -> io::Result<()> {
     self.cap("wait");
     self.tracking(done, |inner, done| inner.wait(timeout, done))
+  }
+
+  fn supports_direct_fds(&self) -> bool {
+    self.inner.supports_direct_fds()
+  }
+
+  fn supports_chains(&self) -> bool {
+    self.inner.supports_chains()
+  }
+
+  fn supports_multishot_accept(&self) -> bool {
+    self.inner.supports_multishot_accept()
+  }
+
+  fn alloc_fixed_slot(&mut self) -> Option<u32> {
+    self.cap("alloc_fixed_slot");
+    self.inner.alloc_fixed_slot()
+  }
+
+  fn release_fixed_slot(&mut self, slot: u32) {
+    self.cap("release_fixed_slot");
+    self.inner.release_fixed_slot(slot);
+  }
+
+  fn close_fixed_slot(&mut self, slot: u32) {
+    self.cap("close_fixed_slot");
+    self.inner.close_fixed_slot(slot);
+  }
+
+  fn reserve_sqes(&mut self, count: usize) -> bool {
+    self.cap("reserve_sqes");
+    self.inner.reserve_sqes(count)
+  }
+
+  fn start_hinted(
+    &mut self,
+    op: Queued<'_>,
+    hints: SubmitHints,
+    step_bump: &mut Bump,
+    done: &mut Done<'_>,
+  ) -> Started {
+    let cap = self.cap("start_hinted");
+    let id = op.id();
+    let fresh = self.in_flight.insert(id);
+    assert!(fresh, "contract: operation {id} started while in flight");
+    assert!(self.in_flight.len() <= cap, "contract: over the capacity");
+    let started = self.tracking(done, |inner, done| {
+      inner.start_hinted(op, hints, step_bump, done)
+    });
+    if !started.began() {
+      let was_in_flight = self.in_flight.remove(&id);
+      assert!(was_in_flight);
+    }
+    started
   }
 }
 

@@ -905,7 +905,11 @@ impl OpModel for ReadToString {
       }
       let offset = self.seekable.then_some(bytes.len() as u64);
       self.state = ReadToStringState::Reading {
-        read: ops::Read::new(fd.clone(), Tail(bytes), offset),
+        read: ops::Read::new(
+          crate::api::resource::Descriptor::Os(fd.clone()),
+          Tail(bytes),
+          offset,
+        ),
         fd,
       };
     }

@@ -25,16 +25,20 @@
 //! of what it submitted.
 
 use crate::ready;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::{CString, OsString};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::api::Pid;
 use crate::api::op::{Action, Completion, CompletionFlags};
-use crate::api::resource::Resource;
+use crate::api::resource::{Descriptor, DirectResource, Resource};
+use crate::backend::SubmitHints;
 use crate::backend::op::{
   FileMode, FileStat, FileTimeUpdate, MsgBuf, MsgBufMut, MsgRecv, MsgSend, Op,
   OpenFlags, RawBuf, RawBufMut, ReadDirBuf, ReadFlags, RecvFlags, SendFlags,
@@ -259,7 +263,7 @@ impl Cx<'_> {
 
 leaf!(
   /// Accepts a connection and its peer address.
-  [] pub struct Accept(listener: Resource)
+  [] pub struct Accept(listener: Descriptor)
     -> io::Result<(Resource, SocketAddr)> = cx.accept
 );
 
@@ -305,7 +309,7 @@ impl UnixAddr {
 
 leaf!(
   /// Accepts a connection on a Unix socket.
-  [] pub struct AcceptUnix(listener: Resource)
+  [] pub struct AcceptUnix(listener: Descriptor)
     -> io::Result<(Resource, UnixAddr)> = cx.accept_unix
 );
 
@@ -313,7 +317,7 @@ impl Cx<'_> {
   #[inline]
   pub(crate) fn accept(
     &mut self,
-    listener: Resource,
+    listener: Descriptor,
   ) -> Ticket<io::Result<(Resource, SocketAddr)>> {
     self.accept_from(listener, |peer| {
       socket_addr_from_buf(peer).map_err(|_| {
@@ -328,7 +332,7 @@ impl Cx<'_> {
   #[inline]
   pub(crate) fn accept_unix(
     &mut self,
-    listener: Resource,
+    listener: Descriptor,
   ) -> Ticket<io::Result<(Resource, UnixAddr)>> {
     self.accept_from(listener, UnixAddr::from_buf)
   }
@@ -336,18 +340,28 @@ impl Cx<'_> {
   /// Accepts a connection, reading the peer's address with `peer`.
   fn accept_from<A: 'static>(
     &mut self,
-    listener: Resource,
+    listener: Descriptor,
     peer: fn(&SocketAddrBuf) -> io::Result<A>,
   ) -> Ticket<io::Result<(Resource, A)>> {
     self.submit(
       (listener, SocketAddrBuf::unspecified(), peer),
       |(listener, addr, _)| {
-        action_lent!(Op::Accept {
-          // SAFETY: the alias is kept from being dropped by `action_lent!`,
-          // and the model holds `listener` for as long as the action.
-          fd: unsafe { listener.alias() },
-          addr: NonNull::from(addr),
-        })
+        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
+        // and the operation's state holds `listener` until completion.
+        let (fd, fixed) = unsafe { listener.alias_for_op() };
+        let op = Op::Accept { fd, addr: NonNull::from(addr) };
+        if let Some(slot) = fixed {
+          action_lent_hinted!(
+            op,
+            SubmitHints {
+              fixed_fd: Some(slot),
+              force_ring: true,
+              ..SubmitHints::default()
+            }
+          )
+        } else {
+          action_lent!(op)
+        }
       },
       |(_, addr, peer), done| {
         // SAFETY: a successful accept completion carries a new owned socket.
@@ -360,32 +374,138 @@ impl Cx<'_> {
 
 leaf!(
   /// Connects a socket.
-  [] pub struct Connect(socket: Resource, addr: SocketAddrBuf)
-    -> io::Result<()> = status Op::Connect { fd: socket, addr }
+  [] pub struct Connect(socket: Descriptor, addr: SocketAddrBuf)
+    -> io::Result<()> = cx.connect
 );
 
 leaf!(
   /// Binds a socket to an address.
-  [] pub struct Bind(socket: Resource, addr: SocketAddrBuf)
-    -> io::Result<()> = status Op::Bind { fd: socket, addr }
+  [] pub struct Bind(socket: Descriptor, addr: SocketAddrBuf)
+    -> io::Result<()> = cx.bind
 );
 
 leaf!(
   /// Marks a socket as listening.
-  [] pub struct Listen(socket: Resource, backlog: i32)
-    -> io::Result<()> = status Op::Listen { fd: socket, backlog }
+  [] pub struct Listen(socket: Descriptor, backlog: i32)
+    -> io::Result<()> = cx.listen
 );
 
 leaf!(
   /// Shuts down part of a connection.
-  [] pub struct Shutdown(socket: Resource, how: ShutdownHow)
-    -> io::Result<()> = status Op::Shutdown { fd: socket, how }
+  [] pub struct Shutdown(socket: Descriptor, how: ShutdownHow)
+    -> io::Result<()> = cx.shutdown
 );
+
+impl Cx<'_> {
+  #[inline]
+  pub(crate) fn connect(
+    &mut self,
+    socket: Descriptor,
+    addr: SocketAddrBuf,
+  ) -> Ticket<io::Result<()>> {
+    let (fd, fixed) = socket.resource_for_op();
+    let Some(slot) = fixed else {
+      return self.status(Op::Connect { fd, addr });
+    };
+    self.submit(
+      (socket, Some(Op::Connect { fd, addr }), slot),
+      |(_, op, slot)| {
+        action_io_hinted!(
+          held(op.take()),
+          SubmitHints {
+            fixed_fd: Some(*slot),
+            force_ring: true,
+            ..SubmitHints::default()
+          }
+        )
+      },
+      |_, done| done.status(),
+    )
+  }
+
+  #[inline]
+  pub(crate) fn bind(
+    &mut self,
+    socket: Descriptor,
+    addr: SocketAddrBuf,
+  ) -> Ticket<io::Result<()>> {
+    let (fd, fixed) = socket.resource_for_op();
+    let Some(slot) = fixed else {
+      return self.status(Op::Bind { fd, addr });
+    };
+    self.submit(
+      (socket, Some(Op::Bind { fd, addr }), slot),
+      |(_, op, slot)| {
+        action_io_hinted!(
+          held(op.take()),
+          SubmitHints {
+            fixed_fd: Some(*slot),
+            force_ring: true,
+            ..SubmitHints::default()
+          }
+        )
+      },
+      |_, done| done.status(),
+    )
+  }
+
+  #[inline]
+  pub(crate) fn listen(
+    &mut self,
+    socket: Descriptor,
+    backlog: i32,
+  ) -> Ticket<io::Result<()>> {
+    let (fd, fixed) = socket.resource_for_op();
+    let Some(slot) = fixed else {
+      return self.status(Op::Listen { fd, backlog });
+    };
+    self.submit(
+      (socket, Some(Op::Listen { fd, backlog }), slot),
+      |(_, op, slot)| {
+        action_io_hinted!(
+          held(op.take()),
+          SubmitHints {
+            fixed_fd: Some(*slot),
+            force_ring: true,
+            ..SubmitHints::default()
+          }
+        )
+      },
+      |_, done| done.status(),
+    )
+  }
+
+  #[inline]
+  pub(crate) fn shutdown(
+    &mut self,
+    socket: Descriptor,
+    how: ShutdownHow,
+  ) -> Ticket<io::Result<()>> {
+    let (fd, fixed) = socket.resource_for_op();
+    let Some(slot) = fixed else {
+      return self.status(Op::Shutdown { fd, how });
+    };
+    self.submit(
+      (socket, Some(Op::Shutdown { fd, how }), slot),
+      |(_, op, slot)| {
+        action_io_hinted!(
+          held(op.take()),
+          SubmitHints {
+            fixed_fd: Some(*slot),
+            force_ring: true,
+            ..SubmitHints::default()
+          }
+        )
+      },
+      |_, done| done.status(),
+    )
+  }
+}
 
 leaf!(
   /// Receives from a socket into an owned buffer.
   [B: IoBufMutVec] pub struct Recv<B>(
-    socket: Resource,
+    socket: Descriptor,
     buf: B,
     flags: RecvFlags,
   ) -> BufResult<usize, B> = cx.recv
@@ -394,7 +514,7 @@ leaf!(
 leaf!(
   /// Receives a datagram and the address it came from.
   [B: IoBufMutVec] pub struct RecvFrom<B>(
-    socket: Resource,
+    socket: Descriptor,
     buf: B,
     flags: RecvFlags,
   ) -> (io::Result<usize>, B, Option<SocketAddr>) = cx.recv_from
@@ -403,14 +523,19 @@ leaf!(
 /// The memory of a receive, besides the regions it lends: the buffer, and
 /// where the sender's address goes.
 struct Receiving<B> {
-  socket: Resource,
+  socket: Descriptor,
   buf: Option<B>,
   flags: RecvFlags,
   from: Option<SocketAddrBuf>,
 }
 
 impl<B: IoBufMutVec> Receiving<B> {
-  fn new(socket: Resource, buf: B, flags: RecvFlags, with_from: bool) -> Self {
+  fn new(
+    socket: Descriptor,
+    buf: B,
+    flags: RecvFlags,
+    with_from: bool,
+  ) -> Self {
     Self {
       socket,
       buf: Some(buf),
@@ -433,10 +558,22 @@ impl<B: IoBufMutVec> Receiving<B> {
       Some(from) => MsgRecv::with_from(regions, NonNull::from(from)),
       None => MsgRecv::new(regions),
     };
-    // SAFETY: the alias is kept from being dropped by `action_lent!`, and
+    // SAFETY: the alias is kept from being dropped by `action_lent*!`, and
     // the model holds `socket` for as long as the action.
-    let fd = unsafe { self.socket.alias() };
-    action_lent!(Op::Recv { fd, msg, flags: self.flags })
+    let (fd, fixed) = unsafe { self.socket.alias_for_op() };
+    let op = Op::Recv { fd, msg, flags: self.flags };
+    if let Some(slot) = fixed {
+      action_lent_hinted!(
+        op,
+        SubmitHints {
+          fixed_fd: Some(slot),
+          force_ring: true,
+          ..SubmitHints::default()
+        }
+      )
+    } else {
+      action_lent!(op)
+    }
   }
 
   fn received(
@@ -454,7 +591,7 @@ impl Cx<'_> {
   #[inline]
   pub(crate) fn recv<B: IoBufMutVec>(
     &mut self,
-    socket: Resource,
+    socket: Descriptor,
     buf: B,
     flags: RecvFlags,
   ) -> Ticket<BufResult<usize, B>> {
@@ -468,7 +605,7 @@ impl Cx<'_> {
   #[inline]
   pub(crate) fn recv_from<B: IoBufMutVec>(
     &mut self,
-    socket: Resource,
+    socket: Descriptor,
     buf: B,
     flags: RecvFlags,
   ) -> Ticket<(io::Result<usize>, B, Option<SocketAddr>)> {
@@ -491,7 +628,7 @@ impl Cx<'_> {
 leaf!(
   /// Sends an owned buffer on a socket.
   [B: IoBufVec + std::marker::Send + Sync + 'static] pub struct Send<B>(
-    socket: Resource,
+    socket: Descriptor,
     buf: B,
     to: Option<SocketAddr>,
     flags: SendFlags,
@@ -502,7 +639,7 @@ impl Cx<'_> {
   #[inline]
   pub(crate) fn send<B: IoBufVec + 'static>(
     &mut self,
-    socket: Resource,
+    socket: Descriptor,
     buf: B,
     to: Option<SocketAddr>,
     flags: SendFlags,
@@ -518,10 +655,22 @@ impl Cx<'_> {
           unsafe { MsgBuf::from_raw_parts(NonNull::dangling(), 0) }
         });
         let msg = MsgSend::new(regions, *to);
-        // SAFETY: the alias is kept from being dropped by `action_lent!`,
+        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
         // and the model holds `socket` for as long as the action.
-        let fd = unsafe { socket.alias() };
-        action_lent!(Op::Send { fd, msg, flags: *flags })
+        let (fd, fixed) = unsafe { socket.alias_for_op() };
+        let op = Op::Send { fd, msg, flags: *flags };
+        if let Some(slot) = fixed {
+          action_lent_hinted!(
+            op,
+            SubmitHints {
+              fixed_fd: Some(slot),
+              force_ring: true,
+              ..SubmitHints::default()
+            }
+          )
+        } else {
+          action_lent!(op)
+        }
       },
       |(_, buf, ..), _, done| (done.count(), held(buf.take())),
     )
@@ -535,7 +684,7 @@ impl Cx<'_> {
 leaf!(
   /// Reads into an owned buffer. Produces the byte count and the buffer.
   [B: IoBufMutVec] pub struct Read<B>(
-    file: Resource,
+    file: Descriptor,
     buf: B,
     offset: Option<u64>,
   ) -> BufResult<usize, B> = cx.read
@@ -551,7 +700,7 @@ impl Cx<'_> {
   #[inline]
   pub(crate) fn read<B: IoBufMutVec>(
     &mut self,
-    file: Resource,
+    file: Descriptor,
     buf: B,
     offset: Option<u64>,
   ) -> Ticket<BufResult<usize, B>> {
@@ -566,15 +715,28 @@ impl Cx<'_> {
           // valid in place until the result is read.
           unsafe { RawBufMut::from_raw_parts(ptr.as_ptr(), len) }
         });
-        action_lent!(Op::Read {
-          // SAFETY: the alias is kept from being dropped by `action_lent!`,
-          // and the model holds `file` for as long as the action.
-          fd: unsafe { file.alias() },
+        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
+        // and the model holds `file` for as long as the action.
+        let (fd, fixed) = unsafe { file.alias_for_op() };
+        let op = Op::Read {
+          fd,
           iovecs: regions.as_ptr().cast(),
           iov_count: regions.count(),
           offset: *offset,
           flags: ReadFlags::empty(),
-        })
+        };
+        if let Some(slot) = fixed {
+          action_lent_hinted!(
+            op,
+            SubmitHints {
+              fixed_fd: Some(slot),
+              force_ring: true,
+              ..SubmitHints::default()
+            }
+          )
+        } else {
+          action_lent!(op)
+        }
       },
       |(_, buf, _), regions, done| {
         filled(held(buf.take()), regions, &done, |region| {
@@ -588,7 +750,7 @@ impl Cx<'_> {
 leaf!(
   /// Writes an owned buffer. Produces the byte count and the buffer.
   [B: IoBufVec + std::marker::Send + Sync + 'static] pub struct Write<B>(
-    file: Resource,
+    file: Descriptor,
     buf: B,
     offset: Option<u64>,
   ) -> BufResult<usize, B> = cx.write
@@ -604,7 +766,7 @@ impl Cx<'_> {
   #[inline]
   pub(crate) fn write<B: IoBufVec + 'static>(
     &mut self,
-    file: Resource,
+    file: Descriptor,
     buf: B,
     offset: Option<u64>,
   ) -> Ticket<BufResult<usize, B>> {
@@ -623,15 +785,28 @@ impl Cx<'_> {
             RawBuf::from_raw_parts(bytes.as_ptr().cast_mut(), bytes.len())
           }
         }));
-        action_lent!(Op::Write {
-          // SAFETY: the alias is kept from being dropped by `action_lent!`,
-          // and the model holds `file` for as long as the action.
-          fd: unsafe { file.alias() },
+        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
+        // and the model holds `file` for as long as the action.
+        let (fd, fixed) = unsafe { file.alias_for_op() };
+        let op = Op::Write {
+          fd,
           iovecs: regions.as_ptr().cast(),
           iov_count: regions.count(),
           offset: *offset,
           flags: WriteFlags::empty(),
-        })
+        };
+        if let Some(slot) = fixed {
+          action_lent_hinted!(
+            op,
+            SubmitHints {
+              fixed_fd: Some(slot),
+              force_ring: true,
+              ..SubmitHints::default()
+            }
+          )
+        } else {
+          action_lent!(op)
+        }
       },
       |(_, buf, _), _, done| (done.count(), held(buf.take())),
     )
@@ -640,27 +815,70 @@ impl Cx<'_> {
 
 leaf!(
   /// Flushes a file to disk.
-  [] pub struct Fsync(file: Resource, data_only: bool)
-    -> io::Result<()> = status Op::Fsync { fd: file, data_only }
+  [] pub struct Fsync(file: Descriptor, data_only: bool)
+    -> io::Result<()> = cx.fsync
 );
 
 leaf!(
   /// Truncates or extends an open file to `len` bytes.
-  [] pub struct Ftruncate(file: Resource, len: u64)
+  [] pub struct Ftruncate(file: Descriptor, len: u64)
     -> io::Result<()> = cx.ftruncate
 );
 
 impl Cx<'_> {
   #[inline]
+  pub(crate) fn fsync(
+    &mut self,
+    file: Descriptor,
+    data_only: bool,
+  ) -> Ticket<io::Result<()>> {
+    let (fd, fixed) = file.resource_for_op();
+    let Some(slot) = fixed else {
+      return self.status(Op::Fsync { fd, data_only });
+    };
+    self.submit(
+      (file, Some(Op::Fsync { fd, data_only }), slot),
+      |(_, op, slot)| {
+        action_io_hinted!(
+          held(op.take()),
+          SubmitHints {
+            fixed_fd: Some(*slot),
+            force_ring: true,
+            ..SubmitHints::default()
+          }
+        )
+      },
+      |_, done| done.status(),
+    )
+  }
+
+  #[inline]
   pub(crate) fn ftruncate(
     &mut self,
-    file: Resource,
+    file: Descriptor,
     len: u64,
   ) -> Ticket<io::Result<()>> {
     if !is_valid_file_offset(Some(len)) {
       return self.refused(|| Err(offset_out_of_range_error()));
     }
-    self.status(Op::Ftruncate { fd: file, len })
+    let (fd, fixed) = file.resource_for_op();
+    let Some(slot) = fixed else {
+      return self.status(Op::Ftruncate { fd, len });
+    };
+    self.submit(
+      (file, Some(Op::Ftruncate { fd, len }), slot),
+      |(_, op, slot)| {
+        action_io_hinted!(
+          held(op.take()),
+          SubmitHints {
+            fixed_fd: Some(*slot),
+            force_ring: true,
+            ..SubmitHints::default()
+          }
+        )
+      },
+      |_, done| done.status(),
+    )
   }
 }
 
@@ -963,6 +1181,360 @@ impl Cx<'_> {
   }
 }
 
+// ============================================================================
+// Direct (fixed-file) operations & multishot accept
+// ============================================================================
+
+leaf!(
+  /// Opens a file into a ring-local [`DirectResource`] (or OS fallback).
+  [] pub struct OpenAtDirect(
+    dir: Resource,
+    path: CString,
+    flags: OpenFlags,
+    mode: FileMode,
+  ) -> io::Result<DirectResource> = cx.openat_direct
+);
+
+leaf!(
+  /// Accepts a connection into a ring-local [`DirectResource`] (or OS fallback).
+  [] pub struct AcceptDirect(listener: Descriptor)
+    -> io::Result<(DirectResource, SocketAddr)> = cx.accept_direct
+);
+
+leaf!(
+  /// Creates a socket into a ring-local [`DirectResource`] (or OS fallback).
+  [] pub struct SocketDirect(
+    domain: SockDomain,
+    ty: SockType,
+    proto: SockProto,
+  ) -> io::Result<DirectResource> = cx.socket_direct
+);
+
+leaf!(
+  /// Asynchronously closes a [`DirectResource`] if this handle is its last
+  /// owner.
+  [] pub struct CloseDirect(res: DirectResource)
+    -> io::Result<()> = cx.close_direct
+);
+
+impl Cx<'_> {
+  #[inline]
+  pub(crate) fn openat_direct(
+    &mut self,
+    dir: Resource,
+    path: CString,
+    flags: OpenFlags,
+    mode: FileMode,
+  ) -> Ticket<io::Result<DirectResource>> {
+    if self.lio().supports_direct_fds()
+      && let Some(slot) = self.lio().alloc_fixed_slot()
+    {
+      let lio = self.lio().downgrade();
+      return self.submit(
+        (Some(Op::OpenAt { dir_fd: dir, path, flags, mode }), slot, lio),
+        |(op, slot, _)| {
+          action_io_hinted!(
+            held(op.take()),
+            SubmitHints {
+              target_slot: Some(*slot),
+              force_ring: true,
+              ..SubmitHints::default()
+            }
+          )
+        },
+        |(_, slot, lio), done| {
+          if done.result() >= 0 {
+            Ok(DirectResource::from_fixed_slot(*slot, lio.clone()))
+          } else {
+            if let Some(lio) = lio.upgrade() {
+              lio.release_fixed_slot(*slot);
+            }
+            Err(done.os_error())
+          }
+        },
+      );
+    }
+    let op = Op::OpenAt { dir_fd: dir, path, flags, mode };
+    self.submit_owned(op, owned, |_, done| {
+      // SAFETY: a successful open completion carries a new owned descriptor.
+      unsafe { Resource::from_completion(&done) }.map(DirectResource::from_os)
+    })
+  }
+
+  #[inline]
+  pub(crate) fn accept_direct(
+    &mut self,
+    listener: Descriptor,
+  ) -> Ticket<io::Result<(DirectResource, SocketAddr)>> {
+    if self.lio().supports_direct_fds()
+      && let Some(slot) = self.lio().alloc_fixed_slot()
+    {
+      let lio = self.lio().downgrade();
+      return self.submit(
+        (listener, SocketAddrBuf::unspecified(), slot, lio),
+        |(listener, addr, slot, _)| {
+          // SAFETY: the alias is kept from being dropped by `action_lent_hinted!`,
+          // and the operation's state holds `listener` until completion.
+          let (fd, fixed_fd) = unsafe { listener.alias_for_op() };
+          action_lent_hinted!(
+            Op::Accept { fd, addr: NonNull::from(addr) },
+            SubmitHints {
+              fixed_fd,
+              target_slot: Some(*slot),
+              force_ring: true,
+              ..SubmitHints::default()
+            }
+          )
+        },
+        |(_, addr, slot, lio), done| {
+          if done.result() < 0 {
+            if let Some(lio) = lio.upgrade() {
+              lio.release_fixed_slot(*slot);
+            }
+            return Err(done.os_error());
+          }
+          let res = DirectResource::from_fixed_slot(*slot, lio.clone());
+          let peer = socket_addr_from_buf(addr).map_err(|_| {
+            io::Error::new(
+              io::ErrorKind::Unsupported,
+              "not an IP socket address",
+            )
+          })?;
+          Ok((res, peer))
+        },
+      );
+    }
+    self.submit(
+      (listener, SocketAddrBuf::unspecified()),
+      |(listener, addr)| {
+        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
+        // and the operation's state holds `listener` until completion.
+        let (fd, fixed_fd) = unsafe { listener.alias_for_op() };
+        let op = Op::Accept { fd, addr: NonNull::from(addr) };
+        if let Some(slot) = fixed_fd {
+          action_lent_hinted!(
+            op,
+            SubmitHints {
+              fixed_fd: Some(slot),
+              force_ring: true,
+              ..SubmitHints::default()
+            }
+          )
+        } else {
+          action_lent!(op)
+        }
+      },
+      |(_, addr), done| {
+        // SAFETY: a successful accept completion carries a new owned socket.
+        let res = unsafe { Resource::from_completion(&done) }?;
+        let peer = socket_addr_from_buf(addr).map_err(|_| {
+          io::Error::new(io::ErrorKind::Unsupported, "not an IP socket address")
+        })?;
+        Ok((DirectResource::from_os(res), peer))
+      },
+    )
+  }
+
+  #[inline]
+  pub(crate) fn socket_direct(
+    &mut self,
+    domain: SockDomain,
+    ty: SockType,
+    proto: SockProto,
+  ) -> Ticket<io::Result<DirectResource>> {
+    if self.lio().supports_direct_fds()
+      && let Some(slot) = self.lio().alloc_fixed_slot()
+    {
+      let lio = self.lio().downgrade();
+      return self.submit(
+        (Some(Op::Socket { domain, ty, proto }), slot, lio),
+        |(op, slot, _)| {
+          action_io_hinted!(
+            held(op.take()),
+            SubmitHints {
+              target_slot: Some(*slot),
+              force_ring: true,
+              ..SubmitHints::default()
+            }
+          )
+        },
+        |(_, slot, lio), done| {
+          if done.result() >= 0 {
+            Ok(DirectResource::from_fixed_slot(*slot, lio.clone()))
+          } else {
+            if let Some(lio) = lio.upgrade() {
+              lio.release_fixed_slot(*slot);
+            }
+            Err(done.os_error())
+          }
+        },
+      );
+    }
+    self.submit_owned(Op::Socket { domain, ty, proto }, owned, |_, done| {
+      // SAFETY: a successful socket completion carries a new owned socket.
+      unsafe { Resource::from_completion(&done) }.map(DirectResource::from_os)
+    })
+  }
+
+  #[inline]
+  pub(crate) fn close_direct(
+    &mut self,
+    res: DirectResource,
+  ) -> Ticket<io::Result<()>> {
+    let Some((slot, lio)) = res.take_fixed_for_close() else {
+      return self.finished(Ok(()));
+    };
+    self.submit(
+      (slot, lio),
+      |(slot, _)| {
+        action_io_hinted!(
+          Op::CloseDirect { slot: *slot },
+          SubmitHints { force_ring: true, ..SubmitHints::default() }
+        )
+      },
+      |(slot, lio), done| {
+        if let Some(lio) = lio.upgrade() {
+          lio.release_fixed_slot(*slot);
+        }
+        done.status()
+      },
+    )
+  }
+}
+
+/// Shared queue between a multishot accept submission and its [`AcceptMultiDirect`]
+/// stream.
+struct AcceptMultiQueue {
+  ready: VecDeque<io::Result<DirectResource>>,
+}
+
+enum AcceptMultiMode {
+  Idle,
+  Multi { queue: Rc<RefCell<AcceptMultiQueue>>, ticket: Option<Ticket<()>> },
+  Fallback(AcceptDirect),
+}
+
+/// Continuously accepts incoming connections into ring-local
+/// [`DirectResource`] handles.
+///
+/// On Linux `io_uring` (5.19+), submits a single multishot
+/// `IORING_OP_ACCEPT` with `IORING_ACCEPT_MULTISHOT | IORING_FILE_INDEX_ALLOC`
+/// and automatically re-arms if the kernel terminates multishot delivery.
+/// On all other backends, transparently falls back to repeated
+/// [`accept_direct`](crate::api::accept_direct) calls.
+#[must_use = "a stream does nothing until it is started or polled"]
+pub struct AcceptMultiDirect {
+  listener: Descriptor,
+  mode: AcceptMultiMode,
+}
+
+impl AcceptMultiDirect {
+  pub(crate) fn new(listener: Descriptor) -> Self {
+    Self { listener, mode: AcceptMultiMode::Idle }
+  }
+
+  fn arm_multi(
+    listener: &Descriptor,
+    queue: &Rc<RefCell<AcceptMultiQueue>>,
+    cx: &mut Cx<'_>,
+  ) -> Ticket<()> {
+    let weak_lio = cx.lio().downgrade();
+    cx.submit(
+      (listener.clone(), Rc::clone(queue), weak_lio),
+      |(listener, _, _)| {
+        // SAFETY: the alias is kept from being dropped by `action_lent_hinted!`,
+        // and the operation's state holds `listener` until completion.
+        let (fd, fixed_fd) = unsafe { listener.alias_for_op() };
+        action_lent_hinted!(
+          Op::AcceptMulti { fd, direct: true },
+          SubmitHints { fixed_fd, force_ring: true, ..SubmitHints::default() }
+        )
+      },
+      |(_, queue, lio), done| {
+        let more = done.flags().contains(CompletionFlags::MORE);
+        // If the stream was dropped while in flight, immediately close any
+        // raced accepted slot so it is never leaked.
+        if Rc::strong_count(queue) == 1 {
+          if done.result() >= 0
+            && let Some(lio) = lio.upgrade()
+          {
+            lio.close_fixed_slot(done.result() as u32);
+          }
+          return;
+        }
+        if done.result() >= 0 {
+          let res =
+            DirectResource::from_fixed_slot(done.result() as u32, lio.clone());
+          queue.borrow_mut().ready.push_back(Ok(res));
+        } else if !more {
+          // A terminal `-ECANCELED` or `-ENOBUFS` simply triggers re-arm unless
+          // it is a real socket error; surface real errors to the caller.
+          let err = done.os_error();
+          queue.borrow_mut().ready.push_back(Err(err));
+        }
+      },
+    )
+  }
+}
+
+impl OpStream for AcceptMultiDirect {
+  type Item = io::Result<DirectResource>;
+
+  fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<Self::Item> {
+    if matches!(self.mode, AcceptMultiMode::Idle) {
+      if cx.lio().supports_multishot_accept() {
+        let queue =
+          Rc::new(RefCell::new(AcceptMultiQueue { ready: VecDeque::new() }));
+        let ticket = Self::arm_multi(&self.listener, &queue, cx);
+        self.mode = AcceptMultiMode::Multi { queue, ticket: Some(ticket) };
+      } else {
+        self.mode =
+          AcceptMultiMode::Fallback(AcceptDirect::new(self.listener.clone()));
+      }
+    }
+
+    match &mut self.mode {
+      AcceptMultiMode::Idle => unreachable!("mode initialized above"),
+      AcceptMultiMode::Fallback(accept) => {
+        let res = ready!(accept.poll(cx)).map(|(conn, _addr)| conn);
+        *accept = AcceptDirect::new(self.listener.clone());
+        Next::Item(res)
+      }
+      AcceptMultiMode::Multi { queue, ticket } => {
+        if let Some(item) = queue.borrow_mut().ready.pop_front() {
+          return Next::Item(item);
+        }
+        if let Some(t) = ticket.as_mut() {
+          if let crate::model::Step::Done(()) = t.poll(cx) {
+            *ticket = None;
+            if let Some(item) = queue.borrow_mut().ready.pop_front() {
+              return Next::Item(item);
+            }
+          } else {
+            return match queue.borrow_mut().ready.pop_front() {
+              Some(item) => Next::Item(item),
+              None => Next::Pending,
+            };
+          }
+        }
+        // Re-arm after a terminal CQE.
+        let mut new_ticket = Self::arm_multi(&self.listener, queue, cx);
+        if let crate::model::Step::Done(()) = new_ticket.poll(cx) {
+          if let Some(item) = queue.borrow_mut().ready.pop_front() {
+            return Next::Item(item);
+          }
+          return Next::Pending;
+        }
+        *ticket = Some(new_ticket);
+        match queue.borrow_mut().ready.pop_front() {
+          Some(item) => Next::Item(item),
+          None => Next::Pending,
+        }
+      }
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1017,6 +1589,10 @@ mod tests {
     Resource::stdin()
   }
 
+  fn desc() -> Descriptor {
+    Descriptor::Os(Resource::stdin())
+  }
+
   fn path(name: &str) -> CString {
     CString::new(name).unwrap()
   }
@@ -1044,31 +1620,31 @@ mod tests {
   fn operations_that_report_status_submit_their_op() {
     reports_status(Nop::new, |op| matches!(op, Op::Nop));
     reports_status(
-      || Connect::new(file(), socket_addr_into_buf(addr())),
+      || Connect::new(desc(), socket_addr_into_buf(addr())),
       |op| matches!(op, Op::Connect { addr: to, .. } if socket_addr_from_buf(to).ok() == Some(addr())),
     );
     reports_status(
-      || Bind::new(file(), socket_addr_into_buf(addr())),
+      || Bind::new(desc(), socket_addr_into_buf(addr())),
       |op| matches!(op, Op::Bind { addr: at, .. } if socket_addr_from_buf(at).ok() == Some(addr())),
     );
     reports_status(
-      || Listen::new(file(), 7),
+      || Listen::new(desc(), 7),
       |op| matches!(op, Op::Listen { backlog: 7, .. }),
     );
     reports_status(
-      || Shutdown::new(file(), ShutdownHow::Write),
+      || Shutdown::new(desc(), ShutdownHow::Write),
       |op| matches!(op, Op::Shutdown { how: ShutdownHow::Write, .. }),
     );
     reports_status(
-      || Fsync::new(file(), false),
+      || Fsync::new(desc(), false),
       |op| matches!(op, Op::Fsync { data_only: false, .. }),
     );
     reports_status(
-      || Fsync::new(file(), true),
+      || Fsync::new(desc(), true),
       |op| matches!(op, Op::Fsync { data_only: true, .. }),
     );
     reports_status(
-      || Ftruncate::new(file(), 128),
+      || Ftruncate::new(desc(), 128),
       |op| matches!(op, Op::Ftruncate { len: 128, .. }),
     );
     reports_status(
@@ -1166,7 +1742,7 @@ mod tests {
 
   #[test]
   fn read_returns_the_buffer_with_only_the_written_bytes() {
-    let read = || Read::new(file(), Vec::<u8>::with_capacity(8), Some(40));
+    let read = || Read::new(desc(), Vec::<u8>::with_capacity(8), Some(40));
     for (op, (result, buf)) in run(read, 3) {
       assert!(matches!(op, Op::Read { iov_count: 1, offset: Some(40), .. }));
       assert_eq!(result.unwrap(), 3);
@@ -1182,7 +1758,7 @@ mod tests {
   fn read_fills_several_regions_in_order() {
     let read = || {
       let bufs = (Vec::<u8>::with_capacity(4), Vec::<u8>::with_capacity(4));
-      Read::new(file(), bufs, None)
+      Read::new(desc(), bufs, None)
     };
     for (op, (result, (first, second))) in run(read, 6) {
       assert!(matches!(op, Op::Read { iov_count: 2, offset: None, .. }));
@@ -1195,19 +1771,19 @@ mod tests {
   fn an_offset_the_os_cannot_take_submits_nothing_and_fails() {
     let past = Some(u64::MAX);
     for (op, (result, buf)) in
-      run(|| Read::new(file(), Vec::<u8>::with_capacity(8), past), 0)
+      run(|| Read::new(desc(), Vec::<u8>::with_capacity(8), past), 0)
     {
       assert!(matches!(op, Op::Nop), "no read was submitted");
       assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
       assert!(buf.is_empty());
     }
-    for (op, (result, buf)) in run(|| Write::new(file(), vec![1u8; 4], past), 0)
+    for (op, (result, buf)) in run(|| Write::new(desc(), vec![1u8; 4], past), 0)
     {
       assert!(matches!(op, Op::Nop), "no write was submitted");
       assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
       assert_eq!(buf, [1; 4]);
     }
-    for (op, result) in run(|| Ftruncate::new(file(), u64::MAX), 0) {
+    for (op, result) in run(|| Ftruncate::new(desc(), u64::MAX), 0) {
       assert!(matches!(op, Op::Nop), "no ftruncate was submitted");
       assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
@@ -1245,7 +1821,7 @@ mod tests {
 
   #[test]
   fn write_returns_the_count_and_the_buffer() {
-    let write = || Write::new(file(), vec![1u8; 4], Some(2));
+    let write = || Write::new(desc(), vec![1u8; 4], Some(2));
     for (op, (result, buf)) in run(write, 3) {
       assert!(matches!(op, Op::Write { iov_count: 1, offset: Some(2), .. }));
       assert_eq!(result.unwrap(), 3);
@@ -1255,7 +1831,7 @@ mod tests {
       assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
       assert_eq!(buf, [1; 4]);
     }
-    let two = || Write::new(file(), (vec![1u8; 2], vec![2u8; 2]), None);
+    let two = || Write::new(desc(), (vec![1u8; 2], vec![2u8; 2]), None);
     for (op, (result, _)) in run(two, 4) {
       assert!(matches!(op, Op::Write { iov_count: 2, .. }));
       assert_eq!(result.unwrap(), 4);
@@ -1265,7 +1841,7 @@ mod tests {
   #[test]
   fn recv_returns_the_buffer_with_only_the_received_bytes() {
     let recv =
-      || Recv::new(file(), Vec::<u8>::with_capacity(8), RecvFlags::PEEK);
+      || Recv::new(desc(), Vec::<u8>::with_capacity(8), RecvFlags::PEEK);
     for (op, (result, buf)) in run(recv, 3) {
       let Op::Recv { msg, flags, .. } = op else {
         panic!("recv must submit a recv");
@@ -1284,7 +1860,7 @@ mod tests {
   #[test]
   fn recv_from_reports_no_sender_when_none_was_written() {
     let recv =
-      || RecvFrom::new(file(), Vec::<u8>::with_capacity(8), RecvFlags::empty());
+      || RecvFrom::new(desc(), Vec::<u8>::with_capacity(8), RecvFlags::empty());
     for (op, (result, buf, from)) in run(recv, 2) {
       assert!(matches!(op, Op::Recv { .. }));
       assert_eq!(result.unwrap(), 2);
@@ -1300,7 +1876,7 @@ mod tests {
   #[test]
   fn send_returns_the_count_and_the_buffer() {
     let send =
-      || Send::new(file(), b"hello".to_vec(), Some(addr()), SendFlags::OOB);
+      || Send::new(desc(), b"hello".to_vec(), Some(addr()), SendFlags::OOB);
     for (op, (result, buf)) in run(send, 5) {
       let Op::Send { msg, flags, .. } = op else {
         panic!("send must submit a send");
@@ -1319,12 +1895,12 @@ mod tests {
   #[test]
   fn empty_buffer_collections_submit_one_empty_region() {
     let send =
-      || Send::new(file(), Vec::<Vec<u8>>::new(), None, SendFlags::empty());
+      || Send::new(desc(), Vec::<Vec<u8>>::new(), None, SendFlags::empty());
     for (op, _) in run(send, 0) {
       let Op::Send { msg, .. } = op else { panic!("send must submit a send") };
       assert_eq!(msg.buf_count.get(), 1);
     }
-    let recv = || Recv::new(file(), Vec::<Vec<u8>>::new(), RecvFlags::empty());
+    let recv = || Recv::new(desc(), Vec::<Vec<u8>>::new(), RecvFlags::empty());
     for (op, (result, bufs)) in run(recv, 0) {
       let Op::Recv { msg, .. } = op else { panic!("recv must submit a recv") };
       assert_eq!(msg.buf_count.get(), 1);
@@ -1337,16 +1913,16 @@ mod tests {
   fn accept_reads_the_peer_address_for_its_family() {
     // The scripted backend writes no address, which is what an unnamed UNIX
     // peer looks like and what no IP peer does.
-    for (op, item) in run(|| AcceptUnix::new(file()), 9) {
+    for (op, item) in run(|| AcceptUnix::new(desc()), 9) {
       assert!(matches!(op, Op::Accept { .. }));
       let (_socket, peer) = item.unwrap();
       assert!(peer.is_unnamed());
     }
-    for (op, item) in run(|| Accept::new(file()), 9) {
+    for (op, item) in run(|| Accept::new(desc()), 9) {
       assert!(matches!(op, Op::Accept { .. }));
       assert_eq!(item.unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
-    for (_, item) in run(|| Accept::new(file()), EIO) {
+    for (_, item) in run(|| Accept::new(desc()), EIO) {
       assert_eq!(item.unwrap_err().raw_os_error(), Some(5));
     }
   }

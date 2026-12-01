@@ -55,6 +55,7 @@ use core::time::Duration;
 pub mod operation;
 
 mod bindings;
+pub use bindings::__kernel_timespec as KernelTimespec;
 pub use bindings::statx;
 
 mod errno;
@@ -907,6 +908,27 @@ impl LioUring {
     let ret =
       unsafe { bindings::io_uring_unregister_files(&raw mut self.ring) };
 
+    if ret < 0 {
+      return Err(Errno::new(-ret));
+    }
+    Ok(())
+  }
+
+  /// Restrict kernel-allocated direct descriptors (`IORING_FILE_INDEX_ALLOC`)
+  /// to `[offset, offset + len)`, keeping slots outside that range free for
+  /// caller-managed fixed indices.
+  pub fn register_file_alloc_range(
+    &mut self,
+    offset: u32,
+    len: u32,
+  ) -> Result<(), Errno> {
+    let ret = unsafe {
+      bindings::io_uring_register_file_alloc_range(
+        &raw mut self.ring,
+        offset,
+        len,
+      )
+    };
     if ret < 0 {
       return Err(Errno::new(-ret));
     }

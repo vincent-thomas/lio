@@ -1066,7 +1066,7 @@ pub unsafe extern "C" fn lio_sendto(
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   // SAFETY: caller guarantees lio is valid per fn contract
   crate::api::io::Io::from_op(api::ops::Send::new(
-    resource.clone(),
+    crate::api::resource::Descriptor::Os(resource.clone()),
     buf,
     Some(socket_addr),
     flags,

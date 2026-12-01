@@ -11,6 +11,7 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SockDomain(u8);
@@ -1297,6 +1298,36 @@ pub enum Op {
     accessed: FileTimeUpdate,
     /// New modification time, or omit/now.
     modified: FileTimeUpdate,
+  },
+  /// Closes a ring-local direct (fixed) file slot asynchronously.
+  ///
+  /// Only supported on backends with a fixed-file table (`io_uring`);
+  /// other backends complete this with `ENOTSUP`.
+  CloseDirect {
+    /// Fixed file table slot index to close.
+    slot: u32,
+  },
+  /// Timeout linked to the immediately preceding submission in a chain
+  /// (`IORING_OP_LINK_TIMEOUT`).
+  ///
+  /// Only supported on backends with native SQE linking (`io_uring`);
+  /// other backends complete this with `ENOTSUP`.
+  LinkTimeout {
+    /// Relative timeout duration.
+    duration: Duration,
+  },
+  /// Multishot accept on a listening socket (`IORING_OP_ACCEPT` with
+  /// `IORING_ACCEPT_MULTISHOT`).
+  ///
+  /// When `direct` is `true`, the kernel allocates fixed file slots via
+  /// `IORING_FILE_INDEX_ALLOC`. Only supported on backends with native
+  /// multishot accept (`io_uring`); other backends complete this with
+  /// `ENOTSUP`.
+  AcceptMulti {
+    /// Listening socket to accept from.
+    fd: Resource,
+    /// Whether to install accepted connections into the fixed file table.
+    direct: bool,
   },
   Nop,
 }
