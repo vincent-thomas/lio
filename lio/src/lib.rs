@@ -20,6 +20,7 @@ mod macros;
 #[cfg(feature = "unstable_ffi")]
 pub mod ffi;
 
+pub mod alloc;
 pub mod buf;
 pub mod chain;
 #[cfg(feature = "high")]

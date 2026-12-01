@@ -1,4 +1,8 @@
 use crate::{
+  alloc::{
+    AllocDeque, AllocHandle, AllocRc, AllocWeak, Arena, try_box_in,
+    try_vec_with_capacity_in,
+  },
   api::op::{Action, Completion, CompletionFlags},
   backend::{
     IoBackend, OpCompleted, Tracked,
@@ -10,16 +14,13 @@ use crate::{
 };
 
 use std::{
+  alloc::{Allocator, Global},
   cell::{Cell, RefCell, RefMut},
-  collections::VecDeque,
   io,
   mem::ManuallyDrop,
-  rc::{Rc, Weak},
   task::Waker,
   time::{Duration, Instant},
 };
-
-use bumpalo::Bump;
 
 thread_local! {
   static GLOBAL_LIO: RefCell<Option<Lio>> = const { RefCell::new(None) };
@@ -39,7 +40,7 @@ thread_local! {
 #[must_use = "Dropping the guard immediately uninstalls the global Lio"]
 pub struct GlobalLioGuard {
   /// The driver this guard installed, without keeping it alive.
-  installed: Weak<RefCell<LioInner>>,
+  installed: AllocWeak<RefCell<LioInner>>,
 }
 
 impl Drop for GlobalLioGuard {
@@ -49,7 +50,7 @@ impl Drop for GlobalLioGuard {
       let mut global = global.borrow_mut();
       let installed = &self.installed;
       if global.as_ref().is_some_and(|lio| {
-        std::ptr::eq(Rc::as_ptr(&lio.inner), installed.as_ptr())
+        std::ptr::eq(AllocRc::as_ptr(&lio.inner), installed.as_ptr())
       }) {
         global.take()
       } else {
@@ -80,7 +81,7 @@ pub fn install_global(lio: Lio) -> GlobalLioGuard {
         "Global Lio already installed on this thread. Drop the existing GlobalLioGuard or call uninstall_global() first."
       );
     }
-    let installed = Rc::downgrade(&lio.inner);
+    let installed = AllocRc::downgrade(&lio.inner);
     *global = Some(lio);
     GlobalLioGuard { installed }
   })
@@ -105,24 +106,26 @@ struct LioInner {
   // arenas. Dropped by hand in `Drop`: the backend must have reported what
   // was in flight before `store` frees the memory that work points into,
   // and both are leaked when it has not.
-  io: ManuallyDrop<Tracked<Box<dyn IoBackend>>>,
+  io: ManuallyDrop<Tracked<Box<dyn IoBackend, AllocHandle>>>,
   store: ManuallyDrop<OpStore>,
+  /// Allocator backing all driver bookkeeping containers.
+  alloc: AllocHandle,
   /// The backend's close for resources its completions carry.
   resource_close: crate::api::resource::ResourceClose,
   time: TimeManager,
   /// Reused buffer the backend reports completions into.
-  completed: Vec<OpCompleted>,
+  completed: Vec<OpCompleted, AllocHandle>,
   /// Completions and expired timers waiting to be routed, in order.
   ///
   /// They live here rather than in the run that collected them so that a
   /// nested run (from a handler) routes the rest instead of waiting on the
   /// backend, and so that what a panicking handler left behind is simply
   /// still queued for the next run.
-  ready_io: VecDeque<OpCompleted>,
-  ready_timers: VecDeque<u64>,
+  ready_io: AllocDeque<OpCompleted>,
+  ready_timers: AllocDeque<u64>,
   /// Registrations removed while the driver was borrowed, to be dropped
   /// once it is not (see [`Lio::bury`]). Their slots stay reserved until then.
-  dying: Vec<Detached>,
+  dying: Vec<Detached, AllocHandle>,
   /// Registrations taken from `dying` and being dropped right now; their
   /// slots are released once they are gone.
   burying: usize,
@@ -131,17 +134,17 @@ struct LioInner {
   leaked: usize,
   /// Submissions made while every slot was taken, scheduled in order as
   /// slots free up. Only allocates when the driver is over capacity.
-  overflow: VecDeque<Queued>,
+  overflow: AllocDeque<Queued>,
   /// Queued submissions whose consumer was dropped before a slot freed up.
   /// They hold user values, so they are dropped once the driver is not
   /// borrowed.
-  abandoned: Vec<Queued>,
+  abandoned: Vec<Queued, AllocHandle>,
   /// Slots whose model has something to do: it was just started from the
   /// queue, or one of its operations finished. Polled once the driver is
   /// not borrowed.
-  woken: VecDeque<u64>,
+  woken: AllocDeque<u64>,
   /// Futures waiting for a free slot.
-  capacity_waiters: Vec<Waker>,
+  capacity_waiters: Vec<Waker, AllocHandle>,
   /// How many more operations the model being polled may have finished
   /// as they are started. See [`Lio::finish_started`].
   started_left: u32,
@@ -155,14 +158,29 @@ struct LioInner {
 /// Given `None` it takes a free slot. Given the slot of the model that
 /// started it, it uses that slot, which must be able to hold an operation.
 /// Returns the slot it is in and its sequence number there.
-type PendingSubmission =
-  Box<dyn FnOnce(&mut LioInner, Option<u64>) -> (u64, u64)>;
+trait PendingInit {
+  fn run(&mut self, inner: &mut LioInner, home: Option<u64>) -> (u64, u64);
+}
+
+impl<F> PendingInit for Option<F>
+where
+  F: FnOnce(&mut LioInner, Option<u64>) -> (u64, u64),
+{
+  fn run(&mut self, inner: &mut LioInner, home: Option<u64>) -> (u64, u64) {
+    let Some(init) = self.take() else {
+      unreachable!("driver: queued submission ran twice");
+    };
+    init(inner, home)
+  }
+}
+
+type PendingSubmission = Box<dyn PendingInit, AllocHandle>;
 
 /// A submission waiting for a slot.
 struct Queued {
   init: PendingSubmission,
   /// Shared with a consumer that may give up before a slot frees up.
-  token: Option<Rc<QueueToken>>,
+  token: Option<AllocRc<QueueToken>>,
   /// For an operation: the slot of the model that started it. It can run
   /// there too, once that slot's own operation is out of the way, so a
   /// model never waits on a slot only it could free.
@@ -176,7 +194,7 @@ pub(crate) enum Spawned {
   /// In this slot.
   Now(u64),
   /// Waiting for a slot.
-  Queued(Rc<QueueToken>),
+  Queued(AllocRc<QueueToken>),
 }
 
 impl Spawned {
@@ -193,14 +211,24 @@ impl Spawned {
 /// Moves the memory of one operation into a slot's step arena and records
 /// it as that slot's operation, for the model in the given slot. Returns
 /// the operation's sequence number there.
-pub(crate) trait PlaceOp:
-  FnOnce(&mut Registration, &mut Bump, u64) -> u64 + 'static
-{
+pub(crate) trait PlaceOp: 'static {
+  fn place(self, reg: &mut Registration, arena: &mut Arena, waiter: u64)
+  -> u64;
 }
 
-impl<F> PlaceOp for F where
-  F: FnOnce(&mut Registration, &mut Bump, u64) -> u64 + 'static
+impl<F> PlaceOp for F
+where
+  F: FnOnce(&mut Registration, &mut Arena, u64) -> u64 + 'static,
 {
+  #[inline]
+  fn place(
+    self,
+    reg: &mut Registration,
+    arena: &mut Arena,
+    waiter: u64,
+  ) -> u64 {
+    self(reg, arena, waiter)
+  }
 }
 
 /// What to do with a model that was marked busy.
@@ -220,12 +248,51 @@ pub(crate) enum OpRef {
   /// Operation `seq` of slot `id`.
   At { id: u64, seq: u64 },
   /// Waiting for a slot of its own, where it will be the first operation.
-  Queued(Rc<QueueToken>),
+  Queued(AllocRc<QueueToken>),
+}
+
+trait PlaceOnce {
+  fn place_once(
+    &mut self,
+    reg: &mut Registration,
+    arena: &mut Arena,
+    waiter: u64,
+  ) -> u64;
+}
+
+impl<P: PlaceOp> PlaceOnce for Option<P> {
+  fn place_once(
+    &mut self,
+    reg: &mut Registration,
+    arena: &mut Arena,
+    waiter: u64,
+  ) -> u64 {
+    let Some(place) = self.take() else {
+      unreachable!("driver: unplaced operation placed twice");
+    };
+    place.place(reg, arena, waiter)
+  }
 }
 
 /// [`PlaceOp`], kept for later.
-pub(crate) type BoxedPlace =
-  Box<dyn FnOnce(&mut Registration, &mut Bump, u64) -> u64>;
+pub(crate) struct BoxedPlace(Box<dyn PlaceOnce, AllocHandle>);
+
+impl BoxedPlace {
+  fn new_in<P: PlaceOp>(place: P, alloc: AllocHandle) -> Self {
+    Self(Box::new_in(Some(place), alloc))
+  }
+}
+
+impl PlaceOp for BoxedPlace {
+  fn place(
+    mut self,
+    reg: &mut Registration,
+    arena: &mut Arena,
+    waiter: u64,
+  ) -> u64 {
+    self.0.place_once(reg, arena, waiter)
+  }
+}
 
 /// How a model's first poll, made before it has a slot, ended.
 pub(crate) enum Trial<'a, M> {
@@ -357,7 +424,7 @@ impl LioInner {
     // Set at the first wait: the grace is time spent waiting on the
     // backend, not time the driver took to ask.
     let mut deadline = None;
-    let mut held = Vec::new();
+    let mut held = Vec::new_in(self.alloc.clone());
     // Bounded by the grace: once the deadline has passed, the round that
     // finds an operation still held returns.
     loop {
@@ -373,7 +440,7 @@ impl LioInner {
       // Asked again each round: a backend may only be able to stop the step
       // an operation is at, and the operation has moved on since, or the
       // request may have come before there was anything to stop.
-      for &id in &held {
+      for &id in held.as_slice() {
         self.io.cancel(id);
       }
       let now = Instant::now();
@@ -388,7 +455,7 @@ impl LioInner {
       // Bounded by the backend: each pass that goes round took at least one
       // completion, and it reports each operation it holds once.
       loop {
-        if self.io.wait(Some(timeout), &mut self.completed).is_err() {
+        if self.io.wait_into(Some(timeout), &mut self.completed).is_err() {
           return;
         }
         if self.completed.is_empty() {
@@ -404,7 +471,7 @@ impl LioInner {
 impl Drop for LioInner {
   fn drop(&mut self) {
     // They point into the store's arenas, so they go before it.
-    drop(std::mem::take(&mut self.dying));
+    self.dying.clear();
     self.stop_backend();
     self.completed.clear();
     self.ready_io.clear();
@@ -438,7 +505,7 @@ impl Drop for LioInner {
 
 #[derive(Clone)]
 pub struct Lio {
-  inner: Rc<RefCell<LioInner>>,
+  inner: AllocRc<RefCell<LioInner>>,
 }
 
 /// A handle that does not keep the driver alive.
@@ -447,28 +514,38 @@ pub struct Lio {
 /// this, so dropping the last [`Lio`] still drops the driver.
 #[derive(Clone)]
 pub(crate) struct WeakLio {
-  inner: Weak<RefCell<LioInner>>,
+  inner: AllocWeak<RefCell<LioInner>>,
 }
 
 impl WeakLio {
   /// A handle to no driver.
   pub(crate) fn none() -> Self {
-    Self { inner: Weak::new() }
+    Self { inner: AllocWeak::new() }
   }
 
   /// Whether this is a handle to `lio`.
   pub(crate) fn is(&self, lio: &Lio) -> bool {
-    std::ptr::eq(self.inner.as_ptr(), Rc::as_ptr(&lio.inner))
+    std::ptr::eq(self.inner.as_ptr(), AllocRc::as_ptr(&lio.inner))
   }
 
   pub(crate) fn upgrade(&self) -> Option<Lio> {
     self.inner.upgrade().map(|inner| Lio { inner })
   }
+
+  #[inline]
+  pub(crate) fn alloc_handle(&self) -> AllocHandle {
+    self.inner.alloc_handle()
+  }
 }
 
 impl Lio {
   pub(crate) fn downgrade(&self) -> WeakLio {
-    WeakLio { inner: Rc::downgrade(&self.inner) }
+    WeakLio { inner: AllocRc::downgrade(&self.inner) }
+  }
+
+  #[inline]
+  pub(crate) fn alloc_handle(&self) -> AllocHandle {
+    AllocRc::alloc_handle(&self.inner)
   }
 
   #[inline]
@@ -598,7 +675,30 @@ impl Lio {
   /// ```
   #[cfg(feature = "backend_impls")]
   pub fn new(cap: usize) -> io::Result<Self> {
-    Self::new_with_backend(crate::backend::impls::DefaultBackend::new(), cap)
+    Self::with_allocator(cap, Global)
+  }
+
+  /// Creates a new Lio driver with the default backend, specified capacity,
+  /// and custom allocator.
+  ///
+  /// All core driver bookkeeping (slots, arenas, queues, timers, and the boxed
+  /// backend) is allocated through `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// [`io::ErrorKind::InvalidInput`] if `cap` is zero,
+  /// [`io::ErrorKind::OutOfMemory`] if `alloc` fails during initialization, or
+  /// whatever initializing the backend reports.
+  #[cfg(feature = "backend_impls")]
+  pub fn with_allocator<A>(cap: usize, alloc: A) -> io::Result<Self>
+  where
+    A: Allocator + 'static,
+  {
+    Self::new_with_allocator(
+      crate::backend::impls::DefaultBackend::new(),
+      cap,
+      alloc,
+    )
   }
 
   /// Creates a new Lio driver with the specified backend and capacity.
@@ -618,36 +718,74 @@ impl Lio {
   where
     D: IoBackend + 'static,
   {
+    Self::new_with_allocator(backend, cap, Global)
+  }
+
+  /// Creates a new Lio driver with the specified backend, capacity, and custom
+  /// allocator.
+  ///
+  /// All core driver bookkeeping (slots, arenas, queues, timers, and the boxed
+  /// backend) is allocated through `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// [`io::ErrorKind::InvalidInput`] if `cap` is zero,
+  /// [`io::ErrorKind::OutOfMemory`] if `alloc` fails during initialization, or
+  /// whatever initializing the backend reports.
+  pub fn new_with_allocator<D, A>(
+    backend: D,
+    cap: usize,
+    alloc: A,
+  ) -> io::Result<Self>
+  where
+    D: IoBackend + 'static,
+    A: Allocator + 'static,
+  {
     if cap == 0 {
       return Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         "lio capacity must be at least 1",
       ));
     }
-    let backend: Box<dyn IoBackend> = Box::new(backend);
-    let mut io = Tracked::new(backend);
+    let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+    let alloc = AllocHandle::new(alloc).map_err(oom)?;
+    let backend: Box<dyn IoBackend, AllocHandle> =
+      try_box_in(backend, alloc.clone()).map_err(oom)?;
+    let mut io = Tracked::new_in(backend, alloc.clone());
     io.init(cap)?;
 
+    let store =
+      OpStore::try_with_capacity_in(cap, alloc.clone()).map_err(oom)?;
+    let time =
+      TimeManager::with_capacity_in(cap, alloc.clone()).map_err(oom)?;
+    let ready_cap = cap.checked_next_power_of_two().unwrap_or(cap);
+    let completed =
+      try_vec_with_capacity_in(ready_cap, alloc.clone()).map_err(oom)?;
+    let ready_io = AllocDeque::try_with_capacity_in(ready_cap, alloc.clone())
+      .map_err(oom)?;
+    let dying = try_vec_with_capacity_in(cap, alloc.clone()).map_err(oom)?;
     let inner = LioInner {
       resource_close: io.backend().resource_close(),
       io: ManuallyDrop::new(io),
-      store: ManuallyDrop::new(OpStore::with_capacity(cap)),
-      time: TimeManager::with_capacity(cap),
-      completed: Vec::with_capacity(cap),
-      ready_io: VecDeque::with_capacity(cap),
-      ready_timers: VecDeque::new(),
-      dying: Vec::with_capacity(cap),
+      store: ManuallyDrop::new(store),
+      alloc: alloc.clone(),
+      time,
+      completed,
+      ready_io,
+      ready_timers: AllocDeque::new_in(alloc.clone()),
+      dying,
       burying: 0,
       leaked: 0,
-      overflow: VecDeque::new(),
-      abandoned: Vec::new(),
-      woken: VecDeque::new(),
-      capacity_waiters: Vec::new(),
+      overflow: AllocDeque::new_in(alloc.clone()),
+      abandoned: Vec::new_in(alloc.clone()),
+      woken: AllocDeque::new_in(alloc.clone()),
+      capacity_waiters: Vec::new_in(alloc.clone()),
       started_left: 0,
       polling: 0,
-      chain_pool: crate::model::ChainPool::with_capacity(cap),
+      chain_pool: crate::model::ChainPool::with_capacity_in(cap, alloc.clone()),
     };
-    Ok(Self { inner: Rc::new(RefCell::new(inner)) })
+    let inner = AllocRc::try_new_in(RefCell::new(inner), alloc).map_err(oom)?;
+    Ok(Self { inner })
   }
 
   /// Runs `model`, passing every item it produces to `sink` until the model
@@ -789,13 +927,13 @@ impl Lio {
   /// `mail` is what wakes the future of a model that runs for one.
   fn spawn_in(
     &self,
-    make: impl FnOnce(&mut Bump) -> Task + 'static,
+    make: impl FnOnce(&mut Arena) -> Task + 'static,
     mail: Option<&Waker>,
   ) -> Spawned {
     let mut inner = self.inner.borrow_mut();
     // Queued submissions go first.
     if inner.is_full() {
-      let token = Rc::new(QueueToken::default());
+      let token = AllocRc::new_in(QueueToken::default(), inner.alloc.clone());
       let mail = mail.cloned();
       let start = move |inner: &mut LioInner, _home: Option<u64>| {
         let id = Self::insert_task(inner, make);
@@ -807,7 +945,7 @@ impl Lio {
         Self::wake(inner, id);
         (id, FIRST_OP)
       };
-      Self::enqueue(&mut inner, start, Some(Rc::clone(&token)), None);
+      Self::enqueue(&mut inner, start, Some(AllocRc::clone(&token)), None);
       return Spawned::Queued(token);
     }
     let id = Self::insert_task(&mut inner, make);
@@ -845,10 +983,10 @@ impl Lio {
   /// Moves a model into a free slot. The store must have one.
   fn insert_task(
     inner: &mut LioInner,
-    make: impl FnOnce(&mut Bump) -> Task,
+    make: impl FnOnce(&mut Arena) -> Task,
   ) -> u64 {
     assert!(!inner.store.is_full(), "driver: a model was started in no slot");
-    let make = |arena: &mut Bump| Registration::with_task(make(arena));
+    let make = |arena: &mut Arena| Registration::with_task(make(arena));
     let inserted =
       inner.store.insert_submitting(make, |_id, _reg, _lease, insert| {
         insert.keep_on_panic()
@@ -1039,7 +1177,8 @@ impl Lio {
     }
     if inner.is_full() {
       // Queued, it could get the slot its model then waits for.
-      return (OpRef::Unplaced(Some(Box::new(place))), false);
+      let boxed = BoxedPlace::new_in(place, inner.alloc.clone());
+      return (OpRef::Unplaced(Some(boxed)), false);
     }
     // The operation's slot is the model's, so the model is the one polled
     // when it is over.
@@ -1101,7 +1240,7 @@ impl Lio {
   /// the future of a model that runs for one.
   pub(crate) fn adopt(
     home: Home<'_>,
-    make: impl FnOnce(&mut Bump) -> Task,
+    make: impl FnOnce(&mut Arena) -> Task,
     mail: Option<&Waker>,
   ) -> Spawned {
     let Home { id: home, mut inner } = home;
@@ -1145,7 +1284,7 @@ impl Lio {
       Err(place) => place,
     };
     if inner.is_full() {
-      let token = Rc::new(QueueToken::default());
+      let token = AllocRc::new_in(QueueToken::default(), inner.alloc.clone());
       let start = move |inner: &mut LioInner, home: Option<u64>| {
         let Some(home) = home else {
           let id = Self::insert_op(inner, Some(task), place, attempted);
@@ -1158,7 +1297,12 @@ impl Lio {
           ),
         }
       };
-      Self::enqueue(&mut inner, start, Some(Rc::clone(&token)), Some(task));
+      Self::enqueue(
+        &mut inner,
+        start,
+        Some(AllocRc::clone(&token)),
+        Some(task),
+      );
       return (OpRef::Queued(token), false);
     }
     let id = Self::insert_op(&mut inner, Some(task), place, attempted);
@@ -1251,9 +1395,9 @@ impl Lio {
       }
       // The operation before this one is finished and its result taken:
       // nothing points into the arena any more.
-      let step_bump = io.arena(id);
-      step_bump.reset();
-      let seq = place(reg, step_bump, id);
+      let step_arena = io.arena(id);
+      step_arena.reset();
+      let seq = place.place(reg, step_arena, id);
       assert!(seq >= FIRST_OP, "driver: an operation was started as none");
       let mut abort = AbortOp { reg, armed: true };
       let AbortOp { reg, armed } = &mut abort;
@@ -1297,9 +1441,9 @@ impl Lio {
       |id, reg, lease, insert| {
         // The slot's last operation is long gone: nothing points into the
         // arena any more.
-        let step_bump = io.arena(id);
-        step_bump.reset();
-        let seq = place(reg, step_bump, waiter.unwrap_or(id));
+        let step_arena = io.arena(id);
+        step_arena.reset();
+        let seq = place.place(reg, step_arena, waiter.unwrap_or(id));
         // What callers of a fresh slot hand out as its operation.
         assert_eq!(
           seq, FIRST_OP,
@@ -1422,7 +1566,7 @@ impl Lio {
   fn enqueue(
     inner: &mut LioInner,
     init: impl FnOnce(&mut LioInner, Option<u64>) -> (u64, u64) + 'static,
-    token: Option<Rc<QueueToken>>,
+    token: Option<AllocRc<QueueToken>>,
     home: Option<u64>,
   ) {
     assert!(
@@ -1438,14 +1582,15 @@ impl Lio {
         "driver: queued an operation for a model in no slot"
       );
     }
-    inner.overflow.push_back(Queued { init: Box::new(init), token, home });
+    let init: PendingSubmission = Box::new_in(Some(init), inner.alloc.clone());
+    inner.overflow.push_back(Queued { init, token, home });
   }
 
   /// A queued submission now has a slot: tells its consumer where, and the
   /// slot which model asked for the result meanwhile.
   fn left_the_queue(
     inner: &mut LioInner,
-    token: Option<Rc<QueueToken>>,
+    token: Option<AllocRc<QueueToken>>,
     at: (u64, u64),
   ) {
     assert!(at.1 >= FIRST_OP, "driver: a submission left the queue as none");
@@ -1504,8 +1649,8 @@ impl Lio {
         inner.abandoned.push(queued);
         continue;
       }
-      let Queued { init, token, .. } = queued;
-      let at = init(inner, Some(home));
+      let Queued { mut init, token, .. } = queued;
+      let at = init.run(inner, Some(home));
       Self::left_the_queue(inner, token, at);
       return;
     }
@@ -1590,9 +1735,9 @@ impl Lio {
 
   /// Hands freed slots to queued submissions, then (if slots remain) returns
   /// the futures waiting for capacity, to be woken without the borrow.
-  fn release_capacity(inner: &mut LioInner) -> Vec<Waker> {
+  fn release_capacity(inner: &mut LioInner) -> Vec<Waker, AllocHandle> {
     if inner.overflow.is_empty() && inner.capacity_waiters.is_empty() {
-      return Vec::new();
+      return Vec::new_in(inner.alloc.clone());
     }
     // Each pass takes a submission out of the queue, and starting one
     // queues nothing.
@@ -1608,8 +1753,8 @@ impl Lio {
         inner.abandoned.push(queued);
         continue;
       }
-      let Queued { init, token, .. } = queued;
-      let at = init(inner, None);
+      let Queued { mut init, token, .. } = queued;
+      let at = init.run(inner, None);
       Self::left_the_queue(inner, token, at);
     }
     if !inner.store.is_full() {
@@ -1619,9 +1764,10 @@ impl Lio {
       );
     }
     if inner.store.is_full() {
-      Vec::new()
+      Vec::new_in(inner.alloc.clone())
     } else {
-      std::mem::take(&mut inner.capacity_waiters)
+      let empty = Vec::new_in(inner.alloc.clone());
+      std::mem::replace(&mut inner.capacity_waiters, empty)
     }
   }
 
@@ -1706,7 +1852,8 @@ impl Lio {
       if !inner.abandoned.is_empty() {
         // Queued submissions nobody waits for any more hold user values:
         // dropped here, with the driver not borrowed.
-        let abandoned = std::mem::take(&mut inner.abandoned);
+        let empty = Vec::new_in(inner.alloc.clone());
+        let abandoned = std::mem::replace(&mut inner.abandoned, empty);
         drop(inner);
         drop(abandoned);
         inner = self.inner.borrow_mut();
@@ -1750,7 +1897,7 @@ impl Lio {
     &'a self,
     mut inner: RefMut<'a, LioInner>,
     timeout: Option<Duration>,
-  ) -> io::Result<(usize, Vec<Waker>, bool)> {
+  ) -> io::Result<(usize, Vec<Waker, AllocHandle>, bool)> {
     Self::wait_for_ready(&mut inner, timeout)?;
     let processed;
     (inner, processed) = self.route_ready(inner);
@@ -1833,23 +1980,10 @@ impl Lio {
   ) -> io::Result<()> {
     inner.completed.clear();
     let (io, completed) = (&mut inner.io, &mut inner.completed);
-    let waited = io.wait(timeout, completed);
+    let waited = io.wait_into(timeout, completed);
     // Queue what the backend reported even if it then failed, so those
     // operations are not lost.
-    // When `ready_io` is empty (the common case), swap the backing buffers
-    // in O(1) instead of copying every `OpCompleted`. Otherwise append in
-    // one block copy, and keep the emptied buffer's capacity for next wait.
-    if inner.ready_io.is_empty() {
-      let old = std::mem::replace(
-        &mut inner.ready_io,
-        VecDeque::from(std::mem::take(&mut inner.completed)),
-      );
-      inner.completed = old.into();
-    } else {
-      let mut reported = VecDeque::from(std::mem::take(&mut inner.completed));
-      inner.ready_io.append(&mut reported);
-      inner.completed = reported.into();
-    }
+    inner.ready_io.extend_from_vec(&mut inner.completed);
     waited?;
 
     let ready_timers = &mut inner.ready_timers;
@@ -2125,6 +2259,7 @@ mod tests {
   use super::*;
   use crate::backend::testing::ScriptedBackend;
   use crate::backend::{Done, OpKey, Queued, Started};
+  use std::rc::Rc;
 
   fn lio(cap: usize) -> (Kernel, Lio) {
     scripted_lio(cap)
@@ -2510,7 +2645,7 @@ mod tests {
     fn start(
       &mut self,
       op: crate::backend::Queued<'_>,
-      _: &mut Bump,
+      _: &mut Arena,
       done: &mut crate::backend::Done<'_>,
     ) -> crate::backend::Started {
       let (started, key, _) = op.begin();
@@ -2618,7 +2753,7 @@ mod tests {
     fn start(
       &mut self,
       op: Queued<'_>,
-      _: &mut Bump,
+      _: &mut Arena,
       _: &mut Done<'_>,
     ) -> Started {
       let (started, key, _) = op.begin();
@@ -3010,7 +3145,7 @@ mod tests {
     fn start(
       &mut self,
       op: Queued<'_>,
-      bump: &mut Bump,
+      bump: &mut Arena,
       done: &mut Done<'_>,
     ) -> Started {
       let at = bump.alloc(0u64) as *mut u64 as usize;
@@ -3109,7 +3244,10 @@ mod tests {
     let (_, lio) = lio(1);
     let guard = crate::install_global(lio.clone());
     let global = crate::uninstall_global().expect("it was installed");
-    assert!(Rc::ptr_eq(&global.inner, &lio.inner));
+    assert!(std::ptr::eq(
+      AllocRc::as_ptr(&global.inner),
+      AllocRc::as_ptr(&lio.inner),
+    ));
     assert!(crate::uninstall_global().is_none(), "and is gone");
     drop(guard);
   }
@@ -3139,7 +3277,7 @@ mod tests {
     fn start(
       &mut self,
       op: Queued<'_>,
-      bump: &mut Bump,
+      bump: &mut Arena,
       done: &mut Done<'_>,
     ) -> Started {
       self.inner.start(op, bump, done)
@@ -3616,7 +3754,7 @@ mod tests {
     fn start(
       &mut self,
       op: Queued<'_>,
-      _: &mut Bump,
+      _: &mut Arena,
       _: &mut Done<'_>,
     ) -> Started {
       let id = op.id();
@@ -3832,7 +3970,7 @@ mod tests {
     fn start(
       &mut self,
       op: crate::backend::Queued<'_>,
-      _: &mut Bump,
+      _: &mut Arena,
       _: &mut crate::backend::Done<'_>,
     ) -> crate::backend::Started {
       let (started, key, _) = op.begin();

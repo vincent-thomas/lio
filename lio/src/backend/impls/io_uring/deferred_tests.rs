@@ -99,11 +99,11 @@ impl IoBackend for Observed {
   fn start(
     &mut self,
     op: Queued<'_>,
-    bump: &mut Bump,
+    arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
     let t = Instant::now();
-    let started = self.inner.start(op, bump, done);
+    let started = self.inner.start(op, arena, done);
     self.stats.borrow_mut().flush_ns += t.elapsed().as_nanos();
     started
   }

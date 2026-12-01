@@ -6,27 +6,37 @@
 //! that slot. The per-step arena lives with the backend's table
 //! ([`Tracked`](crate::backend::Tracked)), which hands it to the backend.
 
+use std::alloc::AllocError;
 use std::mem::MaybeUninit;
 
-use bumpalo::Bump;
-
+use crate::alloc::{AllocHandle, Arena};
 use crate::backend::Keep;
 use crate::registration::{Registration, Task};
 use crate::slab::{SlabKey, SlotPool};
 
 struct StoreSlot {
   registration: MaybeUninit<Registration>,
-  model_bump: Bump,
+  model_bump: Arena,
   /// The driver's share of the lease on the memory of the slot's operation.
   /// A backend holds the other shares. It belongs to the slot, not to the
   /// registration in it, so using a slot again allocates nothing.
   lease: Keep,
 }
 
+impl StoreSlot {
+  fn try_new_in(alloc: &AllocHandle) -> Result<Self, AllocError> {
+    Ok(Self {
+      registration: MaybeUninit::uninit(),
+      model_bump: Arena::with_handle(alloc.clone()),
+      lease: Keep::try_new_in(alloc.clone())?,
+    })
+  }
+}
+
 /// Store for in-flight I/O operations using contiguous memory.
 ///
 /// Uses fixed slots with free-list reuse for O(1) operations and cache-friendly
-/// memory layout. Each slot owns a persistent model-lifetime bump, reset
+/// memory layout. Each slot owns a persistent model-lifetime arena, reset
 /// before slot reuse.
 pub(crate) struct OpStore {
   slots: SlotPool<StoreSlot>,
@@ -40,23 +50,31 @@ impl OpStore {
   }
 
   /// Creates a new OpStore with the specified capacity.
+  #[cfg(test)]
   pub fn with_capacity(cap: usize) -> OpStore {
+    match Self::try_with_capacity_in(cap, AllocHandle::global()) {
+      Ok(store) => store,
+      Err(AllocError) => crate::alloc::oom(std::alloc::Layout::new::<Self>()),
+    }
+  }
+
+  /// Creates a new OpStore backed by `alloc` with the specified capacity.
+  pub fn try_with_capacity_in(
+    cap: usize,
+    alloc: AllocHandle,
+  ) -> Result<OpStore, AllocError> {
     let store = OpStore {
-      slots: SlotPool::with_capacity(cap, || StoreSlot {
-        registration: MaybeUninit::uninit(),
-        model_bump: Bump::new(),
-        lease: Keep::new(),
-      }),
+      slots: SlotPool::try_with_capacity_in(cap, alloc, StoreSlot::try_new_in)?,
     };
     assert_eq!(store.is_full(), cap == 0, "a new store has all its slots free");
-    store
+    Ok(store)
   }
 
   /// Inserts an operation built using the slot's model-lifetime bump arena.
   #[cfg(test)]
   pub fn insert_with(
     &mut self,
-    init: impl FnOnce(&mut Bump) -> Registration,
+    init: impl FnOnce(&mut Arena) -> Registration,
   ) -> u64 {
     let Some((key, _)) = self.slots.allocate_with(|slot| {
       slot.model_bump.reset();
@@ -162,7 +180,7 @@ impl OpStore {
   pub fn adopt(
     &mut self,
     id: u64,
-    make: impl FnOnce(&mut Bump) -> Task,
+    make: impl FnOnce(&mut Arena) -> Task,
   ) -> Option<&mut Registration> {
     let key = SlabKey::from_u64(id);
     let slot = self.slots.get_mut(key)?;
@@ -198,7 +216,7 @@ impl OpStore {
   /// store, by the id it was submitted with. That includes operations
   /// whose registration was detached, which is when the id stops
   /// resolving here: the backend still knows them by it.
-  pub fn leases_held(&mut self, ids: &mut Vec<u64>) {
+  pub fn leases_held(&mut self, ids: &mut Vec<u64, AllocHandle>) {
     self.slots.for_each_reserved(|key, slot| {
       if slot.lease.held_elsewhere() {
         ids.push(key.as_u64());
@@ -245,7 +263,7 @@ impl OpStore {
   #[inline]
   pub fn insert_submitting(
     &mut self,
-    init: impl FnOnce(&mut Bump) -> Registration,
+    init: impl FnOnce(&mut Arena) -> Registration,
     submit: impl FnOnce(u64, &mut Registration, &Keep, &mut Insert),
   ) -> Option<u64> {
     let Some(slot_idx) = self.slots.peek_free() else {
@@ -386,14 +404,14 @@ mod tests {
   use std::collections::HashSet;
   use std::sync::mpsc;
 
-  fn dummy_stored_op(arena: &mut Bump) -> Registration {
+  fn dummy_stored_op(arena: &mut Arena) -> Registration {
     Registration::nop_in(arena, ())
   }
 
   /// A registration that holds `tx`: the receiver disconnects when the
   /// registration is dropped.
   fn holding(
-    arena: &mut Bump,
+    arena: &mut Arena,
     tx: mpsc::Sender<std::io::Result<()>>,
   ) -> Registration {
     Registration::nop_in(arena, tx)
@@ -405,7 +423,7 @@ mod tests {
     let first = store.insert_with(dummy_stored_op);
     let second = store.insert_with(dummy_stored_op);
     let third = store.insert_with(dummy_stored_op);
-    let mut held = Vec::new();
+    let mut held = Vec::new_in(AllocHandle::global());
     store.leases_held(&mut held);
     assert!(held.is_empty());
     assert!(!store.any_lease_held());
@@ -416,7 +434,7 @@ mod tests {
     let (first_share, second_share) =
       (share(&mut store, first), share(&mut store, second));
     store.leases_held(&mut held);
-    assert_eq!(held, [first, second]);
+    assert_eq!(held.as_slice(), [first, second]);
     assert!(store.any_lease_held());
     assert!(store.lease_held(second));
     assert!(!store.lease_held(third));
@@ -426,11 +444,11 @@ mod tests {
     assert!(!store.lease_held(second));
     held.clear();
     store.leases_held(&mut held);
-    assert_eq!(held, [first, second], "listed by the id it had");
+    assert_eq!(held.as_slice(), [first, second], "listed by the id it had");
     drop(first_share);
     held.clear();
     store.leases_held(&mut held);
-    assert_eq!(held, [second]);
+    assert_eq!(held.as_slice(), [second]);
     assert!(store.any_lease_held());
     drop(second_share);
     held.clear();

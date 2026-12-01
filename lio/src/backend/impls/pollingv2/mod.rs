@@ -29,7 +29,7 @@ use std::{
   time::Duration,
 };
 
-use bumpalo::Bump;
+use crate::alloc::Arena;
 
 use crate::api::resource::{Resource, WeakResource};
 use crate::backend::op::ByteSpan;
@@ -1960,7 +1960,7 @@ impl IoBackend for Poller {
   fn start(
     &mut self,
     queued: Queued<'_>,
-    _step_bump: &mut Bump,
+    _step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
     if let Some(result) = Self::validate_op(queued.as_op()) {

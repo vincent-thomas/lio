@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use bumpalo::Bump;
+use crate::alloc::Arena;
 use lio_uring::{
   Entry, Errno, KernelTimespec, LioUring, SqeFlags,
   operation::{
@@ -375,7 +375,7 @@ impl LoweredState {
   fn lower_rw_in<B: crate::backend::op::ByteSpan>(
     iovecs: NonNull<B>,
     iov_count: usize,
-    arena: &Bump,
+    arena: &mut Arena,
     single_rw: bool,
   ) -> io::Result<Self> {
     if single_rw && iov_count == 1 {
@@ -396,7 +396,7 @@ impl LoweredState {
   fn lower_in(
     op: &Op,
     hints: SubmitHints,
-    arena: &Bump,
+    arena: &mut Arena,
     single_socket: bool,
     single_rw: bool,
   ) -> io::Result<Self> {
@@ -2276,23 +2276,23 @@ impl IoBackend for IoUring {
   fn start(
     &mut self,
     queued: Queued<'_>,
-    step_bump: &mut Bump,
+    step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
-    self.start_hinted(queued, SubmitHints::default(), step_bump, done)
+    self.start_hinted(queued, SubmitHints::default(), step_arena, done)
   }
 
   fn start_hinted(
     &mut self,
     queued: Queued<'_>,
     hints: SubmitHints,
-    step_bump: &mut Bump,
+    step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
     let lowered = LoweredState::lower_in(
       queued.as_op(),
       hints,
-      step_bump,
+      step_arena,
       self.single_socket,
       self.single_rw,
     );

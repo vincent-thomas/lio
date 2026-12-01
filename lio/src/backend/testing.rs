@@ -32,7 +32,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::time::Duration;
 
-use bumpalo::Bump;
+use crate::alloc::Arena;
 
 use crate::api::resource::ResourceClose;
 use crate::backend::op::{MsgBuf, MsgBufMut, Op};
@@ -192,7 +192,7 @@ impl IoBackend for ScriptedBackend {
   fn start(
     &mut self,
     op: Queued<'_>,
-    _step_bump: &mut Bump,
+    _step_bump: &mut Arena,
     _done: &mut Done<'_>,
   ) -> Started {
     // The scripted kernel has the operation from here on.
@@ -450,7 +450,7 @@ impl<B: IoBackend> IoBackend for Checked<B> {
   fn start(
     &mut self,
     op: Queued<'_>,
-    step_bump: &mut Bump,
+    step_bump: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
     let cap = self.cap("start");
@@ -529,7 +529,7 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     &mut self,
     op: Queued<'_>,
     hints: SubmitHints,
-    step_bump: &mut Bump,
+    step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
     let cap = self.cap("start_hinted");
@@ -538,7 +538,7 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     assert!(fresh, "contract: operation {id} started while in flight");
     assert!(self.in_flight.len() <= cap, "contract: over the capacity");
     let started = self.tracking(done, |inner, done| {
-      inner.start_hinted(op, hints, step_bump, done)
+      inner.start_hinted(op, hints, step_arena, done)
     });
     if !started.began() {
       let was_in_flight = self.in_flight.remove(&id);
@@ -803,7 +803,7 @@ mod tests {
     fn start(
       &mut self,
       op: Queued<'_>,
-      step_bump: &mut Bump,
+      step_bump: &mut Arena,
       done: &mut Done<'_>,
     ) -> Started {
       self.0.start(op, step_bump, done)
@@ -856,7 +856,7 @@ mod tests {
     fn start(
       &mut self,
       op: Queued<'_>,
-      _: &mut Bump,
+      _: &mut Arena,
       _: &mut Done<'_>,
     ) -> Started {
       let (started, key, _) = op.begin();
@@ -906,7 +906,7 @@ mod tests {
       fn start(
         &mut self,
         op: Queued<'_>,
-        _: &mut Bump,
+        _: &mut Arena,
         _: &mut Done<'_>,
       ) -> Started {
         op.refuse(-22)
@@ -960,7 +960,7 @@ mod tests {
     fn start(
       &mut self,
       op: Queued<'_>,
-      _: &mut Bump,
+      _: &mut Arena,
       _: &mut Done<'_>,
     ) -> Started {
       if self.refuse { op.refuse(-22) } else { op.begin().0 }

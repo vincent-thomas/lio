@@ -54,10 +54,10 @@ use std::sync::{
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use bumpalo::Bump;
 use criterion::{
   BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
 };
+use lio::alloc::Arena;
 use lio::api::resource::Resource;
 use lio::backend::op::{BorrowedOp, Op};
 use lio::backend::{
@@ -130,7 +130,7 @@ impl IoBackend for BenchBackend {
   fn start(
     &mut self,
     op: Queued<'_>,
-    _step_bump: &mut Bump,
+    _step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
     let result = match op.as_op() {
