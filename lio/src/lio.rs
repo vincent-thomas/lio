@@ -481,6 +481,22 @@ impl Lio {
   }
 
   #[inline]
+  pub(crate) fn can_link_op(
+    &self,
+    kind: crate::backend::ChainOpKind,
+    link: crate::backend::LinkFlag,
+    has_next: bool,
+    uses_direct: bool,
+  ) -> bool {
+    self.inner.borrow().io.backend().can_link_op(
+      kind,
+      link,
+      has_next,
+      uses_direct,
+    )
+  }
+
+  #[inline]
   pub(crate) fn supports_multishot_accept(&self) -> bool {
     self.inner.borrow().io.backend().supports_multishot_accept()
   }
@@ -511,8 +527,8 @@ impl Lio {
   }
 
   #[inline]
-  pub(crate) fn reserve_sqes(&self, count: usize) -> bool {
-    self.inner.borrow_mut().io.backend_mut().reserve_sqes(count)
+  pub(crate) fn reserve_chain(&self, len: usize) -> bool {
+    self.inner.borrow_mut().io.backend_mut().reserve_chain(len)
   }
 
   /// Requests early cancellation of an in-flight operation without abandoning
@@ -1175,6 +1191,7 @@ impl Lio {
       return false;
     };
     inner.started_left -= 1;
+    let cancelled = done.is_cancelled();
     let completion =
       Completion::new(done.result()).with_resource_close(inner.resource_close);
     // The table's share of the operation's memory goes with its report.
@@ -1194,7 +1211,7 @@ impl Lio {
       panic!("driver: slot {id} was given back while its result was read");
     };
     // Its ticket is still being made: the result waits for it.
-    let _waiter = reg.end_completion();
+    let _waiter = reg.end_completion(cancelled);
     true
   }
 
@@ -1295,14 +1312,18 @@ impl Lio {
   /// arrives.
   ///
   /// # Safety
+  /// Takes the result of the operation named by `op`, once, when it is in,
+  /// paired with whether the backend reported the completion as cancelled.
+  ///
+  /// # Safety
   ///
   /// `op` must have come from a [`submit_op`](Self::submit_op) on this
   /// driver whose `complete` returns `Out`.
-  pub(crate) unsafe fn take_op<Out>(
+  pub(crate) unsafe fn take_op_with_cancelled<Out>(
     &self,
     op: &OpRef,
     waiter: u64,
-  ) -> Option<Out> {
+  ) -> Option<(Out, bool)> {
     let Some((id, seq)) = op.resolved() else {
       // Still waiting for a slot, and maybe handed to another model since
       // it was submitted: the one asking now is the one to poll.
@@ -1317,7 +1338,7 @@ impl Lio {
     // SAFETY: a slot id is never reused with the same generation, and
     // `seq` is this slot's count of operations, so `(id, seq)` names the
     // one operation the caller's `submit_op` started, whose result is `Out`.
-    let out = unsafe { reg.take::<Out>(seq, waiter) }?;
+    let out = unsafe { reg.take_with_cancelled::<Out>(seq, waiter) }?;
     let spent = reg.is_spent();
     Self::settle(inner_ref, id, spent);
     drop(inner);
@@ -1833,25 +1854,26 @@ impl Lio {
     let mut batch = Batch { lio: self, current: None };
     let mut processed = 0;
     for _ in 0..budget {
-      let (id, completion, timer, more) =
-        if let Some(c) = inner.ready_io.pop_front() {
-          let flags = if c.has_more() {
-            CompletionFlags::MORE
-          } else {
-            CompletionFlags::empty()
-          };
-          let completion = Completion::with_flags(c.result(), flags)
-            .with_resource_close(resource_close);
-          (c.registration_id(), completion, false, c.has_more())
-        } else if let Some(id) = inner.ready_timers.pop_front() {
-          (id, TimeManager::fired_completion(), true, false)
+      let (id, completion, timer, more, cancelled) = if let Some(c) =
+        inner.ready_io.pop_front()
+      {
+        let flags = if c.has_more() {
+          CompletionFlags::MORE
         } else {
-          // A nested run routed the rest.
-          break;
+          CompletionFlags::empty()
         };
+        let completion = Completion::with_flags(c.result(), flags)
+          .with_resource_close(resource_close);
+        (c.registration_id(), completion, false, c.has_more(), c.is_cancelled())
+      } else if let Some(id) = inner.ready_timers.pop_front() {
+        (id, TimeManager::fired_completion(), true, false, false)
+      } else {
+        // A nested run routed the rest.
+        break;
+      };
       let routed;
       (inner, routed) =
-        self.route(inner, &mut batch, id, completion, timer, more);
+        self.route(inner, &mut batch, id, completion, timer, more, cancelled);
       if routed {
         processed += 1;
       }
@@ -1864,6 +1886,7 @@ impl Lio {
   /// the registration's handler runs. Returns the reacquired borrow and
   /// whether the registration still existed.
   #[inline(always)]
+  #[allow(clippy::too_many_arguments)]
   fn route<'a>(
     &'a self,
     mut inner: RefMut<'a, LioInner>,
@@ -1872,6 +1895,7 @@ impl Lio {
     completion: Completion,
     timer: bool,
     more: bool,
+    cancelled: bool,
   ) -> (RefMut<'a, LioInner>, bool) {
     if timer {
       inner.time.remove(id);
@@ -1903,8 +1927,11 @@ impl Lio {
     let Some(reg) = inner_ref.store.get_mut(id) else {
       panic!("driver: slot {id} was given back while its result was read");
     };
-    let next =
-      if more { reg.end_multi_completion() } else { reg.end_completion() };
+    let next = if more {
+      reg.end_multi_completion()
+    } else {
+      reg.end_completion(cancelled)
+    };
     match next {
       // The model that was waiting for it takes it now. A model that is
       // busy further up the stack is polled again when it is not.
@@ -3811,6 +3838,8 @@ mod tests {
         unsafe {
           if more {
             done.more(key, res);
+          } else if res < 0 {
+            done.cancelled(key, res);
           } else {
             done.complete(key, res);
           }
@@ -3836,7 +3865,7 @@ mod tests {
     fn close_fixed_slot(&mut self, slot: u32) {
       self.0.borrow_mut().closed.push(slot);
     }
-    fn reserve_sqes(&mut self, _: usize) -> bool {
+    fn reserve_chain(&mut self, _: usize) -> bool {
       self.0.borrow().reserve
     }
   }
@@ -3858,9 +3887,15 @@ mod tests {
     let lio = Lio::new_with_backend(MultiBackend(state.clone()), 2).unwrap();
     assert!(lio.supports_direct_fds());
     assert!(lio.supports_chains());
+    assert!(lio.can_link_op(
+      crate::backend::ChainOpKind::Io,
+      crate::backend::LinkFlag::Soft,
+      true,
+      false,
+    ));
     assert!(lio.supports_multishot_accept());
     assert_eq!(lio.alloc_fixed_slot(), Some(7));
-    assert!(lio.reserve_sqes(3));
+    assert!(lio.reserve_chain(3));
     lio.release_fixed_slot(7);
     lio.close_fixed_slot(9);
     assert_eq!(state.borrow().released, vec![7]);
@@ -3876,9 +3911,15 @@ mod tests {
     }
     assert!(!lio.supports_direct_fds());
     assert!(!lio.supports_chains());
+    assert!(!lio.can_link_op(
+      crate::backend::ChainOpKind::Io,
+      crate::backend::LinkFlag::Soft,
+      true,
+      false,
+    ));
     assert!(!lio.supports_multishot_accept());
     assert_eq!(lio.alloc_fixed_slot(), None);
-    assert!(!lio.reserve_sqes(3));
+    assert!(!lio.reserve_chain(3));
 
     // `has_free_slots` requires BOTH an empty overflow queue AND free store slots.
     assert!(lio.has_free_slots(2));
@@ -3894,7 +3935,7 @@ mod tests {
   }
 
   impl crate::model::OpModel for CancelInPlace {
-    type Item = isize;
+    type Item = (isize, bool);
     fn poll(
       &mut self,
       cx: &mut crate::model::Cx<'_>,
@@ -3904,12 +3945,12 @@ mod tests {
         t.cancel_in_flight(cx);
         t
       });
-      crate::model::Step::Done(crate::ready!(ticket.poll(cx)))
+      crate::model::Step::Done(crate::ready!(ticket.poll_with_cancelled(cx)))
     }
   }
 
   #[test]
-  fn cancel_op_forwards_cancellation_to_backend() {
+  fn cancel_op_forwards_cancellation_and_preserves_cancelled_flag() {
     let state = Rc::new(RefCell::new(MultiState {
       direct: false,
       chains: false,
@@ -3923,9 +3964,33 @@ mod tests {
       script: Vec::new(),
     }));
     let lio = Lio::new_with_backend(MultiBackend(state.clone()), 2).unwrap();
-    let _h = lio.spawn(CancelInPlace { ticket: None }, |_| true);
+    let got = Rc::new(Cell::new(None));
+    let got_c = got.clone();
+    let _h = lio.spawn(CancelInPlace { ticket: None }, move |item| {
+      got_c.set(Some(item));
+      true
+    });
     assert_eq!(state.borrow().in_flight.len(), 1);
-    assert_eq!(state.borrow().cancelled, state.borrow().in_flight);
+    let key = state.borrow().in_flight[0];
+    assert_eq!(state.borrow().cancelled, vec![key]);
+
+    // Completing with `done.cancelled` propagates `cancelled == true` through
+    // `Lio::route` -> `Registration` -> `Ticket::poll_with_cancelled`.
+    state.borrow_mut().script.push((key, -1, false));
+    lio.try_run().unwrap();
+    assert_eq!(got.get(), Some((-1, true)));
+
+    // A normal completion reports `cancelled == false`.
+    let got2 = Rc::new(Cell::new(None));
+    let got2_c = got2.clone();
+    let _h2 = lio.spawn(CancelInPlace { ticket: None }, move |item| {
+      got2_c.set(Some(item));
+      true
+    });
+    let key2 = state.borrow().in_flight[1];
+    state.borrow_mut().script.push((key2, 0, false));
+    lio.try_run().unwrap();
+    assert_eq!(got2.get(), Some((0, false)));
   }
 
   struct AbandonThenQueue {

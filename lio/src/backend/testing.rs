@@ -491,6 +491,16 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     self.inner.supports_chains()
   }
 
+  fn can_link_op(
+    &self,
+    kind: crate::backend::ChainOpKind,
+    link: crate::backend::LinkFlag,
+    has_next: bool,
+    uses_direct: bool,
+  ) -> bool {
+    self.inner.can_link_op(kind, link, has_next, uses_direct)
+  }
+
   fn supports_multishot_accept(&self) -> bool {
     self.inner.supports_multishot_accept()
   }
@@ -510,9 +520,9 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     self.inner.close_fixed_slot(slot);
   }
 
-  fn reserve_sqes(&mut self, count: usize) -> bool {
-    self.cap("reserve_sqes");
-    self.inner.reserve_sqes(count)
+  fn reserve_chain(&mut self, len: usize) -> bool {
+    self.cap("reserve_chain");
+    self.inner.reserve_chain(len)
   }
 
   fn start_hinted(
@@ -984,13 +994,13 @@ mod tests {
     fn close_fixed_slot(&mut self, slot: u32) {
       self.closed.push(slot);
     }
-    fn reserve_sqes(&mut self, _: usize) -> bool {
+    fn reserve_chain(&mut self, _: usize) -> bool {
       self.reserve
     }
   }
 
   #[test]
-  fn checked_forwards_capabilities_and_tracks_hinted_starts() {
+  fn checked_forwards_capabilities() {
     let mut io = Tracked::new(Checked::new(CapsBackend {
       direct: true,
       chains: true,
@@ -1004,9 +1014,15 @@ mod tests {
     io.init(2).unwrap();
     assert!(io.backend().supports_direct_fds());
     assert!(io.backend().supports_chains());
+    assert!(io.backend().can_link_op(
+      crate::backend::ChainOpKind::Io,
+      crate::backend::LinkFlag::Soft,
+      true,
+      false,
+    ));
     assert!(io.backend().supports_multishot_accept());
     assert_eq!(io.backend_mut().alloc_fixed_slot(), Some(7));
-    assert!(io.backend_mut().reserve_sqes(3));
+    assert!(io.backend_mut().reserve_chain(3));
     io.backend_mut().release_fixed_slot(7);
     io.backend_mut().close_fixed_slot(9);
     assert_eq!(io.backend().inner.released, vec![7]);
@@ -1025,13 +1041,33 @@ mod tests {
     off.init(2).unwrap();
     assert!(!off.supports_direct_fds());
     assert!(!off.supports_chains());
+    assert!(!off.can_link_op(
+      crate::backend::ChainOpKind::Io,
+      crate::backend::LinkFlag::Soft,
+      true,
+      false,
+    ));
     assert!(!off.supports_multishot_accept());
     assert_eq!(off.alloc_fixed_slot(), None);
-    assert!(!off.reserve_sqes(3));
+    assert!(!off.reserve_chain(3));
+  }
 
+  #[test]
+  fn checked_tracks_hinted_starts() {
+    let mut io = Tracked::new(Checked::new(CapsBackend {
+      direct: true,
+      chains: true,
+      multishot: true,
+      slot: Some(7),
+      reserve: true,
+      refuse: false,
+      released: Vec::new(),
+      closed: Vec::new(),
+    }));
+    io.init(2).unwrap();
     // Non-plain hints go through `Checked::start_hinted`.
     let hints =
-      crate::backend::SubmitHints { force_ring: true, ..Default::default() };
+      crate::backend::SubmitHints { chained: true, ..Default::default() };
     let keep = crate::backend::Keep::new();
     // SAFETY: a nop carries no addresses.
     let op = unsafe { BorrowedOp::from_op(Op::Nop) };

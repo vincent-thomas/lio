@@ -353,11 +353,7 @@ impl Cx<'_> {
         if let Some(slot) = fixed {
           action_lent_hinted!(
             op,
-            SubmitHints {
-              fixed_fd: Some(slot),
-              force_ring: true,
-              ..SubmitHints::default()
-            }
+            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
           )
         } else {
           action_lent!(op)
@@ -412,11 +408,7 @@ impl Cx<'_> {
       |(_, op, slot)| {
         action_io_hinted!(
           held(op.take()),
-          SubmitHints {
-            fixed_fd: Some(*slot),
-            force_ring: true,
-            ..SubmitHints::default()
-          }
+          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
         )
       },
       |_, done| done.status(),
@@ -438,11 +430,7 @@ impl Cx<'_> {
       |(_, op, slot)| {
         action_io_hinted!(
           held(op.take()),
-          SubmitHints {
-            fixed_fd: Some(*slot),
-            force_ring: true,
-            ..SubmitHints::default()
-          }
+          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
         )
       },
       |_, done| done.status(),
@@ -464,11 +452,7 @@ impl Cx<'_> {
       |(_, op, slot)| {
         action_io_hinted!(
           held(op.take()),
-          SubmitHints {
-            fixed_fd: Some(*slot),
-            force_ring: true,
-            ..SubmitHints::default()
-          }
+          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
         )
       },
       |_, done| done.status(),
@@ -490,11 +474,7 @@ impl Cx<'_> {
       |(_, op, slot)| {
         action_io_hinted!(
           held(op.take()),
-          SubmitHints {
-            fixed_fd: Some(*slot),
-            force_ring: true,
-            ..SubmitHints::default()
-          }
+          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
         )
       },
       |_, done| done.status(),
@@ -565,11 +545,7 @@ impl<B: IoBufMutVec> Receiving<B> {
     if let Some(slot) = fixed {
       action_lent_hinted!(
         op,
-        SubmitHints {
-          fixed_fd: Some(slot),
-          force_ring: true,
-          ..SubmitHints::default()
-        }
+        SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
       )
     } else {
       action_lent!(op)
@@ -662,11 +638,7 @@ impl Cx<'_> {
         if let Some(slot) = fixed {
           action_lent_hinted!(
             op,
-            SubmitHints {
-              fixed_fd: Some(slot),
-              force_ring: true,
-              ..SubmitHints::default()
-            }
+            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
           )
         } else {
           action_lent!(op)
@@ -728,11 +700,7 @@ impl Cx<'_> {
         if let Some(slot) = fixed {
           action_lent_hinted!(
             op,
-            SubmitHints {
-              fixed_fd: Some(slot),
-              force_ring: true,
-              ..SubmitHints::default()
-            }
+            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
           )
         } else {
           action_lent!(op)
@@ -798,11 +766,7 @@ impl Cx<'_> {
         if let Some(slot) = fixed {
           action_lent_hinted!(
             op,
-            SubmitHints {
-              fixed_fd: Some(slot),
-              force_ring: true,
-              ..SubmitHints::default()
-            }
+            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
           )
         } else {
           action_lent!(op)
@@ -841,11 +805,7 @@ impl Cx<'_> {
       |(_, op, slot)| {
         action_io_hinted!(
           held(op.take()),
-          SubmitHints {
-            fixed_fd: Some(*slot),
-            force_ring: true,
-            ..SubmitHints::default()
-          }
+          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
         )
       },
       |_, done| done.status(),
@@ -870,11 +830,7 @@ impl Cx<'_> {
       |(_, op, slot)| {
         action_io_hinted!(
           held(op.take()),
-          SubmitHints {
-            fixed_fd: Some(*slot),
-            force_ring: true,
-            ..SubmitHints::default()
-          }
+          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
         )
       },
       |_, done| done.status(),
@@ -1235,11 +1191,7 @@ impl Cx<'_> {
         |(op, slot, _)| {
           action_io_hinted!(
             held(op.take()),
-            SubmitHints {
-              target_slot: Some(*slot),
-              force_ring: true,
-              ..SubmitHints::default()
-            }
+            SubmitHints { target_slot: Some(*slot), ..SubmitHints::default() }
           )
         },
         |(_, slot, lio), done| {
@@ -1281,7 +1233,6 @@ impl Cx<'_> {
             SubmitHints {
               fixed_fd,
               target_slot: Some(*slot),
-              force_ring: true,
               ..SubmitHints::default()
             }
           )
@@ -1314,11 +1265,7 @@ impl Cx<'_> {
         if let Some(slot) = fixed_fd {
           action_lent_hinted!(
             op,
-            SubmitHints {
-              fixed_fd: Some(slot),
-              force_ring: true,
-              ..SubmitHints::default()
-            }
+            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
           )
         } else {
           action_lent!(op)
@@ -1351,11 +1298,7 @@ impl Cx<'_> {
         |(op, slot, _)| {
           action_io_hinted!(
             held(op.take()),
-            SubmitHints {
-              target_slot: Some(*slot),
-              force_ring: true,
-              ..SubmitHints::default()
-            }
+            SubmitHints { target_slot: Some(*slot), ..SubmitHints::default() }
           )
         },
         |(_, slot, lio), done| {
@@ -1386,12 +1329,7 @@ impl Cx<'_> {
     };
     self.submit(
       (slot, lio),
-      |(slot, _)| {
-        action_io_hinted!(
-          Op::CloseDirect { slot: *slot },
-          SubmitHints { force_ring: true, ..SubmitHints::default() }
-        )
-      },
+      |(slot, _)| action_io!(Op::CloseDirect { slot: *slot }),
       |(slot, lio), done| {
         if let Some(lio) = lio.upgrade() {
           lio.release_fixed_slot(*slot);
@@ -1447,7 +1385,7 @@ impl AcceptMultiDirect {
         let (fd, fixed_fd) = unsafe { listener.alias_for_op() };
         action_lent_hinted!(
           Op::AcceptMulti { fd, direct: true },
-          SubmitHints { fixed_fd, force_ring: true, ..SubmitHints::default() }
+          SubmitHints { fixed_fd, ..SubmitHints::default() }
         )
       },
       |(_, queue, lio), done| {

@@ -488,45 +488,52 @@ pub enum LinkFlag {
   /// Independent submission (or tail of a chain).
   #[default]
   None,
-  /// Soft link (`IOSQE_IO_LINK`): next operation waits for this one and is
-  /// cancelled if this one fails.
+  /// Soft link: next operation waits for this one and is cancelled if this one
+  /// fails.
   Soft,
-  /// Hard link (`IOSQE_IO_HARDLINK`): next operation waits for this one and
-  /// still runs even if this one fails.
+  /// Hard link: next operation waits for this one and still runs even if this
+  /// one fails.
   Hard,
 }
 
-/// Optional backend-level submission hints for direct descriptors and SQE
-/// linking. Backends that do not support them ignore the hints and run via
+/// Broad operation category queried via [`IoBackend::can_link_op`] when
+/// deciding whether a chain can run natively on a backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainOpKind {
+  /// Standard file, socket, or descriptor-creating operation.
+  Io,
+  /// Path-based filesystem mutation (`unlinkat`, `mkdirat`, `renameat`).
+  FsPath,
+  /// Metadata query (`fstat`, `statat`).
+  Stat,
+}
+
+/// Optional backend-level submission hints for direct descriptors and operation
+/// chaining. Backends that do not support them ignore the hints and run via
 /// [`IoBackend::start`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubmitHints {
-  /// If `Some(slot)`, the operation's primary descriptor (`fd` or `dir_fd`)
-  /// refers to ring-local fixed file slot `slot` (`IOSQE_FIXED_FILE`).
+  /// If `Some(slot)`, the operation's primary descriptor refers to direct
+  /// table slot `slot`.
   pub fixed_fd: Option<u32>,
-  /// If `Some(slot)`, the operation installs into or closes fixed file slot
-  /// `slot` (`sqe.file_index = slot + 1`).
+  /// If `Some(slot)`, the operation installs into or closes direct table slot
+  /// `slot`.
   pub target_slot: Option<u32>,
   /// Link edge to the immediately following submission.
   pub link: LinkFlag,
-  /// Set `IOSQE_CQE_SKIP_SUCCESS` when supported.
-  pub cqe_skip_success: bool,
-  /// Hint to issue the operation asynchronously (`IOSQE_ASYNC`).
-  pub force_async: bool,
-  /// Skip synchronous/immediate fast paths and submit on the ring.
-  pub force_ring: bool,
+  /// Whether this submission belongs to an ordered chain and must not execute
+  /// out-of-order via a synchronous immediate fast path.
+  pub chained: bool,
 }
 
 impl SubmitHints {
-  /// Whether any hint is set that prevents using the plain `start` path.
+  /// Whether no hint is set that prevents using the plain `start` path.
   #[inline]
   pub const fn is_plain(self) -> bool {
     self.fixed_fd.is_none()
       && self.target_slot.is_none()
       && matches!(self.link, LinkFlag::None)
-      && !self.cqe_skip_success
-      && !self.force_async
-      && !self.force_ring
+      && !self.chained
   }
 }
 
@@ -659,10 +666,24 @@ pub trait IoBackend {
     false
   }
 
-  /// Whether this backend supports native linked SQE chains.
+  /// Whether this backend supports native linked operation chains.
   #[inline]
   fn supports_chains(&self) -> bool {
     false
+  }
+
+  /// Whether this backend can natively link an operation of `kind` with the
+  /// given outgoing `link` edge, `has_next` successor, and direct-descriptor
+  /// usage while preserving portable cancel-on-error semantics.
+  #[inline]
+  fn can_link_op(
+    &self,
+    _kind: ChainOpKind,
+    _link: LinkFlag,
+    _has_next: bool,
+    _uses_direct: bool,
+  ) -> bool {
+    self.supports_chains()
   }
 
   /// Whether this backend supports native multishot direct accept.
@@ -671,14 +692,14 @@ pub trait IoBackend {
     false
   }
 
-  /// Allocates a free caller-managed fixed file slot, if available.
+  /// Allocates a free caller-managed direct descriptor slot, if available.
   #[inline]
   fn alloc_fixed_slot(&mut self) -> Option<u32> {
     None
   }
 
-  /// Returns an unused (never opened or already closed) fixed file slot to
-  /// the caller-managed pool.
+  /// Returns an unused (never opened or already closed) direct descriptor slot
+  /// to the caller-managed pool.
   #[inline]
   fn release_fixed_slot(&mut self, _slot: u32) {}
 
@@ -687,15 +708,16 @@ pub trait IoBackend {
   #[inline]
   fn close_fixed_slot(&mut self, _slot: u32) {}
 
-  /// Ensures at least `count` contiguous SQEs can be pushed without flushing
-  /// mid-chain. Returns `false` if the ring cannot accommodate `count` SQEs.
+  /// Ensures at least `len` contiguous chain submissions can be enqueued
+  /// without flushing mid-chain. Returns `false` if the backend cannot
+  /// accommodate `len` submissions in one chain.
   #[inline]
-  fn reserve_sqes(&mut self, _count: usize) -> bool {
+  fn reserve_chain(&mut self, _len: usize) -> bool {
     true
   }
 
-  /// Like [`start`](Self::start), with optional [`SubmitHints`] for fixed
-  /// file descriptors and SQE linking.
+  /// Like [`start`](Self::start), with optional [`SubmitHints`] for direct
+  /// descriptors and operation chaining.
   #[inline]
   fn start_hinted(
     &mut self,
@@ -760,6 +782,17 @@ impl<B: IoBackend + ?Sized> IoBackend for Box<B> {
   }
 
   #[inline]
+  fn can_link_op(
+    &self,
+    kind: ChainOpKind,
+    link: LinkFlag,
+    has_next: bool,
+    uses_direct: bool,
+  ) -> bool {
+    (**self).can_link_op(kind, link, has_next, uses_direct)
+  }
+
+  #[inline]
   fn supports_multishot_accept(&self) -> bool {
     (**self).supports_multishot_accept()
   }
@@ -780,8 +813,8 @@ impl<B: IoBackend + ?Sized> IoBackend for Box<B> {
   }
 
   #[inline]
-  fn reserve_sqes(&mut self, count: usize) -> bool {
-    (**self).reserve_sqes(count)
+  fn reserve_chain(&mut self, len: usize) -> bool {
+    (**self).reserve_chain(len)
   }
 
   #[inline]
@@ -1381,13 +1414,7 @@ mod tests {
     assert!(
       !SubmitHints { link: LinkFlag::Hard, ..Default::default() }.is_plain()
     );
-    assert!(
-      !SubmitHints { cqe_skip_success: true, ..Default::default() }.is_plain()
-    );
-    assert!(
-      !SubmitHints { force_async: true, ..Default::default() }.is_plain()
-    );
-    assert!(!SubmitHints { force_ring: true, ..Default::default() }.is_plain());
+    assert!(!SubmitHints { chained: true, ..Default::default() }.is_plain());
   }
 
   struct Caps {
@@ -1440,7 +1467,7 @@ mod tests {
     fn close_fixed_slot(&mut self, slot: u32) {
       self.log.borrow_mut().1.push(slot);
     }
-    fn reserve_sqes(&mut self, _: usize) -> bool {
+    fn reserve_chain(&mut self, _: usize) -> bool {
       self.reserve
     }
   }
@@ -1450,9 +1477,15 @@ mod tests {
     let mut default_backend = Fussy::default();
     assert!(!default_backend.supports_direct_fds());
     assert!(!default_backend.supports_chains());
+    assert!(!default_backend.can_link_op(
+      ChainOpKind::Io,
+      LinkFlag::Soft,
+      true,
+      false
+    ));
     assert!(!default_backend.supports_multishot_accept());
     assert_eq!(default_backend.alloc_fixed_slot(), None);
-    assert!(default_backend.reserve_sqes(4));
+    assert!(default_backend.reserve_chain(4));
 
     let log =
       std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
@@ -1466,9 +1499,10 @@ mod tests {
     });
     assert!(boxed_on.supports_direct_fds());
     assert!(boxed_on.supports_chains());
+    assert!(boxed_on.can_link_op(ChainOpKind::Io, LinkFlag::Soft, true, false));
     assert!(boxed_on.supports_multishot_accept());
     assert_eq!(boxed_on.alloc_fixed_slot(), Some(7));
-    assert!(boxed_on.reserve_sqes(3));
+    assert!(boxed_on.reserve_chain(3));
     boxed_on.release_fixed_slot(7);
     boxed_on.close_fixed_slot(9);
     assert_eq!(log.borrow().0, vec![7]);
@@ -1484,9 +1518,15 @@ mod tests {
     });
     assert!(!boxed_off.supports_direct_fds());
     assert!(!boxed_off.supports_chains());
+    assert!(!boxed_off.can_link_op(
+      ChainOpKind::Io,
+      LinkFlag::Soft,
+      true,
+      false
+    ));
     assert!(!boxed_off.supports_multishot_accept());
     assert_eq!(boxed_off.alloc_fixed_slot(), None);
-    assert!(!boxed_off.reserve_sqes(3));
+    assert!(!boxed_off.reserve_chain(3));
   }
 
   #[test]
