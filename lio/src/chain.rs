@@ -299,47 +299,12 @@ impl Drop for ChainSlotGuard {
 
 #[inline]
 fn cancelled_error() -> io::Error {
-  #[cfg(unix)]
-  {
-    io::Error::from_raw_os_error(libc::ECANCELED)
-  }
-  #[cfg(not(unix))]
-  {
-    io::Error::new(io::ErrorKind::Interrupted, "operation cancelled")
-  }
+  io::Error::new(io::ErrorKind::Interrupted, "operation cancelled")
 }
 
 #[inline]
 fn timed_out_error() -> io::Error {
   io::Error::new(io::ErrorKind::TimedOut, "operation timed out")
-}
-
-#[inline]
-fn is_cancelled_err(err: &io::Error) -> bool {
-  #[cfg(unix)]
-  if err.raw_os_error() == Some(libc::ECANCELED) {
-    return true;
-  }
-  #[cfg(windows)]
-  // `ERROR_OPERATION_ABORTED` (995) from `CancelIoEx`.
-  if err.raw_os_error() == Some(995) {
-    return true;
-  }
-  err.kind() == io::ErrorKind::Interrupted
-}
-
-#[inline]
-fn timeout_fired(res: &io::Result<()>) -> bool {
-  match res {
-    Ok(()) => true,
-    Err(err) => {
-      #[cfg(target_os = "linux")]
-      if err.raw_os_error() == Some(libc::ETIME) {
-        return true;
-      }
-      err.kind() == io::ErrorKind::TimedOut
-    }
-  }
 }
 
 #[inline]
@@ -412,7 +377,7 @@ fn resolve_seq(target: &TargetRef, fds: &[SeqFd]) -> Option<Descriptor> {
   }
 }
 
-/// Submits a `LinkTimeout` SQE on `io_uring` with outgoing link edge `link`.
+/// Submits a `LinkTimeout` attached to the preceding op with outgoing edge `link`.
 fn submit_link_timeout(
   cx: &mut Cx<'_>,
   duration: Duration,
@@ -423,7 +388,7 @@ fn submit_link_timeout(
     |(duration, link)| {
       action_io_hinted!(
         Op::LinkTimeout { duration: *duration },
-        SubmitHints { link: *link, force_ring: true, ..SubmitHints::default() }
+        SubmitHints { link: *link, chained: true, ..SubmitHints::default() }
       )
     },
     |_, done| done.status(),
@@ -484,31 +449,28 @@ pub trait ChainStep: 'static {
   #[doc(hidden)]
   fn is_err(out: &Self::Out) -> bool;
   #[doc(hidden)]
-  fn is_cancelled(out: &Self::Out) -> bool;
-  #[doc(hidden)]
   fn apply_timeout(out: &mut Self::Out);
   #[doc(hidden)]
   fn is_creator_of(&self, _fd_id: u16) -> bool {
     false
   }
 
-  /// Whether this step can run inside a native `io_uring` linked SQE chain
-  /// with outgoing edge `link` and `has_next` successor.
+  /// Whether this step can run inside a native linked chain on `lio` with
+  /// outgoing edge `link` and `has_next` successor.
   #[doc(hidden)]
-  fn can_link_on_uring(
+  fn can_link(
     &self,
-    _link: crate::backend::LinkFlag,
-    _has_next: bool,
+    lio: &crate::Lio,
+    link: crate::backend::LinkFlag,
+    has_next: bool,
   ) -> bool {
-    true
+    lio.can_link_op(crate::backend::ChainOpKind::Io, link, has_next, false)
   }
 }
 
-/// Helper for `io::Result<T>` error checks.
+/// Replaces an error with `TimedOut` after the step was cancelled by a timeout.
 fn apply_timeout_result<T>(res: &mut io::Result<T>) {
-  if let Err(err) = res
-    && is_cancelled_err(err)
-  {
+  if res.is_err() {
     *res = Err(timed_out_error());
   }
 }
@@ -553,7 +515,7 @@ impl<B: IoBufMutVec> ChainStep for ReadStep<B> {
           SubmitHints {
             fixed_fd: *fixed,
             link: *link,
-            force_ring: true,
+            chained: true,
             ..SubmitHints::default()
           }
         )
@@ -581,10 +543,6 @@ impl<B: IoBufMutVec> ChainStep for ReadStep<B> {
 
   fn is_err(out: &Self::Out) -> bool {
     out.0.is_err()
-  }
-
-  fn is_cancelled(out: &Self::Out) -> bool {
-    out.0.as_ref().is_err_and(is_cancelled_err)
   }
 
   fn apply_timeout(out: &mut Self::Out) {
@@ -636,7 +594,7 @@ impl<B: IoBufVec + 'static> ChainStep for WriteStep<B> {
           SubmitHints {
             fixed_fd: *fixed,
             link: *link,
-            force_ring: true,
+            chained: true,
             ..SubmitHints::default()
           }
         )
@@ -662,10 +620,6 @@ impl<B: IoBufVec + 'static> ChainStep for WriteStep<B> {
 
   fn is_err(out: &Self::Out) -> bool {
     out.0.is_err()
-  }
-
-  fn is_cancelled(out: &Self::Out) -> bool {
-    out.0.as_ref().is_err_and(is_cancelled_err)
   }
 
   fn apply_timeout(out: &mut Self::Out) {
@@ -712,7 +666,7 @@ impl<B: IoBufMutVec> ChainStep for RecvStep<B> {
           SubmitHints {
             fixed_fd: *fixed,
             link: *link,
-            force_ring: true,
+            chained: true,
             ..SubmitHints::default()
           }
         )
@@ -740,10 +694,6 @@ impl<B: IoBufMutVec> ChainStep for RecvStep<B> {
 
   fn is_err(out: &Self::Out) -> bool {
     out.0.is_err()
-  }
-
-  fn is_cancelled(out: &Self::Out) -> bool {
-    out.0.as_ref().is_err_and(is_cancelled_err)
   }
 
   fn apply_timeout(out: &mut Self::Out) {
@@ -787,7 +737,7 @@ impl<B: IoBufVec + 'static> ChainStep for SendStep<B> {
           SubmitHints {
             fixed_fd: *fixed,
             link: *link,
-            force_ring: true,
+            chained: true,
             ..SubmitHints::default()
           }
         )
@@ -813,10 +763,6 @@ impl<B: IoBufVec + 'static> ChainStep for SendStep<B> {
 
   fn is_err(out: &Self::Out) -> bool {
     out.0.is_err()
-  }
-
-  fn is_cancelled(out: &Self::Out) -> bool {
-    out.0.as_ref().is_err_and(is_cancelled_err)
   }
 
   fn apply_timeout(out: &mut Self::Out) {
@@ -914,7 +860,7 @@ impl ChainStep for StatusOp {
           SubmitHints {
             fixed_fd: *fixed,
             link: *link,
-            force_ring: true,
+            chained: true,
             ..SubmitHints::default()
           }
         )
@@ -986,31 +932,23 @@ impl ChainStep for StatusOp {
     out.is_err()
   }
 
-  fn is_cancelled(out: &Self::Out) -> bool {
-    out.as_ref().is_err_and(is_cancelled_err)
-  }
-
   fn apply_timeout(out: &mut Self::Out) {
     apply_timeout_result(out);
   }
 
-  fn can_link_on_uring(
+  fn can_link(
     &self,
+    lio: &crate::Lio,
     link: crate::backend::LinkFlag,
     has_next: bool,
   ) -> bool {
-    // Linux 6.12's `io_uring/fs.c` (`io_unlinkat`, `io_mkdirat`, `io_renameat`)
-    // does not set `REQ_F_FAIL` on error, so an outgoing soft link would fail
-    // to cancel the successor. Fall back to sequential execution in that case
-    // to preserve portable cancel-on-error semantics.
-    !(has_next
-      && matches!(link, crate::backend::LinkFlag::Soft)
-      && matches!(
-        self,
-        StatusOp::UnlinkAt { .. }
-          | StatusOp::MkdirAt { .. }
-          | StatusOp::RenameAt { .. }
-      ))
+    let kind = match self {
+      StatusOp::UnlinkAt { .. }
+      | StatusOp::MkdirAt { .. }
+      | StatusOp::RenameAt { .. } => crate::backend::ChainOpKind::FsPath,
+      _ => crate::backend::ChainOpKind::Io,
+    };
+    lio.can_link_op(kind, link, has_next, false)
   }
 }
 
@@ -1051,7 +989,7 @@ impl ChainStep for StatStep {
           SubmitHints {
             fixed_fd: *fixed,
             link: *link,
-            force_ring: true,
+            chained: true,
             ..SubmitHints::default()
           }
         )
@@ -1094,31 +1032,29 @@ impl ChainStep for StatStep {
     out.is_err()
   }
 
-  fn is_cancelled(out: &Self::Out) -> bool {
-    out.as_ref().is_err_and(is_cancelled_err)
-  }
-
   fn apply_timeout(out: &mut Self::Out) {
     apply_timeout_result(out);
   }
 
-  fn can_link_on_uring(
+  fn can_link(
     &self,
+    lio: &crate::Lio,
     link: crate::backend::LinkFlag,
     has_next: bool,
   ) -> bool {
-    // `IORING_OP_STATX` does not support `IOSQE_FIXED_FILE` (rejects with
-    // `EBADF`) and does not set `REQ_F_FAIL` on soft links on Linux 6.12.
-    if has_next && matches!(link, crate::backend::LinkFlag::Soft) {
-      return false;
-    }
-    match self {
-      StatStep::Fd(TargetRef::Chain(_)) => false,
+    let uses_direct = match self {
+      StatStep::Fd(TargetRef::Chain(_)) => true,
       StatStep::Fd(TargetRef::External(desc)) => {
-        desc.resource_for_op().1.is_none()
+        desc.resource_for_op().1.is_some()
       }
-      StatStep::Path { .. } => true,
-    }
+      StatStep::Path { .. } => false,
+    };
+    lio.can_link_op(
+      crate::backend::ChainOpKind::Stat,
+      link,
+      has_next,
+      uses_direct,
+    )
   }
 }
 
@@ -1158,7 +1094,7 @@ impl ChainStep for OpenAtStep {
           SubmitHints {
             target_slot: Some(*target_slot),
             link: *link,
-            force_ring: true,
+            chained: true,
             ..SubmitHints::default()
           }
         )
@@ -1184,10 +1120,6 @@ impl ChainStep for OpenAtStep {
 
   fn is_err(out: &Self::Out) -> bool {
     out.is_err()
-  }
-
-  fn is_cancelled(out: &Self::Out) -> bool {
-    out.as_ref().is_err_and(is_cancelled_err)
   }
 
   fn apply_timeout(out: &mut Self::Out) {
@@ -1237,8 +1169,7 @@ impl ChainStep for AcceptStep {
             fixed_fd: *fixed_l,
             target_slot: Some(*target_slot),
             link: *link,
-            force_ring: true,
-            ..SubmitHints::default()
+            chained: true,
           }
         )
       },
@@ -1266,10 +1197,6 @@ impl ChainStep for AcceptStep {
 
   fn is_err(out: &Self::Out) -> bool {
     out.is_err()
-  }
-
-  fn is_cancelled(out: &Self::Out) -> bool {
-    out.as_ref().is_err_and(is_cancelled_err)
   }
 
   fn apply_timeout(out: &mut Self::Out) {
@@ -1309,7 +1236,7 @@ impl ChainStep for SocketStep {
           SubmitHints {
             target_slot: Some(*target_slot),
             link: *link,
-            force_ring: true,
+            chained: true,
             ..SubmitHints::default()
           }
         )
@@ -1335,10 +1262,6 @@ impl ChainStep for SocketStep {
 
   fn is_err(out: &Self::Out) -> bool {
     out.is_err()
-  }
-
-  fn is_cancelled(out: &Self::Out) -> bool {
-    out.as_ref().is_err_and(is_cancelled_err)
   }
 
   fn apply_timeout(out: &mut Self::Out) {
@@ -1378,10 +1301,10 @@ pub trait ChainNode: 'static {
   type Seq: SeqNode<Out = Self::Out> + 'static;
 
   #[doc(hidden)]
-  fn sqe_count(&self) -> usize;
+  fn op_count(&self) -> usize;
 
   #[doc(hidden)]
-  fn can_link_on_uring(&self, has_next: bool) -> bool;
+  fn can_link(&self, lio: &crate::Lio, has_next: bool) -> bool;
 
   #[doc(hidden)]
   fn submit_linked(
@@ -1429,12 +1352,12 @@ impl ChainNode for EmptyNode {
   type Seq = EmptyNode;
 
   #[inline]
-  fn sqe_count(&self) -> usize {
+  fn op_count(&self) -> usize {
     0
   }
 
   #[inline]
-  fn can_link_on_uring(&self, _has_next: bool) -> bool {
+  fn can_link(&self, _lio: &crate::Lio, _has_next: bool) -> bool {
     true
   }
 
@@ -1476,6 +1399,7 @@ pub struct StepLinked<P: LinkedNode, S: ChainStep> {
   prev_out: Option<P::Out>,
   ticket: Option<Ticket<S::Out>>,
   step_out: Option<S::Out>,
+  step_cancelled: bool,
   timeout_ticket: Option<Ticket<io::Result<()>>>,
   timeout_out: Option<io::Result<()>>,
 }
@@ -1496,9 +1420,10 @@ where
     }
     if self.step_out.is_none()
       && let Some(ticket) = self.ticket.as_mut()
-      && let Step::Done(out) = ticket.poll(cx)
+      && let Step::Done((out, cancelled)) = ticket.poll_with_cancelled(cx)
     {
       self.step_out = Some(out);
+      self.step_cancelled = cancelled;
       self.ticket = None;
     }
     if self.timeout_out.is_none()
@@ -1517,7 +1442,8 @@ where
     let prev = held(self.prev_out.take());
     let mut out = held(self.step_out.take());
     if let Some(t_res) = self.timeout_out.take()
-      && timeout_fired(&t_res)
+      && t_res.is_ok()
+      && self.step_cancelled
     {
       S::apply_timeout(&mut out);
     }
@@ -1589,8 +1515,10 @@ where
           }
         }
         StepSeqPhase::Running { ticket, sleep, timed_out } => {
-          if let Step::Done(mut out) = ticket.poll(cx) {
-            if *timed_out && S::is_cancelled(&out) {
+          if let Step::Done((mut out, cancelled)) =
+            ticket.poll_with_cancelled(cx)
+          {
+            if *timed_out && cancelled {
               S::apply_timeout(&mut out);
             }
             if S::is_err(&out)
@@ -1629,13 +1557,13 @@ where
   type Linked = StepLinked<Prev::Linked, S>;
   type Seq = StepSeq<Prev::Seq, S>;
 
-  fn sqe_count(&self) -> usize {
-    self.prev.sqe_count() + 1 + usize::from(self.timeout.is_some())
+  fn op_count(&self) -> usize {
+    self.prev.op_count() + 1 + usize::from(self.timeout.is_some())
   }
 
-  fn can_link_on_uring(&self, has_next: bool) -> bool {
-    self.prev.can_link_on_uring(true)
-      && self.step.can_link_on_uring(self.link, has_next)
+  fn can_link(&self, lio: &crate::Lio, has_next: bool) -> bool {
+    self.prev.can_link(lio, true)
+      && self.step.can_link(lio, self.link, has_next)
   }
 
   fn submit_linked(
@@ -1661,6 +1589,7 @@ where
       prev_out: None,
       ticket: Some(ticket),
       step_out: None,
+      step_cancelled: false,
       timeout_ticket,
       timeout_out: None,
     }
@@ -1904,8 +1833,9 @@ where
           }
         }
         CreateSeqPhase::Running { fd_id, ticket, sleep, timed_out } => {
-          if let Step::Done(raw_out) = ticket.poll(cx) {
-            let out = S::finish_create_seq(*fd_id, raw_out, *timed_out, seq);
+          if let Step::Done((raw, cancelled)) = ticket.poll_with_cancelled(cx) {
+            let out =
+              S::finish_create_seq(*fd_id, raw, *timed_out && cancelled, seq);
             if S::is_err(&out)
               && self.has_next
               && matches!(self.link, crate::backend::LinkFlag::Soft)
@@ -1942,13 +1872,13 @@ where
   type Linked = StepLinked<Prev::Linked, S>;
   type Seq = CreateSeq<Prev::Seq, S>;
 
-  fn sqe_count(&self) -> usize {
-    self.prev.sqe_count() + 1 + usize::from(self.timeout.is_some())
+  fn op_count(&self) -> usize {
+    self.prev.op_count() + 1 + usize::from(self.timeout.is_some())
   }
 
-  fn can_link_on_uring(&self, has_next: bool) -> bool {
-    self.prev.can_link_on_uring(true)
-      && self.step.can_link_on_uring(self.link, has_next)
+  fn can_link(&self, lio: &crate::Lio, has_next: bool) -> bool {
+    self.prev.can_link(lio, true)
+      && self.step.can_link(lio, self.link, has_next)
   }
 
   fn submit_linked(
@@ -1974,6 +1904,7 @@ where
       prev_out: None,
       ticket: Some(ticket),
       step_out: None,
+      step_cancelled: false,
       timeout_ticket,
       timeout_out: None,
     }
@@ -2092,7 +2023,7 @@ fn submit_close_target_linked(
             Op::CloseDirect { slot: *slot },
             SubmitHints {
               link: *edge,
-              force_ring: true,
+              chained: true,
               ..SubmitHints::default()
             }
           )
@@ -2117,7 +2048,7 @@ fn submit_close_target_linked(
               Op::CloseDirect { slot: *slot },
               SubmitHints {
                 link: *edge,
-                force_ring: true,
+                chained: true,
                 ..SubmitHints::default()
               }
             )
@@ -2137,7 +2068,7 @@ fn submit_close_target_linked(
               Op::Nop,
               SubmitHints {
                 link: *edge,
-                force_ring: true,
+                chained: true,
                 ..SubmitHints::default()
               }
             )
@@ -2154,12 +2085,12 @@ impl<Prev: ChainNode> ChainNode for CloseNode<Prev> {
   type Linked = CloseLinked<Prev::Linked>;
   type Seq = CloseSeq<Prev::Seq>;
 
-  fn sqe_count(&self) -> usize {
-    self.prev.sqe_count() + usize::from(self.active)
+  fn op_count(&self) -> usize {
+    self.prev.op_count() + usize::from(self.active)
   }
 
-  fn can_link_on_uring(&self, has_next: bool) -> bool {
-    self.prev.can_link_on_uring(if self.active { true } else { has_next })
+  fn can_link(&self, lio: &crate::Lio, has_next: bool) -> bool {
+    self.prev.can_link(lio, if self.active { true } else { has_next })
   }
 
   fn submit_linked(
@@ -2287,12 +2218,12 @@ where
   type Linked = KeepLinked<Prev::Linked>;
   type Seq = KeepSeq<Prev::Seq>;
 
-  fn sqe_count(&self) -> usize {
-    self.prev.sqe_count()
+  fn op_count(&self) -> usize {
+    self.prev.op_count()
   }
 
-  fn can_link_on_uring(&self, has_next: bool) -> bool {
-    self.prev.can_link_on_uring(has_next)
+  fn can_link(&self, lio: &crate::Lio, has_next: bool) -> bool {
+    self.prev.can_link(lio, has_next)
   }
 
   fn submit_linked(
@@ -2925,15 +2856,15 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
   where
     N::Out: ChainOutput,
   {
-    let sqe_count = self.node.sqe_count();
+    let op_count = self.node.op_count();
     let fd_count = self.fds.len();
 
-    let can_link = sqe_count > 0
-      && self.node.can_link_on_uring(false)
+    let can_link = op_count > 0
       && self.cx.lio().supports_chains()
+      && self.node.can_link(self.cx.lio(), false)
       && (fd_count == 0 || self.cx.lio().supports_direct_fds())
-      && self.cx.lio().has_free_slots(sqe_count)
-      && self.cx.lio().reserve_sqes(sqe_count);
+      && self.cx.lio().has_free_slots(op_count)
+      && self.cx.lio().reserve_chain(op_count);
 
     if can_link {
       let weak_lio = self.cx.lio().downgrade();

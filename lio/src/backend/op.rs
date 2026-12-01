@@ -1299,34 +1299,33 @@ pub enum Op {
     /// New modification time, or omit/now.
     modified: FileTimeUpdate,
   },
-  /// Closes a ring-local direct (fixed) file slot asynchronously.
+  /// Closes a driver-local direct descriptor slot asynchronously.
   ///
-  /// Only supported on backends with a fixed-file table (`io_uring`);
-  /// other backends complete this with `ENOTSUP`.
+  /// Only supported on backends with direct descriptors; other backends
+  /// complete this with `ENOTSUP`.
   CloseDirect {
-    /// Fixed file table slot index to close.
+    /// Direct descriptor table slot index to close.
     slot: u32,
   },
-  /// Timeout linked to the immediately preceding submission in a chain
-  /// (`IORING_OP_LINK_TIMEOUT`).
+  /// Relative timeout attached to the immediately preceding submission in a
+  /// native linked chain.
   ///
-  /// Only supported on backends with native SQE linking (`io_uring`);
-  /// other backends complete this with `ENOTSUP`.
+  /// Backends that support native chains complete this with `0` when the
+  /// timeout expires, or cancel it (`done.cancelled`) when the linked operation
+  /// finishes first. Other backends complete this with `ENOTSUP`.
   LinkTimeout {
     /// Relative timeout duration.
     duration: Duration,
   },
-  /// Multishot accept on a listening socket (`IORING_OP_ACCEPT` with
-  /// `IORING_ACCEPT_MULTISHOT`).
+  /// Multi-completion accept on a listening socket.
   ///
-  /// When `direct` is `true`, the kernel allocates fixed file slots via
-  /// `IORING_FILE_INDEX_ALLOC`. Only supported on backends with native
-  /// multishot accept (`io_uring`); other backends complete this with
-  /// `ENOTSUP`.
+  /// When `direct` is `true`, accepted connections are installed into the
+  /// backend's direct descriptor table. Only supported on backends with native
+  /// multishot accept; other backends complete this with `ENOTSUP`.
   AcceptMulti {
     /// Listening socket to accept from.
     fd: Resource,
-    /// Whether to install accepted connections into the fixed file table.
+    /// Whether to install accepted connections into the direct descriptor table.
     direct: bool,
   },
   Nop,

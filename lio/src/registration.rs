@@ -273,6 +273,8 @@ struct OpCell {
   stage: Stage,
   /// Nobody will take the result: drop it when it arrives.
   abandoned: bool,
+  /// Whether the backend reported the last completion as cancelled.
+  cancelled: bool,
   /// Counts the operations this slot has held, so a receipt for an earlier
   /// one does not match a later one.
   seq: u64,
@@ -363,6 +365,7 @@ impl Registration {
       cell: OpCell {
         stage: Stage::Free,
         abandoned: false,
+        cancelled: false,
         seq: 0,
         waiter: 0,
         payload: std::ptr::null_mut(),
@@ -781,6 +784,7 @@ impl Registration {
     self.cell.seq += 1;
     self.cell.stage = Stage::InFlight;
     self.cell.abandoned = false;
+    self.cell.cancelled = false;
     self.cell.waiter = waiter;
     self.cell.payload = payload;
     self.cell.with_action_fn = with_action_fn;
@@ -906,7 +910,7 @@ impl Registration {
 
   /// The result was read. Returns the slot of the model to poll, when
   /// there is still a ticket to take the result.
-  pub(crate) fn end_completion(&mut self) -> Option<u64> {
+  pub(crate) fn end_completion(&mut self, cancelled: bool) -> Option<u64> {
     // Paired with `begin_completion`: nothing else moves a busy operation.
     assert_eq!(
       self.cell.stage,
@@ -920,6 +924,7 @@ impl Registration {
       (self.cell.drop_fn)(self.cell.payload);
       None
     } else {
+      self.cell.cancelled = cancelled;
       self.cell.stage = Stage::Ready;
       Some(self.cell.waiter)
     }
@@ -955,11 +960,28 @@ impl Registration {
   ///
   /// `Out` must be the result type operation `seq` of this slot was started
   /// with.
+  #[cfg(test)]
   pub(crate) unsafe fn take<Out>(
     &mut self,
     seq: u64,
     waiter: u64,
   ) -> Option<Out> {
+    // SAFETY: caller upholds the `Out` invariant for `seq`.
+    unsafe { self.take_with_cancelled(seq, waiter) }.map(|(out, _)| out)
+  }
+
+  /// Like [`take`](Self::take), also returning whether the backend reported
+  /// the completion as cancelled.
+  ///
+  /// # Safety
+  ///
+  /// `Out` must be the result type operation `seq` of this slot was started
+  /// with.
+  pub(crate) unsafe fn take_with_cancelled<Out>(
+    &mut self,
+    seq: u64,
+    waiter: u64,
+  ) -> Option<(Out, bool)> {
     if self.cell.seq != seq {
       return None;
     }
@@ -968,12 +990,14 @@ impl Registration {
         // An abandoned result is dropped as it arrives: it is never ready.
         assert!(!self.cell.abandoned, "driver: an abandoned result is ready");
         self.cell.stage = Stage::Free;
+        let cancelled = self.cell.cancelled;
+        self.cell.cancelled = false;
         // SAFETY: the payload is an `OpPayload<S, Out>` for the caller's
         // `Out`, which is `repr(C)` with `result: Option<Out>` first.
         let out = unsafe { (*self.cell.payload.cast::<Option<Out>>()).take() };
         // Kept by `end_completion`, and taken only here, once.
         assert!(out.is_some(), "driver: a ready operation holds no result");
-        out
+        out.map(|value| (value, cancelled))
       }
       Stage::InFlight => {
         self.cell.waiter = waiter;
@@ -1140,7 +1164,7 @@ mod tests {
     assert!(reg.begin_completion().is_none(), "one completion at a time");
     // SAFETY: `reg` is alive and its operation was just marked busy.
     unsafe { raw.complete(Completion::new(result)) };
-    reg.end_completion()
+    reg.end_completion(false)
   }
 
   /// Done as soon as it is polled.
@@ -1197,7 +1221,7 @@ mod tests {
     assert_eq!(drops.get(), 0, "the result holds the guard");
 
     assert!(matches!(reg.abandon(seq), Abandon::Stale), "nothing to cancel");
-    assert_eq!(reg.end_completion(), None, "nobody to poll");
+    assert_eq!(reg.end_completion(false), None, "nobody to poll");
     assert_eq!(drops.get(), 1);
     assert!(reg.is_spent());
   }
@@ -1357,5 +1381,27 @@ mod tests {
 
     assert_eq!(complete(&mut reg, 0), None);
     assert!(reg.is_spent());
+  }
+
+  #[test]
+  fn take_with_cancelled_preserves_cancelled_flag_and_resets_for_next_op() {
+    let mut arena = Bump::new();
+    let mut reg = Registration::vacant();
+    let seq1 =
+      reg.start_op(&mut arena, (), |_| Action::nop(), |_, c| c.result(), 5);
+    let raw = reg.begin_completion().unwrap();
+    // SAFETY: `reg` is alive and its operation was just marked busy.
+    unsafe { raw.complete(Completion::new(-1)) };
+    assert_eq!(reg.end_completion(true), Some(5));
+    // SAFETY: started with `isize` results.
+    let first = unsafe { reg.take_with_cancelled::<isize>(seq1, 5) };
+    assert_eq!(first, Some((-1, true)));
+
+    let seq2 =
+      reg.start_op(&mut arena, (), |_| Action::nop(), |_, c| c.result(), 5);
+    assert_eq!(complete(&mut reg, 9), Some(5));
+    // SAFETY: started with `isize` results.
+    let second = unsafe { reg.take_with_cancelled::<isize>(seq2, 5) };
+    assert_eq!(second, Some((9, false)));
   }
 }

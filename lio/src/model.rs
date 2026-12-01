@@ -309,7 +309,10 @@ impl<'a> Cx<'a> {
   /// The result of the operation `ticket` stands for, once, when it has
   /// finished. Until then, the model being polled is the one polled again
   /// when it has.
-  fn take<T>(&mut self, ticket: &mut Ticket<T>) -> Option<T> {
+  fn take_with_cancelled<T>(
+    &mut self,
+    ticket: &mut Ticket<T>,
+  ) -> Option<(T, bool)> {
     match &mut ticket.kind {
       TicketKind::Done => None,
       TicketKind::Chain(_) => {
@@ -347,7 +350,7 @@ impl<'a> Cx<'a> {
         };
         // SAFETY: only `submit` makes a ticket, from the `OpRef` of an
         // operation whose result is `T`, and it was made on this driver.
-        let out = unsafe { self.lio.take_op::<T>(op, waiter) }?;
+        let out = unsafe { self.lio.take_op_with_cancelled::<T>(op, waiter) }?;
         *taken = true;
         Some(out)
       }
@@ -552,10 +555,12 @@ impl<'a> Cx<'a> {
       };
       // SAFETY: `op` was just made by a submit on this driver of what
       // `place` starts, whose result is `Out`.
-      let Some(out) = (unsafe { self.lio.take_op::<Out>(&op, waiter) }) else {
+      let Some((out, cancelled)) =
+        (unsafe { self.lio.take_op_with_cancelled::<Out>(&op, waiter) })
+      else {
         unreachable!("driver: a result delivered at its submit is not there");
       };
-      return Ticket::done(out);
+      return Ticket::done_with_cancelled(out, cancelled);
     }
     // Only a ticket made with its result stands for an operation that is
     // over.
@@ -586,8 +591,9 @@ enum TicketKind<T> {
     op: OpRef,
     lio: WeakLio,
     taken: bool,
-    /// The result of an operation the backend performed as it was offered.
-    done: Option<T>,
+    /// The result of an operation the backend performed as it was offered,
+    /// paired with whether the completion was marked cancelled.
+    done: Option<(T, bool)>,
   },
   Chain(Box<dyn ChainPoll<T>>),
   Done,
@@ -610,12 +616,19 @@ impl<T> Ticket<T> {
   /// A ticket for an operation that is over, with its result.
   #[inline]
   pub(crate) fn done(out: T) -> Self {
+    Self::done_with_cancelled(out, false)
+  }
+
+  /// A ticket for an operation that is over, preserving whether it was
+  /// cancelled.
+  #[inline]
+  pub(crate) fn done_with_cancelled(out: T, cancelled: bool) -> Self {
     Ticket {
       kind: TicketKind::Single {
         op: OpRef::Finished,
         lio: WeakLio::none(),
         taken: false,
-        done: Some(out),
+        done: Some((out, cancelled)),
       },
       _out: PhantomData,
     }
@@ -632,7 +645,7 @@ impl<T> Ticket<T> {
   pub(crate) fn take_done(&mut self) -> Option<T> {
     match &mut self.kind {
       TicketKind::Single { done, taken, .. } => {
-        let out = done.take()?;
+        let (out, _) = done.take()?;
         *taken = true;
         Some(out)
       }
@@ -657,8 +670,20 @@ impl<T> Ticket<T> {
   ///
   /// Panics if polled after returning [`Step::Done`].
   pub fn poll(&mut self, cx: &mut Cx<'_>) -> Step<T> {
+    match self.poll_with_cancelled(cx) {
+      Step::Done((out, _)) => Step::Done(out),
+      Step::Pending => Step::Pending,
+    }
+  }
+
+  /// Like [`poll`](Self::poll), also returning whether the backend reported
+  /// the completion as cancelled.
+  pub(crate) fn poll_with_cancelled(
+    &mut self,
+    cx: &mut Cx<'_>,
+  ) -> Step<(T, bool)> {
     match &mut self.kind {
-      TicketKind::Single { .. } => match cx.take(self) {
+      TicketKind::Single { .. } => match cx.take_with_cancelled(self) {
         Some(out) => {
           self.kind = TicketKind::Done;
           Step::Done(out)
@@ -668,7 +693,7 @@ impl<T> Ticket<T> {
       TicketKind::Chain(chain) => match chain.poll_chain(cx) {
         Step::Done(out) => {
           self.kind = TicketKind::Done;
-          Step::Done(out)
+          Step::Done((out, false))
         }
         Step::Pending => Step::Pending,
       },
@@ -964,8 +989,8 @@ impl<Req, Out> Leaf<Req, Out> {
       Leaf::InFlight(ticket) => ticket,
       Leaf::Done => panic!("operation polled after it was done"),
     };
-    match cx.take(&mut ticket) {
-      Some(out) => Step::Done(out),
+    match cx.take_with_cancelled(&mut ticket) {
+      Some((out, _)) => Step::Done(out),
       None => {
         *self = Leaf::InFlight(ticket);
         Step::Pending

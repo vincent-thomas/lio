@@ -20,8 +20,8 @@ use lio_uring::{
 };
 
 use crate::backend::{
-  Attempted, Done, IoBackend, LinkFlag, Offered, OpKey, PerOp, Queued, Started,
-  SubmitHints,
+  Attempted, ChainOpKind, Done, IoBackend, LinkFlag, Offered, OpKey, PerOp,
+  Queued, Started, SubmitHints,
   impls::{
     iovec::{NativeIovecs, fill_iovecs},
     unix_ops,
@@ -63,8 +63,11 @@ mod try_tests;
 /// Owned resources an in-flight ring request must keep alive until completion.
 #[derive(Debug)]
 enum PendingKeep {
-  /// No owned resources (e.g. `Socket`, `LinkTimeout`).
+  /// No owned resources (e.g. `Socket`, `Nop`).
   None,
+  /// A linked timeout (`IORING_OP_LINK_TIMEOUT`), whose `-ETIME` expiry is
+  /// normalized to `0` (`Ok(())`).
+  LinkTimeout,
   /// An explicit `CloseDirect` request (never cancelled so slots do not leak).
   CloseDirect,
   /// Keeps a file or socket descriptor open until the kernel reports completion.
@@ -119,7 +122,8 @@ impl PendingKeep {
       }
       Op::Stat { target, .. } => Self::Stat { _target: target },
       Op::CloseDirect { .. } => Self::CloseDirect,
-      Op::Nop | Op::Socket { .. } | Op::LinkTimeout { .. } => Self::None,
+      Op::LinkTimeout { .. } => Self::LinkTimeout,
+      Op::Nop | Op::Socket { .. } => Self::None,
       other => {
         unreachable!("unexpected op reached io_uring pending table: {other:?}")
       }
@@ -1025,8 +1029,14 @@ impl IoUring {
     // SAFETY: this is the request's own completion, so the kernel is done
     // with its memory, and the result is the kernel's. The kernel reports
     // a request it stopped with `ECANCELED`, and nothing else that way.
+    // For `IORING_OP_LINK_TIMEOUT`, `-ETIME` means the timeout expired, which
+    // normalizes to `0` (`Ok(())`) so upper layers never inspect Linux errnos.
     unsafe {
-      if result == -libc::ECANCELED {
+      if matches!(pending.keep, PendingKeep::LinkTimeout)
+        && result == -libc::ETIME
+      {
+        done.complete(key, 0)
+      } else if result == -libc::ECANCELED {
         done.cancelled(key, result as isize)
       } else {
         done.complete(key, result as isize)
@@ -1334,15 +1344,10 @@ impl IoUring {
       LinkFlag::Soft => flags = flags | SqeFlags::IO_LINK,
       LinkFlag::Hard => flags = flags | SqeFlags::IO_HARDLINK,
     }
-    if hints.cqe_skip_success {
-      flags = flags | SqeFlags::CQE_SKIP_SUCCESS;
-    }
     // A plain open reaches the ring only when its try missed the kernel's
     // path cache (see `Tries`). Handing it directly to io-wq avoids a second
     // cached lookup.
-    if hints.force_async
-      || (hints.is_plain() && matches!(op, Op::OpenAt { .. }))
-    {
+    if hints.is_plain() && matches!(op, Op::OpenAt { .. }) {
       flags = flags | SqeFlags::ASYNC;
     }
     flags
@@ -2235,6 +2240,30 @@ impl IoBackend for IoUring {
     self.ring.is_some()
   }
 
+  fn can_link_op(
+    &self,
+    kind: ChainOpKind,
+    link: LinkFlag,
+    has_next: bool,
+    uses_direct: bool,
+  ) -> bool {
+    if self.ring.is_none() {
+      return false;
+    }
+    match kind {
+      ChainOpKind::Io => true,
+      // Linux 6.12's `io_uring/fs.c` (`io_unlinkat`, `io_mkdirat`,
+      // `io_renameat`) does not set `REQ_F_FAIL` on error, so an outgoing
+      // soft link (`IOSQE_IO_LINK`) would fail to cancel the successor.
+      ChainOpKind::FsPath => !(has_next && matches!(link, LinkFlag::Soft)),
+      // `IORING_OP_STATX` rejects `IOSQE_FIXED_FILE` with `EBADF` and does
+      // not set `REQ_F_FAIL` on soft links on Linux 6.12.
+      ChainOpKind::Stat => {
+        !uses_direct && !(has_next && matches!(link, LinkFlag::Soft))
+      }
+    }
+  }
+
   fn supports_multishot_accept(&self) -> bool {
     self.fixed.enabled && self.fixed.alloc_range_enabled
   }
@@ -2254,17 +2283,17 @@ impl IoBackend for IoUring {
     }
   }
 
-  fn reserve_sqes(&mut self, count: usize) -> bool {
+  fn reserve_chain(&mut self, len: usize) -> bool {
     let Some(ring) = self.ring.as_mut() else {
       return false;
     };
-    if ring.sq_space_left() >= count {
+    if ring.sq_space_left() >= len {
       return true;
     }
     if ring.submit().is_err() {
       return false;
     }
     self.needs_submit = false;
-    ring.sq_space_left() >= count
+    ring.sq_space_left() >= len
   }
 }
