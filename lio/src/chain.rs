@@ -320,6 +320,11 @@ fn is_cancelled_err(err: &io::Error) -> bool {
   if err.raw_os_error() == Some(libc::ECANCELED) {
     return true;
   }
+  #[cfg(windows)]
+  // `ERROR_OPERATION_ABORTED` (995) from `CancelIoEx`.
+  if err.raw_os_error() == Some(995) {
+    return true;
+  }
   err.kind() == io::ErrorKind::Interrupted
 }
 

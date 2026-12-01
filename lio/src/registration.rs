@@ -1330,4 +1330,32 @@ mod tests {
     assert!(matches!(reg.abandon(first), Abandon::Stale));
     assert!(matches!(reg.abandon(second), Abandon::InFlight));
   }
+
+  #[test]
+  fn end_multi_completion_keeps_op_in_flight_and_respects_abandonment() {
+    let mut arena = Bump::new();
+    let mut reg = Registration::vacant();
+    let waiter = 7;
+    let seq = reg.start_op(
+      &mut arena,
+      (),
+      |_| Action::nop(),
+      |_, c| c.result(),
+      waiter,
+    );
+
+    let _ = reg.begin_completion();
+    assert_eq!(reg.end_multi_completion(), Some(waiter));
+    assert!(!reg.can_start_op());
+    assert!(!reg.is_spent());
+
+    assert!(matches!(reg.abandon(seq), Abandon::InFlight));
+    reg.abandon_in_flight();
+    let _ = reg.begin_completion();
+    assert_eq!(reg.end_multi_completion(), None);
+    assert!(!reg.is_spent());
+
+    assert_eq!(complete(&mut reg, 0), None);
+    assert!(reg.is_spent());
+  }
 }

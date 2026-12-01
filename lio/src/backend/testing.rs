@@ -928,4 +928,139 @@ mod tests {
     let (_, mut io) = init(1);
     push_op(&mut io, 1, Op::Nop);
   }
+
+  struct CapsBackend {
+    direct: bool,
+    chains: bool,
+    multishot: bool,
+    slot: Option<u32>,
+    reserve: bool,
+    refuse: bool,
+    released: Vec<u32>,
+    closed: Vec<u32>,
+  }
+
+  impl IoBackend for CapsBackend {
+    fn init(&mut self, _: usize) -> io::Result<()> {
+      Ok(())
+    }
+    fn resource_close(&self) -> ResourceClose {
+      ResourceClose::noop()
+    }
+    fn start(
+      &mut self,
+      op: Queued<'_>,
+      _: &mut Bump,
+      _: &mut Done<'_>,
+    ) -> Started {
+      if self.refuse { op.refuse(-22) } else { op.begin().0 }
+    }
+    fn cancel(&mut self, key: OpKey, done: &mut Done<'_>) {
+      // SAFETY: a nop has no addresses, and the result is negative.
+      unsafe { done.cancelled(key, -1) };
+    }
+    fn wait(
+      &mut self,
+      _: Option<Duration>,
+      _: &mut Done<'_>,
+    ) -> io::Result<()> {
+      Ok(())
+    }
+    fn supports_direct_fds(&self) -> bool {
+      self.direct
+    }
+    fn supports_chains(&self) -> bool {
+      self.chains
+    }
+    fn supports_multishot_accept(&self) -> bool {
+      self.multishot
+    }
+    fn alloc_fixed_slot(&mut self) -> Option<u32> {
+      self.slot
+    }
+    fn release_fixed_slot(&mut self, slot: u32) {
+      self.released.push(slot);
+    }
+    fn close_fixed_slot(&mut self, slot: u32) {
+      self.closed.push(slot);
+    }
+    fn reserve_sqes(&mut self, _: usize) -> bool {
+      self.reserve
+    }
+  }
+
+  #[test]
+  fn checked_forwards_capabilities_and_tracks_hinted_starts() {
+    let mut io = Tracked::new(Checked::new(CapsBackend {
+      direct: true,
+      chains: true,
+      multishot: true,
+      slot: Some(7),
+      reserve: true,
+      refuse: false,
+      released: Vec::new(),
+      closed: Vec::new(),
+    }));
+    io.init(2).unwrap();
+    assert!(io.backend().supports_direct_fds());
+    assert!(io.backend().supports_chains());
+    assert!(io.backend().supports_multishot_accept());
+    assert_eq!(io.backend_mut().alloc_fixed_slot(), Some(7));
+    assert!(io.backend_mut().reserve_sqes(3));
+    io.backend_mut().release_fixed_slot(7);
+    io.backend_mut().close_fixed_slot(9);
+    assert_eq!(io.backend().inner.released, vec![7]);
+    assert_eq!(io.backend().inner.closed, vec![9]);
+
+    let mut off = Checked::new(CapsBackend {
+      direct: false,
+      chains: false,
+      multishot: false,
+      slot: None,
+      reserve: false,
+      refuse: false,
+      released: Vec::new(),
+      closed: Vec::new(),
+    });
+    off.init(2).unwrap();
+    assert!(!off.supports_direct_fds());
+    assert!(!off.supports_chains());
+    assert!(!off.supports_multishot_accept());
+    assert_eq!(off.alloc_fixed_slot(), None);
+    assert!(!off.reserve_sqes(3));
+
+    // Non-plain hints go through `Checked::start_hinted`.
+    let hints =
+      crate::backend::SubmitHints { force_ring: true, ..Default::default() };
+    let keep = crate::backend::Keep::new();
+    // SAFETY: a nop carries no addresses.
+    let op = unsafe { BorrowedOp::from_op(Op::Nop) };
+    io.push_model_hinted(1, op, hints, keep, false);
+    assert_eq!(io.backend().in_flight(), 1);
+    io.cancel(1);
+    assert_eq!(wait(&mut io), vec![1]);
+    assert_eq!(io.backend().in_flight(), 0);
+
+    // Refused hinted start must clear `Checked`'s in-flight set.
+    let mut refusing = Tracked::new(Checked::new(CapsBackend {
+      direct: false,
+      chains: false,
+      multishot: false,
+      slot: None,
+      reserve: true,
+      refuse: true,
+      released: Vec::new(),
+      closed: Vec::new(),
+    }));
+    refusing.init(2).unwrap();
+    let keep2 = crate::backend::Keep::new();
+    // SAFETY: a nop carries no addresses.
+    let op2 = unsafe { BorrowedOp::from_op(Op::Nop) };
+    refusing.push_model_hinted(1, op2, hints, keep2, false);
+    assert_eq!(refusing.backend().in_flight(), 0);
+    let mut completed = Vec::new();
+    refusing.wait(Some(Duration::ZERO), &mut completed).unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].result(), -22);
+  }
 }
