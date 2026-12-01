@@ -51,15 +51,12 @@ target/release/lio-wasi-run --dir .::/ --inherit-network guest.wasm
 
 ## What does not go through lio
 
-lio has no operation for these, so they are direct system calls:
+These are direct system calls (they never wait, or configure sockets):
 
-- `stat` and `stat-at` (lio's `FileStat` has no timestamps), `metadata-hash`,
-  `is-same-object`, `set-size`, `set-times`
 - creating, binding and configuring sockets, and `listen`
-- name resolution, which blocks the thread
+- checking whether a descriptor is a directory when not known from open
 
-`sync-data` is a full `fsync`, `advise` does nothing, and an append reads
-the file's size before each write.
+`advise` does nothing, and an append reads the file's size before each write.
 
 ## Not a sandbox
 

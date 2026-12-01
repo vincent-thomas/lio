@@ -12,21 +12,29 @@ use bumpalo::Bump;
 use lio_uring::{
   Entry, Errno, LioUring, SqeFlags,
   operation::{
-    Accept, AsyncCancel, Bind, Connect, Fsync, Listen, Nop, OpenAt, Readv,
-    Recv, RecvMsg, Send, SendMsg, Shutdown, Socket, Writev,
+    Accept, AsyncCancel, Bind, Connect, Fsync, FsyncFlags, Ftruncate, Listen,
+    Nop, OpenAt, Read, Readv, Recv, RecvMsg, Send, SendMsg, Shutdown, Socket,
+    Write, Writev,
   },
 };
 
 use crate::backend::{
   Attempted, Done, IoBackend, Offered, OpKey, PerOp, Queued, Started,
   impls::{
-    iovec::fill_iovecs,
+    iovec::{NativeIovecs, fill_iovecs},
     unix_ops,
     unix_stat::{file_type_from_dirent_dtype, file_type_from_mode},
   },
-  op::{DirEntryRef, Op, ReadDirResult, is_valid_file_offset},
+  op::{
+    DirEntryRef, FileTime, Op, ReadDirResult, is_valid_file_offset,
+    is_valid_file_time,
+  },
 };
 
+const STATX_ATIME: u32 = 0x0000_0020;
+const STATX_MTIME: u32 = 0x0000_0040;
+const STATX_CTIME: u32 = 0x0000_0080;
+const STATX_INO: u32 = 0x0000_0100;
 const STATX_BASIC_STATS: u32 = 0x0000_07ff;
 /// `user_data` of cancellation requests. Their completions are not
 /// operations, and no operation's key is this value: its slot would be
@@ -46,17 +54,53 @@ mod single_socket_tests;
 #[cfg(test)]
 mod try_tests;
 
+/// Owned resources an in-flight ring request must keep alive until completion.
+#[derive(Debug)]
+enum PendingKeep {
+  /// No owned resources (e.g. `Socket`).
+  None,
+  /// Keeps a file or socket descriptor open until the kernel reports completion.
+  Resource { _resource: crate::api::resource::Resource },
+  /// Keeps the directory descriptor and path buffer alive for `OpenAt`.
+  OpenAt { _dir_fd: crate::api::resource::Resource, _path: std::ffi::CString },
+}
+
+impl PendingKeep {
+  fn take(op: &mut Op) -> Self {
+    match mem::replace(op, Op::Nop) {
+      Op::Read { fd, .. }
+      | Op::Write { fd, .. }
+      | Op::Recv { fd, .. }
+      | Op::Send { fd, .. }
+      | Op::Accept { fd, .. }
+      | Op::Connect { fd, .. }
+      | Op::Bind { fd, .. }
+      | Op::Listen { fd, .. }
+      | Op::Shutdown { fd, .. }
+      | Op::Fsync { fd, .. }
+      | Op::Ftruncate { fd, .. } => Self::Resource { _resource: fd },
+      Op::OpenAt { dir_fd, path, .. } => {
+        Self::OpenAt { _dir_fd: dir_fd, _path: path }
+      }
+      Op::Socket { .. } => Self::None,
+      other => {
+        unreachable!("unexpected op reached io_uring pending table: {other:?}")
+      }
+    }
+  }
+}
+
 /// One request the ring has: what the kernel's completion is matched to.
 #[derive(Debug)]
 struct PendingOp {
   /// Holds the operation's resources until the kernel reports the request.
-  op: Op,
+  keep: PendingKeep,
   lowered: LoweredState,
 }
 
 #[derive(Debug)]
 struct NativeMsgState {
-  iovecs: [libc::iovec; crate::buf::IOV_COUNT_MAX],
+  iovecs: NativeIovecs,
   iov_count: usize,
   addr: Option<(libc::sockaddr_storage, libc::socklen_t)>,
   from_out: Option<std::ptr::NonNull<crate::backend::op::SocketAddrBuf>>,
@@ -121,7 +165,7 @@ impl NativeMsgState {
 
 #[derive(Debug)]
 struct NativeRwState {
-  iovecs: [libc::iovec; crate::buf::IOV_COUNT_MAX],
+  iovecs: NativeIovecs,
 }
 
 #[derive(Debug)]
@@ -174,9 +218,14 @@ struct NativeSocketState {
 }
 
 /// What `statx` reported, as a [`FileStat`](crate::backend::op::FileStat).
+#[allow(
+  clippy::unnecessary_cast,
+  reason = "dev_t from libc::makedev is u64 on 64-bit Linux and may differ on other ABIs"
+)]
 fn file_stat_from_statx(
   statx: &lio_uring::statx,
 ) -> crate::backend::op::FileStat {
+  let mask = statx.stx_mask;
   crate::backend::op::FileStat {
     file_type: file_type_from_mode(statx.stx_mode as u32),
     size: statx.stx_size,
@@ -185,6 +234,17 @@ fn file_stat_from_statx(
     nlink: statx.stx_nlink as u64,
     uid: statx.stx_uid,
     gid: statx.stx_gid,
+    dev: Some(libc::makedev(statx.stx_dev_major, statx.stx_dev_minor) as u64),
+    ino: (mask & STATX_INO != 0).then_some(statx.stx_ino),
+    accessed: (mask & STATX_ATIME != 0)
+      .then(|| FileTime::new(statx.stx_atime.tv_sec, statx.stx_atime.tv_nsec))
+      .flatten(),
+    modified: (mask & STATX_MTIME != 0)
+      .then(|| FileTime::new(statx.stx_mtime.tv_sec, statx.stx_mtime.tv_nsec))
+      .flatten(),
+    changed: (mask & STATX_CTIME != 0)
+      .then(|| FileTime::new(statx.stx_ctime.tv_sec, statx.stx_ctime.tv_nsec))
+      .flatten(),
   }
 }
 
@@ -211,6 +271,10 @@ impl NativeSocketState {
 #[derive(Debug, Clone, Copy)]
 enum LoweredState {
   Plain,
+  SingleRw {
+    ptr: *mut u8,
+    len: u32,
+  },
   SingleMsg {
     ptr: NonNull<u8>,
     len: u32,
@@ -227,14 +291,33 @@ enum LoweredState {
 }
 
 impl LoweredState {
-  fn lower_in(op: &Op, arena: &Bump, single_socket: bool) -> io::Result<Self> {
+  fn lower_in(
+    op: &Op,
+    arena: &Bump,
+    single_socket: bool,
+    single_rw: bool,
+  ) -> io::Result<Self> {
     Ok(match op {
       Op::Read { iovecs, iov_count, .. } => {
+        if single_rw && *iov_count == 1 {
+          // SAFETY: validated single buffer descriptor stays live until completion.
+          let buf = unsafe { iovecs.as_ref() };
+          if buf.len <= u32::MAX as usize {
+            return Ok(Self::SingleRw { ptr: buf.ptr, len: buf.len as u32 });
+          }
+        }
         let state = NativeRwState::from_raws(*iovecs, *iov_count)
           .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         Self::Rw(NonNull::from(arena.alloc(state)))
       }
       Op::Write { iovecs, iov_count, .. } => {
+        if single_rw && *iov_count == 1 {
+          // SAFETY: validated single buffer descriptor stays live until completion.
+          let buf = unsafe { iovecs.as_ref() };
+          if buf.len <= u32::MAX as usize {
+            return Ok(Self::SingleRw { ptr: buf.ptr, len: buf.len as u32 });
+          }
+        }
         let state = NativeRwState::from_raws(*iovecs, *iov_count)
           .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         Self::Rw(NonNull::from(arena.alloc(state)))
@@ -290,6 +373,19 @@ impl LoweredState {
   fn create_entry(self, op: &Op) -> Entry {
     match self {
       Self::Plain => IoUring::create_plain_entry(op),
+      Self::SingleRw { ptr, len } => match op {
+        // `ReadFlags` has no flags yet, so there are none to apply.
+        Op::Read { fd, offset, .. } => Read::new(fd.as_raw_fd(), ptr, len)
+          .offset(IoUring::io_offset(*offset))
+          .build(),
+        Op::Write { fd, offset, flags, .. } => {
+          Write::new(fd.as_raw_fd(), ptr.cast_const(), len)
+            .offset(IoUring::io_offset(*offset))
+            .rw_flags(crate::backend::native::write_flags(*flags))
+            .build()
+        }
+        _ => unreachable!("single rw requires read/write op"),
+      },
       Self::SingleMsg { ptr, len } => match op {
         Op::Recv { fd, flags, .. } => {
           Recv::new(fd.as_raw_fd(), ptr.as_ptr(), len)
@@ -382,12 +478,11 @@ pub struct IoUring {
   ring: Option<LioUring>,
   needs_submit: bool,
   single_socket: bool,
+  single_rw: bool,
+  ftruncate_supported: bool,
   deferred_completions: bool,
   /// The requests the ring has, by the key that is their `user_data`.
   pending: PerOp<PendingOp>,
-  /// What an operation is lowered to while it is attempted: nothing in it
-  /// outlives the attempt.
-  scratch: Bump,
   /// Which operations are worth trying on this thread: see `try_here`.
   tries: Tries,
 }
@@ -460,6 +555,8 @@ struct Tries {
   file_starts: TryGate,
   /// Reads at any other offset. A read at the file position is not tried.
   reads: TryGate,
+  /// Positional writes. A write at the file position is not tried.
+  writes: TryGate,
   /// Files opened through the ring, until their first read.
   cold: ColdFiles,
 }
@@ -479,6 +576,7 @@ impl Tries {
         }
         if *offset == 0 { &mut self.file_starts } else { &mut self.reads }
       }
+      Op::Write { offset: Some(_), .. } => &mut self.writes,
       Op::OpenAt { .. } => {
         let opened = attempt();
         if let Some(fd) = opened {
@@ -590,20 +688,28 @@ impl IoUring {
     backend
   }
 
-  fn create_ring_with(
-    cap: u32,
+  fn create_ring_with_params(
+    params: lio_uring::Params,
     mut initialize: impl FnMut(lio_uring::Params) -> Result<LioUring, Errno>,
   ) -> io::Result<LioUring> {
-    let params = lio_uring::Params { sq_entries: cap, ..Default::default() };
-    // The driver is thread-local. Defer completion work until it explicitly
-    // checks the ring, so a batch submission is not interrupted per completion.
-    let ring =
-      initialize(params.clone().deferred_taskrun()).or_else(|err| {
-        // Old kernels reject unsupported setup flags. Preserve their original
-        // behavior, but do not mask resource/permission failures with retries.
-        if err.raw() == libc::EINVAL { initialize(params) } else { Err(err) }
-      })?;
+    let fallback =
+      lio_uring::Params { sq_entries: params.sq_entries, ..Default::default() };
+    let ring = initialize(params).or_else(|err| {
+      // Old kernels reject unsupported setup flags. Preserve their original
+      // behavior, but do not mask resource/permission failures with retries.
+      if err.raw() == libc::EINVAL { initialize(fallback) } else { Err(err) }
+    })?;
     Ok(ring)
+  }
+
+  #[cfg(test)]
+  fn create_ring_with(
+    cap: u32,
+    initialize: impl FnMut(lio_uring::Params) -> Result<LioUring, Errno>,
+  ) -> io::Result<LioUring> {
+    let params = lio_uring::Params { sq_entries: cap, ..Default::default() }
+      .deferred_taskrun();
+    Self::create_ring_with_params(params, initialize)
   }
 
   unsafe fn drop_read_dir_state(state: *mut ()) {
@@ -700,7 +806,7 @@ impl IoUring {
     };
     pending.lowered.finalize(result);
     // Only an open whose try failed goes on the ring: see `Tries`.
-    if let Op::OpenAt { .. } = pending.op {
+    if matches!(pending.keep, PendingKeep::OpenAt { .. }) {
       tries.opened(result as isize, true);
     }
     let Some(done) = done else {
@@ -967,6 +1073,14 @@ impl IoUring {
       {
         Some(-(libc::EINVAL as isize))
       }
+      Op::Ftruncate { len, .. } if !is_valid_file_offset(Some(*len)) => {
+        Some(-(libc::EINVAL as isize))
+      }
+      Op::SetTimes { accessed, modified, .. }
+        if !is_valid_file_time(*accessed) || !is_valid_file_time(*modified) =>
+      {
+        Some(-(libc::EINVAL as isize))
+      }
       Op::Connect { addr, .. } | Op::Bind { addr, .. } => {
         crate::backend::impls::sockaddr::socket_addr_buf_to_storage(addr)
           .err()
@@ -1042,7 +1156,17 @@ impl IoUring {
         };
         Shutdown::new(fd.as_raw_fd(), how).build()
       }
-      Op::Fsync { fd } => Fsync::new(fd.as_raw_fd()).build(),
+      Op::Fsync { fd, data_only } => {
+        let mut entry = Fsync::new(fd.as_raw_fd());
+        if *data_only {
+          entry = entry.flags(FsyncFlags::DATASYNC);
+        }
+        entry.build()
+      }
+      Op::Ftruncate { fd, len } => Ftruncate::new(fd.as_raw_fd(), *len).build(),
+      Op::SetTimes { .. } => {
+        unreachable!("immediate-only op must not build an io_uring entry")
+      }
       Op::Read { .. }
       | Op::Write { .. }
       | Op::Recv { .. }
@@ -1243,21 +1367,32 @@ impl IoUring {
   fn try_now(op: &Op, lowered: LoweredState) -> Option<isize> {
     match (op, lowered) {
       (
-        Op::Read { fd, iov_count, offset: Some(offset), .. },
-        LoweredState::Rw(state),
+        Op::Read { fd, offset: Some(offset), .. },
+        LoweredState::SingleRw { ptr, len },
       ) => {
+        let one = libc::iovec { iov_base: ptr.cast(), iov_len: len as usize };
+        Self::read_here(fd.as_raw_fd(), &[one], *offset)
+      }
+      (Op::Read { fd, offset: Some(offset), .. }, LoweredState::Rw(state)) => {
         // SAFETY: `state` points into the step arena, which outlives this
         // call.
-        let iovecs = unsafe { &state.as_ref().iovecs };
-        Self::read_here(fd.as_raw_fd(), &iovecs[..*iov_count], *offset)
+        let iovecs = unsafe { state.as_ref().iovecs.as_slice() };
+        Self::read_here(fd.as_raw_fd(), iovecs, *offset)
       }
       (
-        Op::Write { fd, iov_count, offset, flags, .. },
+        Op::Write { fd, offset: Some(offset), flags, .. },
+        LoweredState::SingleRw { ptr, len },
+      ) => {
+        let one = libc::iovec { iov_base: ptr.cast(), iov_len: len as usize };
+        Self::write_here(fd.as_raw_fd(), &[one], *offset, *flags)
+      }
+      (
+        Op::Write { fd, offset: Some(offset), flags, .. },
         LoweredState::Rw(state),
       ) => {
         // SAFETY: as above.
-        let iovecs = unsafe { &state.as_ref().iovecs };
-        Self::write_here(fd.as_raw_fd(), &iovecs[..*iov_count], *offset, *flags)
+        let iovecs = unsafe { state.as_ref().iovecs.as_slice() };
+        Self::write_here(fd.as_raw_fd(), iovecs, *offset, *flags)
       }
       (Op::Send { fd, flags, .. }, LoweredState::SingleMsg { ptr, len }) => {
         let flags =
@@ -1342,11 +1477,11 @@ impl IoUring {
     (rest == Some(0)).then_some(read as isize)
   }
 
-  /// A write the kernel can take without waiting.
+  /// A positional write the kernel can take without waiting.
   fn write_here(
     fd: std::os::fd::RawFd,
     iovecs: &[libc::iovec],
-    offset: Option<u64>,
+    offset: u64,
     flags: crate::backend::op::WriteFlags,
   ) -> Option<isize> {
     Self::rw_nowait(
@@ -1354,7 +1489,7 @@ impl IoUring {
       fd,
       iovecs.as_ptr(),
       iovecs.len(),
-      Self::io_offset(offset),
+      offset,
       crate::backend::native::write_flags(flags),
     )
     .map(|written| written as isize)
@@ -1391,8 +1526,40 @@ impl IoUring {
     usize::try_from(moved).ok()
   }
 
+  /// Drains all completions currently visible in the CQ ring, then enters
+  /// via `try_wait` only while `sq.kflags` signals CQ overflow or pending
+  /// task work (or when the ring uses `IOPOLL` without `SQPOLL`).
+  fn drain_ring(&mut self, done: &mut Done<'_>) -> io::Result<usize> {
+    let mut total = 0;
+    loop {
+      let Self { ring, pending, tries, .. } = self;
+      let Some(ring) = ring.as_mut() else {
+        unreachable!("IoUring: draining with no ring");
+      };
+      let drained = ring.drain_ready(|completion| {
+        Self::reap_in(
+          pending,
+          tries,
+          completion.user_data(),
+          completion.result(),
+          Some(&mut *done),
+        );
+      });
+      total += drained;
+      if !ring.cq_needs_enter() {
+        break;
+      }
+      let Some(completion) = ring.try_wait()? else {
+        break;
+      };
+      total += 1;
+      self.reap(completion.user_data(), completion.result(), Some(&mut *done));
+    }
+    Ok(total)
+  }
+
   /// Makes the system call of an operation that never goes on the ring.
-  fn execute_immediate(op: &Op) -> Option<isize> {
+  fn execute_immediate(op: &Op, ftruncate_supported: bool) -> Option<isize> {
     Some(match op {
       Op::ReadlinkAt { dir_fd, path, buf, buf_len } => {
         unix_ops::readlinkat(dir_fd, path, *buf, *buf_len)
@@ -1400,6 +1567,12 @@ impl IoUring {
       Op::GetCwd { out } => unix_ops::getcwd(*out),
       Op::ReadDir { .. } => unix_ops::read_dir(op, Self::read_dir_entries),
       Op::Spawn { spec } => unix_ops::spawn(spec),
+      Op::Ftruncate { fd, len } if !ftruncate_supported => {
+        unix_ops::ftruncate(fd, *len)
+      }
+      Op::SetTimes { target, accessed, modified } => {
+        unix_ops::set_times(target, *accessed, *modified)
+      }
       _ => return None,
     })
   }
@@ -1438,17 +1611,43 @@ impl IoUring {
     })
   }
 
-  /// `attempt`'s try of an operation that is lowered into the scratch
-  /// arena first. The arena is reset for it: nothing lowered before
-  /// outlived its own attempt.
+  /// Tries a single-buffer send with `MSG_DONTWAIT`, avoiding `NativeMsgState`.
   #[inline]
-  fn attempt_lowered(&mut self, op: &Op) -> Option<isize> {
-    self.scratch.reset();
-    match LoweredState::lower_in(op, &self.scratch, self.single_socket) {
-      Ok(LoweredState::Stat) => Some(Self::stat_here(op)),
-      Ok(lowered) => Self::here(&mut self.tries, op, lowered),
-      Err(_) => None,
-    }
+  fn attempt_send_one(
+    fd: &crate::api::resource::Resource,
+    msg: &crate::backend::op::MsgSend,
+    flags: crate::backend::op::SendFlags,
+  ) -> Option<isize> {
+    assert_eq!(msg.buf_count.get(), 1);
+    // SAFETY: the message's one buffer stays live until this call returns.
+    let buf = unsafe { msg.bufs.as_ref() };
+    let os_flags =
+      crate::backend::native::send_flags(flags) | libc::MSG_DONTWAIT;
+    let sent = match msg.to {
+      None => {
+        // SAFETY: `buf.ptr` is valid for reads of `buf.len` bytes.
+        unsafe {
+          libc::send(fd.as_raw_fd(), buf.ptr.as_ptr().cast(), buf.len, os_flags)
+        }
+      }
+      Some(addr) => {
+        let (storage, addr_len) =
+          crate::backend::impls::sockaddr::socket_addr_to_storage(addr);
+        // SAFETY: `buf.ptr` is valid for reads of `buf.len` bytes and
+        // `storage` holds a valid socket address of length `addr_len`.
+        unsafe {
+          libc::sendto(
+            fd.as_raw_fd(),
+            buf.ptr.as_ptr().cast(),
+            buf.len,
+            os_flags,
+            (&raw const storage).cast(),
+            addr_len,
+          )
+        }
+      }
+    };
+    (sent >= 0).then_some(sent)
   }
 }
 
@@ -1468,12 +1667,14 @@ impl IoBackend for IoUring {
         let one = unsafe { Self::attempt_iovec(*iovecs) };
         self.tries.make(op, || Self::read_here(fd.as_raw_fd(), &[one], *offset))
       }
-      Op::Write { fd, iovecs, iov_count: 1, offset, flags }
+      Op::Write { fd, iovecs, iov_count: 1, offset: Some(offset), flags }
         if Self::validate_op(op).is_none() =>
       {
         // SAFETY: as above.
         let one = unsafe { Self::attempt_iovec(*iovecs) };
-        Self::write_here(fd.as_raw_fd(), &[one], *offset, *flags)
+        self.tries.make(op, || {
+          Self::write_here(fd.as_raw_fd(), &[one], *offset, *flags)
+        })
       }
       // More are lowered on the stack too: no arena.
       Op::Read { iovecs, iov_count, offset: Some(_), .. }
@@ -1481,27 +1682,37 @@ impl IoBackend for IoUring {
       {
         Self::attempt_rw(&mut self.tries, op, *iovecs, *iov_count)
       }
-      Op::Write { iovecs, iov_count, .. }
+      Op::Write { iovecs, iov_count, offset: Some(_), .. }
         if Self::validate_op(op).is_none() =>
       {
         Self::attempt_rw(&mut self.tries, op, *iovecs, *iov_count)
       }
-      // A receive is not: see `try_here`.
-      Op::Send { .. }
-      | Op::OpenAt { .. }
-      | Op::UnlinkAt { .. }
+      Op::Send { fd, msg, flags } if msg.buf_count.get() == 1 => {
+        Self::attempt_send_one(fd, msg, *flags)
+      }
+      // A receive is not tried here: see `try_here`.
+      Op::Stat { .. } => Some(Self::stat_here(op)),
+      Op::OpenAt { .. } if Self::validate_op(op).is_none() => {
+        Self::here(&mut self.tries, op, LoweredState::Path)
+      }
+      Op::UnlinkAt { .. }
       | Op::MkdirAt { .. }
       | Op::RenameAt { .. }
-      | Op::LinkAt { .. }
-      | Op::Stat { .. }
-        if Self::validate_op(op).is_none() =>
-      {
-        self.attempt_lowered(op)
+      | Op::LinkAt { .. } => {
+        Self::here(&mut self.tries, op, LoweredState::Path)
       }
       // What `start` performs with a system call of its own, which never
       // goes on the ring.
       Op::ReadDir { .. } | Op::ReadlinkAt { .. } | Op::GetCwd { .. } => {
-        Self::execute_immediate(op)
+        Self::execute_immediate(op, self.ftruncate_supported)
+      }
+      Op::Ftruncate { .. }
+        if !self.ftruncate_supported && Self::validate_op(op).is_none() =>
+      {
+        Self::execute_immediate(op, false)
+      }
+      Op::SetTimes { .. } if Self::validate_op(op).is_none() => {
+        Self::execute_immediate(op, self.ftruncate_supported)
       }
       _ => None,
     };
@@ -1515,13 +1726,19 @@ impl IoBackend for IoUring {
   }
 
   fn init(&mut self, cap: usize) -> io::Result<()> {
-    self.ring = Some(if self.deferred_completions {
-      Self::create_ring_with(cap as u32, LioUring::with_params)?
+    let base =
+      lio_uring::Params { sq_entries: cap as u32, ..Default::default() };
+    let params = if self.deferred_completions {
+      base.deferred_taskrun()
     } else {
-      LioUring::new(cap as u32)?
-    });
+      base.coop_taskrun()
+    };
+    self.ring =
+      Some(Self::create_ring_with_params(params, LioUring::with_params)?);
     self.single_socket =
       self.ring().supports_opcodes(&[Send::CODE, Recv::CODE]);
+    self.single_rw = self.ring().supports_opcodes(&[Read::CODE, Write::CODE]);
+    self.ftruncate_supported = self.ring().supports_opcodes(&[Ftruncate::CODE]);
     self.needs_submit = false;
     self.pending = PerOp::new(cap);
     Ok(())
@@ -1533,8 +1750,12 @@ impl IoBackend for IoUring {
     step_bump: &mut Bump,
     done: &mut Done<'_>,
   ) -> Started {
-    let lowered =
-      LoweredState::lower_in(queued.as_op(), step_bump, self.single_socket);
+    let lowered = LoweredState::lower_in(
+      queued.as_op(),
+      step_bump,
+      self.single_socket,
+      self.single_rw,
+    );
     let refused = match &lowered {
       Err(err) => Some(crate::backend::impls::syscall::neg_errno(err)),
       Ok(_) => Self::validate_op(queued.as_op()),
@@ -1562,7 +1783,8 @@ impl IoBackend for IoUring {
       return started;
     }
 
-    if let Some(result) = Self::execute_immediate(op) {
+    if let Some(result) = Self::execute_immediate(op, self.ftruncate_supported)
+    {
       Self::finish_here(done, key, result);
       return started;
     }
@@ -1592,8 +1814,8 @@ impl IoBackend for IoUring {
       return started;
     }
     // Kept until the kernel reports the request.
-    let op = mem::replace(op, Op::Nop);
-    self.pending.insert(key, PendingOp { op, lowered });
+    let keep = PendingKeep::take(op);
+    self.pending.insert(key, PendingOp { keep, lowered });
     self.needs_submit = true;
     started
   }
@@ -1627,14 +1849,26 @@ impl IoBackend for IoUring {
       return Ok(());
     }
 
-    let first = match timeout {
+    match timeout {
       None => {
         if self.needs_submit {
-          self.ring().submit_and_wait(1)?;
+          loop {
+            match self.ring().submit_and_wait(1) {
+              Ok(_) => break,
+              Err(err) if err.raw() == libc::EINTR => continue,
+              Err(err) => return Err(err.into()),
+            }
+          }
           self.needs_submit = false;
-          Some(self.ring().wait()?)
-        } else {
-          Some(self.ring().wait()?)
+        }
+        if self.drain_ring(done)? == 0 {
+          let completion = self.ring().wait()?;
+          self.reap(
+            completion.user_data(),
+            completion.result(),
+            Some(&mut *done),
+          );
+          self.drain_ring(done)?;
         }
       }
       Some(d) if d.is_zero() => {
@@ -1642,43 +1876,21 @@ impl IoBackend for IoUring {
           self.ring().submit()?;
           self.needs_submit = false;
         }
-        self.ring().try_wait()?
+        self.drain_ring(done)?;
       }
       Some(d) => {
         // One system call for both, where submitting and then waiting
         // would be two. Without anything to submit it is a timed wait.
         let first = self.ring().submit_and_wait_timeout(d)?;
         self.needs_submit = false;
-        first
-      }
-    };
-
-    if let Some(completion) = first {
-      self.reap(completion.user_data(), completion.result(), Some(&mut *done));
-      // Bounded by the requests in flight: each pass but the last takes at
-      // least one completion, and nothing is submitted until it stops.
-      loop {
-        // What the ring holds is read in place, then `try_wait` brings in
-        // what the kernel held back, if anything, until nothing is left.
-        let Self { ring, pending, tries, .. } = self;
-        let Some(ring) = ring.as_mut() else {
-          unreachable!("IoUring: a completion came from no ring");
-        };
-        ring.drain_ready(|completion| {
-          Self::reap_in(
-            pending,
-            tries,
+        if let Some(completion) = first {
+          self.reap(
             completion.user_data(),
             completion.result(),
             Some(&mut *done),
           );
-        });
-        let Some(completion) = ring.try_wait()? else { break };
-        self.reap(
-          completion.user_data(),
-          completion.result(),
-          Some(&mut *done),
-        );
+          self.drain_ring(done)?;
+        }
       }
     }
 

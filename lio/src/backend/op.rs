@@ -871,6 +871,41 @@ impl<'a> Iterator for ReadDirIter<'a> {
   }
 }
 
+/// A file timestamp relative to the Unix epoch.
+///
+/// `nanos` is always in `0..1_000_000_000`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileTime {
+  pub secs: i64,
+  pub nanos: u32,
+}
+
+impl FileTime {
+  /// Constructs a timestamp, returning `None` if `nanos >= 1_000_000_000`.
+  pub const fn new(secs: i64, nanos: u32) -> Option<Self> {
+    if nanos < 1_000_000_000 { Some(Self { secs, nanos }) } else { None }
+  }
+}
+
+/// How [`Op::SetTimes`] updates a single timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileTimeUpdate {
+  /// Leave the timestamp unchanged (`UTIME_OMIT`).
+  Omit,
+  /// Set the timestamp to the current system time (`UTIME_NOW`).
+  Now,
+  /// Set the timestamp to a specific instant.
+  At(FileTime),
+}
+
+/// Whether `update` carries a valid sub-second nanosecond value.
+pub const fn is_valid_file_time(update: FileTimeUpdate) -> bool {
+  match update {
+    FileTimeUpdate::Omit | FileTimeUpdate::Now => true,
+    FileTimeUpdate::At(time) => time.nanos < 1_000_000_000,
+  }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStat {
   pub file_type: FileType,
@@ -880,6 +915,11 @@ pub struct FileStat {
   pub nlink: u64,
   pub uid: u32,
   pub gid: u32,
+  pub dev: Option<u64>,
+  pub ino: Option<u64>,
+  pub accessed: Option<FileTime>,
+  pub modified: Option<FileTime>,
+  pub changed: Option<FileTime>,
 }
 
 impl FileStat {
@@ -892,6 +932,11 @@ impl FileStat {
       nlink: 0,
       uid: 0,
       gid: 0,
+      dev: None,
+      ino: None,
+      accessed: None,
+      modified: None,
+      changed: None,
     }
   }
 
@@ -918,6 +963,12 @@ impl FileStat {
 
 #[derive(Clone, Debug)]
 pub enum StatTarget {
+  Path { dir_fd: Resource, path: CString, follow_symlinks: bool },
+  Fd { fd: Resource },
+}
+
+#[derive(Clone, Debug)]
+pub enum SetTimesTarget {
   Path { dir_fd: Resource, path: CString, follow_symlinks: bool },
   Fd { fd: Resource },
 }
@@ -1213,11 +1264,39 @@ pub enum Op {
   },
   /// Synchronize a file's in-core state with stable storage.
   ///
+  /// When `data_only` is `true`, only file data (and metadata required to
+  /// retrieve it) need be flushed (`fdatasync`), falling back to a full sync
+  /// where the platform does not distinguish them.
+  ///
   /// This is an immediate operation on readiness backends and a plain submit
   /// on completion-based backends.
   Fsync {
     /// Resource to synchronize.
     fd: Resource,
+    /// Synchronize data only (`fdatasync`), rather than full metadata.
+    data_only: bool,
+  },
+  /// Truncate or extend an open file to `len` bytes.
+  ///
+  /// `len` is at most [`FILE_OFFSET_MAX`]; backends complete a larger one
+  /// with `EINVAL`.
+  Ftruncate {
+    /// Open file resource to resize.
+    fd: Resource,
+    /// Target length in bytes.
+    len: u64,
+  },
+  /// Update access and modification timestamps for a path or open descriptor.
+  ///
+  /// Both updates must have valid nanoseconds (`< 1_000_000_000`); backends
+  /// complete an invalid timestamp with `EINVAL`.
+  SetTimes {
+    /// Target path or open file descriptor.
+    target: SetTimesTarget,
+    /// New access time, or omit/now.
+    accessed: FileTimeUpdate,
+    /// New modification time, or omit/now.
+    modified: FileTimeUpdate,
   },
   Nop,
 }
@@ -1523,9 +1602,28 @@ impl<'a> BorrowedOp<'a> {
     branded(Op::Shutdown { fd, how })
   }
 
-  /// Syncs `fd`.
+  /// Syncs `fd` (data and metadata).
   pub fn fsync(fd: Resource) -> BorrowedOp<'static> {
-    branded(Op::Fsync { fd })
+    branded(Op::Fsync { fd, data_only: false })
+  }
+
+  /// Syncs `fd` data only (`fdatasync`).
+  pub fn fdatasync(fd: Resource) -> BorrowedOp<'static> {
+    branded(Op::Fsync { fd, data_only: true })
+  }
+
+  /// Truncates or extends `fd` to `len` bytes.
+  pub fn ftruncate(fd: Resource, len: u64) -> BorrowedOp<'static> {
+    branded(Op::Ftruncate { fd, len })
+  }
+
+  /// Updates access and modification timestamps of `target`.
+  pub fn set_times(
+    target: SetTimesTarget,
+    accessed: FileTimeUpdate,
+    modified: FileTimeUpdate,
+  ) -> BorrowedOp<'static> {
+    branded(Op::SetTimes { target, accessed, modified })
   }
 }
 

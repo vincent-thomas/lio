@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::Lio;
 use crate::api::op::{Completion, CompletionFlags};
 pub use clock::{Clock, TimerId};
-use clock::{TICK_NS, ticks_duration};
+use clock::{TICK_MS, ticks_duration};
 
 /// Runtime-facing time manager that adapts [`Clock`] to wall-clock time.
 #[derive(Debug)]
@@ -48,29 +48,19 @@ impl TimeManager {
     }
   }
 
-  fn now_ticks(&self) -> u64 {
-    match self.state {
-      TimeState::Running { epoch } => {
-        (epoch.elapsed().as_nanos() / TICK_NS) as u64
-      }
-      TimeState::Paused => self.clock.current_tick(),
-    }
+  #[inline]
+  fn elapsed_to_ticks(elapsed: Duration) -> u64 {
+    const { assert!(TICK_MS == 1) };
+    elapsed
+      .as_secs()
+      .saturating_mul(1_000)
+      .saturating_add(u64::from(elapsed.subsec_millis()))
   }
 
-  fn deadline_ticks_after(&self, duration: Duration) -> u64 {
+  fn now_ticks(&self) -> u64 {
     match self.state {
-      TimeState::Running { epoch } => {
-        let elapsed_ns = epoch.elapsed().as_nanos();
-        let deadline_ticks = elapsed_ns
-          .saturating_add(duration.as_nanos())
-          .div_ceil(TICK_NS)
-          .min(u64::MAX as u128) as u64;
-        deadline_ticks.max(self.clock.current_tick().saturating_add(1))
-      }
-      TimeState::Paused => self
-        .clock
-        .current_tick()
-        .saturating_add(Clock::duration_to_ticks(duration)),
+      TimeState::Running { epoch } => Self::elapsed_to_ticks(epoch.elapsed()),
+      TimeState::Paused => self.clock.current_tick(),
     }
   }
 
@@ -80,8 +70,18 @@ impl TimeManager {
 
   /// Schedules a timer with the given ID and duration.
   pub fn schedule(&mut self, id: TimerId, duration: Duration) {
-    self.sync_to_now();
-    self.clock.schedule_at(id, self.deadline_ticks_after(duration));
+    match self.state {
+      TimeState::Running { epoch } => {
+        let elapsed = epoch.elapsed();
+        self.clock.advance_to(Self::elapsed_to_ticks(elapsed));
+        let deadline_ticks =
+          Clock::duration_to_ticks(elapsed.saturating_add(duration));
+        self.clock.schedule_at(id, deadline_ticks);
+      }
+      TimeState::Paused => {
+        self.clock.schedule(id, duration);
+      }
+    }
     assert!(self.clock.contains(id), "time: timer {id} was not scheduled");
   }
 

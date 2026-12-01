@@ -42,7 +42,7 @@ use crate::backend::{
   impls::unix_stat::{file_stat_from_raw, file_type_from_dirent_dtype},
   op::{
     DirEntryRef, MsgRecv, MsgSend, Op, ReadDirResult, RecvFlags, SendFlags,
-    WriteFlags, is_valid_file_offset,
+    WriteFlags, is_valid_file_offset, is_valid_file_time,
   },
 };
 mod fd_map;
@@ -129,7 +129,7 @@ pub(crate) trait ReadinessPoll {
 }
 
 type LoweredMsg = (
-  [libc::iovec; crate::buf::IOV_COUNT_MAX],
+  crate::backend::impls::iovec::NativeIovecs,
   libc::msghdr,
   Option<(libc::sockaddr_storage, libc::socklen_t)>,
 );
@@ -1104,6 +1104,8 @@ impl Poller {
       Op::Listen { .. } => None,
       Op::Shutdown { .. } => None,
       Op::Fsync { .. } => None,
+      Op::Ftruncate { .. } => None,
+      Op::SetTimes { .. } => None,
       Op::OpenAt { .. } => None,
       Op::Stat { .. } => None,
       Op::ReadDir { .. } => None,
@@ -1133,6 +1135,8 @@ impl Poller {
       Op::Listen { .. } => return true,
       Op::Shutdown { .. } => return true,
       Op::Fsync { .. } => return true,
+      Op::Ftruncate { .. } => return true,
+      Op::SetTimes { .. } => return true,
       Op::OpenAt { .. } => return true,
       Op::Stat { .. } => return true,
       Op::ReadDir { .. } => return true,
@@ -1192,6 +1196,14 @@ impl Poller {
     match op {
       Op::Read { offset, .. } | Op::Write { offset, .. }
         if !is_valid_file_offset(*offset) =>
+      {
+        Some(-(libc::EINVAL as isize))
+      }
+      Op::Ftruncate { len, .. } if !is_valid_file_offset(Some(*len)) => {
+        Some(-(libc::EINVAL as isize))
+      }
+      Op::SetTimes { accessed, modified, .. }
+        if !is_valid_file_time(*accessed) || !is_valid_file_time(*modified) =>
       {
         Some(-(libc::EINVAL as isize))
       }
@@ -1476,7 +1488,13 @@ impl Poller {
         syscall!(raw listen(fd.as_raw_fd(), *backlog))
       }
       Op::Shutdown { fd, how } => Self::exec_shutdown(fd.as_raw_fd(), *how),
-      Op::Fsync { fd } => syscall!(raw fsync(fd.as_raw_fd())),
+      Op::Fsync { fd, data_only } => {
+        Self::exec_fsync(fd.as_raw_fd(), *data_only)
+      }
+      Op::Ftruncate { fd, len } => unix_ops::ftruncate(fd, *len),
+      Op::SetTimes { target, accessed, modified } => {
+        unix_ops::set_times(target, *accessed, *modified)
+      }
       Op::Nop => 0,
     }
   }
@@ -1842,6 +1860,31 @@ impl Poller {
       ShutdownHow::Both => libc::SHUT_RDWR,
     };
     syscall!(raw shutdown(fd, how))
+  }
+
+  fn exec_fsync(fd: RawFd, data_only: bool) -> isize {
+    if data_only {
+      #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+      ))]
+      {
+        syscall!(raw fdatasync(fd))
+      }
+      #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+      )))]
+      {
+        syscall!(raw fsync(fd))
+      }
+    } else {
+      syscall!(raw fsync(fd))
+    }
   }
 }
 

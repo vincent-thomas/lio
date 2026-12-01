@@ -92,3 +92,92 @@ pub fn block_on<F: Future>(lio: &Lio, future: F) -> io::Result<F::Output> {
     }
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::future::{poll_fn, ready};
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+  use std::time::{Duration, Instant};
+
+  #[test]
+  fn block_on_ready_and_self_waking_future() {
+    let lio = Lio::new(16).unwrap();
+    assert_eq!(block_on(&lio, ready(123)).unwrap(), 123);
+
+    let mut remaining = 3usize;
+    let out = block_on(
+      &lio,
+      poll_fn(|cx| {
+        if remaining == 0 {
+          Poll::Ready("done")
+        } else {
+          remaining -= 1;
+          cx.waker().wake_by_ref();
+          Poll::Pending
+        }
+      }),
+    )
+    .unwrap();
+    assert_eq!(out, "done");
+    assert_eq!(remaining, 0);
+  }
+
+  #[test]
+  fn block_on_real_nop_and_sleep() {
+    let lio = Lio::new(16).unwrap();
+    let _installed = lio::install_global(lio.clone());
+
+    let res = block_on(&lio, crate::io::op(lio::api::nop())).unwrap();
+    assert!(res.is_ok());
+
+    let started = Instant::now();
+    let res = block_on(
+      &lio,
+      crate::io::op_waits(lio::api::sleep(Duration::from_millis(5))),
+    )
+    .unwrap();
+    assert!(res.is_ok());
+    assert!(started.elapsed() >= Duration::from_millis(3));
+  }
+
+  #[test]
+  fn drive_and_nested_block_on_restore_driver() {
+    let outer = Lio::new(16).unwrap();
+    let inner = Lio::new(16).unwrap();
+
+    assert!(!drive(false));
+    assert!(!drive(true));
+    assert!(DRIVER.with(|d| d.borrow().is_none()));
+
+    block_on(&outer, async {
+      assert!(!drive(false));
+      assert!(drive(true));
+
+      let nested = block_on(&inner, async {
+        assert!(!drive(false));
+        assert!(drive(true));
+        77
+      })
+      .unwrap();
+      assert_eq!(nested, 77);
+      // Outer driver must still be installed after nested `block_on`.
+      assert!(DRIVER.with(|d| d.borrow().is_some()));
+      assert!(drive(true));
+
+      // Even if a nested `block_on` unwinds, `Restore` puts `DRIVER` back.
+      let panicked = catch_unwind(AssertUnwindSafe(|| {
+        let _ = block_on(&inner, async {
+          panic!("boom");
+        });
+      }));
+      assert!(panicked.is_err());
+      assert!(DRIVER.with(|d| d.borrow().is_some()));
+      assert!(drive(true));
+    })
+    .unwrap();
+
+    assert!(DRIVER.with(|d| d.borrow().is_none()));
+    assert!(!drive(true));
+  }
+}

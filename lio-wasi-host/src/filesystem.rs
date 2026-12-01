@@ -9,8 +9,10 @@ use std::task::{Context, Poll};
 
 use lio::api::ops::{LinkKind, OpenAt, ReadDir};
 use lio::api::resource::Resource;
-use lio::api::{self, FileMode, FileType, ReadDirBuf, UnlinkKind};
-use rustix::fs::{AtFlags, Timespec, Timestamps};
+use lio::api::{
+  self, FileMode, FileStat, FileTime, FileTimeUpdate, FileType, ReadDirBuf,
+  UnlinkKind,
+};
 use wasmtime::StoreContextMut;
 use wasmtime::component::{
   Access, Accessor, Destination, FutureReader, Resource as Handle,
@@ -53,7 +55,7 @@ impl Descriptor {
   fn is_dir(&self) -> bool {
     self.dir.unwrap_or_else(|| {
       rustix::fs::fstat(&self.resource).is_ok_and(|stat| {
-        rustix::fs::FileType::from_raw_mode(stat.st_mode as _)
+        rustix::fs::FileType::from_raw_mode(stat.st_mode)
           == rustix::fs::FileType::Directory
       })
     })
@@ -180,95 +182,42 @@ fn kind(file_type: FileType) -> DescriptorType {
   }
 }
 
-/// lio's stat carries no timestamps, which WASI's does, so `stat` and
-/// `stat-at` ask the OS directly. It never waits.
-fn stat(stat: rustix::fs::Stat) -> DescriptorStat {
-  use rustix::fs::FileType as Type;
-  let instant = |seconds: i64, nanoseconds: i64| {
-    Some(Instant {
-      seconds,
-      nanoseconds: u32::try_from(nanoseconds).unwrap_or(0),
-    })
-  };
+fn to_instant(time: Option<FileTime>) -> Option<Instant> {
+  time.map(|t| Instant { seconds: t.secs, nanoseconds: t.nanos })
+}
+
+fn stat(stat: FileStat) -> DescriptorStat {
   DescriptorStat {
-    type_: match Type::from_raw_mode(stat.st_mode as _) {
-      Type::RegularFile => DescriptorType::RegularFile,
-      Type::Directory => DescriptorType::Directory,
-      Type::Symlink => DescriptorType::SymbolicLink,
-      Type::BlockDevice => DescriptorType::BlockDevice,
-      Type::CharacterDevice => DescriptorType::CharacterDevice,
-      Type::Fifo => DescriptorType::Fifo,
-      Type::Socket => DescriptorType::Socket,
-      Type::Unknown => DescriptorType::Other(None),
-    },
-    link_count: stat.st_nlink as u64,
-    size: u64::try_from(stat.st_size).unwrap_or(0),
-    data_access_timestamp: instant(
-      stat.st_atime as i64,
-      stat.st_atime_nsec as i64,
-    ),
-    data_modification_timestamp: instant(
-      stat.st_mtime as i64,
-      stat.st_mtime_nsec as i64,
-    ),
-    status_change_timestamp: instant(
-      stat.st_ctime as i64,
-      stat.st_ctime_nsec as i64,
-    ),
+    type_: kind(stat.file_type),
+    link_count: stat.nlink,
+    size: stat.size,
+    data_access_timestamp: to_instant(stat.accessed),
+    data_modification_timestamp: to_instant(stat.modified),
+    status_change_timestamp: to_instant(stat.changed),
   }
 }
 
-fn timespec(time: NewTimestamp) -> Result<Timespec, ErrorCode> {
+fn file_time_update(time: NewTimestamp) -> Result<FileTimeUpdate, ErrorCode> {
   Ok(match time {
-    NewTimestamp::NoChange => {
-      Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_OMIT as _ }
-    }
-    NewTimestamp::Now => {
-      Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_NOW as _ }
-    }
-    NewTimestamp::Timestamp(at) => {
-      if at.nanoseconds >= 1_000_000_000 {
-        return Err(ErrorCode::Invalid);
-      }
-      Timespec { tv_sec: at.seconds, tv_nsec: at.nanoseconds as _ }
-    }
+    NewTimestamp::NoChange => FileTimeUpdate::Omit,
+    NewTimestamp::Now => FileTimeUpdate::Now,
+    NewTimestamp::Timestamp(at) => FileTimeUpdate::At(
+      FileTime::new(at.seconds, at.nanoseconds).ok_or(ErrorCode::Invalid)?,
+    ),
   })
 }
 
-fn timestamps(
-  access: NewTimestamp,
-  modification: NewTimestamp,
-) -> Result<Timestamps, ErrorCode> {
-  Ok(Timestamps {
-    last_access: timespec(access)?,
-    last_modification: timespec(modification)?,
-  })
-}
-
-fn errno(error: rustix::io::Errno) -> ErrorCode {
-  fs_error(&std::io::Error::from(error))
-}
-
-fn hash(stat: &rustix::fs::Stat) -> MetadataHashValue {
+fn hash(stat: &FileStat) -> MetadataHashValue {
   let part = |salt: u8| {
     let mut hasher = std::hash::DefaultHasher::new();
     salt.hash(&mut hasher);
-    stat.st_dev.hash(&mut hasher);
-    stat.st_ino.hash(&mut hasher);
-    stat.st_size.hash(&mut hasher);
-    stat.st_mtime.hash(&mut hasher);
-    stat.st_mtime_nsec.hash(&mut hasher);
+    stat.dev.hash(&mut hasher);
+    stat.ino.hash(&mut hasher);
+    stat.size.hash(&mut hasher);
+    stat.modified.hash(&mut hasher);
     hasher.finish()
   };
   MetadataHashValue { lower: part(0), upper: part(1) }
-}
-
-fn at_flags(flags: PathFlags) -> AtFlags {
-  if flags.contains(PathFlags::SYMLINK_FOLLOW) {
-    AtFlags::empty()
-  } else {
-    AtFlags::SYMLINK_NOFOLLOW
-  }
 }
 
 fn nothing(_: &Resource) {}
@@ -520,10 +469,9 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     accessor: &Accessor<T, Self>,
     fd: Handle<Descriptor>,
   ) -> Fs<()> {
-    // lio syncs data and metadata together.
     settle().await;
     let sync = accessor.with(|mut store| {
-      Ok::<_, wasmtime::Error>(op(api::fsync(
+      Ok::<_, wasmtime::Error>(op(api::fdatasync(
         &store.get().table.get(&fd)?.resource,
       )))
     })?;
@@ -557,16 +505,22 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     size: Filesize,
   ) -> Fs<()> {
     settle().await;
-    accessor.with(|mut store| {
+    let trunc = accessor.with(|mut store| {
       let descriptor = store.get().table.get(&fd)?;
-      if descriptor.is_dir() {
-        return Ok(Err(ErrorCode::BadDescriptor));
-      }
-      if !descriptor.flags.contains(DescriptorFlags::WRITE) {
-        return Ok(Err(ErrorCode::NotPermitted));
-      }
-      Ok(rustix::fs::ftruncate(&descriptor.resource, size).map_err(errno))
-    })
+      Ok::<_, wasmtime::Error>((|| {
+        if descriptor.is_dir() {
+          return Err(ErrorCode::BadDescriptor);
+        }
+        if !descriptor.flags.contains(DescriptorFlags::WRITE) {
+          return Err(ErrorCode::NotPermitted);
+        }
+        Ok(op(api::ftruncate(&descriptor.resource, size)))
+      })())
+    })?;
+    match trunc {
+      Ok(trunc) => Ok(trunc.await.map_err(|e| fs_error(&e))),
+      Err(error) => Ok(Err(error)),
+    }
   }
 
   async fn set_times(
@@ -576,22 +530,28 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     modification: NewTimestamp,
   ) -> Fs<()> {
     settle().await;
-    accessor.with(|mut store| {
+    let times = accessor.with(|mut store| {
       let descriptor = store.get().table.get(&fd)?;
-      // The system lets a file's owner set its times through any descriptor.
-      // Here it takes the right to change what the descriptor names.
-      let may = if descriptor.is_dir() {
-        DescriptorFlags::MUTATE_DIRECTORY
-      } else {
-        DescriptorFlags::WRITE
-      };
-      if !descriptor.flags.contains(may) {
-        return Ok(Err(ErrorCode::NotPermitted));
-      }
-      Ok(timestamps(access, modification).and_then(|times| {
-        rustix::fs::futimens(&descriptor.resource, &times).map_err(errno)
-      }))
-    })
+      Ok::<_, wasmtime::Error>((|| {
+        // The system lets a file's owner set its times through any descriptor.
+        // Here it takes the right to change what the descriptor names.
+        let may = if descriptor.is_dir() {
+          DescriptorFlags::MUTATE_DIRECTORY
+        } else {
+          DescriptorFlags::WRITE
+        };
+        if !descriptor.flags.contains(may) {
+          return Err(ErrorCode::NotPermitted);
+        }
+        let access = file_time_update(access)?;
+        let modification = file_time_update(modification)?;
+        Ok(op(api::futimens(&descriptor.resource, access, modification)))
+      })())
+    })?;
+    match times {
+      Ok(times) => Ok(times.await.map_err(|e| fs_error(&e))),
+      Err(error) => Ok(Err(error)),
+    }
   }
 
   fn read_directory(
@@ -666,10 +626,12 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
   ) -> Fs<DescriptorStat> {
     settle().await;
-    accessor.with(|mut store| {
-      let descriptor = store.get().table.get(&fd)?;
-      Ok(rustix::fs::fstat(&descriptor.resource).map(stat).map_err(errno))
-    })
+    let query = accessor.with(|mut store| {
+      Ok::<_, wasmtime::Error>(op(api::fstat(
+        &store.get().table.get(&fd)?.resource,
+      )))
+    })?;
+    Ok(query.await.map(stat).map_err(|e| fs_error(&e)))
   }
 
   async fn stat_at(
@@ -679,16 +641,19 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     at: String,
   ) -> Fs<DescriptorStat> {
     settle().await;
-    accessor.with(|mut store| {
+    let query = accessor.with(|mut store| {
       let descriptor = store.get().table.get(&fd)?;
-      Ok((|| {
+      Ok::<_, wasmtime::Error>((|| {
         let dir = descriptor.dir()?;
-        let at = resolve_path(&at)?;
-        rustix::fs::statat(dir, at.as_ref(), at_flags(path_flags))
-          .map(stat)
-          .map_err(errno)
+        let at = path(at)?;
+        let follow = path_flags.contains(PathFlags::SYMLINK_FOLLOW);
+        Ok(op(api::statat(dir, at, follow)))
       })())
-    })
+    })?;
+    match query {
+      Ok(query) => Ok(query.await.map(stat).map_err(|e| fs_error(&e))),
+      Err(error) => Ok(Err(error)),
+    }
   }
 
   async fn set_times_at(
@@ -700,16 +665,21 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     modification: NewTimestamp,
   ) -> Fs<()> {
     settle().await;
-    accessor.with(|mut store| {
+    let times = accessor.with(|mut store| {
       let descriptor = store.get().table.get(&fd)?;
-      Ok((|| {
+      Ok::<_, wasmtime::Error>((|| {
         let dir = descriptor.dir_mut()?;
-        let times = timestamps(access, modification)?;
-        let at = resolve_path(&at)?;
-        rustix::fs::utimensat(dir, at.as_ref(), &times, at_flags(path_flags))
-          .map_err(errno)
+        let access = file_time_update(access)?;
+        let modification = file_time_update(modification)?;
+        let at = path(at)?;
+        let follow = path_flags.contains(PathFlags::SYMLINK_FOLLOW);
+        Ok(op(api::utimensat(dir, at, access, modification, follow)))
       })())
-    })
+    })?;
+    match times {
+      Ok(times) => Ok(times.await.map_err(|e| fs_error(&e))),
+      Err(error) => Ok(Err(error)),
+    }
   }
 
   async fn link_at(
@@ -946,14 +916,18 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     other: Handle<Descriptor>,
   ) -> wasmtime::Result<bool> {
     settle().await;
-    accessor.with(|mut store| {
+    let both = accessor.with(|mut store| {
       let table = &store.get().table;
       let a = table.get(&fd)?;
       let b = table.get(&other)?;
-      let (a, b) =
-        (rustix::fs::fstat(&a.resource)?, rustix::fs::fstat(&b.resource)?);
-      Ok(a.st_dev == b.st_dev && a.st_ino == b.st_ino)
-    })
+      Ok::<_, wasmtime::Error>(op(lio::join!(
+        api::fstat(&a.resource),
+        api::fstat(&b.resource),
+      )))
+    })?;
+    let (a, b) = both.await;
+    let (a, b) = (a?, b?);
+    Ok(a.dev.is_some() && a.dev == b.dev && a.ino.is_some() && a.ino == b.ino)
   }
 
   async fn metadata_hash(
@@ -961,14 +935,12 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     fd: Handle<Descriptor>,
   ) -> Fs<MetadataHashValue> {
     settle().await;
-    accessor.with(|mut store| {
-      let descriptor = store.get().table.get(&fd)?;
-      Ok(
-        rustix::fs::fstat(&descriptor.resource)
-          .map(|stat| hash(&stat))
-          .map_err(errno),
-      )
-    })
+    let query = accessor.with(|mut store| {
+      Ok::<_, wasmtime::Error>(op(api::fstat(
+        &store.get().table.get(&fd)?.resource,
+      )))
+    })?;
+    Ok(query.await.map(|s| hash(&s)).map_err(|e| fs_error(&e)))
   }
 
   async fn metadata_hash_at(
@@ -978,16 +950,19 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     at: String,
   ) -> Fs<MetadataHashValue> {
     settle().await;
-    accessor.with(|mut store| {
+    let query = accessor.with(|mut store| {
       let descriptor = store.get().table.get(&fd)?;
-      Ok((|| {
+      Ok::<_, wasmtime::Error>((|| {
         let dir = descriptor.dir()?;
-        let at = resolve_path(&at)?;
-        rustix::fs::statat(dir, at.as_ref(), at_flags(path_flags))
-          .map(|stat| hash(&stat))
-          .map_err(errno)
+        let at = path(at)?;
+        let follow = path_flags.contains(PathFlags::SYMLINK_FOLLOW);
+        Ok(op(api::statat(dir, at, follow)))
       })())
-    })
+    })?;
+    match query {
+      Ok(query) => Ok(query.await.map(|s| hash(&s)).map_err(|e| fs_error(&e))),
+      Err(error) => Ok(Err(error)),
+    }
   }
 }
 
@@ -1051,5 +1026,114 @@ mod tests {
         "{leaves}"
       );
     }
+    assert!(matches!(link_target(String::new()), Err(ErrorCode::NoEntry)));
+    assert!(matches!(
+      link_target(String::from("a\0b")),
+      Err(ErrorCode::Invalid)
+    ));
+  }
+
+  #[test]
+  fn clean_path_dots_and_nul_rejection() {
+    for clean in ["a", "a/b", "a/b/c.txt", "file.rs"] {
+      assert!(is_clean_path(clean), "{clean}");
+      assert!(
+        matches!(resolve_path(clean), Ok(Cow::Borrowed(p)) if p == clean)
+      );
+    }
+    for dirty in [".", "..", "a/.", "a/..", "a//b", "/a", "a/"] {
+      assert!(!is_clean_path(dirty), "{dirty}");
+    }
+    assert_eq!(resolved(".").as_deref(), Some("."));
+    assert_eq!(resolved("./.").as_deref(), Some("."));
+    assert_eq!(resolved("./a/./b").as_deref(), Some("a/b"));
+
+    assert!(matches!(path(String::from("a\0b")), Err(ErrorCode::Invalid)));
+    assert!(matches!(path(String::from("./a\0b")), Err(ErrorCode::Invalid)));
+  }
+
+  #[test]
+  fn file_time_update_rejects_out_of_range_nanos() {
+    assert_eq!(
+      file_time_update(NewTimestamp::NoChange).ok(),
+      Some(FileTimeUpdate::Omit)
+    );
+    assert_eq!(
+      file_time_update(NewTimestamp::Now).ok(),
+      Some(FileTimeUpdate::Now)
+    );
+    assert_eq!(
+      file_time_update(NewTimestamp::Timestamp(Instant {
+        seconds: 123,
+        nanoseconds: 456,
+      }))
+      .ok(),
+      Some(FileTimeUpdate::At(FileTime { secs: 123, nanos: 456 }))
+    );
+    assert!(matches!(
+      file_time_update(NewTimestamp::Timestamp(Instant {
+        seconds: 0,
+        nanoseconds: 1_000_000_000,
+      })),
+      Err(ErrorCode::Invalid)
+    ));
+  }
+
+  #[test]
+  fn stat_on_real_temp_file_and_dir() {
+    use std::os::fd::OwnedFd;
+
+    let dir = crate::test_util::TempDir::new("fs-stat");
+    let file_path = dir.join("hello.txt");
+    std::fs::write(&file_path, b"hello world").unwrap();
+
+    let file = std::fs::File::open(&file_path).unwrap();
+    let file_res = Resource::from(OwnedFd::from(file));
+    let dir_file = std::fs::File::open(dir.path()).unwrap();
+    let dir_res = Resource::from(OwnedFd::from(dir_file));
+
+    let lio = lio::Lio::new(16).unwrap();
+    let _guard = lio::install_global(lio.clone());
+    let (file_raw, dir_raw) = crate::block_on(&lio, async move {
+      let f = op(api::fstat(&file_res)).await.unwrap();
+      let d = op(api::fstat(&dir_res)).await.unwrap();
+      (f, d)
+    })
+    .unwrap();
+    let file_stat = stat(file_raw);
+    assert!(matches!(file_stat.type_, DescriptorType::RegularFile));
+    assert_eq!(file_stat.size, 11);
+    assert!(file_stat.link_count >= 1);
+    assert!(file_stat.data_access_timestamp.is_some());
+    assert!(file_stat.data_modification_timestamp.is_some());
+    assert!(file_stat.status_change_timestamp.is_some());
+
+    let dir_stat = stat(dir_raw);
+    assert!(matches!(dir_stat.type_, DescriptorType::Directory));
+  }
+
+  #[test]
+  fn preopen_dir_errors_and_ok() {
+    use crate::bindings::wasi::filesystem::preopens::Host as PreopensHost;
+
+    let dir = crate::test_util::TempDir::new("fs-preopen");
+    let missing = dir.join("does-not-exist");
+    assert_eq!(
+      WasiCtx::builder().preopen_dir(&missing, "/").err().unwrap().kind(),
+      std::io::ErrorKind::NotFound
+    );
+
+    let file = dir.join("plain.txt");
+    std::fs::write(&file, b"x").unwrap();
+    assert_eq!(
+      WasiCtx::builder().preopen_dir(&file, "/").err().unwrap().kind(),
+      std::io::ErrorKind::NotADirectory
+    );
+
+    let mut ctx =
+      WasiCtx::builder().preopen_dir(dir.path(), "/guest").unwrap().build();
+    let dirs = ctx.get_directories().unwrap();
+    assert_eq!(dirs.len(), 1);
+    assert_eq!(dirs[0].1, "/guest");
   }
 }

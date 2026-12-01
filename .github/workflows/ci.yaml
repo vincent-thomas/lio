@@ -96,6 +96,33 @@ jobs:
       - name: wasi
         run: mise run wasi
 
+  # The WASI 0.3 host on lio: unit, integration, guest e2e, WASI examples,
+  # and bench workloads on Linux and macOS.
+  wasi-host:
+    name: wasi-host-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: ./.github/actions/mise
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasi-host
+          workspaces: |
+            . -> target
+            lio-wasi-host -> lio-wasi-host/target
+            lio-wasi-host/guest -> lio-wasi-host/guest/target
+
+      - name: wasi-host
+        run: mise run wasi-host
+
   # Slow, and still a merge gate: a mutant that survives in the diff fails CI.
   mutants:
     name: mutants

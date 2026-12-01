@@ -72,12 +72,12 @@ fn open() -> Op {
   }
 }
 
-fn write() -> Op {
+fn write(offset: Option<u64>) -> Op {
   Op::Write {
     fd: Resource::cwd(),
     iovecs: NonNull::dangling(),
     iov_count: 1,
-    offset: Some(0),
+    offset,
     flags: WriteFlags::empty(),
   }
 }
@@ -128,9 +128,22 @@ fn reads_and_file_starts_back_off_apart() {
 }
 
 #[test]
+fn writes_back_off_apart_from_reads() {
+  let mut tries = Tries::default();
+  let write_pos = write(Some(0));
+  let read_pos = read(Some(0));
+  assert!(made(&mut tries, &write_pos, None));
+  assert!(made(&mut tries, &read_pos, Some(4096)));
+  assert!(!made(&mut tries, &write_pos, Some(4096)));
+  assert!(made(&mut tries, &write_pos, Some(4096)));
+  // A success resets backoff.
+  assert!(made(&mut tries, &write_pos, Some(4096)));
+}
+
+#[test]
 fn other_operations_are_always_tried() {
   let mut tries = Tries::default();
-  for op in [write(), read(None), open()] {
+  for op in [write(None), read(None), open()] {
     for _ in 0..10 {
       assert!(made(&mut tries, &op, None));
     }

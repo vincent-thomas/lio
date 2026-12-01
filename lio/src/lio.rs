@@ -655,7 +655,7 @@ impl Lio {
       token.abandon();
     }
     let Some(id) = spawned.id() else { return };
-    let (mail, spent) = {
+    let (mail, spent, wanted) = {
       let mut inner = self.inner.borrow_mut();
       let inner_ref = &mut *inner;
       let Some(reg) = inner_ref.store.get_mut(id) else { return };
@@ -665,9 +665,9 @@ impl Lio {
       if spent {
         Self::retire(inner_ref, id);
       }
-      (mail, spent && Self::slot_is_wanted(inner_ref))
+      (mail, spent, spent && Self::slot_is_wanted(inner_ref))
     };
-    if spent {
+    if wanted {
       // As in `take_awaited`.
       self.bury_and_wake();
       self.poll_woken();
@@ -675,8 +675,10 @@ impl Lio {
     // The item and the waker are the caller's: dropped with the driver not
     // borrowed.
     drop(mail);
-    // A model that is still running is dropped, and its slot given back.
-    self.cancel_task(id);
+    if !spent {
+      // A model that is still running is dropped, and its slot given back.
+      self.cancel_task(id);
+    }
   }
 
   /// Whether giving a slot back leaves anything to do: something waits for
@@ -1012,11 +1014,10 @@ impl Lio {
     mail: Option<&Waker>,
   ) -> Spawned {
     let Home { id: home, mut inner } = home;
-    let adopted = inner.store.adopt(home, make);
-    assert!(adopted, "driver: the slot a model waits in was given back");
-    if let Some(waker) = mail
-      && let Some(reg) = inner.store.get_mut(home)
-    {
+    let Some(reg) = inner.store.adopt(home, make) else {
+      unreachable!("driver: the slot a model waits in was given back");
+    };
+    if let Some(waker) = mail {
       reg.arm_mail(waker.clone());
     }
     Spawned::Now(home)
@@ -1426,21 +1427,11 @@ impl Lio {
       !inner.time.contains(id),
       "driver: removed registration {id} with its timer still scheduled"
     );
-    if inner.store.lease_held(id) {
-      // A backend may still use the operation's memory: the registration
-      // is leaked and the slot stays reserved, so that memory stays valid.
-      let Some(detached) = inner.store.detach(id) else {
-        unreachable!("driver: retired slot {id}, which is not taken");
-      };
+    let Some(leaked) = inner.store.retire_in_place(id) else {
+      unreachable!("driver: retired slot {id}, which is not taken");
+    };
+    if leaked {
       inner.leaked += 1;
-      std::mem::forget(detached);
-    } else {
-      // The slot is spent: its model and its consumer were dropped when the
-      // model finished, and its operation's result was taken. Nothing is
-      // left that would run user code, so it is dropped where it is and the
-      // slot goes back right away.
-      let removed = inner.store.remove_in_place(id);
-      assert!(removed, "driver: retired slot {id}, which is not taken");
     }
     assert!(
       inner.store.get_mut(id).is_none(),
@@ -1743,12 +1734,20 @@ impl Lio {
     let waited = io.wait(timeout, completed);
     // Queue what the backend reported even if it then failed, so those
     // operations are not lost.
-    // Moved in one copy: a `VecDeque` takes a `Vec` as it is, and `append`
-    // copies the block where `extend` would step through it. The emptied
-    // buffer, with its capacity, is the next wait's.
-    let mut reported = VecDeque::from(std::mem::take(&mut inner.completed));
-    inner.ready_io.append(&mut reported);
-    inner.completed = reported.into();
+    // When `ready_io` is empty (the common case), swap the backing buffers
+    // in O(1) instead of copying every `OpCompleted`. Otherwise append in
+    // one block copy, and keep the emptied buffer's capacity for next wait.
+    if inner.ready_io.is_empty() {
+      let old = std::mem::replace(
+        &mut inner.ready_io,
+        VecDeque::from(std::mem::take(&mut inner.completed)),
+      );
+      inner.completed = old.into();
+    } else {
+      let mut reported = VecDeque::from(std::mem::take(&mut inner.completed));
+      inner.ready_io.append(&mut reported);
+      inner.completed = reported.into();
+    }
     waited?;
 
     let ready_timers = &mut inner.ready_timers;
@@ -2125,6 +2124,35 @@ mod tests {
     STORE_DROPPED.with(|dropped| dropped.set(false));
     drop(lio);
     assert!(STORE_DROPPED.with(|dropped| dropped.get()));
+  }
+
+  #[test]
+  #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic")]
+  fn queued_completions_are_preserved_when_more_arrive() {
+    let (backend, lio) = lio(3);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let seen_b = Rc::clone(&seen);
+    let seen_c = Rc::clone(&seen);
+    crate::api::nop().with_lio(&lio).when_done(|_| panic!("handler failure"));
+    crate::api::nop().with_lio(&lio).when_done(move |_| {
+      seen_b.borrow_mut().push(2);
+    });
+    crate::api::nop().with_lio(&lio).when_done(move |_| {
+      seen_c.borrow_mut().push(3);
+    });
+    let ids = backend.pushed();
+    backend.complete(ids[0], 0);
+    backend.complete(ids[1], 0);
+    let run =
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lio.try_run()));
+    assert!(run.is_err(), "first handler panics");
+    assert_eq!(lio.inner.borrow().ready_io.len(), 1, "second stays queued");
+
+    // Third completes while second is still in `ready_io`: both must route
+    // in order on the next run.
+    backend.complete(ids[2], 0);
+    assert_eq!(lio.try_run().unwrap(), 2);
+    assert_eq!(*seen.borrow(), vec![2, 3]);
   }
 
   #[test]

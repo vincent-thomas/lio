@@ -60,10 +60,11 @@ use lio_wasi::{
 use crate::api::resource::{RawResource, ResourceClose};
 use crate::backend::native;
 use crate::backend::op::{
-  ByteSpan, DirEntryRef, FileStat, FileType, LinkKind, Op, OpenFlags,
-  ReadDirResult, ShutdownHow, SockDomain, SockProto, SockType, SocketAddrBuf,
-  StatTarget, UnlinkKind, WriteFlags, is_supported_socket,
-  is_valid_file_offset, socket_addr_from_buf, socket_addr_into_buf,
+  ByteSpan, DirEntryRef, FileStat, FileTime, FileTimeUpdate, FileType,
+  LinkKind, Op, OpenFlags, ReadDirResult, SetTimesTarget, ShutdownHow,
+  SockDomain, SockProto, SockType, SocketAddrBuf, StatTarget, UnlinkKind,
+  WriteFlags, is_supported_socket, is_valid_file_offset, is_valid_file_time,
+  socket_addr_from_buf, socket_addr_into_buf,
 };
 use crate::backend::{Done, IoBackend, OpKey, Queued};
 
@@ -553,6 +554,10 @@ enum Call {
   Symlink(fs::SymlinkAt<'static>),
   Readlink(fs::ReadlinkAt<'static>),
   Sync(fs::Sync<'static>),
+  SyncData(fs::SyncData<'static>),
+  SetSize(fs::SetSize<'static>),
+  SetTimes(fs::SetTimes<'static>),
+  SetTimesAt(fs::SetTimesAt<'static>),
   Connect {
     call: sockets::Connect<'static>,
     raw: RawResource,
@@ -586,6 +591,10 @@ impl Call {
         Call::Symlink(call) => steps.call(call, id),
         Call::Readlink(call) => steps.call(call, id),
         Call::Sync(call) => steps.call(call, id),
+        Call::SyncData(call) => steps.call(call, id),
+        Call::SetSize(call) => steps.call(call, id),
+        Call::SetTimes(call) => steps.call(call, id),
+        Call::SetTimesAt(call) => steps.call(call, id),
         Call::Connect { call, .. } => steps.call(call, id),
         Call::SendTo { call, .. } => steps.call(call, id),
         Call::ReceiveFrom(call) => steps.call(call, id),
@@ -641,6 +650,10 @@ impl Call {
       Call::Link(call) => unit(call.result()),
       Call::Symlink(call) => unit(call.result()),
       Call::Sync(call) => unit(call.result()),
+      Call::SyncData(call) => unit(call.result()),
+      Call::SetSize(call) => unit(call.result()),
+      Call::SetTimes(call) => unit(call.result()),
+      Call::SetTimesAt(call) => unit(call.result()),
       Call::Connect { call, raw } => match call.result() {
         Some(Ok(())) => {
           with_table(|table| {
@@ -680,11 +693,19 @@ fn write_stat(
     None => unreachable!("a returned call has a result"),
   };
   let file_type = file_type(&stat.type_);
-  // WASI reports no permissions or ownership.
+  let file_time = |instant: Option<fs::Instant>| {
+    instant.and_then(|t| FileTime::new(t.seconds, t.nanoseconds))
+  };
+  // WASI reports no permissions, ownership, or device/inode numbers.
   let stat = FileStat {
     file_type,
     size: stat.size,
     nlink: stat.link_count,
+    dev: None,
+    ino: None,
+    accessed: file_time(stat.data_access_timestamp),
+    modified: file_time(stat.data_modification_timestamp),
+    changed: file_time(stat.status_change_timestamp),
     ..FileStat::zeroed()
   };
   // SAFETY: the driver keeps `out` valid and unaliased until this operation
@@ -2518,6 +2539,49 @@ fn locate2<C>(
   })
 }
 
+/// Translates portable timestamp updates to WASI's `new-timestamp`.
+fn new_timestamp(update: FileTimeUpdate) -> Result<fs::NewTimestamp, isize> {
+  if !is_valid_file_time(update) {
+    return Err(fail(libc::EINVAL));
+  }
+  Ok(match update {
+    FileTimeUpdate::Omit => fs::NewTimestamp::NoChange,
+    FileTimeUpdate::Now => fs::NewTimestamp::Now,
+    FileTimeUpdate::At(time) => fs::NewTimestamp::Timestamp(fs::Instant {
+      seconds: time.secs,
+      nanoseconds: time.nanos,
+    }),
+  })
+}
+
+/// Builds the call for `Op::SetTimes`. Split from [`file_call`] to keep it
+/// short.
+fn set_times_call(
+  target: &'static SetTimesTarget,
+  accessed: FileTimeUpdate,
+  modified: FileTimeUpdate,
+) -> Result<Call, isize> {
+  let accessed = new_timestamp(accessed)?;
+  let modified = new_timestamp(modified)?;
+  match target {
+    SetTimesTarget::Fd { fd } => {
+      descriptor(fd.as_raw_fd(), |d| fs::SetTimes::new(d, accessed, modified))
+        .map(Call::SetTimes)
+    }
+    SetTimesTarget::Path { dir_fd, path, follow_symlinks } => {
+      let flags = if *follow_symlinks {
+        PathFlags::SYMLINK_FOLLOW
+      } else {
+        PathFlags::empty()
+      };
+      locate(dir_fd.as_raw_fd(), path, |dir, path| {
+        fs::SetTimesAt::new(dir, flags, path, accessed, modified)
+      })
+      .map(Call::SetTimesAt)
+    }
+  }
+}
+
 /// Builds the call for a filesystem operation, which finishes when the call
 /// returns. Split from [`Wasi::begin`] because these all take the same
 /// path: resolve, build, call.
@@ -2570,8 +2634,21 @@ fn file_call(op: &'static Op) -> Result<Call, isize> {
         (new_dir_fd.as_raw_fd(), new_path),
       )
     }
-    Op::Fsync { fd } => {
+    Op::Fsync { fd, data_only: false } => {
       descriptor(fd.as_raw_fd(), fs::Sync::new).map(Call::Sync)
+    }
+    Op::Fsync { fd, data_only: true } => {
+      descriptor(fd.as_raw_fd(), fs::SyncData::new).map(Call::SyncData)
+    }
+    Op::Ftruncate { fd, len } => {
+      if !is_valid_file_offset(Some(*len)) {
+        return Err(fail(libc::EINVAL));
+      }
+      descriptor(fd.as_raw_fd(), |d| fs::SetSize::new(d, *len))
+        .map(Call::SetSize)
+    }
+    Op::SetTimes { target, accessed, modified } => {
+      set_times_call(target, *accessed, *modified)
     }
     // WASI has no processes to spawn.
     _ => Err(fail(libc::ENOTSUP)),

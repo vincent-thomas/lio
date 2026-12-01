@@ -51,9 +51,10 @@ pub mod pid;
 pub mod resource;
 
 pub use crate::backend::op::{
-  DirEntryRef, DirEntryView, FileMode, FileStat, FileType, OpenFlags,
-  ReadDirBuf, ReadDirResult, ReadFlags, RecvFlags, SendFlags, ShutdownHow,
-  SockDomain, SockProto, SockType, UnlinkKind, WriteFlags,
+  DirEntryRef, DirEntryView, FileMode, FileStat, FileTime, FileTimeUpdate,
+  FileType, OpenFlags, ReadDirBuf, ReadDirResult, ReadFlags, RecvFlags,
+  SendFlags, SetTimesTarget, ShutdownHow, SockDomain, SockProto, SockType,
+  UnlinkKind, WriteFlags,
 };
 pub use io::{
   Driver, Installed, Io, IoStream, Items, Receiver, StreamReceiver,
@@ -200,12 +201,78 @@ where
   Io::from_op(ops::Write::new(res.as_resource().clone(), buf, Some(offset)))
 }
 
-/// Synchronizes a resource to stable storage.
+/// Synchronizes a resource to stable storage (data and metadata).
 ///
 /// Equivalent to the `fsync(2)` syscall.
 #[inline]
 pub fn fsync(res: &impl AsResource) -> Io<ops::Fsync> {
-  Io::from_op(ops::Fsync::new(res.as_resource().clone()))
+  Io::from_op(ops::Fsync::new(res.as_resource().clone(), false))
+}
+
+/// Synchronizes a resource's data to stable storage.
+///
+/// Equivalent to the `fdatasync(2)` syscall where the platform distinguishes
+/// it from `fsync(2)`.
+#[inline]
+pub fn fdatasync(res: &impl AsResource) -> Io<ops::Fsync> {
+  Io::from_op(ops::Fsync::new(res.as_resource().clone(), true))
+}
+
+/// Truncates or extends an open file to `len` bytes.
+///
+/// Equivalent to the `ftruncate(2)` syscall.
+///
+/// Operating systems address file lengths with signed 64-bit offsets, so a
+/// `len` above `i64::MAX` completes with
+/// [`InvalidInput`](std::io::ErrorKind::InvalidInput) without resizing.
+#[inline]
+pub fn ftruncate(res: &impl AsResource, len: u64) -> Io<ops::Ftruncate> {
+  Io::from_op(ops::Ftruncate::new(res.as_resource().clone(), len))
+}
+
+/// Updates access and modification timestamps on an open file descriptor.
+///
+/// Equivalent to the `futimens(2)` syscall.
+///
+/// A [`FileTimeUpdate::At`] with `nanos >= 1_000_000_000` completes with
+/// [`InvalidInput`](std::io::ErrorKind::InvalidInput) without updating the file.
+#[inline]
+pub fn futimens(
+  res: &impl AsResource,
+  accessed: FileTimeUpdate,
+  modified: FileTimeUpdate,
+) -> Io<ops::SetTimes> {
+  Io::from_op(ops::SetTimes::new(
+    SetTimesTarget::Fd { fd: res.as_resource().clone() },
+    accessed,
+    modified,
+  ))
+}
+
+/// Updates access and modification timestamps on a path relative to a directory
+/// file descriptor.
+///
+/// Equivalent to the `utimensat(2)` syscall.
+///
+/// A [`FileTimeUpdate::At`] with `nanos >= 1_000_000_000` completes with
+/// [`InvalidInput`](std::io::ErrorKind::InvalidInput) without updating the path.
+#[inline]
+pub fn utimensat(
+  dir_res: &impl AsResource,
+  path: std::ffi::CString,
+  accessed: FileTimeUpdate,
+  modified: FileTimeUpdate,
+  follow_symlinks: bool,
+) -> Io<ops::SetTimes> {
+  Io::from_op(ops::SetTimes::new(
+    SetTimesTarget::Path {
+      dir_fd: dir_res.as_resource().clone(),
+      path,
+      follow_symlinks,
+    },
+    accessed,
+    modified,
+  ))
 }
 
 /// Receives into one or more owned buffers from a socket resource.

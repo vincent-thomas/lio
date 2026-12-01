@@ -50,6 +50,8 @@
 //! its directory with `..`, is refused. A symbolic link inside a preopened
 //! directory that points outside it is followed.
 
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
 pub mod bindings;
 pub mod cli;
 mod clocks;
@@ -86,6 +88,7 @@ pub struct WasiCtx {
   pub(crate) preopens: Vec<(Descriptor, String)>,
   pub(crate) network: bool,
   pub(crate) name_lookup: bool,
+  pub(crate) resolver: Option<lio_dns::Resolver>,
   /// The monotonic clock's zero.
   pub(crate) started: Instant,
   /// Set by [`Store::new`]: the guest's own memory may be a read's buffer.
@@ -102,6 +105,7 @@ impl WasiCtx {
       preopens: Vec::new(),
       network: false,
       name_lookup: false,
+      resolver: None,
     }
   }
 }
@@ -113,6 +117,7 @@ pub struct WasiCtxBuilder {
   preopens: Vec<(Descriptor, String)>,
   network: bool,
   name_lookup: bool,
+  resolver: Option<lio_dns::Resolver>,
 }
 
 impl WasiCtxBuilder {
@@ -162,6 +167,14 @@ impl WasiCtxBuilder {
     self
   }
 
+  /// Sets the DNS resolver used for `wasi:sockets/ip-name-lookup`.
+  ///
+  /// When not set, the host lazily loads the system resolver on first lookup.
+  pub fn resolver(mut self, resolver: lio_dns::Resolver) -> Self {
+    self.resolver = Some(resolver);
+    self
+  }
+
   pub fn build(self) -> WasiCtx {
     WasiCtx {
       table: ResourceTable::new(),
@@ -170,6 +183,7 @@ impl WasiCtxBuilder {
       preopens: self.preopens,
       network: self.network,
       name_lookup: self.name_lookup,
+      resolver: self.resolver,
       started: Instant::now(),
       lending: None,
       copies: Vec::new(),
@@ -209,3 +223,68 @@ impl std::fmt::Display for Exit {
 }
 
 impl std::error::Error for Exit {}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+  use std::os::fd::{FromRawFd, OwnedFd};
+  use std::path::{Path, PathBuf};
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+  use std::task::{Wake, Waker};
+
+  static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+  pub(crate) struct TempDir {
+    path: PathBuf,
+  }
+
+  impl TempDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+      let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+      let path = std::env::temp_dir()
+        .join(format!("lio-wasi-host-{prefix}-{}-{id}", std::process::id()));
+      std::fs::create_dir_all(&path).expect("create temp dir");
+      Self { path }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+      &self.path
+    }
+
+    pub(crate) fn join(&self, name: &str) -> PathBuf {
+      self.path.join(name)
+    }
+  }
+
+  impl Drop for TempDir {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.path);
+    }
+  }
+
+  pub(crate) fn pipe() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has space for two file descriptors.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+    // SAFETY: `pipe` created both descriptors and nothing else owns them.
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+  }
+
+  struct SharedCounter(Arc<AtomicUsize>);
+
+  impl Wake for SharedCounter {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+
+  pub(crate) fn counting_waker() -> (Waker, Arc<AtomicUsize>) {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::from(Arc::new(SharedCounter(Arc::clone(&counter))));
+    (waker, counter)
+  }
+}

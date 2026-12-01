@@ -12,9 +12,67 @@ use crate::api::resource::Resource;
 use crate::backend::impls::syscall::neg_errno;
 use crate::backend::native::file_mode;
 use crate::backend::op::{
-  DirEntryRef, FileMode, LinkKind, Op, OpaqueDropFn, ReadDirResult, SpawnSpec,
-  UnlinkKind,
+  DirEntryRef, FileMode, FileTimeUpdate, LinkKind, Op, OpaqueDropFn,
+  ReadDirResult, SetTimesTarget, SpawnSpec, UnlinkKind, is_valid_file_offset,
 };
+
+#[inline]
+pub(crate) fn ftruncate(fd: &Resource, len: u64) -> isize {
+  if !is_valid_file_offset(Some(len)) {
+    return -(libc::EINVAL as isize);
+  }
+  let Ok(len) = libc::off_t::try_from(len) else {
+    return -(libc::EINVAL as isize);
+  };
+  syscall!(raw ftruncate(fd.as_raw_fd(), len))
+}
+
+#[allow(clippy::useless_conversion)]
+fn to_timespec(update: FileTimeUpdate) -> Option<libc::timespec> {
+  match update {
+    FileTimeUpdate::Omit => {
+      Some(libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT })
+    }
+    FileTimeUpdate::Now => {
+      Some(libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW })
+    }
+    FileTimeUpdate::At(time) => {
+      if time.nanos >= 1_000_000_000 {
+        return None;
+      }
+      let tv_sec = libc::time_t::try_from(time.secs).ok()?;
+      Some(libc::timespec { tv_sec, tv_nsec: time.nanos as _ })
+    }
+  }
+}
+
+#[inline]
+pub(crate) fn set_times(
+  target: &SetTimesTarget,
+  accessed: FileTimeUpdate,
+  modified: FileTimeUpdate,
+) -> isize {
+  let (Some(atime), Some(mtime)) =
+    (to_timespec(accessed), to_timespec(modified))
+  else {
+    return -(libc::EINVAL as isize);
+  };
+  let times = [atime, mtime];
+  match target {
+    SetTimesTarget::Fd { fd } => {
+      syscall!(raw futimens(fd.as_raw_fd(), times.as_ptr()))
+    }
+    SetTimesTarget::Path { dir_fd, path, follow_symlinks } => {
+      let flags = if *follow_symlinks { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+      syscall!(raw utimensat(
+        dir_fd.as_raw_fd(),
+        path.as_ptr(),
+        times.as_ptr(),
+        flags,
+      ))
+    }
+  }
+}
 
 #[inline]
 pub(crate) fn unlinkat(dir: &Resource, path: &CStr, kind: UnlinkKind) -> isize {

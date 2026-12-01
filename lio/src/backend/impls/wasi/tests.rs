@@ -960,3 +960,199 @@ fn a_directory_closed_mid_listing_is_cleaned_up() {
   assert!(ORPHANS.with(|orphans| orphans.borrow().is_empty()));
   assert_eq!(backend.backend().steps.outstanding(), 0);
 }
+
+#[test]
+fn fsync_and_fdatasync_succeed_and_reject_invalid_fd() {
+  let mut backend = backend();
+  let root = scratch("fsync");
+  let path = format!("{root}/data");
+  let flags = OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE;
+  let raw = open(&mut backend, &path, flags);
+  let file = own(&backend, raw);
+
+  assert_eq!(run(&mut backend, BorrowedOp::fsync(file.clone())), 0);
+  assert_eq!(run(&mut backend, BorrowedOp::fdatasync(file)), 0);
+  assert_eq!(
+    run(&mut backend, BorrowedOp::fdatasync(Resource::invalid())),
+    fail(libc::EBADF)
+  );
+}
+
+#[test]
+fn ftruncate_shrinks_extends_and_validates() {
+  let mut backend = backend();
+  let root = scratch("ftruncate");
+  let path = format!("{root}/data");
+  std::fs::write(&path, b"abcdef").unwrap();
+  let raw = open(&mut backend, &path, OpenFlags::READ | OpenFlags::WRITE);
+  let file = own(&backend, raw);
+
+  // Shrink
+  assert_eq!(run(&mut backend, BorrowedOp::ftruncate(file.clone(), 2)), 0);
+  assert_eq!(std::fs::read(&path).unwrap(), b"ab");
+
+  // Extend with zero-fill
+  assert_eq!(run(&mut backend, BorrowedOp::ftruncate(file.clone(), 5)), 0);
+  assert_eq!(std::fs::read(&path).unwrap(), b"ab\0\0\0");
+
+  // Offset past FILE_OFFSET_MAX -> EINVAL
+  assert_eq!(
+    run(
+      &mut backend,
+      BorrowedOp::ftruncate(file, crate::backend::op::FILE_OFFSET_MAX + 1)
+    ),
+    fail(libc::EINVAL)
+  );
+
+  // Invalid fd -> EBADF
+  assert_eq!(
+    run(&mut backend, BorrowedOp::ftruncate(Resource::invalid(), 0)),
+    fail(libc::EBADF)
+  );
+}
+
+#[test]
+fn stat_populates_timestamps_and_set_times_by_fd() {
+  let mut backend = backend();
+  let root = scratch("times-fd");
+  let path = format!("{root}/data");
+  std::fs::write(&path, b"hello").unwrap();
+  let raw = open(&mut backend, &path, OpenFlags::READ | OpenFlags::WRITE);
+  let file = own(&backend, raw);
+
+  let t1 = FileTime::new(1_700_000_000, 123_000_000).unwrap();
+  let t2 = FileTime::new(1_700_000_100, 456_000_000).unwrap();
+  assert_eq!(
+    run(
+      &mut backend,
+      BorrowedOp::set_times(
+        SetTimesTarget::Fd { fd: file.clone() },
+        FileTimeUpdate::At(t1),
+        FileTimeUpdate::At(t2),
+      ),
+    ),
+    0
+  );
+
+  let mut stat = FileStat::zeroed();
+  assert_eq!(
+    run(
+      &mut backend,
+      BorrowedOp::stat(StatTarget::Fd { fd: file.clone() }, &mut stat)
+    ),
+    0
+  );
+  assert_eq!(stat.dev, None);
+  assert_eq!(stat.ino, None);
+  assert_eq!(stat.accessed.map(|t| t.secs), Some(t1.secs));
+  assert_eq!(stat.modified.map(|t| t.secs), Some(t2.secs));
+  assert!(stat.changed.is_some());
+
+  // Omit leaves modified unchanged while updating accessed to Now.
+  assert_eq!(
+    run(
+      &mut backend,
+      BorrowedOp::set_times(
+        SetTimesTarget::Fd { fd: file.clone() },
+        FileTimeUpdate::Now,
+        FileTimeUpdate::Omit,
+      ),
+    ),
+    0
+  );
+  let mut after = FileStat::zeroed();
+  assert_eq!(
+    run(
+      &mut backend,
+      BorrowedOp::stat(StatTarget::Fd { fd: file }, &mut after)
+    ),
+    0
+  );
+  assert_eq!(after.modified.map(|t| t.secs), Some(t2.secs));
+}
+
+#[test]
+fn set_times_by_path_and_invalid_inputs() {
+  let mut backend = backend();
+  let root = scratch("times-path");
+  let path = format!("{root}/data");
+  std::fs::write(&path, b"hello").unwrap();
+
+  // Path target (follow_symlinks = true)
+  let t3 = FileTime::new(1_700_000_200, 0).unwrap();
+  assert_eq!(
+    run(
+      &mut backend,
+      BorrowedOp::set_times(
+        SetTimesTarget::Path {
+          dir_fd: Resource::cwd(),
+          path: c(path.as_str()),
+          follow_symlinks: true,
+        },
+        FileTimeUpdate::Omit,
+        FileTimeUpdate::At(t3),
+      ),
+    ),
+    0
+  );
+  let mut by_path = FileStat::zeroed();
+  assert_eq!(
+    run(
+      &mut backend,
+      BorrowedOp::stat(
+        StatTarget::Path {
+          dir_fd: Resource::cwd(),
+          path: c(path.as_str()),
+          follow_symlinks: true,
+        },
+        &mut by_path,
+      ),
+    ),
+    0
+  );
+  assert_eq!(by_path.modified.map(|t| t.secs), Some(t3.secs));
+
+  // Invalid nanos -> EINVAL
+  let bad = FileTimeUpdate::At(FileTime { secs: 0, nanos: 1_000_000_000 });
+  assert_eq!(
+    run(
+      &mut backend,
+      BorrowedOp::set_times(
+        SetTimesTarget::Fd { fd: Resource::invalid() },
+        bad,
+        FileTimeUpdate::Omit,
+      ),
+    ),
+    fail(libc::EINVAL)
+  );
+
+  // Missing path -> ENOENT
+  assert_eq!(
+    run(
+      &mut backend,
+      BorrowedOp::set_times(
+        SetTimesTarget::Path {
+          dir_fd: Resource::cwd(),
+          path: c(format!("{root}/absent")),
+          follow_symlinks: true,
+        },
+        FileTimeUpdate::Now,
+        FileTimeUpdate::Now,
+      ),
+    ),
+    fail(libc::ENOENT)
+  );
+
+  // Invalid fd -> EBADF
+  assert_eq!(
+    run(
+      &mut backend,
+      BorrowedOp::set_times(
+        SetTimesTarget::Fd { fd: Resource::invalid() },
+        FileTimeUpdate::Now,
+        FileTimeUpdate::Now,
+      ),
+    ),
+    fail(libc::EBADF)
+  );
+}

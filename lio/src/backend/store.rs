@@ -147,7 +147,8 @@ impl OpStore {
   }
 
   /// Gives slot `id`, which holds an operation and runs no model, the
-  /// model `make` builds in its arena. Returns whether the slot is taken.
+  /// model `make` builds in its arena. Returns the registration if the slot
+  /// is taken.
   ///
   /// The arena is not reset: it was when the slot was taken, and a slot
   /// that runs no model puts nothing there.
@@ -156,15 +157,14 @@ impl OpStore {
     &mut self,
     id: u64,
     make: impl FnOnce(&mut Bump) -> Task,
-  ) -> bool {
+  ) -> Option<&mut Registration> {
     let key = SlabKey::from_u64(id);
-    let Some(slot) = self.slots.get_mut(key) else {
-      return false;
-    };
+    let slot = self.slots.get_mut(key)?;
     let task = make(&mut slot.model_bump);
     // SAFETY: an occupied slot's registration is initialized.
-    unsafe { slot.registration.assume_init_mut() }.adopt(task);
-    true
+    let reg = unsafe { slot.registration.assume_init_mut() };
+    reg.adopt(task);
+    Some(reg)
   }
 
   /// Whether a backend still holds a share of the lease of slot `id`: it
@@ -200,19 +200,31 @@ impl OpStore {
     });
   }
 
-  /// Frees slot `id` and drops its registration where it is.
+  /// Frees slot `id` and drops its registration where it is, unless a
+  /// backend still holds a share of its lease: then the registration is
+  /// leaked and the slot stays reserved so the operation's memory stays
+  /// valid.
   ///
-  /// For a registration whose drop runs no user code. Returns whether the
-  /// slot was taken.
+  /// For a registration whose drop runs no user code. Returns `None` if `id`
+  /// is not taken, `Some(false)` if freed, or `Some(true)` if leaked while a
+  /// lease was held.
   #[inline]
-  pub fn remove_in_place(&mut self, id: u64) -> bool {
+  pub fn retire_in_place(&mut self, id: u64) -> Option<bool> {
     let key = SlabKey::from_u64(id);
-    let removed = self.slots.remove_with(key, |slot| {
-      // SAFETY: occupied slots always contain an initialized registration,
-      // and the slot no longer counts as initialized once this returns.
-      unsafe { slot.registration.assume_init_drop() }
-    });
-    removed.is_some()
+    let (_, leaked) = self.slots.remove_or_retire(
+      key,
+      |slot| slot.lease.held_elsewhere(),
+      |slot, leaked| {
+        if !leaked {
+          // SAFETY: occupied slots always contain an initialized registration,
+          // and the slot no longer counts as initialized once this returns.
+          unsafe { slot.registration.assume_init_drop() };
+        }
+        // When `leaked`, the registration is intentionally left undropped so
+        // the memory the backend still holds a lease on stays valid.
+      },
+    )?;
+    Some(leaked)
   }
 
   /// Inserts an operation and submits it while its model is borrowed.
@@ -237,23 +249,21 @@ impl OpStore {
     // SAFETY: `slots` is this store's pool, and `slot_idx` came from
     // `peek_free`. The driver is borrowed for this insert, so nothing else
     // allocates a slot until `submit` returns or panics.
-    unsafe {
-      (*slots).assert_free(slot_idx);
-      let slot = (*slots).state_mut(slot_idx);
+    let (key, slot_ptr) = unsafe {
+      let (key, slot) = (*slots).prepare_free(slot_idx);
       slot.model_bump.reset();
       slot.registration.write(init(&mut slot.model_bump));
-    }
-    // SAFETY: same pointer as above, still the only use of this pool.
-    let key = unsafe { (*slots).pending_key(slot_idx) };
+      (key, slot as *mut StoreSlot)
+    };
     let mut guard = InsertGuard { slots, slot_idx, keep: false };
     let id = key.as_u64();
-    // SAFETY: the registration was just written, and the lease is a
-    // different field. Both borrows end before `guard` drops the registration
-    // or `commit` publishes the slot.
+    // SAFETY: `slot_ptr` points to the slot just prepared (which does not move
+    // while `self` is borrowed), its registration was just written, and `lease`
+    // is a disjoint field. Both borrows end before `guard` drops the
+    // registration or `commit` publishes the slot.
     unsafe {
-      let slot = (*slots).state_mut(slot_idx);
-      let registration = slot.registration.assume_init_mut();
-      let lease = &slot.lease as *const Keep;
+      let registration = (*slot_ptr).registration.assume_init_mut();
+      let lease = &(*slot_ptr).lease as *const Keep;
       submit(id, registration, &*lease, &mut guard.token());
     }
     if !guard.keep {
@@ -263,9 +273,7 @@ impl OpStore {
       // SAFETY: `submit` did not keep the registration, and nothing else has
       // read it. The slot stays free.
       unsafe {
-        std::ptr::drop_in_place(
-          (*slots).state_mut(slot_idx).registration.as_mut_ptr(),
-        );
+        std::ptr::drop_in_place((*slot_ptr).registration.as_mut_ptr());
         (*slots).assert_free(slot_idx);
       }
       return None;
@@ -435,6 +443,35 @@ mod tests {
 
     assert!(store.remove(id));
     assert!(!store.remove(id));
+  }
+
+  #[test]
+  #[cfg_attr(miri, ignore = "leaks a registration on purpose")]
+  fn retire_in_place_frees_unheld_and_leaks_held() {
+    let (tx_free, rx_free) = mpsc::channel::<std::io::Result<()>>();
+    let (tx_held, rx_held) = mpsc::channel::<std::io::Result<()>>();
+    let mut store = OpStore::with_capacity(2);
+    let free_id = store.insert_with(|arena| holding(arena, tx_free));
+    let held_id = store.insert_with(|arena| holding(arena, tx_held));
+
+    // Unheld slot is dropped and freed in place.
+    assert_eq!(store.retire_in_place(free_id), Some(false));
+    assert_eq!(store.retire_in_place(free_id), None);
+    assert!(matches!(
+      rx_free.try_recv(),
+      Err(mpsc::TryRecvError::Disconnected)
+    ));
+    assert_eq!(store.retired(), 0);
+
+    // Held slot stays retired and its registration is not dropped.
+    let share = store.with_slot(held_id, |_, lease| lease.clone()).unwrap();
+    assert_eq!(store.retire_in_place(held_id), Some(true));
+    assert_eq!(store.retire_in_place(held_id), None);
+    assert!(matches!(rx_held.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert_eq!(store.retired(), 1);
+    assert!(store.any_lease_held());
+    drop(share);
+    assert!(!store.any_lease_held());
   }
 
   #[test]

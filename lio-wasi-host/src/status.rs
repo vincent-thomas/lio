@@ -153,3 +153,117 @@ impl<E: Ends> Future for Status<E> {
 ends!(crate::bindings::wasi::filesystem::types::ErrorCode);
 ends!(crate::bindings::wasi::sockets::types::ErrorCode);
 ends!(crate::bindings::wasi::cli::types::ErrorCode);
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::bindings::wasi::filesystem::types::ErrorCode as FsError;
+  use crate::test_util::counting_waker;
+  use std::sync::atomic::Ordering;
+
+  #[test]
+  fn send_before_poll() {
+    let (waker, _) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    let (tx, mut status) = channel::<FsError>();
+    tx.send(Ok(()));
+    assert!(matches!(
+      Pin::new(&mut status).poll(&mut cx),
+      Poll::Ready(Ok(Ok(())))
+    ));
+
+    let (tx, mut status) = channel::<FsError>();
+    tx.send(Err(FsError::NoEntry));
+    assert!(matches!(
+      Pin::new(&mut status).poll(&mut cx),
+      Poll::Ready(Ok(Err(FsError::NoEntry)))
+    ));
+  }
+
+  #[test]
+  fn send_after_poll_wakes() {
+    let (waker1, wakes1) = counting_waker();
+    let mut cx1 = Context::from_waker(&waker1);
+    let (waker2, wakes2) = counting_waker();
+    let mut cx2 = Context::from_waker(&waker2);
+
+    let (tx, mut status) = channel::<FsError>();
+    assert!(Pin::new(&mut status).poll(&mut cx1).is_pending());
+    // Polling again with the same waker keeps it; polling with a different
+    // waker replaces it.
+    assert!(Pin::new(&mut status).poll(&mut cx1).is_pending());
+    assert!(Pin::new(&mut status).poll(&mut cx2).is_pending());
+
+    tx.send(Ok(()));
+    assert_eq!(wakes1.load(Ordering::Acquire), 0);
+    assert_eq!(wakes2.load(Ordering::Acquire), 1);
+    assert!(matches!(
+      Pin::new(&mut status).poll(&mut cx2),
+      Poll::Ready(Ok(Ok(())))
+    ));
+
+    let (waker, wakes) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+    let (tx, mut status) = channel::<FsError>();
+    assert!(Pin::new(&mut status).poll(&mut cx).is_pending());
+    tx.send(Err(FsError::Io));
+    assert_eq!(wakes.load(Ordering::Acquire), 1);
+    assert!(matches!(
+      Pin::new(&mut status).poll(&mut cx),
+      Poll::Ready(Ok(Err(FsError::Io)))
+    ));
+  }
+
+  #[test]
+  fn dropped_sender_reports_error() {
+    let (waker, wakes) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    // Dropped before poll.
+    let (tx, mut status) = channel::<FsError>();
+    drop(tx);
+    assert!(matches!(Pin::new(&mut status).poll(&mut cx), Poll::Ready(Err(_))));
+
+    // Dropped after poll wakes the future.
+    let (tx, mut status) = channel::<FsError>();
+    assert!(Pin::new(&mut status).poll(&mut cx).is_pending());
+    drop(tx);
+    assert_eq!(wakes.load(Ordering::Acquire), 1);
+    assert!(matches!(Pin::new(&mut status).poll(&mut cx), Poll::Ready(Err(_))));
+  }
+
+  #[test]
+  fn status_ready_returns_immediately() {
+    let (waker, _) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    let mut ok = Status::<FsError>::ready(Ok(()));
+    assert!(matches!(Pin::new(&mut ok).poll(&mut cx), Poll::Ready(Ok(Ok(())))));
+
+    let mut err = Status::<FsError>::ready(Err(FsError::Access));
+    assert!(matches!(
+      Pin::new(&mut err).poll(&mut cx),
+      Poll::Ready(Ok(Err(FsError::Access)))
+    ));
+  }
+
+  #[test]
+  fn spare_pool_caps_at_limit_and_reuses_cells() {
+    // Hold more than `SPARE` channels live at once so fresh cells are
+    // allocated, then drop them all to fill the spare pool to its cap.
+    let channels: Vec<_> =
+      (0..SPARE + 16).map(|_| channel::<FsError>()).collect();
+    drop(channels);
+
+    let cached = FsError::spare(|spare| spare.borrow().len());
+    assert_eq!(cached, SPARE);
+
+    // Creating a channel pops a cell from the spare pool.
+    let (tx, status) = channel::<FsError>();
+    assert_eq!(FsError::spare(|spare| spare.borrow().len()), SPARE - 1);
+    drop(tx);
+    drop(status);
+    assert_eq!(FsError::spare(|spare| spare.borrow().len()), SPARE);
+  }
+}

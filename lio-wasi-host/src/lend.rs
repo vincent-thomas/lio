@@ -617,3 +617,202 @@ impl Drop for GuestBuf {
     }
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::test_util::{TempDir, counting_waker, pipe};
+  use lio::api;
+  use lio::api::resource::Resource;
+  use std::io::Write;
+  use std::os::fd::OwnedFd;
+  use std::sync::atomic::Ordering;
+
+  #[test]
+  fn engine_and_store_install_lending() {
+    let lio = Lio::new(32).unwrap();
+    let engine = Engine::new(wasmtime::Config::new()).unwrap();
+    let store = Store::new(&engine, WasiCtx::builder().build(), &lio, |c| c);
+    assert!(store.data().lending.is_some());
+  }
+
+  #[test]
+  fn file_read_lands_bytes_and_reuses_probe_lease() {
+    let dir = TempDir::new("lend-file");
+    let path = dir.join("data.txt");
+    std::fs::write(&path, b"hello direct read").unwrap();
+
+    let lio = Lio::new(32).unwrap();
+    let engine = Engine::new(wasmtime::Config::new()).unwrap();
+    let store = Store::new(&engine, WasiCtx::builder().build(), &lio, |c| c);
+    let lending = Rc::clone(&store.lending);
+
+    let file =
+      Resource::from(OwnedFd::from(std::fs::File::open(&path).unwrap()));
+    let mut buf1 = vec![0u8; 32];
+    let mut stream1 = StreamLease::default();
+    let before = stats();
+
+    // SAFETY: `buf1` stays alive and untouched until the lease finishes below.
+    let done = unsafe {
+      lending.read(&mut stream1, buf1.as_mut_ptr(), buf1.len(), |b| {
+        api::read_at(&file, b, 0)
+      })
+    };
+    assert_eq!(stats().reads_lent, before.reads_lent + 1);
+
+    if let Some(lent) = done {
+      // Synchronous fast path (e.g. macOS polling backend): lease returned to
+      // `probe` and `stream1` stays empty.
+      assert!(matches!(lent, Lent::Done(Ok(17))));
+      assert_eq!(&buf1[..17], b"hello direct read");
+      assert!(stream1.get().is_none());
+
+      let probe_before = lending.probe.take();
+      let probe_ptr = Rc::as_ptr(&probe_before.as_ref().unwrap().0);
+      lending.probe.set(probe_before);
+
+      // A second synchronous read on a fresh stream reuses the same `probe`.
+      let mut buf2 = vec![0u8; 32];
+      let mut stream2 = StreamLease::default();
+      // SAFETY: `buf2` stays alive until the read completes.
+      let done2 = unsafe {
+        lending.read(&mut stream2, buf2.as_mut_ptr(), buf2.len(), |b| {
+          api::read_at(&file, b, 0)
+        })
+      };
+      assert!(matches!(done2, Some(Lent::Done(Ok(17)))));
+      assert_eq!(&buf2[..17], b"hello direct read");
+      let probe_after = lending.probe.take();
+      assert_eq!(Rc::as_ptr(&probe_after.as_ref().unwrap().0), probe_ptr);
+      lending.probe.set(probe_after);
+    } else {
+      // Async path (e.g. Linux io_uring): drive `lio` until completion, then
+      // verify spare lease reuse across streams.
+      stream1.track();
+      let (waker, _) = counting_waker();
+      let mut cx = Context::from_waker(&waker);
+      let lent = loop {
+        lio.run_timeout(Duration::from_millis(50)).unwrap();
+        if let Poll::Ready(lent) = stream1.get().unwrap().poll(&mut cx, false) {
+          break lent;
+        }
+      };
+      assert!(matches!(lent, Lent::Done(Ok(17))));
+      assert_eq!(&buf1[..17], b"hello direct read");
+      drop(stream1);
+      assert_eq!(lending.spare.borrow().len(), 1);
+    }
+    assert_eq!(lending.lent.get(), 0);
+  }
+
+  #[test]
+  fn blocked_pipe_read_wakes_and_lands_bytes_directly() {
+    let (rd_fd, wr_fd) = pipe();
+    let rd = Resource::from(rd_fd);
+    let mut writer = std::fs::File::from(wr_fd);
+
+    let lio = Lio::new(32).unwrap();
+    let engine = Engine::new(wasmtime::Config::new()).unwrap();
+    let store = Store::new(&engine, WasiCtx::builder().build(), &lio, |c| c);
+    let lending = Rc::clone(&store.lending);
+
+    let mut buf = vec![0u8; 32];
+    let mut stream = StreamLease::default();
+    let before = stats();
+
+    // SAFETY: `buf` outlives the lease and is untouched until `Poll::Ready`.
+    let done = unsafe {
+      lending
+        .read(&mut stream, buf.as_mut_ptr(), buf.len(), |b| api::read(&rd, b))
+    };
+    assert!(done.is_none(), "pipe read must block before data is written");
+    assert_eq!(stats().reads_lent, before.reads_lent + 1);
+    assert_eq!(lending.lent.get(), 1);
+    stream.track();
+
+    let (waker, wakes) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(stream.get().unwrap().poll(&mut cx, false).is_pending());
+    lio.try_run().unwrap();
+    assert_eq!(wakes.load(Ordering::Acquire), 0);
+
+    writer.write_all(b"direct pipe").unwrap();
+    let lent = loop {
+      lio.run_timeout(Duration::from_millis(50)).unwrap();
+      if let Poll::Ready(lent) = stream.get().unwrap().poll(&mut cx, false) {
+        break lent;
+      }
+    };
+    assert!(wakes.load(Ordering::Acquire) >= 1);
+    assert!(matches!(lent, Lent::Done(Ok(11))));
+    assert_eq!(&buf[..11], b"direct pipe");
+    assert_eq!(lending.lent.get(), 0);
+  }
+
+  #[test]
+  fn lease_poll_finish_cancels_blocked_read() {
+    let (rd_fd, _wr_fd) = pipe();
+    let rd = Resource::from(rd_fd);
+
+    let lio = Lio::new(32).unwrap();
+    let engine = Engine::new(wasmtime::Config::new()).unwrap();
+    let store = Store::new(&engine, WasiCtx::builder().build(), &lio, |c| c);
+    let lending = Rc::clone(&store.lending);
+
+    let mut buf = vec![0u8; 32];
+    let mut stream = StreamLease::default();
+    // SAFETY: `buf` stays alive until `poll(..., true)` returns `Ready`.
+    let done = unsafe {
+      lending
+        .read(&mut stream, buf.as_mut_ptr(), buf.len(), |b| api::read(&rd, b))
+    };
+    assert!(done.is_none());
+    stream.track();
+    lio.try_run().unwrap();
+
+    let (waker, _) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+    let lent = loop {
+      if let Poll::Ready(lent) = stream.get().unwrap().poll(&mut cx, true) {
+        break lent;
+      }
+      lio.run_timeout(Duration::from_millis(50)).unwrap();
+    };
+    assert!(matches!(lent, Lent::Cancelled));
+    assert_eq!(lending.lent.get(), 0);
+  }
+
+  #[test]
+  fn store_drop_cancels_blocked_lent_pipe_read_without_hanging() {
+    let (rd_fd, _wr_fd) = pipe();
+    let rd = Resource::from(rd_fd);
+
+    // Declare `buf` and `stream` before `store` so `buf` outlives `Store::drop`
+    // (which waits until `lent == 0`).
+    let mut buf = vec![0u8; 64];
+    let mut stream = StreamLease::default();
+
+    let lio = Lio::new(32).unwrap();
+    let engine = Engine::new(wasmtime::Config::new()).unwrap();
+    let store = Store::new(&engine, WasiCtx::builder().build(), &lio, |c| c);
+    let lending = Rc::clone(&store.lending);
+
+    // SAFETY: `buf` stays alive and untouched until `Store::drop` drains
+    // `lending.lent` to 0.
+    let done = unsafe {
+      lending
+        .read(&mut stream, buf.as_mut_ptr(), buf.len(), |b| api::read(&rd, b))
+    };
+    assert!(done.is_none());
+    stream.track();
+    lio.try_run().unwrap();
+    assert_eq!(lending.lent.get(), 1);
+
+    drop(store);
+    assert_eq!(lending.lent.get(), 0);
+    assert!(lending.closed.get());
+    drop(stream);
+    drop(buf);
+  }
+}

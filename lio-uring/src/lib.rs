@@ -189,6 +189,20 @@ impl Default for Params {
 }
 
 impl Params {
+  /// Configure single-issuer cooperative taskrun with submit-all.
+  ///
+  /// Suitable for a thread-local ring: avoids inter-processor interrupts
+  /// for completion task work and continues submitting a batch after a
+  /// per-SQE error. Requires Linux 6.0 or newer; callers on older kernels
+  /// should fall back to default flags on `EINVAL`.
+  pub fn coop_taskrun(mut self) -> Self {
+    self.flags |= bindings::IORING_SETUP_SINGLE_ISSUER
+      | bindings::IORING_SETUP_COOP_TASKRUN
+      | bindings::IORING_SETUP_TASKRUN_FLAG
+      | bindings::IORING_SETUP_SUBMIT_ALL;
+    self
+  }
+
   /// Defer completion work to explicit ring entry on the creating thread.
   ///
   /// Requires Linux 6.1 or newer. All submissions and completion processing
@@ -321,6 +335,20 @@ impl LioUring {
     unsafe { self.push_with_flags(entry, user_data, SqeFlags::NONE) }
   }
 
+  #[inline]
+  fn load_sq_head(&self) -> u32 {
+    // SAFETY: `khead` points into the ring's mapping, which lives as long as
+    // `self`, and is an aligned `u32`.
+    let khead =
+      unsafe { core::sync::atomic::AtomicU32::from_ptr(self.ring.sq.khead) };
+    if self.is_sqpoll() {
+      // Acquire: the kernel finished reading the SQE before advancing `khead`.
+      khead.load(core::sync::atomic::Ordering::Acquire)
+    } else {
+      khead.load(core::sync::atomic::Ordering::Relaxed)
+    }
+  }
+
   /// Push an operation to the submission queue with custom flags.
   ///
   /// # Safety
@@ -328,22 +356,33 @@ impl LioUring {
   ///
   /// # Errors
   /// Returns an error if the submission queue is full.
+  #[inline]
   pub unsafe fn push_with_flags(
     &mut self,
     entry: Entry,
     user_data: u64,
     flags: SqeFlags,
   ) -> Result<(), Errno> {
-    let sqe = unsafe { bindings::io_uring_get_sqe(&raw mut self.ring) };
-    if sqe.is_null() {
+    let head = self.load_sq_head();
+    let sq = &mut self.ring.sq;
+    let tail = sq.sqe_tail;
+    if tail.wrapping_sub(head) >= sq.ring_entries {
       return Err(Errno::new(libc::EAGAIN));
     }
+    let shift = u32::from(self.flags & bindings::IORING_SETUP_SQE128 != 0);
+    let idx = ((tail & sq.ring_mask) << shift) as usize;
+    sq.sqe_tail = tail.wrapping_add(1);
 
+    let mut sqe = entry.into_sqe();
+    sqe.user_data = user_data;
+    // Keep flags the entry builder set, such as `BUFFER_SELECT`.
+    sqe.flags |= flags.bits();
+
+    // SAFETY: `tail.wrapping_sub(head) < sq.ring_entries`, so slot `idx` is
+    // free and within `sq.sqes`. `entry` was built from a zeroed SQE, so
+    // writing it initializes every field without a separate clear.
     unsafe {
-      (*sqe) = entry.into_sqe();
-      (*sqe).user_data = user_data;
-      // Keep flags the entry builder set, such as `BUFFER_SELECT`.
-      (*sqe).flags |= flags.bits()
+      sq.sqes.add(idx).write(sqe);
     }
 
     Ok(())
@@ -431,15 +470,15 @@ impl LioUring {
     &mut self,
     timeout: Duration,
   ) -> Result<Option<Completion>, Errno> {
+    if timeout.is_zero() {
+      self.submit()?;
+      return self.try_wait();
+    }
+
     let deadline = monotonic_now().saturating_add(timeout);
+    let mut remaining = timeout;
 
     loop {
-      let remaining = deadline.saturating_sub(monotonic_now());
-      if remaining.is_zero() {
-        self.submit()?;
-        return self.try_wait();
-      }
-
       let mut cqe_ptr = ptr::null_mut();
       let mut ts = bindings::__kernel_timespec {
         tv_sec: remaining.as_secs() as i64,
@@ -459,39 +498,64 @@ impl LioUring {
 
       if ret < 0 {
         match -ret {
-          // A signal arrived before anything was submitted.
-          libc::EINTR => continue,
+          // A signal arrived before anything was submitted or completed.
+          libc::EINTR => {}
           libc::ETIME => return Ok(None),
           errno => return Err(Errno::new(errno)),
         }
-      }
-      if cqe_ptr.is_null() {
-        // The wait ended without a completion: the deadline decides
-        // whether to wait again.
-        continue;
+      } else if !cqe_ptr.is_null() {
+        // SAFETY: liburing returned a posted completion, not yet seen.
+        let cqe = unsafe { &*cqe_ptr };
+        let completion = Completion {
+          user_data: cqe.user_data,
+          res: cqe.res,
+          flags: cqe.flags,
+        };
+        // SAFETY: `cqe_ptr` is the completion just read, seen once.
+        unsafe { bindings::io_uring_cqe_seen(&raw mut self.ring, cqe_ptr) };
+        return Ok(Some(completion));
       }
 
-      // SAFETY: liburing returned a posted completion, not yet seen.
-      let cqe = unsafe { &*cqe_ptr };
-      let completion =
-        Completion { user_data: cqe.user_data, res: cqe.res, flags: cqe.flags };
-      // SAFETY: `cqe_ptr` is the completion just read, seen once.
-      unsafe { bindings::io_uring_cqe_seen(&raw mut self.ring, cqe_ptr) };
-      return Ok(Some(completion));
+      remaining = deadline.saturating_sub(monotonic_now());
+      if remaining.is_zero() {
+        self.submit()?;
+        return self.try_wait();
+      }
     }
   }
 
   /// Check if SQPOLL mode is enabled.
+  #[inline]
   pub fn is_sqpoll(&self) -> bool {
     (self.flags & bindings::IORING_SETUP_SQPOLL) != 0
   }
 
   /// Get the number of free slots in the submission queue.
+  #[inline]
   pub fn sq_space_left(&self) -> usize {
-    unsafe {
-      bindings::io_uring_sq_space_left(&self.ring as *const _ as *mut _)
-        as usize
-    }
+    let head = self.load_sq_head();
+    let ready = self.ring.sq.sqe_tail.wrapping_sub(head);
+    self.ring.sq.ring_entries.saturating_sub(ready) as usize
+  }
+
+  /// Whether the kernel has completions held back (CQ overflow or deferred
+  /// task work) or requires a kernel entry (`IOPOLL` without `SQPOLL`)
+  /// before more CQEs can appear.
+  #[inline]
+  pub fn cq_needs_enter(&self) -> bool {
+    // SAFETY: `kflags` points into the ring's mapping, which lives as long as
+    // `self`, and is an aligned `u32`.
+    let kflags = unsafe {
+      core::sync::atomic::AtomicU32::from_ptr(self.ring.sq.kflags)
+        .load(core::sync::atomic::Ordering::Relaxed)
+    };
+    let needs_flush = kflags
+      & (bindings::IORING_SQ_CQ_OVERFLOW | bindings::IORING_SQ_TASKRUN)
+      != 0;
+    let iopoll_only = (self.flags
+      & (bindings::IORING_SETUP_IOPOLL | bindings::IORING_SETUP_SQPOLL))
+      == bindings::IORING_SETUP_IOPOLL;
+    needs_flush || iopoll_only
   }
 
   // ==================== Completion methods ====================
@@ -537,20 +601,22 @@ impl LioUring {
     &mut self,
     timeout: Duration,
   ) -> Result<Option<Completion>, Errno> {
+    if timeout.is_zero() {
+      return Ok(None);
+    }
+
     let deadline = monotonic_now().saturating_add(timeout);
+    let mut remaining = timeout;
 
     loop {
-      let remaining = deadline.saturating_sub(monotonic_now());
-      if remaining.is_zero() {
-        return Ok(None);
-      }
-
       let mut cqe_ptr = ptr::null_mut();
       let mut ts = bindings::__kernel_timespec {
         tv_sec: remaining.as_secs() as i64,
         tv_nsec: remaining.subsec_nanos() as i64,
       };
 
+      // SAFETY: the ring is initialized, and `cqe_ptr` and `ts` are valid
+      // for the call.
       let ret = unsafe {
         bindings::io_uring_wait_cqe_timeout(
           &raw mut self.ring,
@@ -560,23 +626,30 @@ impl LioUring {
       };
 
       if ret < 0 {
-        let errno = -ret;
-        if errno == libc::EINTR {
-          continue;
+        match -ret {
+          libc::EINTR => {}
+          libc::ETIME => return Ok(None),
+          errno => return Err(Errno::new(errno)),
         }
-        if errno == libc::ETIME {
-          return Ok(None);
-        }
-        return Err(Errno::new(errno));
+      } else if !cqe_ptr.is_null() {
+        // SAFETY: liburing returned a posted completion, not yet seen.
+        let cqe = unsafe { &*cqe_ptr };
+        let completion = Completion {
+          user_data: cqe.user_data,
+          res: cqe.res,
+          flags: cqe.flags,
+        };
+
+        // SAFETY: `cqe_ptr` is the completion just read, seen once.
+        unsafe { bindings::io_uring_cqe_seen(&raw mut self.ring, cqe_ptr) };
+
+        return Ok(Some(completion));
       }
 
-      let cqe = unsafe { &*cqe_ptr };
-      let completion =
-        Completion { user_data: cqe.user_data, res: cqe.res, flags: cqe.flags };
-
-      unsafe { bindings::io_uring_cqe_seen(&raw mut self.ring, cqe_ptr) };
-
-      return Ok(Some(completion));
+      remaining = deadline.saturating_sub(monotonic_now());
+      if remaining.is_zero() {
+        return Ok(None);
+      }
     }
   }
 
@@ -726,10 +799,20 @@ impl LioUring {
   }
 
   /// Get the number of available completions ready to be consumed.
+  #[inline]
   pub fn cq_ready(&self) -> usize {
-    unsafe {
-      bindings::io_uring_cq_ready(&self.ring as *const _ as *mut _) as usize
-    }
+    let cq = &self.ring.cq;
+    // SAFETY: `khead` and `ktail` point into the ring's mapping, which lives
+    // as long as `self`, and are aligned `u32`s.
+    let (khead, ktail) = unsafe {
+      (
+        core::sync::atomic::AtomicU32::from_ptr(cq.khead),
+        core::sync::atomic::AtomicU32::from_ptr(cq.ktail),
+      )
+    };
+    let tail = ktail.load(core::sync::atomic::Ordering::Acquire);
+    let head = khead.load(core::sync::atomic::Ordering::Relaxed);
+    tail.wrapping_sub(head) as usize
   }
 
   // ==================== Registration methods ====================
@@ -999,6 +1082,20 @@ mod tests {
     assert_eq!(params.flags, 0);
     assert_eq!(params.sq_thread_cpu, 0);
     assert_eq!(params.sq_thread_idle, 0);
+  }
+
+  #[test]
+  fn test_params_coop_taskrun() {
+    let params = Params::default().coop_taskrun();
+    assert_eq!(
+      params.flags,
+      bindings::IORING_SETUP_SINGLE_ISSUER
+        | bindings::IORING_SETUP_COOP_TASKRUN
+        | bindings::IORING_SETUP_TASKRUN_FLAG
+        | bindings::IORING_SETUP_SUBMIT_ALL
+    );
+    assert_eq!(params.flags & bindings::IORING_SETUP_DEFER_TASKRUN, 0);
+    assert_eq!(params.flags & bindings::IORING_SETUP_SQPOLL, 0);
   }
 
   #[test]

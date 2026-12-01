@@ -49,11 +49,19 @@ thread_local! {
   static BUFS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
-fn take_buf() -> Vec<u8> {
+pub(crate) fn take_buf() -> Vec<u8> {
   BUFS.with(|bufs| bufs.borrow_mut().pop()).unwrap_or_default()
 }
 
-fn return_buf(mut buf: Vec<u8>) {
+pub(crate) fn take_buf_with_capacity(min_cap: usize) -> Vec<u8> {
+  let mut buf = take_buf();
+  if buf.capacity() < min_cap {
+    buf.reserve(min_cap);
+  }
+  buf
+}
+
+pub(crate) fn return_buf(mut buf: Vec<u8>) {
   if buf.capacity() == 0 || buf.capacity() > 2 * FLUSH {
     return;
   }
@@ -294,4 +302,185 @@ pub(crate) fn is_writing() -> bool {
   ALL.with(|all| {
     all.borrow().iter().filter_map(Weak::upgrade).any(|g| g.in_flight.get() > 0)
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::exec::block_on;
+  use crate::test_util::{TempDir, counting_waker};
+  use lio::Lio;
+  use lio::backend::testing::ScriptedBackend;
+  use std::fs::OpenOptions;
+  use std::os::fd::OwnedFd;
+  use std::sync::atomic::Ordering;
+
+  fn open_rw(path: &std::path::Path) -> Resource {
+    let file = OpenOptions::new()
+      .read(true)
+      .write(true)
+      .create(true)
+      .truncate(true)
+      .open(path)
+      .unwrap();
+    Resource::from(OwnedFd::from(file))
+  }
+
+  #[test]
+  fn any_tracks_live_buffers() {
+    let dir = TempDir::new("gather-any");
+    let file = open_rw(&dir.join("a.bin"));
+    assert!(!any());
+    assert!(!is_writing());
+
+    let g = Gathered::new(file, 0);
+    assert!(any());
+    assert!(!is_writing());
+
+    drop(g);
+    assert!(!any());
+  }
+
+  #[test]
+  fn small_push_buffers_until_settled_flush_or_end() {
+    let dir = TempDir::new("gather-small");
+    let path = dir.join("small.bin");
+    let file = open_rw(&path);
+    let lio = Lio::new(64).unwrap();
+    let _installed = lio::install_global(lio.clone());
+
+    let g = Gathered::new(file, 0);
+    g.push(0, b"hello ");
+    g.push(6, b"world");
+    // Still buffered: not written to disk yet.
+    assert!(std::fs::read(&path).unwrap().is_empty());
+
+    block_on(&lio, settled()).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+
+    // Explicit `flush()`.
+    g.push(11, b"!");
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+    g.flush();
+    block_on(&lio, settled()).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello world!");
+
+    // `end()` flushes remaining buffered bytes and invokes callback.
+    let done = Rc::new(Cell::new(false));
+    let failed = Rc::new(Cell::new(false));
+    let d = Rc::clone(&done);
+    let f = Rc::clone(&failed);
+    g.push(12, b"?");
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello world!");
+    g.end(move |err| {
+      f.set(err.is_some());
+      d.set(true);
+    });
+    while !done.get() {
+      lio.run().unwrap();
+    }
+    assert!(!failed.get());
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello world!?");
+    assert!(!is_writing());
+  }
+
+  #[test]
+  fn crossing_flush_threshold_auto_flushes() {
+    let dir = TempDir::new("gather-flush");
+    let path = dir.join("big.bin");
+    let file = open_rw(&path);
+    let lio = Lio::new(64).unwrap();
+    let _installed = lio::install_global(lio.clone());
+
+    let g = Gathered::new(file, 0);
+    let half = vec![0xABu8; FLUSH / 2];
+    g.push(0, &half);
+    // Below `FLUSH`: still buffered on disk.
+    assert!(std::fs::read(&path).unwrap().is_empty());
+
+    g.push((FLUSH / 2) as u64, &half);
+    // Reaching `FLUSH` triggers an automatic flush. Wait for completion if async.
+    block_on(&lio, settled()).unwrap();
+    let written = std::fs::read(&path).unwrap();
+    assert_eq!(written.len(), FLUSH);
+    assert!(written.iter().all(|&b| b == 0xAB));
+  }
+
+  #[test]
+  fn is_full_backpressure_wakes_waker_and_tracks_is_writing() {
+    // Use `ScriptedBackend` so the first flush deterministically stays in
+    // flight on both macOS (kqueue) and Linux (io_uring).
+    let backend = ScriptedBackend::new();
+    let lio = Lio::new_with_backend(backend.clone(), 16).unwrap();
+    let _installed = lio::install_global(lio.clone());
+
+    let g = Gathered::new(Resource::stdout(), 0);
+    let chunk = vec![0x55u8; FLUSH];
+    let (waker, wakes) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    // First `FLUSH` bytes trigger a flush that stays in flight.
+    g.push(0, &chunk);
+    lio.try_run().unwrap();
+    assert!(is_writing());
+    assert!(!g.is_full(&mut cx));
+    assert_eq!(backend.in_flight().len(), 1);
+
+    // Second `FLUSH` bytes fill the buffer while the first write is in flight.
+    g.push(FLUSH as u64, &chunk);
+    assert!(g.is_full(&mut cx));
+    assert_eq!(wakes.load(Ordering::Acquire), 0);
+
+    // Completing the first write auto-flushes the second buffer and wakes the
+    // waiting writer.
+    let first = backend.in_flight()[0];
+    backend.complete(first, FLUSH as isize);
+    lio.try_run().unwrap();
+    assert_eq!(wakes.load(Ordering::Acquire), 1);
+    assert!(is_writing());
+    assert!(!g.is_full(&mut cx));
+    assert_eq!(backend.in_flight().len(), 1);
+
+    // Complete the second flush; `is_writing()` returns to false.
+    let second = backend.in_flight()[0];
+    backend.complete(second, FLUSH as isize);
+    lio.try_run().unwrap();
+    assert!(!is_writing());
+  }
+
+  #[test]
+  fn write_error_propagates_to_take_error_and_end() {
+    let dir = TempDir::new("gather-err");
+    let path = dir.join("readonly.bin");
+    std::fs::write(&path, b"").unwrap();
+    let lio = Lio::new(64).unwrap();
+    let _installed = lio::install_global(lio.clone());
+
+    // Open read-only so `write_at` fails with `EBADF`.
+    let ro = std::fs::File::open(&path).unwrap();
+    let g = Gathered::new(Resource::from(OwnedFd::from(ro)), 0);
+    g.push(0, b"nope");
+    block_on(&lio, settled()).unwrap();
+    let err = g.take_error();
+    assert!(err.is_some(), "expected write error via take_error()");
+    assert!(g.take_error().is_none(), "error is taken once");
+    drop(g);
+
+    // Error delivered to `end()`.
+    let ro = std::fs::File::open(&path).unwrap();
+    let g = Gathered::new(Resource::from(OwnedFd::from(ro)), 0);
+    let reported: Rc<Cell<Option<io::Error>>> = Rc::new(Cell::new(None));
+    let done = Rc::new(Cell::new(false));
+    let r = Rc::clone(&reported);
+    let d = Rc::clone(&done);
+    g.push(0, b"nope");
+    g.end(move |err| {
+      r.set(err);
+      d.set(true);
+    });
+    while !done.get() {
+      lio.run().unwrap();
+    }
+    assert!(reported.take().is_some(), "expected write error via end()");
+  }
 }
