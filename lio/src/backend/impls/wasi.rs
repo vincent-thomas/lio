@@ -41,7 +41,7 @@ use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
 use std::time::Duration;
 
-use bumpalo::Bump;
+use crate::alloc::Arena;
 use lio_wasi::clock::WaitFor;
 use lio_wasi::fs::{
   self, Descriptor, DescriptorFlags, DescriptorStat, DescriptorType,
@@ -2857,7 +2857,7 @@ impl IoBackend for Wasi {
   fn start(
     &mut self,
     queued: Queued<'_>,
-    _step_bump: &mut Bump,
+    _step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> crate::backend::Started {
     self.close_deferred();

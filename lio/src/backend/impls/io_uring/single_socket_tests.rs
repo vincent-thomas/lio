@@ -45,7 +45,7 @@ fn complete(backend: &mut Tracked<IoUring>, op: Op) -> isize {
 #[test]
 fn lowering_selects_single_buffers_without_arena_allocation() {
   let (fd, _) = pair();
-  let arena = Bump::new();
+  let mut arena = Arena::new();
   let mut data = [0; 4];
   let recv = [MsgBufMut::from_slice(&mut data)];
   let op = Op::Recv {
@@ -54,7 +54,7 @@ fn lowering_selects_single_buffers_without_arena_allocation() {
     flags: RecvFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, SubmitHints::default(), &arena, true, true)
+    LoweredState::lower_in(&op, SubmitHints::default(), &mut arena, true, true)
       .unwrap(),
     LoweredState::SingleMsg { len: 4, .. }
   ));
@@ -65,7 +65,7 @@ fn lowering_selects_single_buffers_without_arena_allocation() {
     flags: SendFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, SubmitHints::default(), &arena, true, true)
+    LoweredState::lower_in(&op, SubmitHints::default(), &mut arena, true, true)
       .unwrap(),
     LoweredState::SingleMsg { len: 4, .. }
   ));
@@ -78,7 +78,7 @@ fn lowering_selects_single_buffers_without_arena_allocation() {
     flags: ReadFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, SubmitHints::default(), &arena, true, true)
+    LoweredState::lower_in(&op, SubmitHints::default(), &mut arena, true, true)
       .unwrap(),
     LoweredState::SingleRw { len: 4, .. }
   ));
@@ -91,17 +91,33 @@ fn lowering_selects_single_buffers_without_arena_allocation() {
     flags: WriteFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, SubmitHints::default(), &arena, true, true)
+    LoweredState::lower_in(&op, SubmitHints::default(), &mut arena, true, true)
       .unwrap(),
     LoweredState::SingleRw { len: 4, .. }
   ));
   assert_eq!(arena.allocated_bytes(), 0);
 }
 
+fn lower(
+  arena: &mut Arena,
+  op: &Op,
+  single_socket: bool,
+  single_rw: bool,
+) -> LoweredState {
+  LoweredState::lower_in(
+    op,
+    SubmitHints::default(),
+    arena,
+    single_socket,
+    single_rw,
+  )
+  .unwrap()
+}
+
 #[test]
 fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
   let (fd, peer) = pair();
-  let arena = Bump::new();
+  let mut arena = Arena::new();
   let data = [0; 4];
   let send = [MsgBuf::from_slice(&data), MsgBuf::from_slice(&data)];
   for (bufs, to, supported) in [
@@ -115,14 +131,7 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
       flags: SendFlags::empty(),
     };
     assert!(matches!(
-      LoweredState::lower_in(
-        &op,
-        SubmitHints::default(),
-        &arena,
-        supported,
-        true
-      )
-      .unwrap(),
+      lower(&mut arena, &op, supported, true),
       LoweredState::Msg(_)
     ));
   }
@@ -134,21 +143,13 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
     msg: MsgRecv::with_from(&recv, NonNull::from(&mut from)),
     flags: RecvFlags::empty(),
   };
-  assert!(matches!(
-    LoweredState::lower_in(&op, SubmitHints::default(), &arena, true, true)
-      .unwrap(),
-    LoweredState::Msg(_)
-  ));
+  assert!(matches!(lower(&mut arena, &op, true, true), LoweredState::Msg(_)));
   let op = Op::Recv {
     fd: fd.clone(),
     msg: MsgRecv::new(&recv),
     flags: RecvFlags::empty(),
   };
-  assert!(matches!(
-    LoweredState::lower_in(&op, SubmitHints::default(), &arena, false, true)
-      .unwrap(),
-    LoweredState::Msg(_)
-  ));
+  assert!(matches!(lower(&mut arena, &op, false, true), LoweredState::Msg(_)));
   let raw = [RawBuf::new(&data), RawBuf::new(&data)];
   for (count, supported) in [(2, true), (1, false)] {
     let op = Op::Write {
@@ -159,14 +160,7 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
       flags: WriteFlags::empty(),
     };
     assert!(matches!(
-      LoweredState::lower_in(
-        &op,
-        SubmitHints::default(),
-        &arena,
-        true,
-        supported
-      )
-      .unwrap(),
+      lower(&mut arena, &op, true, supported),
       LoweredState::Rw(_)
     ));
   }
@@ -175,7 +169,7 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
 #[test]
 fn oversized_buffers_are_not_truncated_to_u32() {
   let (fd, _) = pair();
-  let arena = Bump::new();
+  let mut arena = Arena::new();
   // A 32-bit `usize` cannot hold a length past `u32::MAX`, so the cast
   // cannot truncate there.
   let Some(len) = (u32::MAX as usize).checked_add(1) else { return };
@@ -188,13 +182,13 @@ fn oversized_buffers_are_not_truncated_to_u32() {
     msg: MsgSend::new(&bufs, None),
     flags: SendFlags::empty(),
   };
-  assert_lowered_len(&arena, &op, len);
+  assert_lowered_len(&mut arena, &op, len);
   let bufs = [MsgBufMut { ptr: NonNull::dangling(), len }];
   let op = Op::Recv { fd, msg: MsgRecv::new(&bufs), flags: RecvFlags::empty() };
-  assert_lowered_len(&arena, &op, len);
+  assert_lowered_len(&mut arena, &op, len);
 }
 
-fn assert_lowered_len(arena: &Bump, op: &Op, len: usize) {
+fn assert_lowered_len(arena: &mut Arena, op: &Op, len: usize) {
   let lowered =
     LoweredState::lower_in(op, SubmitHints::default(), arena, true, true)
       .unwrap();

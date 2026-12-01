@@ -141,7 +141,6 @@ macro_rules! test_io_backend {
   };
   ($lio:ident, $backend_ctor:expr) => {
     use $lio as __lio_test_lio;
-    use bumpalo::Bump;
     use std::{
       cell::RefCell,
       collections::HashMap,

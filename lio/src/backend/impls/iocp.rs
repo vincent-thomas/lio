@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use bumpalo::Bump;
+use crate::alloc::Arena;
 use windows_sys::Win32::Foundation::{
   CloseHandle, ERROR_BROKEN_PIPE, ERROR_DIRECTORY, ERROR_HANDLE_EOF,
   ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NO_UNICODE_TRANSLATION,
@@ -1245,7 +1245,7 @@ impl IoBackend for Iocp {
   fn start(
     &mut self,
     queued: Queued<'_>,
-    _step_bump: &mut Bump,
+    _step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
     let (started, key, op) = queued.begin();

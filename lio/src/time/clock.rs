@@ -1,4 +1,9 @@
+use std::alloc::{AllocError, Layout};
 use std::time::Duration;
+
+use crate::alloc::{
+  AllocHandle, oom, try_vec_resize_with, try_vec_with_capacity_in,
+};
 
 /// Unique identifier for a timer (matches operation ID).
 pub type TimerId = u64;
@@ -149,10 +154,10 @@ pub struct Clock {
   levels: [Wheel; LEVELS],
   /// Current logical tick count.
   current_tick: u64,
-  timers: Vec<TimerSlot>,
+  timers: Vec<TimerSlot, AllocHandle>,
   timer_count: usize,
   /// Fired timers, in firing order, until they are delivered.
-  pending_fire: Vec<TimerId>,
+  pending_fire: Vec<TimerId, AllocHandle>,
   pending_index: usize,
   pending_has_stale: bool,
 }
@@ -175,15 +180,29 @@ impl Clock {
   /// A clock with room for timers whose ids index below `capacity`, and
   /// for that many to fire at once, made now.
   pub fn with_capacity(capacity: usize) -> Self {
-    Self {
+    match Self::with_capacity_in(capacity, AllocHandle::global()) {
+      Ok(clock) => clock,
+      Err(AllocError) => oom(Layout::new::<TimerSlot>()),
+    }
+  }
+
+  /// Creates a clock backed by `alloc` with room for `capacity` timer slots.
+  pub(crate) fn with_capacity_in(
+    capacity: usize,
+    alloc: AllocHandle,
+  ) -> Result<Self, AllocError> {
+    let mut timers = try_vec_with_capacity_in(capacity, alloc.clone())?;
+    try_vec_resize_with(&mut timers, capacity, || Ok(TimerSlot::EMPTY))?;
+    let pending_fire = try_vec_with_capacity_in(capacity, alloc)?;
+    Ok(Self {
       levels: [const { Wheel::new() }; LEVELS],
       current_tick: 0,
-      timers: vec![TimerSlot::EMPTY; capacity],
+      timers,
       timer_count: 0,
-      pending_fire: Vec::with_capacity(capacity),
+      pending_fire,
       pending_index: 0,
       pending_has_stale: false,
-    }
+    })
   }
 
   /// How many ticks `duration` is, rounded up: at least one.

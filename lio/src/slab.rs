@@ -8,6 +8,9 @@
 //! A slot whose generation would wrap is retired for good and replaced by a
 //! fresh one, so stale keys never resolve and the capacity stays the same.
 
+use crate::alloc::{AllocHandle, oom, try_vec_with_capacity_in};
+use std::alloc::{AllocError, Layout};
+
 // A key packs its slot and its generation into the 64 bits of a kernel's
 // `user_data`, with nothing to spare.
 const _: () = assert!(size_of::<SlabKey>() == size_of::<u64>());
@@ -81,12 +84,14 @@ impl<T> Slot<T> {
 
 /// Generic generational slot pool with stable per-slot state.
 pub(crate) struct SlotPool<T> {
-  slots: Vec<Slot<T>>,
+  slots: Vec<Slot<T>, AllocHandle>,
   /// Slots replacing spent ones, at the indices after `slots`. Boxed: this
   /// grows, and a slot must not move while its state is in use.
-  spares: Vec<Box<Slot<T>>>,
+  spares: Vec<Box<Slot<T>, AllocHandle>, AllocHandle>,
+  /// Allocator backing slots and spares.
+  alloc: AllocHandle,
   /// Makes the state of a slot.
-  init_slot: fn() -> T,
+  init_slot: fn(&AllocHandle) -> Result<T, AllocError>,
   /// Head of the intrusive free list, or `u32::MAX` when empty.
   free_head: u32,
   /// Next slot to bump-allocate
@@ -98,26 +103,44 @@ pub(crate) struct SlotPool<T> {
 }
 
 impl<T> SlotPool<T> {
-  pub(crate) fn with_capacity(capacity: usize, init_slot: fn() -> T) -> Self {
+  #[cfg(test)]
+  pub(crate) fn with_capacity(
+    capacity: usize,
+    init_slot: fn(&AllocHandle) -> Result<T, AllocError>,
+  ) -> Self {
+    match Self::try_with_capacity_in(capacity, AllocHandle::global(), init_slot)
+    {
+      Ok(pool) => pool,
+      Err(AllocError) => oom(Layout::new::<Slot<T>>()),
+    }
+  }
+
+  pub(crate) fn try_with_capacity_in(
+    capacity: usize,
+    alloc: AllocHandle,
+    init_slot: fn(&AllocHandle) -> Result<T, AllocError>,
+  ) -> Result<Self, AllocError> {
     let capacity = capacity.min(u32::MAX as usize) as u32;
-    let mut slots = Vec::with_capacity(capacity as usize);
+    let mut slots = try_vec_with_capacity_in(capacity as usize, alloc.clone())?;
     for _ in 0..capacity {
       slots.push(Slot {
         generation: 0,
         next_free: u32::MAX,
-        state: init_slot(),
+        state: init_slot(&alloc)?,
         status: Status::Free,
       });
     }
-    Self {
+    let spares = Vec::new_in(alloc.clone());
+    Ok(Self {
       slots,
-      spares: Vec::new(),
+      spares,
+      alloc,
       init_slot,
       free_head: u32::MAX,
       next_slot: 0,
       capacity,
       retired: 0,
-    }
+    })
   }
 
   #[cfg(test)]
@@ -212,6 +235,7 @@ impl<T> SlotPool<T> {
   pub(crate) fn state_mut(&mut self, index: u32) -> &mut T {
     &mut self.at(index).state
   }
+
   /// Allocates a slot after `init` has prepared its state.
   ///
   /// The slot is only marked occupied once `init` returns, so a panicking
@@ -317,7 +341,12 @@ impl<T> SlotPool<T> {
         None => {
           slot.status = Status::Spent;
           // The new slot takes over the state, such as arenas already grown.
-          let state = std::mem::replace(&mut slot.state, init_slot());
+          let replacement = match init_slot(&self.alloc) {
+            Ok(state) => state,
+            Err(AllocError) => oom(Layout::new::<Slot<T>>()),
+          };
+          let state =
+            std::mem::replace(&mut self.at(slot_idx).state, replacement);
           if let Some(free) = self.add_spare(state) {
             self.at(free).next_free = free_head;
             self.free_head = free;
@@ -325,10 +354,12 @@ impl<T> SlotPool<T> {
         }
       }
     }
-    // Each retired slot is one allocated so far.
-    assert!(
-      self.retired as usize <= self.next_slot as usize + self.spares.len()
-    );
+    if retire {
+      // Each retired slot is one allocated so far.
+      assert!(
+        self.retired as usize <= self.next_slot as usize + self.spares.len()
+      );
+    }
     assert!(self.get_mut(key).is_none(), "a removed key stops resolving");
     Some((removed, retire))
   }
@@ -339,6 +370,7 @@ impl<T> SlotPool<T> {
   #[inline]
   pub(crate) fn release(&mut self, slot_idx: u32) {
     let init_slot = self.init_slot;
+    let alloc = self.alloc.clone();
     let slot = self.at(slot_idx);
     let free = match slot.status {
       Status::Retired => {
@@ -348,7 +380,11 @@ impl<T> SlotPool<T> {
       Status::Exhausted => {
         slot.status = Status::Spent;
         // The new slot takes over the state, such as arenas already grown.
-        let state = std::mem::replace(&mut slot.state, init_slot());
+        let replacement = match init_slot(&alloc) {
+          Ok(state) => state,
+          Err(AllocError) => oom(Layout::new::<Slot<T>>()),
+        };
+        let state = std::mem::replace(&mut slot.state, replacement);
         self.add_spare(state)
       }
       _ => panic!(
@@ -374,12 +410,10 @@ impl<T> SlotPool<T> {
     let index = self.slots.len() + self.spares.len();
     // `u32::MAX` ends the free list.
     let index = u32::try_from(index).ok().filter(|&index| index != u32::MAX)?;
-    self.spares.push(Box::new(Slot {
-      generation: 0,
-      next_free: u32::MAX,
-      state,
-      status: Status::Free,
-    }));
+    self.spares.push(Box::new_in(
+      Slot { generation: 0, next_free: u32::MAX, state, status: Status::Free },
+      self.alloc.clone(),
+    ));
     // Past the slots: the index reaches the spare just added.
     assert!(index as usize >= self.slots.len());
     assert_eq!(self.at(index).status, Status::Free);
@@ -546,7 +580,7 @@ mod tests {
   #[test]
   #[should_panic(expected = "released slot 0, which is not retired")]
   fn releasing_a_slot_twice_panics() {
-    let mut pool: SlotPool<()> = SlotPool::with_capacity(2, || ());
+    let mut pool: SlotPool<()> = SlotPool::with_capacity(2, |_| Ok(()));
     let (key, _) = pool.allocate().unwrap();
     pool.remove_with(key, |_| ()).unwrap();
     pool.release(key.slot());
@@ -555,7 +589,7 @@ mod tests {
   #[test]
   #[should_panic(expected = "released slot 0, which is not retired")]
   fn releasing_an_occupied_slot_panics() {
-    let mut pool: SlotPool<()> = SlotPool::with_capacity(2, || ());
+    let mut pool: SlotPool<()> = SlotPool::with_capacity(2, |_| Ok(()));
     let (key, _) = pool.allocate().unwrap();
     pool.release(key.slot());
   }
@@ -563,7 +597,7 @@ mod tests {
   #[test]
   #[should_panic(expected = "allocated slot 0, which is not free")]
   fn allocating_from_a_corrupt_free_list_panics() {
-    let mut pool: SlotPool<u32> = SlotPool::with_capacity(2, || 0);
+    let mut pool: SlotPool<u32> = SlotPool::with_capacity(2, |_| Ok(0));
     let (_, value) = pool.allocate().unwrap();
     *value = 7;
     pool.free_head = 0;
@@ -573,20 +607,20 @@ mod tests {
   #[test]
   #[should_panic(expected = "allocated slot 0, which is not free")]
   fn an_occupied_slot_is_not_free() {
-    let mut pool: SlotPool<()> = SlotPool::with_capacity(1, || ());
+    let mut pool: SlotPool<()> = SlotPool::with_capacity(1, |_| Ok(()));
     let (key, _) = pool.allocate().unwrap();
     pool.assert_free(key.slot());
   }
 
   #[test]
   fn a_free_slot_is_free() {
-    let mut pool: SlotPool<()> = SlotPool::with_capacity(1, || ());
+    let mut pool: SlotPool<()> = SlotPool::with_capacity(1, |_| Ok(()));
     pool.assert_free(0);
   }
 
   #[test]
   fn a_retired_slot_is_reused_only_after_release() {
-    let mut pool: SlotPool<()> = SlotPool::with_capacity(1, || ());
+    let mut pool: SlotPool<()> = SlotPool::with_capacity(1, |_| Ok(()));
     let (key, _) = pool.allocate().unwrap();
     pool.retire_with(key, |_| ()).unwrap();
     assert!(pool.allocate().is_none(), "retired, not free");
@@ -597,7 +631,7 @@ mod tests {
 
   #[test]
   fn the_last_generation_is_usable() {
-    let mut pool: SlotPool<u32> = SlotPool::with_capacity(1, || 0);
+    let mut pool: SlotPool<u32> = SlotPool::with_capacity(1, |_| Ok(0));
     pool.set_generation(0, u32::MAX - 1);
     let (key, _) = pool.allocate().unwrap();
     pool.remove_with(key, |_| ()).unwrap();
@@ -610,7 +644,7 @@ mod tests {
 
   /// A pool whose slot 0 holds the key of its last generation.
   fn on_last_generation(cap: usize) -> (SlotPool<u32>, SlabKey) {
-    let mut pool: SlotPool<u32> = SlotPool::with_capacity(cap, || 0);
+    let mut pool: SlotPool<u32> = SlotPool::with_capacity(cap, |_| Ok(0));
     pool.set_generation(0, u32::MAX);
     let (key, _) = pool.allocate_with(|value| *value = 7).unwrap();
     assert_eq!((key.slot(), key.generation()), (0, u32::MAX));
@@ -752,7 +786,7 @@ mod tests {
     }
 
     fn run(cap: usize, steps: Vec<Step>) {
-      let mut pool: SlotPool<u32> = SlotPool::with_capacity(cap, || 0);
+      let mut pool: SlotPool<u32> = SlotPool::with_capacity(cap, |_| Ok(0));
       let mut model = Model::default();
       for step in steps {
         match step {
@@ -834,7 +868,7 @@ mod tests {
     #[test]
     fn has_free_slots_counts_bump_and_free_list_accurately() {
       // cap=6, allocate 3, remove 1 -> bump_free=3, free_list=1, total_free=4.
-      let mut pool: SlotPool<u32> = SlotPool::with_capacity(6, || 0);
+      let mut pool: SlotPool<u32> = SlotPool::with_capacity(6, |_| Ok(0));
       let (k0, _) = pool.allocate_with(|s| *s = 0).unwrap();
       let (k1, _) = pool.allocate_with(|s| *s = 1).unwrap();
       let (k2, _) = pool.allocate_with(|s| *s = 2).unwrap();

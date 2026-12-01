@@ -9,10 +9,12 @@ mod clock;
 #[cfg(test)]
 mod tests;
 
+use std::alloc::AllocError;
 use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 
 use crate::Lio;
+use crate::alloc::AllocHandle;
 use crate::api::op::{Completion, CompletionFlags};
 pub use clock::{Clock, TimerId};
 use clock::{TICK_MS, ticks_duration};
@@ -40,12 +42,25 @@ impl TimeManager {
   }
 
   /// Creates a time manager with pre-allocated capacity.
+  #[cfg(test)]
   pub fn with_capacity(capacity: usize) -> Self {
     Self {
       clock: Clock::with_capacity(capacity),
       state: TimeState::Running { epoch: Instant::now() },
       _not_send: PhantomData,
     }
+  }
+
+  /// Creates a time manager backed by `alloc` with pre-allocated capacity.
+  pub(crate) fn with_capacity_in(
+    capacity: usize,
+    alloc: AllocHandle,
+  ) -> Result<Self, AllocError> {
+    Ok(Self {
+      clock: Clock::with_capacity_in(capacity, alloc)?,
+      state: TimeState::Running { epoch: Instant::now() },
+      _not_send: PhantomData,
+    })
   }
 
   #[inline]
