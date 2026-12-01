@@ -21,6 +21,7 @@ mod macros;
 pub mod ffi;
 
 pub mod buf;
+pub mod chain;
 #[cfg(feature = "high")]
 pub mod fs;
 pub mod io;

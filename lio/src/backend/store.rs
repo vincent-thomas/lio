@@ -73,6 +73,12 @@ impl OpStore {
     !self.slots.has_free_slot()
   }
 
+  /// Whether at least `count` slots are currently free.
+  #[inline]
+  pub(crate) fn has_free_slots(&self, count: usize) -> bool {
+    self.slots.has_free_slots(count)
+  }
+
   /// Removes an operation from the store and drops it.
   ///
   /// The driver uses [`detach`](Self::detach) instead, to drop registrations

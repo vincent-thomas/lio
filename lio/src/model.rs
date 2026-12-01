@@ -282,6 +282,12 @@ impl<'a> Cx<'a> {
     Self { lio, at: At::Nowhere(None) }
   }
 
+  /// The driver running the current poll.
+  #[inline]
+  pub(crate) fn lio(&self) -> &'a Lio {
+    self.lio
+  }
+
   /// The slot a model polled without one will be given, if an operation
   /// it started has taken one.
   pub(crate) fn home(&self) -> Option<u64> {
@@ -304,39 +310,48 @@ impl<'a> Cx<'a> {
   /// finished. Until then, the model being polled is the one polled again
   /// when it has.
   fn take<T>(&mut self, ticket: &mut Ticket<T>) -> Option<T> {
-    // The backend performed it as it was offered.
-    if let Some(out) = ticket.done.take() {
-      assert!(!ticket.taken, "a ticket's result was taken twice");
-      ticket.taken = true;
-      return Some(out);
-    }
-    // A ticket names a slot of the driver it came from.
-    if ticket.taken || !ticket.lio.is(self.lio) {
-      return None;
-    }
-    let waiter = match self.at {
-      At::Slot(task) => {
-        // Started while its model had no slot, and none was free: the
-        // model has one now.
-        if let OpRef::Unplaced(place) = &mut ticket.op
-          && let Some(place) = place.take()
-        {
-          // Taken below, if the backend finished it as it started.
-          (ticket.op, _) = self.lio.submit_op(task, place, false);
-          assert!(
-            !matches!(ticket.op, OpRef::Unplaced(_)),
-            "an operation was started for a model in a slot, and not placed"
-          );
-        }
-        task
+    match &mut ticket.kind {
+      TicketKind::Done => None,
+      TicketKind::Chain(_) => {
+        // Polled through `Ticket::poll`.
+        None
       }
-      At::Nowhere(_) => self.waiter(&ticket.op)?,
-    };
-    // SAFETY: only `submit` makes a ticket, from the `OpRef` of an
-    // operation whose result is `T`, and it was made on this driver.
-    let out = unsafe { self.lio.take_op::<T>(&ticket.op, waiter) }?;
-    ticket.taken = true;
-    Some(out)
+      TicketKind::Single { op, lio, taken, done } => {
+        // The backend performed it as it was offered.
+        if let Some(out) = done.take() {
+          assert!(!*taken, "a ticket's result was taken twice");
+          *taken = true;
+          return Some(out);
+        }
+        // A ticket names a slot of the driver it came from.
+        if *taken || !lio.is(self.lio) {
+          return None;
+        }
+        let waiter = match self.at {
+          At::Slot(task) => {
+            // Started while its model had no slot, and none was free: the
+            // model has one now.
+            if let OpRef::Unplaced(place) = op
+              && let Some(place) = place.take()
+            {
+              // Taken below, if the backend finished it as it started.
+              (*op, _) = self.lio.submit_op(task, place, false);
+              assert!(
+                !matches!(op, OpRef::Unplaced(_)),
+                "an operation was started for a model in a slot, and not placed"
+              );
+            }
+            task
+          }
+          At::Nowhere(_) => self.waiter(op)?,
+        };
+        // SAFETY: only `submit` makes a ticket, from the `OpRef` of an
+        // operation whose result is `T`, and it was made on this driver.
+        let out = unsafe { self.lio.take_op::<T>(op, waiter) }?;
+        *taken = true;
+        Some(out)
+      }
+    }
   }
 
   /// Moves `state`, the memory one operation uses, into the driver, and
@@ -392,7 +407,10 @@ impl<'a> Cx<'a> {
   ) -> Ticket<Out> {
     let attempt = match action(&mut state) {
       Action::Io(op) => self.lio.attempt(op.as_op()),
-      Action::Sleep(_) => Attempt::NotOffered,
+      Action::IoHinted(op, hints) if hints.is_plain() => {
+        self.lio.attempt(op.as_op())
+      }
+      Action::IoHinted(..) | Action::Sleep(_) => Attempt::NotOffered,
     };
     let attempted = match attempt {
       Attempt::Done(completion) => {
@@ -466,7 +484,10 @@ impl<'a> Cx<'a> {
     let mut regions = Regions::<R>::empty();
     let attempt = match action(&mut state, &mut regions) {
       Action::Io(op) => self.lio.attempt(op.as_op()),
-      Action::Sleep(_) => Attempt::NotOffered,
+      Action::IoHinted(op, hints) if hints.is_plain() => {
+        self.lio.attempt(op.as_op())
+      }
+      Action::IoHinted(..) | Action::Sleep(_) => Attempt::NotOffered,
     };
     let attempted = match attempt {
       Attempt::Done(completion) => {
@@ -480,6 +501,23 @@ impl<'a> Cx<'a> {
         reg.start_lending_op(arena, state, action, complete, waiter)
       },
       attempted,
+    )
+  }
+
+  /// [`submit_lending`](Self::submit_lending) without offering the operation
+  /// to `attempt` first (used for fixed-fd and linked-chain submissions).
+  #[inline]
+  pub(crate) fn submit_lending_direct<S: 'static, R: 'static, Out: 'static>(
+    &mut self,
+    state: S,
+    action: LendFn<S, R>,
+    complete: ReturnFn<S, R, Out>,
+  ) -> Ticket<Out> {
+    self.ticket(
+      move |reg: &mut Registration, arena: &mut Bump, waiter| {
+        reg.start_lending_op(arena, state, action, complete, waiter)
+      },
+      false,
     )
   }
 
@@ -526,52 +564,138 @@ impl<'a> Cx<'a> {
       "driver: an operation not delivered at its submit is over"
     );
     Ticket {
-      op,
-      lio: self.lio.downgrade(),
-      taken: false,
-      done: None,
+      kind: TicketKind::Single {
+        op,
+        lio: self.lio.downgrade(),
+        taken: false,
+        done: None,
+      },
       _out: PhantomData,
     }
   }
 }
 
-/// A receipt for one submitted operation.
+/// Internal trait implemented by type-erased chain state machines driven by
+/// [`Ticket::poll`].
+pub(crate) trait ChainPoll<T> {
+  fn poll_chain(&mut self, cx: &mut Cx<'_>) -> Step<T>;
+}
+
+enum TicketKind<T> {
+  Single {
+    op: OpRef,
+    lio: WeakLio,
+    taken: bool,
+    /// The result of an operation the backend performed as it was offered.
+    done: Option<T>,
+  },
+  Chain(Box<dyn ChainPoll<T>>),
+  Done,
+}
+
+/// A receipt for a submitted operation or linked chain.
 ///
-/// Its type is the result that operation produces. It names the driver slot
-/// that holds the operation's memory and, later, its result. Dropping it
-/// before the result is taken cancels the operation; the driver frees the
-/// memory once the backend is done with it.
-pub(crate) struct Ticket<T> {
-  op: OpRef,
-  lio: WeakLio,
-  taken: bool,
-  /// The result of an operation the backend performed as it was offered.
-  done: Option<T>,
+/// Its type parameter `T` is the result the operation or chain produces.
+/// Poll it inside an [`OpModel::poll`] via [`Ticket::poll`] (typically with
+/// [`ready!`](crate::ready)). Dropping a ticket before its result is taken
+/// cancels any in-flight work; the driver keeps operation memory pinned until
+/// the backend finishes with it.
+#[must_use = "a ticket does nothing until polled; dropping it cancels the work"]
+pub struct Ticket<T> {
+  kind: TicketKind<T>,
   _out: PhantomData<fn() -> T>,
 }
 
 impl<T> Ticket<T> {
   /// A ticket for an operation that is over, with its result.
   #[inline]
-  fn done(out: T) -> Self {
+  pub(crate) fn done(out: T) -> Self {
     Ticket {
-      op: OpRef::Finished,
-      lio: WeakLio::none(),
-      taken: false,
-      done: Some(out),
+      kind: TicketKind::Single {
+        op: OpRef::Finished,
+        lio: WeakLio::none(),
+        taken: false,
+        done: Some(out),
+      },
       _out: PhantomData,
     }
+  }
+
+  /// Wraps a type-erased chain state machine in a `Ticket`.
+  #[inline]
+  pub(crate) fn from_chain(chain: Box<dyn ChainPoll<T>>) -> Self {
+    Ticket { kind: TicketKind::Chain(chain), _out: PhantomData }
+  }
+
+  /// Takes an already-completed immediate result, if any.
+  #[inline]
+  pub(crate) fn take_done(&mut self) -> Option<T> {
+    match &mut self.kind {
+      TicketKind::Single { done, taken, .. } => {
+        let out = done.take()?;
+        *taken = true;
+        Some(out)
+      }
+      _ => None,
+    }
+  }
+
+  /// Requests early cancellation of an in-flight single operation without
+  /// dropping the ticket (so the caller can still poll it to recover buffers).
+  #[inline]
+  pub(crate) fn cancel_in_flight(&self, cx: &Cx<'_>) {
+    if let TicketKind::Single { op, lio, taken: false, done: None } = &self.kind
+      && lio.is(cx.lio)
+    {
+      cx.lio.cancel_op(op);
+    }
+  }
+
+  /// Polls this ticket for completion.
+  ///
+  /// # Panics
+  ///
+  /// Panics if polled after returning [`Step::Done`].
+  pub fn poll(&mut self, cx: &mut Cx<'_>) -> Step<T> {
+    match &mut self.kind {
+      TicketKind::Single { .. } => match cx.take(self) {
+        Some(out) => {
+          self.kind = TicketKind::Done;
+          Step::Done(out)
+        }
+        None => Step::Pending,
+      },
+      TicketKind::Chain(chain) => match chain.poll_chain(cx) {
+        Step::Done(out) => {
+          self.kind = TicketKind::Done;
+          Step::Done(out)
+        }
+        Step::Pending => Step::Pending,
+      },
+      TicketKind::Done => panic!("ticket polled after completion"),
+    }
+  }
+}
+
+impl<T> OpModel for Ticket<T> {
+  type Item = T;
+
+  #[inline]
+  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+    Ticket::poll(self, cx)
   }
 }
 
 impl<T> Drop for Ticket<T> {
   fn drop(&mut self) {
-    if self.taken {
-      return;
-    }
-    // Without a driver there is nothing left to cancel.
-    if let Some(lio) = self.lio.upgrade() {
-      lio.drop_op(&self.op);
+    if let TicketKind::Single { op, lio, taken, .. } = &mut self.kind {
+      if *taken {
+        return;
+      }
+      // Without a driver there is nothing left to cancel.
+      if let Some(lio) = lio.upgrade() {
+        lio.drop_op(op);
+      }
     }
   }
 }
@@ -829,7 +953,7 @@ impl<Req, Out> Leaf<Req, Out> {
       // is not.
       Leaf::Idle(request) => {
         let mut ticket = submit(cx, request);
-        return match ticket.done.take() {
+        return match ticket.take_done() {
           Some(out) => Step::Done(out),
           None => {
             *self = Leaf::InFlight(ticket);

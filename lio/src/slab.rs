@@ -395,6 +395,24 @@ impl<T> SlotPool<T> {
     }
   }
 
+  #[inline]
+  fn slot_ref(&self, index: u32) -> Option<&Slot<T>> {
+    let index = index as usize;
+    match index.checked_sub(self.slots.len()) {
+      None => Some(&self.slots[index]),
+      Some(spare) => self.spares.get(spare).map(|spare| &**spare),
+    }
+  }
+
+  /// The slot at `index`, which must exist.
+  #[inline]
+  fn at_ref(&self, index: u32) -> &Slot<T> {
+    let Some(slot) = self.slot_ref(index) else {
+      unreachable!("slot pool: no slot at index {index}");
+    };
+    slot
+  }
+
   /// The slot at `index`, which must exist.
   #[inline]
   fn at(&mut self, index: u32) -> &mut Slot<T> {
@@ -440,6 +458,23 @@ impl<T> SlotPool<T> {
   #[inline]
   pub(crate) fn has_free_slot(&self) -> bool {
     self.peek_free().is_some()
+  }
+
+  /// Whether at least `count` slots are currently free.
+  #[inline]
+  pub(crate) fn has_free_slots(&self, count: usize) -> bool {
+    let mut remaining = count;
+    let bump_free = (self.capacity - self.next_slot) as usize;
+    if bump_free >= remaining {
+      return true;
+    }
+    remaining -= bump_free;
+    let mut cur = self.free_head;
+    while cur != u32::MAX && remaining > 0 {
+      remaining -= 1;
+      cur = self.at_ref(cur).next_free;
+    }
+    remaining == 0
   }
 
   #[cfg(test)]

@@ -25,6 +25,7 @@ pub struct OpCompleted {
   registration_id: u64,
   result: isize,
   cancelled: bool,
+  more: bool,
   _keep: Keep,
 }
 
@@ -47,6 +48,13 @@ impl OpCompleted {
   #[inline]
   pub fn is_cancelled(&self) -> bool {
     self.cancelled
+  }
+
+  /// Whether this is an intermediate completion of a multishot operation that
+  /// remains in flight (e.g. `IORING_CQE_F_MORE`).
+  #[inline]
+  pub fn has_more(&self) -> bool {
+    self.more
   }
 }
 
@@ -294,6 +302,37 @@ impl Done<'_> {
       registration_id: entry.id,
       result,
       cancelled,
+      more: false,
+      _keep: keep,
+    });
+  }
+
+  /// Reports an intermediate completion of a multishot operation that remains
+  /// in flight (`more == true`). The operation's lease stays in the table and
+  /// `live` is unchanged; the backend must still report a final completion
+  /// via [`complete`](Self::complete) or [`cancelled`](Self::cancelled).
+  ///
+  /// # Safety
+  ///
+  /// `result` is what happened for this intermediate event. The operation
+  /// itself stays live and its buffers remain owned by the driver until the
+  /// final report.
+  #[inline]
+  pub unsafe fn more(&mut self, key: OpKey, result: isize) {
+    let Some(entry) = self.entries.get_mut(key.slot()) else {
+      return;
+    };
+    if entry.generation != key.generation() {
+      return;
+    }
+    let Some(keep) = entry.keep.as_ref().cloned() else {
+      return;
+    };
+    self.ready.push(OpCompleted {
+      registration_id: entry.id,
+      result,
+      cancelled: false,
+      more: true,
       _keep: keep,
     });
   }
@@ -443,6 +482,54 @@ impl<T> PerOp<T> {
   }
 }
 
+/// How an operation links to the immediately following submission in a chain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkFlag {
+  /// Independent submission (or tail of a chain).
+  #[default]
+  None,
+  /// Soft link (`IOSQE_IO_LINK`): next operation waits for this one and is
+  /// cancelled if this one fails.
+  Soft,
+  /// Hard link (`IOSQE_IO_HARDLINK`): next operation waits for this one and
+  /// still runs even if this one fails.
+  Hard,
+}
+
+/// Optional backend-level submission hints for direct descriptors and SQE
+/// linking. Backends that do not support them ignore the hints and run via
+/// [`IoBackend::start`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubmitHints {
+  /// If `Some(slot)`, the operation's primary descriptor (`fd` or `dir_fd`)
+  /// refers to ring-local fixed file slot `slot` (`IOSQE_FIXED_FILE`).
+  pub fixed_fd: Option<u32>,
+  /// If `Some(slot)`, the operation installs into or closes fixed file slot
+  /// `slot` (`sqe.file_index = slot + 1`).
+  pub target_slot: Option<u32>,
+  /// Link edge to the immediately following submission.
+  pub link: LinkFlag,
+  /// Set `IOSQE_CQE_SKIP_SUCCESS` when supported.
+  pub cqe_skip_success: bool,
+  /// Hint to issue the operation asynchronously (`IOSQE_ASYNC`).
+  pub force_async: bool,
+  /// Skip synchronous/immediate fast paths and submit on the ring.
+  pub force_ring: bool,
+}
+
+impl SubmitHints {
+  /// Whether any hint is set that prevents using the plain `start` path.
+  #[inline]
+  pub const fn is_plain(self) -> bool {
+    self.fixed_fd.is_none()
+      && self.target_slot.is_none()
+      && matches!(self.link, LinkFlag::None)
+      && !self.cqe_skip_success
+      && !self.force_async
+      && !self.force_ring
+  }
+}
+
 /// Unified I/O backend trait: executes the operations the driver submits.
 ///
 /// Designed for single-thread ownership (`&mut self`), dyn-compatible for
@@ -565,6 +652,61 @@ pub trait IoBackend {
     timeout: Option<Duration>,
     done: &mut Done<'_>,
   ) -> io::Result<()>;
+
+  /// Whether this backend supports ring-local fixed file descriptors.
+  #[inline]
+  fn supports_direct_fds(&self) -> bool {
+    false
+  }
+
+  /// Whether this backend supports native linked SQE chains.
+  #[inline]
+  fn supports_chains(&self) -> bool {
+    false
+  }
+
+  /// Whether this backend supports native multishot direct accept.
+  #[inline]
+  fn supports_multishot_accept(&self) -> bool {
+    false
+  }
+
+  /// Allocates a free caller-managed fixed file slot, if available.
+  #[inline]
+  fn alloc_fixed_slot(&mut self) -> Option<u32> {
+    None
+  }
+
+  /// Returns an unused (never opened or already closed) fixed file slot to
+  /// the caller-managed pool.
+  #[inline]
+  fn release_fixed_slot(&mut self, _slot: u32) {}
+
+  /// Schedules an asynchronous fire-and-forget direct close of `slot`,
+  /// returning it to the pool once closed (if caller-managed).
+  #[inline]
+  fn close_fixed_slot(&mut self, _slot: u32) {}
+
+  /// Ensures at least `count` contiguous SQEs can be pushed without flushing
+  /// mid-chain. Returns `false` if the ring cannot accommodate `count` SQEs.
+  #[inline]
+  fn reserve_sqes(&mut self, _count: usize) -> bool {
+    true
+  }
+
+  /// Like [`start`](Self::start), with optional [`SubmitHints`] for fixed
+  /// file descriptors and SQE linking.
+  #[inline]
+  fn start_hinted(
+    &mut self,
+    op: Queued<'_>,
+    hints: SubmitHints,
+    step_bump: &mut Bump,
+    done: &mut Done<'_>,
+  ) -> Started {
+    let _ = hints;
+    self.start(op, step_bump, done)
+  }
 }
 
 impl<B: IoBackend + ?Sized> IoBackend for Box<B> {
@@ -605,6 +747,52 @@ impl<B: IoBackend + ?Sized> IoBackend for Box<B> {
     done: &mut Done<'_>,
   ) -> io::Result<()> {
     (**self).wait(timeout, done)
+  }
+
+  #[inline]
+  fn supports_direct_fds(&self) -> bool {
+    (**self).supports_direct_fds()
+  }
+
+  #[inline]
+  fn supports_chains(&self) -> bool {
+    (**self).supports_chains()
+  }
+
+  #[inline]
+  fn supports_multishot_accept(&self) -> bool {
+    (**self).supports_multishot_accept()
+  }
+
+  #[inline]
+  fn alloc_fixed_slot(&mut self) -> Option<u32> {
+    (**self).alloc_fixed_slot()
+  }
+
+  #[inline]
+  fn release_fixed_slot(&mut self, slot: u32) {
+    (**self).release_fixed_slot(slot)
+  }
+
+  #[inline]
+  fn close_fixed_slot(&mut self, slot: u32) {
+    (**self).close_fixed_slot(slot)
+  }
+
+  #[inline]
+  fn reserve_sqes(&mut self, count: usize) -> bool {
+    (**self).reserve_sqes(count)
+  }
+
+  #[inline]
+  fn start_hinted(
+    &mut self,
+    op: Queued<'_>,
+    hints: SubmitHints,
+    step_bump: &mut Bump,
+    done: &mut Done<'_>,
+  ) -> Started {
+    (**self).start_hinted(op, hints, step_bump, done)
   }
 }
 
@@ -754,7 +942,20 @@ impl<B: IoBackend> Tracked<B> {
     attempted: bool,
   ) {
     let slot = self.claim(id);
-    self.start(slot, op, keep, attempted);
+    self.start_with_hints(slot, op, SubmitHints::default(), keep, attempted);
+  }
+
+  #[inline]
+  pub(crate) fn push_model_hinted(
+    &mut self,
+    id: u64,
+    op: BorrowedOp<'_>,
+    hints: SubmitHints,
+    keep: Keep,
+    attempted: bool,
+  ) {
+    let slot = self.claim(id);
+    self.start_with_hints(slot, op, hints, keep, attempted);
   }
 
   /// Offers the backend an operation before it has a place here. Returns
@@ -770,8 +971,9 @@ impl<B: IoBackend> Tracked<B> {
   #[inline]
   fn claim(&mut self, id: u64) -> usize {
     // One the backend finished still counts until its report is collected.
+    let final_ready = self.ready.iter().filter(|c| !c.more).count();
     assert!(
-      self.live + self.ready.len() < self.cap,
+      self.live + final_ready < self.cap,
       "IoBackend capacity exceeded: attempted to start more than {} operations",
       self.cap
     );
@@ -789,10 +991,11 @@ impl<B: IoBackend> Tracked<B> {
 
   /// Hands the backend the operation of a slot that was just claimed.
   #[inline]
-  fn start(
+  fn start_with_hints(
     &mut self,
     slot: usize,
     op: BorrowedOp<'_>,
+    hints: SubmitHints,
     keep: Keep,
     attempted: bool,
   ) {
@@ -814,7 +1017,11 @@ impl<B: IoBackend> Tracked<B> {
     let mut op = op.into_op();
     let queued = Queued { key, id, op: &mut op, attempted };
     let mut done = Done { entries: &mut entries[..], ready, live };
-    let started = backend.start(queued, &mut arenas[slot], &mut done);
+    let started = if hints.is_plain() {
+      backend.start(queued, &mut arenas[slot], &mut done)
+    } else {
+      backend.start_hinted(queued, hints, &mut arenas[slot], &mut done)
+    };
     if let Outcome::Refused(result) = started.0 {
       // The backend never had the key, so it cannot have reported it.
       done.report(key, result, false);
@@ -860,7 +1067,7 @@ impl<B: IoBackend> Tracked<B> {
     // backend lowered for the operation there.
     let slot = self.claim(id);
     self.arenas[slot].reset();
-    self.start(slot, op, Keep::new(), false);
+    self.start_with_hints(slot, op, SubmitHints::default(), Keep::new(), false);
   }
 
   /// Asks for operation `id` to finish early.
@@ -915,6 +1122,7 @@ impl<B: IoBackend> Tracked<B> {
       registration_id: id,
       result,
       cancelled: false,
+      more: false,
       _keep: Keep::new(),
     });
   }

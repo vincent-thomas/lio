@@ -64,7 +64,7 @@ pub use pid::Pid;
 
 use crate::backend::op::socket_addr_into_buf;
 use crate::{IoBufMutVec, IoBufVec};
-use resource::AsResource;
+use resource::{AsDescriptor, AsResource, DirectResource};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -145,13 +145,31 @@ pub fn socket(
   Io::from_op(ops::Socket::new(domain, ty, proto))
 }
 
+/// Creates a new ring-local [`DirectResource`] socket (falling back to an OS
+/// socket on backends without a fixed-file table).
+#[inline]
+pub fn socket_direct(
+  domain: SockDomain,
+  ty: SockType,
+  proto: SockProto,
+) -> Io<ops::SocketDirect> {
+  Io::from_op(ops::SocketDirect::new(domain, ty, proto))
+}
+
+/// Asynchronously closes a [`DirectResource`] if this handle is its last
+/// reference.
+#[inline]
+pub fn close(res: DirectResource) -> Io<ops::CloseDirect> {
+  Io::from_op(ops::CloseDirect::new(res))
+}
+
 /// Reads into one or more owned buffers.
 #[inline]
-pub fn read<B>(res: &impl AsResource, buf: B) -> Io<ops::Read<B>>
+pub fn read<B>(res: &impl AsDescriptor, buf: B) -> Io<ops::Read<B>>
 where
   B: IoBufMutVec + Send + Sync + 'static,
 {
-  Io::from_op(ops::Read::new(res.as_resource().clone(), buf, None))
+  Io::from_op(ops::Read::new(res.to_descriptor(), buf, None))
 }
 
 /// Reads into one or more owned buffers from a fixed offset.
@@ -161,25 +179,25 @@ where
 /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) without reading.
 #[inline]
 pub fn read_at<B>(
-  res: &impl AsResource,
+  res: &impl AsDescriptor,
   buf: B,
   offset: u64,
 ) -> Io<ops::Read<B>>
 where
   B: IoBufMutVec + Send + Sync + 'static,
 {
-  Io::from_op(ops::Read::new(res.as_resource().clone(), buf, Some(offset)))
+  Io::from_op(ops::Read::new(res.to_descriptor(), buf, Some(offset)))
 }
 
 /// Writes one or more owned buffers.
 ///
 /// Equivalent to the [`write(2)`](https://man7.org/linux/man-pages/man2/write.2.html) syscall.
 #[inline]
-pub fn write<B>(res: &impl AsResource, buf: B) -> Io<ops::Write<B>>
+pub fn write<B>(res: &impl AsDescriptor, buf: B) -> Io<ops::Write<B>>
 where
   B: IoBufVec + Send + Sync + 'static,
 {
-  Io::from_op(ops::Write::new(res.as_resource().clone(), buf, None))
+  Io::from_op(ops::Write::new(res.to_descriptor(), buf, None))
 }
 
 /// Writes one or more owned buffers at a fixed offset.
@@ -191,22 +209,22 @@ where
 /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) without writing.
 #[inline]
 pub fn write_at<B>(
-  res: &impl AsResource,
+  res: &impl AsDescriptor,
   buf: B,
   offset: u64,
 ) -> Io<ops::Write<B>>
 where
   B: IoBufVec + Send + Sync + 'static,
 {
-  Io::from_op(ops::Write::new(res.as_resource().clone(), buf, Some(offset)))
+  Io::from_op(ops::Write::new(res.to_descriptor(), buf, Some(offset)))
 }
 
 /// Synchronizes a resource to stable storage (data and metadata).
 ///
 /// Equivalent to the `fsync(2)` syscall.
 #[inline]
-pub fn fsync(res: &impl AsResource) -> Io<ops::Fsync> {
-  Io::from_op(ops::Fsync::new(res.as_resource().clone(), false))
+pub fn fsync(res: &impl AsDescriptor) -> Io<ops::Fsync> {
+  Io::from_op(ops::Fsync::new(res.to_descriptor(), false))
 }
 
 /// Synchronizes a resource's data to stable storage.
@@ -214,8 +232,8 @@ pub fn fsync(res: &impl AsResource) -> Io<ops::Fsync> {
 /// Equivalent to the `fdatasync(2)` syscall where the platform distinguishes
 /// it from `fsync(2)`.
 #[inline]
-pub fn fdatasync(res: &impl AsResource) -> Io<ops::Fsync> {
-  Io::from_op(ops::Fsync::new(res.as_resource().clone(), true))
+pub fn fdatasync(res: &impl AsDescriptor) -> Io<ops::Fsync> {
+  Io::from_op(ops::Fsync::new(res.to_descriptor(), true))
 }
 
 /// Truncates or extends an open file to `len` bytes.
@@ -226,8 +244,8 @@ pub fn fdatasync(res: &impl AsResource) -> Io<ops::Fsync> {
 /// `len` above `i64::MAX` completes with
 /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) without resizing.
 #[inline]
-pub fn ftruncate(res: &impl AsResource, len: u64) -> Io<ops::Ftruncate> {
-  Io::from_op(ops::Ftruncate::new(res.as_resource().clone(), len))
+pub fn ftruncate(res: &impl AsDescriptor, len: u64) -> Io<ops::Ftruncate> {
+  Io::from_op(ops::Ftruncate::new(res.to_descriptor(), len))
 }
 
 /// Updates access and modification timestamps on an open file descriptor.
@@ -278,7 +296,7 @@ pub fn utimensat(
 /// Receives into one or more owned buffers from a socket resource.
 #[inline]
 pub fn recv<B>(
-  res: &impl AsResource,
+  res: &impl AsDescriptor,
   buf: B,
   flags: Option<RecvFlags>,
 ) -> Io<ops::Recv<B>>
@@ -286,7 +304,7 @@ where
   B: IoBufMutVec + Send + Sync + 'static,
 {
   Io::from_op(ops::Recv::new(
-    res.as_resource().clone(),
+    res.to_descriptor(),
     buf,
     flags.unwrap_or(RecvFlags::empty()),
   ))
@@ -295,7 +313,7 @@ where
 /// Sends one or more owned buffers through a socket resource.
 #[inline]
 pub fn send<B>(
-  res: &impl AsResource,
+  res: &impl AsDescriptor,
   buf: B,
   flags: Option<SendFlags>,
 ) -> Io<ops::Send<B>>
@@ -303,7 +321,7 @@ where
   B: IoBufVec + Send + Sync + 'static,
 {
   Io::from_op(ops::Send::new(
-    res.as_resource().clone(),
+    res.to_descriptor(),
     buf,
     None,
     flags.unwrap_or(SendFlags::empty()),
@@ -315,7 +333,7 @@ where
 /// Equivalent to the [`recvfrom(2)`](https://man7.org/linux/man-pages/man2/recvfrom.2.html) syscall.
 #[inline]
 pub fn recvfrom<B>(
-  res: &impl AsResource,
+  res: &impl AsDescriptor,
   buf: B,
   flags: Option<RecvFlags>,
 ) -> Io<ops::RecvFrom<B>>
@@ -323,7 +341,7 @@ where
   B: IoBufMutVec + Send + Sync + 'static,
 {
   Io::from_op(ops::RecvFrom::new(
-    res.as_resource().clone(),
+    res.to_descriptor(),
     buf,
     flags.unwrap_or(RecvFlags::empty()),
   ))
@@ -331,44 +349,63 @@ where
 
 /// Accepts a single incoming connection from a listening socket.
 #[inline]
-pub fn accept(res: &impl AsResource) -> Io<ops::Accept> {
-  Io::from_op(ops::Accept::new(res.as_resource().clone()))
+pub fn accept(res: &impl AsDescriptor) -> Io<ops::Accept> {
+  Io::from_op(ops::Accept::new(res.to_descriptor()))
+}
+
+/// Accepts a single incoming connection into a ring-local [`DirectResource`]
+/// (falling back to an OS socket on backends without a fixed-file table).
+#[inline]
+pub fn accept_direct(res: &impl AsDescriptor) -> Io<ops::AcceptDirect> {
+  Io::from_op(ops::AcceptDirect::new(res.to_descriptor()))
+}
+
+/// Continuously accepts incoming connections into ring-local
+/// [`DirectResource`] handles.
+///
+/// Uses `io_uring` multishot accept with kernel-allocated fixed file slots on
+/// Linux 5.19+, and falls back to repeated [`accept_direct`] on other backends.
+#[inline]
+pub fn accept_multi_direct(
+  res: &impl AsDescriptor,
+) -> IoStream<ops::AcceptMultiDirect> {
+  IoStream::from_op(ops::AcceptMultiDirect::new(res.to_descriptor()))
 }
 
 /// Accepts a single incoming connection from a UNIX-domain listening socket, with the peer's address.
 #[inline]
-pub fn accept_unix(res: &impl AsResource) -> Io<ops::AcceptUnix> {
-  Io::from_op(ops::AcceptUnix::new(res.as_resource().clone()))
+pub fn accept_unix(res: &impl AsDescriptor) -> Io<ops::AcceptUnix> {
+  Io::from_op(ops::AcceptUnix::new(res.to_descriptor()))
 }
 
 /// Connects a socket resource to a remote address.
 #[inline]
-pub fn connect(res: &impl AsResource, addr: SocketAddr) -> Io<ops::Connect> {
+pub fn connect(res: &impl AsDescriptor, addr: SocketAddr) -> Io<ops::Connect> {
   Io::from_op(ops::Connect::new(
-    res.as_resource().clone(),
+    res.to_descriptor(),
     socket_addr_into_buf(addr),
   ))
 }
 
 /// Binds a socket resource to a local address.
 #[inline]
-pub fn bind(res: &impl AsResource, addr: SocketAddr) -> Io<ops::Bind> {
-  Io::from_op(ops::Bind::new(
-    res.as_resource().clone(),
-    socket_addr_into_buf(addr),
-  ))
+pub fn bind(res: &impl AsDescriptor, addr: SocketAddr) -> Io<ops::Bind> {
+  Io::from_op(ops::Bind::new(res.to_descriptor(), socket_addr_into_buf(addr)))
 }
 
 /// Marks a socket resource as listening.
 #[inline]
-pub fn listen(res: &impl AsResource, backlog: i32) -> Io<ops::Listen> {
-  Io::from_op(ops::Listen::new(res.as_resource().clone(), backlog))
+pub fn listen(res: &impl AsDescriptor, backlog: i32) -> Io<ops::Listen> {
+  Io::from_op(ops::Listen::new(res.to_descriptor(), backlog))
 }
 
 /// Shuts down part or all of a socket connection.
 #[inline]
-pub fn shutdown(res: &impl AsResource, how: ShutdownHow) -> Io<ops::Shutdown> {
-  Io::from_op(ops::Shutdown::new(res.as_resource().clone(), how))
+pub fn shutdown(
+  res: &impl AsDescriptor,
+  how: ShutdownHow,
+) -> Io<ops::Shutdown> {
+  Io::from_op(ops::Shutdown::new(res.to_descriptor(), how))
 }
 
 /// Opens a file relative to a directory file descriptor.
@@ -380,6 +417,23 @@ pub fn openat(
   mode: FileMode,
 ) -> Io<ops::OpenAt> {
   Io::from_op(ops::OpenAt::new(
+    dir_res.as_resource().clone(),
+    path,
+    flags,
+    mode,
+  ))
+}
+
+/// Opens a file relative to a directory into a ring-local [`DirectResource`]
+/// (falling back to an OS descriptor on backends without a fixed-file table).
+#[inline]
+pub fn openat_direct(
+  dir_res: &impl AsResource,
+  path: std::ffi::CString,
+  flags: OpenFlags,
+  mode: FileMode,
+) -> Io<ops::OpenAtDirect> {
+  Io::from_op(ops::OpenAtDirect::new(
     dir_res.as_resource().clone(),
     path,
     flags,
@@ -519,7 +573,7 @@ pub fn spawn(
 /// ```
 #[inline]
 pub fn sendto<B>(
-  res: &impl AsResource,
+  res: &impl AsDescriptor,
   buf: B,
   addr: SocketAddr,
   flags: Option<SendFlags>,
@@ -528,7 +582,7 @@ where
   B: IoBufVec + Send + Sync + 'static,
 {
   Io::from_op(ops::Send::new(
-    res.as_resource().clone(),
+    res.to_descriptor(),
     buf,
     Some(addr),
     flags.unwrap_or(SendFlags::empty()),

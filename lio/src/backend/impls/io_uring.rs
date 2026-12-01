@@ -10,24 +10,26 @@ use std::time::{Duration, Instant};
 
 use bumpalo::Bump;
 use lio_uring::{
-  Entry, Errno, LioUring, SqeFlags,
+  Entry, Errno, KernelTimespec, LioUring, SqeFlags,
   operation::{
-    Accept, AsyncCancel, Bind, Connect, Fsync, FsyncFlags, Ftruncate, Listen,
-    Nop, OpenAt, Read, Readv, Recv, RecvMsg, Send, SendMsg, Shutdown, Socket,
-    Write, Writev,
+    Accept, AcceptMulti, AsyncCancel, Bind, Close, Connect, Fsync, FsyncFlags,
+    Ftruncate, LinkTimeout, Listen, MkDirAt, Nop, OpenAt, Read, Readv, Recv,
+    RecvMsg, RenameAt, Send, SendMsg, Shutdown, Socket, Statx, UnlinkAt, Write,
+    Writev,
   },
 };
 
 use crate::backend::{
-  Attempted, Done, IoBackend, Offered, OpKey, PerOp, Queued, Started,
+  Attempted, Done, IoBackend, LinkFlag, Offered, OpKey, PerOp, Queued, Started,
+  SubmitHints,
   impls::{
     iovec::{NativeIovecs, fill_iovecs},
     unix_ops,
     unix_stat::{file_type_from_dirent_dtype, file_type_from_mode},
   },
   op::{
-    DirEntryRef, FileTime, Op, ReadDirResult, is_valid_file_offset,
-    is_valid_file_time,
+    DirEntryRef, FileStat, FileTime, Op, ReadDirResult, StatTarget, UnlinkKind,
+    is_valid_file_offset, is_valid_file_time,
   },
 };
 
@@ -40,6 +42,10 @@ const STATX_BASIC_STATS: u32 = 0x0000_07ff;
 /// operations, and no operation's key is this value: its slot would be
 /// `u32::MAX - 1`.
 const CANCEL_USER_DATA: u64 = u64::MAX - 1;
+/// High-32-bit tag for fire-and-forget direct slot closes (e.g. on
+/// `DirectResource` drop). The low 32 bits store the fixed slot index.
+const DIRECT_CLOSE_TAG: u64 = 0xFFFF_FFFE_0000_0000;
+const DIRECT_CLOSE_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 /// How long dropping the backend waits for cancelled operations to finish.
 /// Requests parked on readiness (accept, socket reads) are cancelled at
 /// once; this only bounds I/O a kernel worker is still busy with.
@@ -57,22 +63,40 @@ mod try_tests;
 /// Owned resources an in-flight ring request must keep alive until completion.
 #[derive(Debug)]
 enum PendingKeep {
-  /// No owned resources (e.g. `Socket`).
+  /// No owned resources (e.g. `Socket`, `LinkTimeout`).
   None,
+  /// An explicit `CloseDirect` request (never cancelled so slots do not leak).
+  CloseDirect,
   /// Keeps a file or socket descriptor open until the kernel reports completion.
   Resource { _resource: crate::api::resource::Resource },
   /// Keeps the directory descriptor and path buffer alive for `OpenAt`.
-  OpenAt { _dir_fd: crate::api::resource::Resource, _path: std::ffi::CString },
+  OpenAt {
+    _dir_fd: crate::api::resource::Resource,
+    _path: std::ffi::CString,
+    direct: bool,
+  },
+  /// Keeps directory descriptor and path buffer alive for `UnlinkAt`/`MkdirAt`.
+  Path { _dir_fd: crate::api::resource::Resource, _path: std::ffi::CString },
+  /// Keeps descriptors and path buffers alive for `RenameAt`.
+  Rename {
+    _old_dir: crate::api::resource::Resource,
+    _old_path: std::ffi::CString,
+    _new_dir: crate::api::resource::Resource,
+    _new_path: std::ffi::CString,
+  },
+  /// Keeps target resources alive for ring-submitted `Statx`.
+  Stat { _target: StatTarget },
 }
 
 impl PendingKeep {
-  fn take(op: &mut Op) -> Self {
+  fn take(op: &mut Op, direct: bool) -> Self {
     match mem::replace(op, Op::Nop) {
       Op::Read { fd, .. }
       | Op::Write { fd, .. }
       | Op::Recv { fd, .. }
       | Op::Send { fd, .. }
       | Op::Accept { fd, .. }
+      | Op::AcceptMulti { fd, .. }
       | Op::Connect { fd, .. }
       | Op::Bind { fd, .. }
       | Op::Listen { fd, .. }
@@ -80,9 +104,22 @@ impl PendingKeep {
       | Op::Fsync { fd, .. }
       | Op::Ftruncate { fd, .. } => Self::Resource { _resource: fd },
       Op::OpenAt { dir_fd, path, .. } => {
-        Self::OpenAt { _dir_fd: dir_fd, _path: path }
+        Self::OpenAt { _dir_fd: dir_fd, _path: path, direct }
       }
-      Op::Socket { .. } => Self::None,
+      Op::UnlinkAt { dir_fd, path, .. } | Op::MkdirAt { dir_fd, path, .. } => {
+        Self::Path { _dir_fd: dir_fd, _path: path }
+      }
+      Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path } => {
+        Self::Rename {
+          _old_dir: old_dir_fd,
+          _old_path: old_path,
+          _new_dir: new_dir_fd,
+          _new_path: new_path,
+        }
+      }
+      Op::Stat { target, .. } => Self::Stat { _target: target },
+      Op::CloseDirect { .. } => Self::CloseDirect,
+      Op::Nop | Op::Socket { .. } | Op::LinkTimeout { .. } => Self::None,
       other => {
         unreachable!("unexpected op reached io_uring pending table: {other:?}")
       }
@@ -268,6 +305,12 @@ impl NativeSocketState {
   }
 }
 
+#[derive(Debug)]
+struct NativeStatxState {
+  statx: lio_uring::statx,
+  out: NonNull<FileStat>,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum LoweredState {
   Plain,
@@ -284,6 +327,10 @@ enum LoweredState {
   Socket(NonNull<NativeSocketState>),
   /// Performed on this thread: see `stat_here`.
   Stat,
+  /// Ring-submitted `IORING_OP_STATX` (for fixed fds or linked chains).
+  Statx(NonNull<NativeStatxState>),
+  /// Ring-submitted `IORING_OP_LINK_TIMEOUT` timespec in the step arena.
+  LinkTimeout(NonNull<KernelTimespec>),
   /// Read in place: a `CString` keeps its bytes where they are when it
   /// moves, and the operation that holds it is kept until the kernel
   /// reports the request.
@@ -291,36 +338,40 @@ enum LoweredState {
 }
 
 impl LoweredState {
+  fn lower_rw_in<B: crate::backend::op::ByteSpan>(
+    iovecs: NonNull<B>,
+    iov_count: usize,
+    arena: &Bump,
+    single_rw: bool,
+  ) -> io::Result<Self> {
+    if single_rw && iov_count == 1 {
+      // SAFETY: validated single buffer descriptor stays live until completion.
+      let buf = unsafe { iovecs.as_ref() };
+      if buf.bytes_len() <= u32::MAX as usize {
+        return Ok(Self::SingleRw {
+          ptr: buf.bytes_ptr(),
+          len: buf.bytes_len() as u32,
+        });
+      }
+    }
+    let state = NativeRwState::from_raws(iovecs, iov_count)
+      .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    Ok(Self::Rw(NonNull::from(arena.alloc(state))))
+  }
+
   fn lower_in(
     op: &Op,
+    hints: SubmitHints,
     arena: &Bump,
     single_socket: bool,
     single_rw: bool,
   ) -> io::Result<Self> {
     Ok(match op {
       Op::Read { iovecs, iov_count, .. } => {
-        if single_rw && *iov_count == 1 {
-          // SAFETY: validated single buffer descriptor stays live until completion.
-          let buf = unsafe { iovecs.as_ref() };
-          if buf.len <= u32::MAX as usize {
-            return Ok(Self::SingleRw { ptr: buf.ptr, len: buf.len as u32 });
-          }
-        }
-        let state = NativeRwState::from_raws(*iovecs, *iov_count)
-          .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-        Self::Rw(NonNull::from(arena.alloc(state)))
+        Self::lower_rw_in(*iovecs, *iov_count, arena, single_rw)?
       }
       Op::Write { iovecs, iov_count, .. } => {
-        if single_rw && *iov_count == 1 {
-          // SAFETY: validated single buffer descriptor stays live until completion.
-          let buf = unsafe { iovecs.as_ref() };
-          if buf.len <= u32::MAX as usize {
-            return Ok(Self::SingleRw { ptr: buf.ptr, len: buf.len as u32 });
-          }
-        }
-        let state = NativeRwState::from_raws(*iovecs, *iov_count)
-          .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-        Self::Rw(NonNull::from(arena.alloc(state)))
+        Self::lower_rw_in(*iovecs, *iov_count, arena, single_rw)?
       }
       Op::Recv { msg, .. } => {
         // The non-vectored opcode needs no native msghdr or iovec storage.
@@ -360,7 +411,23 @@ impl LoweredState {
       Op::Connect { addr, .. } | Op::Bind { addr, .. } => Self::Socket(
         NonNull::from(arena.alloc(NativeSocketState::from_addr(addr)?)),
       ),
-      Op::Stat { .. } => Self::Stat,
+      Op::Stat { out, .. } => {
+        if hints.is_plain() {
+          Self::Stat
+        } else {
+          // SAFETY: zeroed `statx` is valid scratch storage before kernel writes it.
+          let state =
+            NativeStatxState { statx: unsafe { mem::zeroed() }, out: *out };
+          Self::Statx(NonNull::from(arena.alloc(state)))
+        }
+      }
+      Op::LinkTimeout { duration } => {
+        let ts = KernelTimespec {
+          tv_sec: duration.as_secs().min(i64::MAX as u64) as i64,
+          tv_nsec: i64::from(duration.subsec_nanos()),
+        };
+        Self::LinkTimeout(NonNull::from(arena.alloc(ts)))
+      }
       Op::OpenAt { .. }
       | Op::UnlinkAt { .. }
       | Op::MkdirAt { .. }
@@ -370,16 +437,18 @@ impl LoweredState {
     })
   }
 
-  fn create_entry(self, op: &Op) -> Entry {
+  fn create_entry(self, op: &Op, hints: SubmitHints) -> Entry {
     match self {
-      Self::Plain => IoUring::create_plain_entry(op),
+      Self::Plain => IoUring::create_plain_entry(op, hints),
       Self::SingleRw { ptr, len } => match op {
         // `ReadFlags` has no flags yet, so there are none to apply.
-        Op::Read { fd, offset, .. } => Read::new(fd.as_raw_fd(), ptr, len)
-          .offset(IoUring::io_offset(*offset))
-          .build(),
+        Op::Read { fd, offset, .. } => {
+          Read::new(IoUring::sqe_fd(fd, hints), ptr, len)
+            .offset(IoUring::io_offset(*offset))
+            .build()
+        }
         Op::Write { fd, offset, flags, .. } => {
-          Write::new(fd.as_raw_fd(), ptr.cast_const(), len)
+          Write::new(IoUring::sqe_fd(fd, hints), ptr.cast_const(), len)
             .offset(IoUring::io_offset(*offset))
             .rw_flags(crate::backend::native::write_flags(*flags))
             .build()
@@ -388,12 +457,12 @@ impl LoweredState {
       },
       Self::SingleMsg { ptr, len } => match op {
         Op::Recv { fd, flags, .. } => {
-          Recv::new(fd.as_raw_fd(), ptr.as_ptr(), len)
+          Recv::new(IoUring::sqe_fd(fd, hints), ptr.as_ptr(), len)
             .flags(crate::backend::native::recv_flags(*flags))
             .build()
         }
         Op::Send { fd, flags, .. } => {
-          Send::new(fd.as_raw_fd(), ptr.as_ptr(), len)
+          Send::new(IoUring::sqe_fd(fd, hints), ptr.as_ptr(), len)
             .flags(crate::backend::native::send_flags(*flags))
             .build()
         }
@@ -402,22 +471,46 @@ impl LoweredState {
       Self::Rw(state) => {
         // SAFETY: `state` points into the bump arena backing this lowered op
         // and remains valid until submission finishes.
-        IoUring::create_rw_entry(op, unsafe { state.as_ref() })
+        IoUring::create_rw_entry(op, hints, unsafe { state.as_ref() })
       }
       Self::Msg(state) => {
         // SAFETY: `state` points into the bump arena backing this lowered op
         // and remains valid until submission finishes.
-        IoUring::create_msg_entry(op, unsafe { state.as_ref() })
+        IoUring::create_msg_entry(op, hints, unsafe { state.as_ref() })
       }
       Self::Socket(state) => {
         // SAFETY: `state` points into the bump arena backing this lowered op
         // and remains valid until submission finishes.
-        IoUring::create_socket_entry(op, unsafe { state.as_ref() })
+        IoUring::create_socket_entry(op, hints, unsafe { state.as_ref() })
       }
       Self::Stat => {
-        unreachable!("a stat is performed on this thread, not on the ring")
+        unreachable!(
+          "a plain stat is performed on this thread, not on the ring"
+        )
       }
-      Self::Path => IoUring::create_path_entry(op),
+      Self::Statx(mut state) => {
+        let Op::Stat { target, .. } = op else {
+          unreachable!("statx requires stat op");
+        };
+        let (dir_fd, path, flags) = match target {
+          StatTarget::Path { dir_fd, path, follow_symlinks } => {
+            let flags =
+              if *follow_symlinks { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+            (IoUring::sqe_fd(dir_fd, hints), path.as_ptr(), flags)
+          }
+          StatTarget::Fd { fd } => {
+            (IoUring::sqe_fd(fd, hints), c"".as_ptr(), libc::AT_EMPTY_PATH)
+          }
+        };
+        // SAFETY: `state` lives in the step arena until the op completes.
+        let statx_ptr = unsafe { &raw mut state.as_mut().statx };
+        Statx::new(dir_fd, path, statx_ptr)
+          .flags(flags)
+          .mask(STATX_BASIC_STATS)
+          .build()
+      }
+      Self::LinkTimeout(ts) => LinkTimeout::new(ts.as_ptr()).build(),
+      Self::Path => IoUring::create_path_entry(op, hints),
     }
   }
 
@@ -426,6 +519,12 @@ impl LoweredState {
       return;
     }
     match self {
+      Self::Statx(state) => {
+        // SAFETY: `state` points to the completed `statx` buffer in the arena,
+        // and `state.out` is caller-provided writable storage.
+        let state = unsafe { state.as_ref() };
+        unsafe { *state.out.as_ptr() = file_stat_from_statx(&state.statx) };
+      }
       Self::Socket(state) => {
         // SAFETY: `state` points to the still-live lowered socket state for
         // this completion.
@@ -473,6 +572,76 @@ impl LoweredState {
   }
 }
 
+/// Ring-local registered fixed-file table partitioned into:
+/// - `[0 .. alloc_count)`: kernel-managed `IORING_FILE_INDEX_ALLOC` range
+///   (`AcceptMulti`).
+/// - `[alloc_count .. total)`: caller-managed pool (`DirectResource`,
+///   `cx.chain()`).
+///
+/// Keeping the kernel-allocated range at the bottom prevents Linux's
+/// `io_file_bitmap_set` `alloc_hint = slot + 1` update (on explicit installs
+/// in `[alloc_count .. total)`) from colliding with caller-managed slots:
+/// `alloc_hint >= file_alloc_end` wraps cleanly back to `0`.
+#[derive(Default)]
+struct FixedFiles {
+  enabled: bool,
+  alloc_range_enabled: bool,
+  alloc_count: u32,
+  free_slots: Vec<u32>,
+}
+
+impl FixedFiles {
+  fn init(&mut self, ring: &mut LioUring, cap: usize) {
+    self.enabled = false;
+    self.alloc_range_enabled = false;
+    self.alloc_count = 0;
+    self.free_slots.clear();
+
+    let half = cap.clamp(256, 16_384);
+    let total = half * 2;
+    let empty = vec![-1i32; total];
+    if ring.register_files(&empty).is_ok() {
+      self.enabled = true;
+      self.alloc_count = half as u32;
+      self.free_slots = (self.alloc_count..total as u32).rev().collect();
+      self.alloc_range_enabled =
+        ring.register_file_alloc_range(0, self.alloc_count).is_ok();
+    }
+  }
+
+  #[inline]
+  fn alloc(&mut self) -> Option<u32> {
+    self.free_slots.pop()
+  }
+
+  #[inline]
+  fn release(&mut self, slot: u32) {
+    if self.enabled && slot >= self.alloc_count {
+      self.free_slots.push(slot);
+    }
+  }
+
+  fn schedule_close(
+    &mut self,
+    ring: &mut LioUring,
+    needs_submit: &mut bool,
+    slot: u32,
+  ) {
+    if !self.enabled {
+      return;
+    }
+    if ring.sq_space_left() == 0 && ring.submit().is_err() {
+      return;
+    }
+    let entry = Close::new(0).file_index(Some(slot)).build();
+    let user_data = DIRECT_CLOSE_TAG | u64::from(slot);
+    // SAFETY: a direct close references no user memory.
+    if unsafe { ring.push(entry, user_data) }.is_ok() {
+      *needs_submit = true;
+    }
+  }
+}
+
 #[derive(Default)]
 pub struct IoUring {
   ring: Option<LioUring>,
@@ -481,6 +650,8 @@ pub struct IoUring {
   single_rw: bool,
   ftruncate_supported: bool,
   deferred_completions: bool,
+  /// Ring-local fixed-file slot allocator and kernel alloc range.
+  fixed: FixedFiles,
   /// The requests the ring has, by the key that is their `user_data`.
   pending: PerOp<PendingOp>,
   /// Which operations are worth trying on this thread: see `try_here`.
@@ -760,16 +931,24 @@ impl IoUring {
       }
       match self.ring().wait_timeout(remaining.min(Duration::from_millis(100)))
       {
-        Ok(Some(completion)) => {
-          self.reap(completion.user_data(), completion.result(), None)
-        }
+        Ok(Some(completion)) => self.reap(
+          completion.user_data(),
+          completion.result(),
+          completion.has_more(),
+          None,
+        ),
         Ok(None) => continue,
         Err(_) => break,
       }
       // Bounded by the requests in flight: each pass takes one completion,
       // and nothing is submitted until it stops.
       while let Ok(Some(completion)) = self.ring().try_wait() {
-        self.reap(completion.user_data(), completion.result(), None);
+        self.reap(
+          completion.user_data(),
+          completion.result(),
+          completion.has_more(),
+          None,
+        );
       }
     }
 
@@ -783,8 +962,22 @@ impl IoUring {
   /// Takes one completion of the ring. `done` is `None` when the backend is
   /// being dropped: nobody is left to report to.
   #[inline]
-  fn reap(&mut self, user_data: u64, result: i32, done: Option<&mut Done<'_>>) {
-    Self::reap_in(&mut self.pending, &mut self.tries, user_data, result, done);
+  fn reap(
+    &mut self,
+    user_data: u64,
+    result: i32,
+    has_more: bool,
+    done: Option<&mut Done<'_>>,
+  ) {
+    Self::reap_in(
+      &mut self.pending,
+      &mut self.tries,
+      &mut self.fixed,
+      user_data,
+      result,
+      has_more,
+      done,
+    );
   }
 
   /// [`reap`](Self::reap), with the ring borrowed elsewhere.
@@ -792,21 +985,38 @@ impl IoUring {
   fn reap_in(
     pending: &mut PerOp<PendingOp>,
     tries: &mut Tries,
+    fixed: &mut FixedFiles,
     user_data: u64,
     result: i32,
+    has_more: bool,
     done: Option<&mut Done<'_>>,
   ) {
     if user_data == CANCEL_USER_DATA {
       // The cancelled operation reports through its own completion.
       return;
     }
+    if (user_data & DIRECT_CLOSE_MASK) == DIRECT_CLOSE_TAG {
+      fixed.release(user_data as u32);
+      return;
+    }
     let key = OpKey::from_u64(user_data);
+    if has_more {
+      if !pending.contains(key) {
+        return;
+      }
+      if let Some(done) = done {
+        // SAFETY: multishot operation stays in flight; `result` is the
+        // kernel's intermediate completion value.
+        unsafe { done.more(key, result as isize) };
+      }
+      return;
+    }
     let Some(pending) = pending.take(key) else {
       return;
     };
     pending.lowered.finalize(result);
-    // Only an open whose try failed goes on the ring: see `Tries`.
-    if matches!(pending.keep, PendingKeep::OpenAt { .. }) {
+    // Only a non-direct open whose try failed goes on the ring: see `Tries`.
+    if matches!(pending.keep, PendingKeep::OpenAt { direct: false, .. }) {
       tries.opened(result as isize, true);
     }
     let Some(done) = done else {
@@ -1099,54 +1309,113 @@ impl IoUring {
     }
   }
 
-  fn create_path_entry(op: &Op) -> Entry {
+  #[inline]
+  fn sqe_fd(
+    fd: &crate::api::resource::Resource,
+    hints: SubmitHints,
+  ) -> std::os::fd::RawFd {
+    hints
+      .fixed_fd
+      .map_or_else(|| fd.as_raw_fd(), |slot| slot as std::os::fd::RawFd)
+  }
+
+  fn sqe_flags_for(op: &Op, hints: SubmitHints) -> SqeFlags {
+    let mut flags = SqeFlags::NONE;
+    if hints.fixed_fd.is_some()
+      && !matches!(
+        op,
+        Op::CloseDirect { .. } | Op::Socket { .. } | Op::LinkTimeout { .. }
+      )
+    {
+      flags = flags | SqeFlags::FIXED_FILE;
+    }
+    match hints.link {
+      LinkFlag::None => {}
+      LinkFlag::Soft => flags = flags | SqeFlags::IO_LINK,
+      LinkFlag::Hard => flags = flags | SqeFlags::IO_HARDLINK,
+    }
+    if hints.cqe_skip_success {
+      flags = flags | SqeFlags::CQE_SKIP_SUCCESS;
+    }
+    // A plain open reaches the ring only when its try missed the kernel's
+    // path cache (see `Tries`). Handing it directly to io-wq avoids a second
+    // cached lookup.
+    if hints.force_async
+      || (hints.is_plain() && matches!(op, Op::OpenAt { .. }))
+    {
+      flags = flags | SqeFlags::ASYNC;
+    }
+    flags
+  }
+
+  fn create_path_entry(op: &Op, hints: SubmitHints) -> Entry {
     match op {
       Op::OpenAt { dir_fd, path, flags, mode } => {
-        OpenAt::new(dir_fd.as_raw_fd(), path.as_ptr())
-          // Invalid flags were rejected by `validate_op`.
-          .flags(crate::backend::native::open_flags(*flags).unwrap_or(0))
+        // Invalid flags were rejected by `validate_op`. Direct fixed files
+        // have no process fd table entry, so the kernel rejects `O_CLOEXEC`
+        // with `EINVAL` when `file_index` is set.
+        let mut raw_flags =
+          crate::backend::native::open_flags(*flags).unwrap_or(0);
+        let mut open = OpenAt::new(Self::sqe_fd(dir_fd, hints), path.as_ptr());
+        if let Some(slot) = hints.target_slot {
+          raw_flags &= !libc::O_CLOEXEC;
+          open = open.file_index(Some(slot));
+        }
+        open
+          .flags(raw_flags)
           .mode(crate::backend::native::file_mode(*mode))
           .build()
       }
-      // `path_here` performs every other path operation before it would
-      // reach the ring.
-      _ => unreachable!("only an open reaches the ring as a path operation"),
+      Op::UnlinkAt { dir_fd, path, kind } => {
+        let flags = match kind {
+          UnlinkKind::File => 0,
+          UnlinkKind::Directory => libc::AT_REMOVEDIR,
+        };
+        UnlinkAt::new(Self::sqe_fd(dir_fd, hints), path.as_ptr())
+          .flags(flags)
+          .build()
+      }
+      Op::MkdirAt { dir_fd, path, mode } => {
+        MkDirAt::new(Self::sqe_fd(dir_fd, hints), path.as_ptr())
+          .mode(crate::backend::native::file_mode(*mode))
+          .build()
+      }
+      Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path } => {
+        RenameAt::new(
+          old_dir_fd.as_raw_fd(),
+          old_path.as_ptr(),
+          new_dir_fd.as_raw_fd(),
+          new_path.as_ptr(),
+        )
+        .build()
+      }
+      _ => unreachable!("unexpected path op reached io_uring ring"),
     }
   }
 
-  fn create_plain_entry(op: &Op) -> Entry {
+  fn create_plain_entry(op: &Op, hints: SubmitHints) -> Entry {
     match op {
       Op::Nop => Nop::new().build(),
-      Op::OpenAt { .. }
-      | Op::UnlinkAt { .. }
-      | Op::RenameAt { .. }
-      | Op::MkdirAt { .. }
-      | Op::LinkAt { .. } => {
-        unreachable!("path operations must use create_path_entry")
-      }
       Op::Socket { domain, ty, proto } => {
         let Ok((domain, ty, proto)) =
           crate::backend::impls::sockaddr::socket_to_raw(*domain, *ty, *proto)
         else {
           unreachable!("socket op must be validated before entry creation");
         };
-        Socket::new(domain, ty, proto).build()
+        let mut sock = Socket::new(domain, ty, proto);
+        if let Some(slot) = hints.target_slot {
+          sock = sock.file_index(Some(slot));
+        }
+        sock.build()
       }
-      Op::Stat { .. } => {
-        unreachable!("lowered stat op must not use plain entry creation")
-      }
-      Op::ReadlinkAt { .. } | Op::GetCwd { .. } | Op::ReadDir { .. } => {
-        unreachable!("immediate-only op must not build an io_uring entry")
-      }
-      #[cfg(unix)]
-      Op::Spawn { .. } => {
-        unreachable!("immediate-only op must not build an io_uring entry")
-      }
-      Op::Bind { .. } => {
-        unreachable!("bind must build its entry from lowered socket state")
+      Op::CloseDirect { slot } => Close::new(0).file_index(Some(*slot)).build(),
+      Op::AcceptMulti { fd, direct } => {
+        AcceptMulti::new(Self::sqe_fd(fd, hints))
+          .allocate_file_index(*direct)
+          .build()
       }
       Op::Listen { fd, backlog } => {
-        Listen::new(fd.as_raw_fd(), *backlog).build()
+        Listen::new(Self::sqe_fd(fd, hints), *backlog).build()
       }
       Op::Shutdown { fd, how } => {
         let how = match how {
@@ -1154,40 +1423,61 @@ impl IoUring {
           crate::backend::op::ShutdownHow::Write => libc::SHUT_WR,
           crate::backend::op::ShutdownHow::Both => libc::SHUT_RDWR,
         };
-        Shutdown::new(fd.as_raw_fd(), how).build()
+        Shutdown::new(Self::sqe_fd(fd, hints), how).build()
       }
       Op::Fsync { fd, data_only } => {
-        let mut entry = Fsync::new(fd.as_raw_fd());
+        let mut entry = Fsync::new(Self::sqe_fd(fd, hints));
         if *data_only {
           entry = entry.flags(FsyncFlags::DATASYNC);
         }
         entry.build()
       }
-      Op::Ftruncate { fd, len } => Ftruncate::new(fd.as_raw_fd(), *len).build(),
-      Op::SetTimes { .. } => {
-        unreachable!("immediate-only op must not build an io_uring entry")
+      Op::Ftruncate { fd, len } => {
+        Ftruncate::new(Self::sqe_fd(fd, hints), *len).build()
       }
-      Op::Read { .. }
+      Op::OpenAt { .. }
+      | Op::UnlinkAt { .. }
+      | Op::RenameAt { .. }
+      | Op::MkdirAt { .. }
+      | Op::LinkAt { .. }
+      | Op::LinkTimeout { .. }
+      | Op::Stat { .. }
+      | Op::ReadlinkAt { .. }
+      | Op::GetCwd { .. }
+      | Op::ReadDir { .. }
+      | Op::Bind { .. }
+      | Op::SetTimes { .. }
+      | Op::Read { .. }
       | Op::Write { .. }
       | Op::Recv { .. }
       | Op::Send { .. }
       | Op::Accept { .. }
       | Op::Connect { .. } => {
-        unreachable!("lowered op must not use plain entry creation")
+        unreachable!("non-plain op must not use plain entry creation")
+      }
+      #[cfg(unix)]
+      Op::Spawn { .. } => {
+        unreachable!("immediate-only op must not build an io_uring entry")
       }
     }
   }
 
-  fn create_rw_entry(op: &Op, native_rw: &NativeRwState) -> Entry {
+  fn create_rw_entry(
+    op: &Op,
+    hints: SubmitHints,
+    native_rw: &NativeRwState,
+  ) -> Entry {
     match op {
       // `ReadFlags` has no flags yet, so there are none to apply.
-      Op::Read { fd, iov_count, offset, .. } => {
-        Readv::new(fd.as_raw_fd(), native_rw.iovecs.as_ptr(), *iov_count as u32)
-          .offset(Self::io_offset(*offset))
-          .build()
-      }
+      Op::Read { fd, iov_count, offset, .. } => Readv::new(
+        Self::sqe_fd(fd, hints),
+        native_rw.iovecs.as_ptr(),
+        *iov_count as u32,
+      )
+      .offset(Self::io_offset(*offset))
+      .build(),
       Op::Write { fd, iov_count, offset, flags, .. } => Writev::new(
-        fd.as_raw_fd(),
+        Self::sqe_fd(fd, hints),
         native_rw.iovecs.as_ptr(),
         *iov_count as u32,
       )
@@ -1198,16 +1488,20 @@ impl IoUring {
     }
   }
 
-  fn create_msg_entry(op: &Op, native_msg: &NativeMsgState) -> Entry {
+  fn create_msg_entry(
+    op: &Op,
+    hints: SubmitHints,
+    native_msg: &NativeMsgState,
+  ) -> Entry {
     match op {
       Op::Recv { fd, flags, .. } => RecvMsg::new(
-        fd.as_raw_fd(),
+        Self::sqe_fd(fd, hints),
         (&native_msg.hdr as *const libc::msghdr).cast_mut(),
       )
       .flags(crate::backend::native::recv_flags(*flags) as u32)
       .build(),
       Op::Send { fd, flags, .. } => {
-        SendMsg::new(fd.as_raw_fd(), &native_msg.hdr)
+        SendMsg::new(Self::sqe_fd(fd, hints), &native_msg.hdr)
           .flags(crate::backend::native::send_flags(*flags) as u32)
           .build()
       }
@@ -1215,24 +1509,33 @@ impl IoUring {
     }
   }
 
-  fn create_socket_entry(op: &Op, native_socket: &NativeSocketState) -> Entry {
+  fn create_socket_entry(
+    op: &Op,
+    hints: SubmitHints,
+    native_socket: &NativeSocketState,
+  ) -> Entry {
     match op {
-      Op::Accept { fd, .. } => Accept::new(
-        fd.as_raw_fd(),
-        (&native_socket.storage as *const libc::sockaddr_storage)
-          .cast_mut()
-          .cast(),
-        (&native_socket.len as *const libc::socklen_t).cast_mut(),
-      )
-      .build(),
+      Op::Accept { fd, .. } => {
+        let mut accept = Accept::new(
+          Self::sqe_fd(fd, hints),
+          (&native_socket.storage as *const libc::sockaddr_storage)
+            .cast_mut()
+            .cast(),
+          (&native_socket.len as *const libc::socklen_t).cast_mut(),
+        );
+        if let Some(slot) = hints.target_slot {
+          accept = accept.file_index(Some(slot));
+        }
+        accept.build()
+      }
       Op::Connect { fd, .. } => Connect::new(
-        fd.as_raw_fd(),
+        Self::sqe_fd(fd, hints),
         (&native_socket.storage as *const libc::sockaddr_storage).cast(),
         native_socket.len,
       )
       .build(),
       Op::Bind { fd, .. } => Bind::new(
-        fd.as_raw_fd(),
+        Self::sqe_fd(fd, hints),
         (&native_socket.storage as *const libc::sockaddr_storage).cast(),
         native_socket.len,
       )
@@ -1532,7 +1835,7 @@ impl IoUring {
   fn drain_ring(&mut self, done: &mut Done<'_>) -> io::Result<usize> {
     let mut total = 0;
     loop {
-      let Self { ring, pending, tries, .. } = self;
+      let Self { ring, pending, tries, fixed, .. } = self;
       let Some(ring) = ring.as_mut() else {
         unreachable!("IoUring: draining with no ring");
       };
@@ -1540,8 +1843,10 @@ impl IoUring {
         Self::reap_in(
           pending,
           tries,
+          fixed,
           completion.user_data(),
           completion.result(),
+          completion.has_more(),
           Some(&mut *done),
         );
       });
@@ -1553,7 +1858,12 @@ impl IoUring {
         break;
       };
       total += 1;
-      self.reap(completion.user_data(), completion.result(), Some(&mut *done));
+      self.reap(
+        completion.user_data(),
+        completion.result(),
+        completion.has_more(),
+        Some(&mut *done),
+      );
     }
     Ok(total)
   }
@@ -1733,12 +2043,13 @@ impl IoBackend for IoUring {
     } else {
       base.coop_taskrun()
     };
-    self.ring =
-      Some(Self::create_ring_with_params(params, LioUring::with_params)?);
-    self.single_socket =
-      self.ring().supports_opcodes(&[Send::CODE, Recv::CODE]);
-    self.single_rw = self.ring().supports_opcodes(&[Read::CODE, Write::CODE]);
-    self.ftruncate_supported = self.ring().supports_opcodes(&[Ftruncate::CODE]);
+    let mut ring =
+      Self::create_ring_with_params(params, LioUring::with_params)?;
+    self.single_socket = ring.supports_opcodes(&[Send::CODE, Recv::CODE]);
+    self.single_rw = ring.supports_opcodes(&[Read::CODE, Write::CODE]);
+    self.ftruncate_supported = ring.supports_opcodes(&[Ftruncate::CODE]);
+    self.fixed.init(&mut ring, cap);
+    self.ring = Some(ring);
     self.needs_submit = false;
     self.pending = PerOp::new(cap);
     Ok(())
@@ -1750,8 +2061,19 @@ impl IoBackend for IoUring {
     step_bump: &mut Bump,
     done: &mut Done<'_>,
   ) -> Started {
+    self.start_hinted(queued, SubmitHints::default(), step_bump, done)
+  }
+
+  fn start_hinted(
+    &mut self,
+    queued: Queued<'_>,
+    hints: SubmitHints,
+    step_bump: &mut Bump,
+    done: &mut Done<'_>,
+  ) -> Started {
     let lowered = LoweredState::lower_in(
       queued.as_op(),
+      hints,
       step_bump,
       self.single_socket,
       self.single_rw,
@@ -1764,64 +2086,61 @@ impl IoBackend for IoUring {
       return queued.refuse(refused.unwrap_or(-(libc::EIO as isize)));
     };
 
-    // What was tried when it was offered need not be tried again.
+    let plain = hints.is_plain();
     let attempted = queued.was_attempted();
     let (started, key, op) = queued.begin();
-    if matches!(op, Op::Nop) {
+    if plain && matches!(op, Op::Nop) {
       Self::finish_here(done, key, 0);
       return started;
     }
-
-    if let LoweredState::Stat = lowered {
+    if plain && matches!(lowered, LoweredState::Stat) {
       Self::finish_here(done, key, Self::stat_here(op));
       return started;
     }
-
-    if !attempted && let Some(result) = Self::here(&mut self.tries, op, lowered)
+    if plain
+      && !attempted
+      && let Some(result) = Self::here(&mut self.tries, op, lowered)
     {
       Self::finish_here(done, key, result);
       return started;
     }
-
-    if let Some(result) = Self::execute_immediate(op, self.ftruncate_supported)
+    if plain
+      && let Some(result) =
+        Self::execute_immediate(op, self.ftruncate_supported)
     {
       Self::finish_here(done, key, result);
       return started;
     }
 
     lowered.prepare();
-    // An open reaches the ring only when its try missed the kernel's path
-    // cache (see `Tries`). The ring would look in that cache again before
-    // handing the open to a worker thread; this hands it over at once.
-    let flags = match op {
-      Op::OpenAt { .. } => SqeFlags::ASYNC,
-      _ => SqeFlags::NONE,
-    };
+    let flags = Self::sqe_flags_for(op, hints);
     let ring = self.ring();
     // SAFETY: the entry points into the operation's memory and into its
     // step arena. Both stay in place until the key is reported, which
     // happens when the kernel's completion for it is reaped.
     let push = |ring: &mut LioUring| unsafe {
-      ring.push_with_flags(lowered.create_entry(op), key.as_u64(), flags)
+      ring.push_with_flags(lowered.create_entry(op, hints), key.as_u64(), flags)
     };
     // A full queue is submitted to make room, and the request pushed again.
     let pushed = push(ring).or_else(|_| ring.submit().and_then(|_| push(ring)));
     if let Err(err) = pushed {
-      // The request never reached the ring. It is reported with the error,
-      // like one performed here, so that it neither stays in flight with
-      // nobody to report it nor takes the rest of the batch down with it.
       Self::finish_here(done, key, -(err.raw() as isize));
       return started;
     }
     // Kept until the kernel reports the request.
-    let keep = PendingKeep::take(op);
+    let keep = PendingKeep::take(op, hints.target_slot.is_some());
     self.pending.insert(key, PendingOp { keep, lowered });
     self.needs_submit = true;
     started
   }
 
   fn cancel(&mut self, key: OpKey, _done: &mut Done<'_>) {
-    if !self.pending.contains(key) {
+    let Some(entry) = self.pending.get(key) else {
+      return;
+    };
+    // Never cancel a direct close: letting it finish guarantees the fixed
+    // file slot is closed and never leaked.
+    if matches!(entry.keep, PendingKeep::CloseDirect) {
       return;
     }
     // The kernel may be using the op's buffers: it stays pending, and its
@@ -1850,7 +2169,7 @@ impl IoBackend for IoUring {
     }
 
     match timeout {
-      None => {
+      None => loop {
         if self.needs_submit {
           loop {
             match self.ring().submit_and_wait(1) {
@@ -1866,11 +2185,17 @@ impl IoBackend for IoUring {
           self.reap(
             completion.user_data(),
             completion.result(),
+            completion.has_more(),
             Some(&mut *done),
           );
           self.drain_ring(done)?;
         }
-      }
+        // Internal completions (cancels, background direct closes) do not
+        // report to `done`; keep waiting if user operations remain in flight.
+        if done.waiting() > 0 || self.pending.is_empty() {
+          break;
+        }
+      },
       Some(d) if d.is_zero() => {
         if self.needs_submit {
           self.ring().submit()?;
@@ -1887,6 +2212,7 @@ impl IoBackend for IoUring {
           self.reap(
             completion.user_data(),
             completion.result(),
+            completion.has_more(),
             Some(&mut *done),
           );
           self.drain_ring(done)?;
@@ -1899,5 +2225,46 @@ impl IoBackend for IoUring {
 
   fn resource_close(&self) -> crate::api::resource::ResourceClose {
     crate::api::resource::ResourceClose::native()
+  }
+
+  fn supports_direct_fds(&self) -> bool {
+    self.fixed.enabled
+  }
+
+  fn supports_chains(&self) -> bool {
+    self.ring.is_some()
+  }
+
+  fn supports_multishot_accept(&self) -> bool {
+    self.fixed.enabled && self.fixed.alloc_range_enabled
+  }
+
+  fn alloc_fixed_slot(&mut self) -> Option<u32> {
+    self.fixed.alloc()
+  }
+
+  fn release_fixed_slot(&mut self, slot: u32) {
+    self.fixed.release(slot);
+  }
+
+  fn close_fixed_slot(&mut self, slot: u32) {
+    let Self { ring, fixed, needs_submit, .. } = self;
+    if let Some(ring) = ring.as_mut() {
+      fixed.schedule_close(ring, needs_submit, slot);
+    }
+  }
+
+  fn reserve_sqes(&mut self, count: usize) -> bool {
+    let Some(ring) = self.ring.as_mut() else {
+      return false;
+    };
+    if ring.sq_space_left() >= count {
+      return true;
+    }
+    if ring.submit().is_err() {
+      return false;
+    }
+    self.needs_submit = false;
+    ring.sq_space_left() >= count
   }
 }

@@ -555,6 +555,9 @@ impl Iocp {
       | Op::ReadlinkAt { .. }
       | Op::GetCwd { .. }
       | Op::Spawn { .. } => self.offload(key, op),
+      Op::CloseDirect { .. }
+      | Op::LinkTimeout { .. }
+      | Op::AcceptMulti { .. } => Some(neg(ERROR_NOT_SUPPORTED)),
     }
   }
 

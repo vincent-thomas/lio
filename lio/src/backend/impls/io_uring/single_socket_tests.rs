@@ -54,7 +54,8 @@ fn lowering_selects_single_buffers_without_arena_allocation() {
     flags: RecvFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, &arena, true, true).unwrap(),
+    LoweredState::lower_in(&op, SubmitHints::default(), &arena, true, true)
+      .unwrap(),
     LoweredState::SingleMsg { len: 4, .. }
   ));
   let send = [MsgBuf::from_slice(&data)];
@@ -64,7 +65,8 @@ fn lowering_selects_single_buffers_without_arena_allocation() {
     flags: SendFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, &arena, true, true).unwrap(),
+    LoweredState::lower_in(&op, SubmitHints::default(), &arena, true, true)
+      .unwrap(),
     LoweredState::SingleMsg { len: 4, .. }
   ));
   let raw_mut = [RawBufMut::from_mut(&mut data)];
@@ -76,7 +78,8 @@ fn lowering_selects_single_buffers_without_arena_allocation() {
     flags: ReadFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, &arena, true, true).unwrap(),
+    LoweredState::lower_in(&op, SubmitHints::default(), &arena, true, true)
+      .unwrap(),
     LoweredState::SingleRw { len: 4, .. }
   ));
   let raw = [RawBuf::new(&data)];
@@ -88,7 +91,8 @@ fn lowering_selects_single_buffers_without_arena_allocation() {
     flags: WriteFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, &arena, true, true).unwrap(),
+    LoweredState::lower_in(&op, SubmitHints::default(), &arena, true, true)
+      .unwrap(),
     LoweredState::SingleRw { len: 4, .. }
   ));
   assert_eq!(arena.allocated_bytes(), 0);
@@ -111,7 +115,14 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
       flags: SendFlags::empty(),
     };
     assert!(matches!(
-      LoweredState::lower_in(&op, &arena, supported, true).unwrap(),
+      LoweredState::lower_in(
+        &op,
+        SubmitHints::default(),
+        &arena,
+        supported,
+        true
+      )
+      .unwrap(),
       LoweredState::Msg(_)
     ));
   }
@@ -124,7 +135,8 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
     flags: RecvFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, &arena, true, true).unwrap(),
+    LoweredState::lower_in(&op, SubmitHints::default(), &arena, true, true)
+      .unwrap(),
     LoweredState::Msg(_)
   ));
   let op = Op::Recv {
@@ -133,7 +145,8 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
     flags: RecvFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, &arena, false, true).unwrap(),
+    LoweredState::lower_in(&op, SubmitHints::default(), &arena, false, true)
+      .unwrap(),
     LoweredState::Msg(_)
   ));
   let raw = [RawBuf::new(&data), RawBuf::new(&data)];
@@ -146,7 +159,14 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
       flags: WriteFlags::empty(),
     };
     assert!(matches!(
-      LoweredState::lower_in(&op, &arena, true, supported).unwrap(),
+      LoweredState::lower_in(
+        &op,
+        SubmitHints::default(),
+        &arena,
+        true,
+        supported
+      )
+      .unwrap(),
       LoweredState::Rw(_)
     ));
   }
@@ -175,7 +195,9 @@ fn oversized_buffers_are_not_truncated_to_u32() {
 }
 
 fn assert_lowered_len(arena: &Bump, op: &Op, len: usize) {
-  let lowered = LoweredState::lower_in(op, arena, true, true).unwrap();
+  let lowered =
+    LoweredState::lower_in(op, SubmitHints::default(), arena, true, true)
+      .unwrap();
   let LoweredState::Msg(state) = lowered else {
     panic!("a length above u32::MAX must stay on the message path");
   };

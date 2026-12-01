@@ -1117,7 +1117,10 @@ impl Poller {
       Op::GetCwd { .. } => None,
       #[cfg(unix)]
       Op::Spawn { .. } => None,
-      Op::Nop => None,
+      Op::CloseDirect { .. }
+      | Op::LinkTimeout { .. }
+      | Op::AcceptMulti { .. }
+      | Op::Nop => None,
     }
   }
 
@@ -1148,6 +1151,9 @@ impl Poller {
       Op::GetCwd { .. } => return true,
       #[cfg(unix)]
       Op::Spawn { .. } => return true,
+      Op::CloseDirect { .. }
+      | Op::LinkTimeout { .. }
+      | Op::AcceptMulti { .. } => return true,
       _ => return false,
     };
 
@@ -1420,9 +1426,49 @@ impl Poller {
     Some(done as isize)
   }
 
+  /// Performs synchronous Unix filesystem/process ops on this thread.
+  fn exec_fs_op(op: &Op) -> Option<isize> {
+    Some(match op {
+      Op::ReadDir { .. } => {
+        unix_ops::read_dir(op, Self::read_dir_entries_readdir)
+      }
+      Op::UnlinkAt { dir_fd, path, kind } => {
+        unix_ops::unlinkat(dir_fd, path, *kind)
+      }
+      Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path } => {
+        unix_ops::renameat(old_dir_fd, old_path, new_dir_fd, new_path)
+      }
+      Op::MkdirAt { dir_fd, path, mode } => {
+        unix_ops::mkdirat(dir_fd, path, *mode)
+      }
+      Op::LinkAt { kind, source_dir_fd, source_path, new_dir_fd, new_path } => {
+        unix_ops::linkat(
+          *kind,
+          source_dir_fd,
+          source_path,
+          new_dir_fd,
+          new_path,
+        )
+      }
+      Op::ReadlinkAt { dir_fd, path, buf, buf_len } => {
+        unix_ops::readlinkat(dir_fd, path, *buf, *buf_len)
+      }
+      Op::GetCwd { out } => unix_ops::getcwd(*out),
+      Op::Spawn { spec } => unix_ops::spawn(spec),
+      Op::Ftruncate { fd, len } => unix_ops::ftruncate(fd, *len),
+      Op::SetTimes { target, accessed, modified } => {
+        unix_ops::set_times(target, *accessed, *modified)
+      }
+      _ => return None,
+    })
+  }
+
   /// Performs `op` on this thread, with `socket_flags` added to a receive's
   /// or a send's own flags. Returns what [`exec_op`](Self::exec_op) does.
   fn exec_op_with_socket_flags(op: &Op, socket_flags: i32) -> isize {
+    if let Some(res) = Self::exec_fs_op(op) {
+      return res;
+    }
     match op {
       // One region, the common case, is a plain read: no array of regions
       // to build, and a cheaper call than the vectored one.
@@ -1459,27 +1505,6 @@ impl Poller {
         Self::exec_open_at(dir_fd.as_raw_fd(), path, *flags, *mode)
       }
       Op::Stat { target, out } => Self::exec_stat(target, *out),
-      Op::ReadDir { .. } => {
-        unix_ops::read_dir(op, Self::read_dir_entries_readdir)
-      }
-      Op::UnlinkAt { dir_fd, path, kind } => {
-        unix_ops::unlinkat(dir_fd, path, *kind)
-      }
-      Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path } => {
-        unix_ops::renameat(old_dir_fd, old_path, new_dir_fd, new_path)
-      }
-      Op::MkdirAt { dir_fd, path, mode } => {
-        unix_ops::mkdirat(dir_fd, path, *mode)
-      }
-      Op::LinkAt { kind, source_dir_fd, source_path, new_dir_fd, new_path } => {
-        let (source_dir, new_dir) = (source_dir_fd, new_dir_fd);
-        unix_ops::linkat(*kind, source_dir, source_path, new_dir, new_path)
-      }
-      Op::ReadlinkAt { dir_fd, path, buf, buf_len } => {
-        unix_ops::readlinkat(dir_fd, path, *buf, *buf_len)
-      }
-      Op::GetCwd { out } => unix_ops::getcwd(*out),
-      Op::Spawn { spec } => unix_ops::spawn(spec),
       Op::Socket { domain, ty, proto } => {
         Self::exec_socket(*domain, *ty, *proto)
       }
@@ -1491,11 +1516,11 @@ impl Poller {
       Op::Fsync { fd, data_only } => {
         Self::exec_fsync(fd.as_raw_fd(), *data_only)
       }
-      Op::Ftruncate { fd, len } => unix_ops::ftruncate(fd, *len),
-      Op::SetTimes { target, accessed, modified } => {
-        unix_ops::set_times(target, *accessed, *modified)
-      }
+      Op::CloseDirect { .. }
+      | Op::LinkTimeout { .. }
+      | Op::AcceptMulti { .. } => -(libc::ENOTSUP as isize),
       Op::Nop => 0,
+      _ => unreachable!("filesystem op handled by exec_fs_op"),
     }
   }
 

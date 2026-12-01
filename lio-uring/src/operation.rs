@@ -685,13 +685,14 @@ opcode! {
         addr: { *mut libc::sockaddr },
         addrlen: { *mut libc::socklen_t },
         ;;
-        flags: i32 = 0
+        flags: i32 = 0,
+        file_index: Option<u32> = None
     }
 
     pub const CODE = bindings::io_uring_op_IORING_OP_ACCEPT;
 
     pub fn build(self) -> Entry {
-        let Accept { fd, addr, addrlen, flags } = self;
+        let Accept { fd, addr, addrlen, flags, file_index } = self;
 
         let mut sqe = sqe_zeroed();
         sqe.opcode = Self::CODE;
@@ -699,6 +700,9 @@ opcode! {
         sqe.__bindgen_anon_2.addr = addr as _;
         sqe.__bindgen_anon_1.addr2 = addrlen as _;
         sqe.__bindgen_anon_3.accept_flags = flags as _;
+        if let Some(slot) = file_index {
+            sqe.__bindgen_anon_5.file_index = slot + 1;
+        }
         Entry(sqe)
     }
 }
@@ -837,13 +841,14 @@ opcode! {
         pathname: { *const libc::c_char },
         ;;
         flags: i32 = 0,
-        mode: libc::mode_t = 0
+        mode: libc::mode_t = 0,
+        file_index: Option<u32> = None
     }
 
     pub const CODE = bindings::io_uring_op_IORING_OP_OPENAT;
 
     pub fn build(self) -> Entry {
-        let OpenAt { dirfd, pathname, flags, mode } = self;
+        let OpenAt { dirfd, pathname, flags, mode, file_index } = self;
 
         let mut sqe = sqe_zeroed();
         sqe.opcode = Self::CODE;
@@ -851,6 +856,9 @@ opcode! {
         sqe.__bindgen_anon_2.addr = pathname as _;
         sqe.len = mode;
         sqe.__bindgen_anon_3.open_flags = flags as _;
+        if let Some(slot) = file_index {
+            sqe.__bindgen_anon_5.file_index = slot + 1;
+        }
         Entry(sqe)
     }
 }
@@ -858,20 +866,26 @@ opcode! {
 opcode! {
     /// Close a file descriptor, equivalent to `close(2)`.
     ///
-    /// Use a types::Fixed(fd) argument to close an io_uring direct descriptor.
+    /// Set `file_index` to close an `io_uring` direct descriptor instead.
     pub struct Close {
         fd: { RawFd },
         ;;
+        file_index: Option<u32> = None
     }
 
     pub const CODE = bindings::io_uring_op_IORING_OP_CLOSE;
 
     pub fn build(self) -> Entry {
-        let Close { fd } = self;
+        let Close { fd, file_index } = self;
 
         let mut sqe = sqe_zeroed();
         sqe.opcode = Self::CODE;
-        sqe.fd = fd;
+        if let Some(slot) = file_index {
+            sqe.fd = 0;
+            sqe.__bindgen_anon_5.file_index = slot + 1;
+        } else {
+            sqe.fd = fd;
+        }
         Entry(sqe)
     }
 }
@@ -1749,13 +1763,14 @@ opcode! {
         socket_type: { i32 },
         protocol: { i32 },
         ;;
-        flags: i32 = 0
+        flags: i32 = 0,
+        file_index: Option<u32> = None
     }
 
     pub const CODE = bindings::io_uring_op_IORING_OP_SOCKET;
 
     pub fn build(self) -> Entry {
-        let Socket { domain, socket_type, protocol, flags } = self;
+        let Socket { domain, socket_type, protocol, flags, file_index } = self;
 
         let mut sqe = sqe_zeroed();
         sqe.opcode = Self::CODE;
@@ -1763,6 +1778,9 @@ opcode! {
         sqe.__bindgen_anon_1.off = socket_type as _;
         sqe.len = protocol as _;
         sqe.__bindgen_anon_3.rw_flags = flags as _;
+        if let Some(slot) = file_index {
+            sqe.__bindgen_anon_5.file_index = slot + 1;
+        }
         Entry(sqe)
     }
 }

@@ -58,7 +58,10 @@ pub type TcpAccept = Accept<TcpStream>;
 
 impl<T> Accept<T> {
   pub(crate) fn new(res: Resource) -> Self {
-    Self { inner: ops::Accept::new(res), _stream: PhantomData }
+    Self {
+      inner: ops::Accept::new(crate::api::resource::Descriptor::Os(res)),
+      _stream: PhantomData,
+    }
   }
 }
 
@@ -185,7 +188,10 @@ impl<T: FromResource + 'static> OpModel for BindListener<T> {
       self.state = match &mut self.state {
         BindListenerState::Socket(socket) => match ready!(socket.poll(cx)) {
           Ok(resource) => BindListenerState::Bind {
-            bind: ops::Bind::new(resource.clone(), self.addr),
+            bind: ops::Bind::new(
+              crate::api::resource::Descriptor::Os(resource.clone()),
+              self.addr,
+            ),
             resource,
           },
           Err(err) => return Step::Done(Err(err)),
@@ -196,7 +202,10 @@ impl<T: FromResource + 'static> OpModel for BindListener<T> {
               return Step::Done(Ok(T::from_resource(resource.clone())));
             }
             Ok(()) => BindListenerState::Listen {
-              listen: ops::Listen::new(resource.clone(), 128),
+              listen: ops::Listen::new(
+                crate::api::resource::Descriptor::Os(resource.clone()),
+                128,
+              ),
               resource: resource.clone(),
             },
             Err(err) => return Step::Done(Err(err)),
@@ -291,7 +300,10 @@ impl<T: FromResource + 'static> OpModel for StreamConnect<T> {
         ConnectingState::Socket(socket) => match ready!(socket.poll(cx)) {
           Ok(resource) => {
             self.state = ConnectingState::Connect {
-              connect: ops::Connect::new(resource.clone(), self.addr),
+              connect: ops::Connect::new(
+                crate::api::resource::Descriptor::Os(resource.clone()),
+                self.addr,
+              ),
               resource,
             };
           }
@@ -318,7 +330,9 @@ pub struct UnixAccept {
 
 impl UnixAccept {
   pub(crate) fn new(res: Resource) -> Self {
-    Self { inner: ops::AcceptUnix::new(res) }
+    Self {
+      inner: ops::AcceptUnix::new(crate::api::resource::Descriptor::Os(res)),
+    }
   }
 }
 

@@ -19,7 +19,7 @@ use std::task::Waker;
 
 use bumpalo::Bump;
 
-use crate::api::op::{Action, Completion};
+use crate::api::op::{Action, Completion, CompletionFlags};
 use crate::buf::IOV_COUNT_MAX;
 use crate::model::{Cx, Drive, Turn};
 
@@ -853,11 +853,14 @@ impl Registration {
     let Some(state) = payload.state.as_mut() else {
       unreachable!("an operation was completed twice");
     };
+    let more = completion.flags().contains(CompletionFlags::MORE);
     let out = (payload.complete)(state, completion);
-    // The backend is done with this memory.
-    payload.state = None;
-    if keep {
-      payload.result = Some(out);
+    if !more {
+      // The backend is done with this memory.
+      payload.state = None;
+      if keep {
+        payload.result = Some(out);
+      }
     }
   }
 
@@ -920,6 +923,18 @@ impl Registration {
       self.cell.stage = Stage::Ready;
       Some(self.cell.waiter)
     }
+  }
+
+  /// An intermediate multishot completion was read. Keeps the operation
+  /// `InFlight` and returns the slot of the model to poll if not abandoned.
+  pub(crate) fn end_multi_completion(&mut self) -> Option<u64> {
+    assert_eq!(
+      self.cell.stage,
+      Stage::Busy,
+      "driver: a multishot completion ended that was not begun"
+    );
+    self.cell.stage = Stage::InFlight;
+    if self.cell.abandoned { None } else { Some(self.cell.waiter) }
   }
 
   /// Reading the result unwound. The operation's memory is in an unknown
