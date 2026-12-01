@@ -31,23 +31,25 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bumpalo::Bump;
 use windows_sys::Win32::Foundation::{
   CloseHandle, ERROR_BROKEN_PIPE, ERROR_DIRECTORY, ERROR_HANDLE_EOF,
   ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NO_UNICODE_TRANSLATION,
-  ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, FALSE, GetLastError, HANDLE,
-  INVALID_HANDLE_VALUE, NO_ERROR, TRUE, WAIT_TIMEOUT,
+  ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, FALSE, FILETIME, GetLastError,
+  HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, TRUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Media::{
   TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod,
 };
 use windows_sys::Win32::Networking::WinSock as ws;
 use windows_sys::Win32::Storage::FileSystem::{
-  BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-  FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_UNKNOWN, FlushFileBuffers,
-  GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW, ReadFile,
+  BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_END_OF_FILE_INFO,
+  FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_UNKNOWN,
+  FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileEndOfFileInfo, FlushFileBuffers,
+  GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+  GetFinalPathNameByHandleW, ReadFile, SetFileInformationByHandle, SetFileTime,
   WriteFile,
 };
 use windows_sys::Win32::System::IO::{
@@ -63,11 +65,11 @@ use crate::backend::impls::sockaddr::{
 };
 use crate::backend::native::CWD as CWD_HANDLE;
 use crate::backend::op::{
-  ByteSpan, DirEntryRef, FileStat, FileType, LinkKind, MsgRecv, MsgSend, Op,
-  OpaqueDropFn, OpenFlags, RawBuf, RawBufMut, ReadDirResult, ReadFlags,
-  RecvFlags, SendFlags, ShutdownHow, SockDomain, SockProto, SockType,
-  SocketAddrBuf, SocketAddrFamily, SpawnSpec, StatTarget, UnlinkKind,
-  WriteFlags, is_valid_file_offset,
+  ByteSpan, DirEntryRef, FileStat, FileTime, FileTimeUpdate, FileType,
+  LinkKind, MsgRecv, MsgSend, Op, OpaqueDropFn, OpenFlags, RawBuf, RawBufMut,
+  ReadDirResult, ReadFlags, RecvFlags, SendFlags, SetTimesTarget, ShutdownHow,
+  SockDomain, SockProto, SockType, SocketAddrBuf, SocketAddrFamily, SpawnSpec,
+  StatTarget, UnlinkKind, WriteFlags, is_valid_file_offset, is_valid_file_time,
 };
 use crate::backend::{Done, IoBackend, OpKey, PerOp, Queued, Started};
 
@@ -538,6 +540,10 @@ impl Iocp {
         let rc = unsafe { ws::shutdown(socket_of(&fd), how) };
         Some(if rc == 0 { 0 } else { last_wsa_error() })
       }
+      Op::Ftruncate { fd, len } => self.submit_ftruncate(key, fd, len),
+      Op::SetTimes { target, accessed, modified } => {
+        self.submit_set_times(key, target, accessed, modified)
+      }
       Op::Fsync { .. }
       | Op::OpenAt { .. }
       | Op::Stat { .. }
@@ -550,6 +556,41 @@ impl Iocp {
       | Op::GetCwd { .. }
       | Op::Spawn { .. } => self.offload(key, op),
     }
+  }
+
+  /// Validates and offloads an `Ftruncate` request.
+  fn submit_ftruncate(
+    &mut self,
+    key: OpKey,
+    fd: Resource,
+    len: u64,
+  ) -> Option<isize> {
+    if !is_valid_file_offset(Some(len)) {
+      return Some(neg(ERROR_INVALID_PARAMETER));
+    }
+    if let Err(code) = check_handle(handle_of(&fd)) {
+      return Some(code);
+    }
+    self.offload(key, Op::Ftruncate { fd, len })
+  }
+
+  /// Validates and offloads a `SetTimes` request.
+  fn submit_set_times(
+    &mut self,
+    key: OpKey,
+    target: SetTimesTarget,
+    accessed: FileTimeUpdate,
+    modified: FileTimeUpdate,
+  ) -> Option<isize> {
+    if !is_valid_file_time(accessed) || !is_valid_file_time(modified) {
+      return Some(neg(ERROR_INVALID_PARAMETER));
+    }
+    if let SetTimesTarget::Fd { ref fd } = target
+      && let Err(code) = check_handle(handle_of(fd))
+    {
+      return Some(code);
+    }
+    self.offload(key, Op::SetTimes { target, accessed, modified })
   }
 
   /// Starts a `Read`: overlapped on a socket, on the blocking pool for any
@@ -1292,10 +1333,14 @@ fn blocking_result(op: Op) -> Option<isize> {
         unsafe { std::slice::from_raw_parts(iovecs.as_ptr(), iov_count) };
       Some(file_transfer(handle_of(&fd), bufs, offset, true))
     }
-    Op::Fsync { fd } => {
+    Op::Fsync { fd, data_only: _ } => {
       // SAFETY: no pointers are passed.
       let ok = unsafe { FlushFileBuffers(handle_of(&fd)) };
       Some(if ok == FALSE { last_error() } else { 0 })
+    }
+    Op::Ftruncate { fd, len } => Some(ftruncate(handle_of(&fd), len)),
+    Op::SetTimes { target, accessed, modified } => {
+      Some(set_times(&target, accessed, modified).map_or_else(io_error, |()| 0))
     }
     Op::OpenAt { dir_fd, path, flags, mode: _ } => {
       Some(open_at(&dir_fd, &path, flags).unwrap_or_else(io_error))
@@ -1339,6 +1384,24 @@ fn blocking_result(op: Op) -> Option<isize> {
     }
     op => blocking_path_result(op),
   }
+}
+
+/// Truncates or extends `handle` to `len` bytes.
+fn ftruncate(handle: HANDLE, len: u64) -> isize {
+  let Ok(end) = i64::try_from(len) else {
+    return neg(ERROR_INVALID_PARAMETER);
+  };
+  let info = FILE_END_OF_FILE_INFO { EndOfFile: end };
+  // SAFETY: `info` is valid for `size_of::<FILE_END_OF_FILE_INFO>()` bytes.
+  let ok = unsafe {
+    SetFileInformationByHandle(
+      handle,
+      FileEndOfFileInfo,
+      (&raw const info).cast(),
+      mem::size_of::<FILE_END_OF_FILE_INFO>() as u32,
+    )
+  };
+  if ok == FALSE { last_error() } else { 0 }
 }
 
 /// Runs a path, link, working-directory or spawn operation for
@@ -1705,6 +1768,107 @@ fn stat(target: &StatTarget) -> io::Result<FileStat> {
   }
 }
 
+/// 100-nanosecond intervals between 1601-01-01 and 1970-01-01.
+const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+const TICKS_PER_SEC: i64 = 10_000_000;
+
+fn file_time_from_ticks(ticks: i64) -> Option<FileTime> {
+  if ticks == 0 {
+    return None;
+  }
+  let unix_ticks = i128::from(ticks) - i128::from(WINDOWS_TO_UNIX_EPOCH_TICKS);
+  let secs =
+    i64::try_from(unix_ticks.div_euclid(i128::from(TICKS_PER_SEC))).ok()?;
+  let rem = unix_ticks.rem_euclid(i128::from(TICKS_PER_SEC)) as u32;
+  FileTime::new(secs, rem * 100)
+}
+
+fn file_time_from_win32(ft: FILETIME) -> Option<FileTime> {
+  let raw = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+  file_time_from_ticks(raw as i64)
+}
+
+fn win32_from_file_time(time: FileTime) -> Option<FILETIME> {
+  if time.nanos >= 1_000_000_000 {
+    return None;
+  }
+  let ticks = i128::from(time.secs)
+    .checked_mul(i128::from(TICKS_PER_SEC))?
+    .checked_add(i128::from(time.nanos / 100))?
+    .checked_add(i128::from(WINDOWS_TO_UNIX_EPOCH_TICKS))?;
+  let raw = u64::try_from(ticks).ok()?;
+  if raw == 0 {
+    return None;
+  }
+  Some(FILETIME {
+    dwLowDateTime: raw as u32,
+    dwHighDateTime: (raw >> 32) as u32,
+  })
+}
+
+fn win32_now() -> Option<FILETIME> {
+  match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+    Ok(dur) => win32_from_file_time(FileTime {
+      secs: i64::try_from(dur.as_secs()).ok()?,
+      nanos: dur.subsec_nanos(),
+    }),
+    Err(err) => {
+      let before = err.duration();
+      let secs = i64::try_from(before.as_secs()).ok()?;
+      let nanos = before.subsec_nanos();
+      let ft = if nanos == 0 {
+        FileTime { secs: -secs, nanos: 0 }
+      } else {
+        FileTime { secs: -secs - 1, nanos: 1_000_000_000 - nanos }
+      };
+      win32_from_file_time(ft)
+    }
+  }
+}
+
+fn win32_from_update(update: FileTimeUpdate) -> io::Result<Option<FILETIME>> {
+  let invalid = || io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32);
+  match update {
+    FileTimeUpdate::Omit => Ok(None),
+    FileTimeUpdate::Now => win32_now().map(Some).ok_or_else(invalid),
+    FileTimeUpdate::At(time) => {
+      win32_from_file_time(time).map(Some).ok_or_else(invalid)
+    }
+  }
+}
+
+fn set_times(
+  target: &SetTimesTarget,
+  accessed: FileTimeUpdate,
+  modified: FileTimeUpdate,
+) -> io::Result<()> {
+  let accessed = win32_from_update(accessed)?;
+  let modified = win32_from_update(modified)?;
+  let apply = |handle: HANDLE| -> io::Result<()> {
+    let atime_ptr =
+      accessed.as_ref().map_or(ptr::null(), |ft| ft as *const FILETIME);
+    let mtime_ptr =
+      modified.as_ref().map_or(ptr::null(), |ft| ft as *const FILETIME);
+    // SAFETY: `atime_ptr` and `mtime_ptr` are null or point to live `FILETIME`s.
+    let ok = unsafe { SetFileTime(handle, ptr::null(), atime_ptr, mtime_ptr) };
+    if ok == FALSE { Err(io::Error::last_os_error()) } else { Ok(()) }
+  };
+  match target {
+    SetTimesTarget::Fd { fd } => apply(handle_of(fd)),
+    SetTimesTarget::Path { dir_fd, path, follow_symlinks } => {
+      let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+      if !follow_symlinks {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+      }
+      let file = OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(flags)
+        .open(resolve(dir_fd, path)?)?;
+      apply(file.as_raw_handle())
+    }
+  }
+}
+
 fn stat_handle(handle: HANDLE) -> io::Result<FileStat> {
   // SAFETY: the `File` only borrows `handle`; `ManuallyDrop` keeps it open.
   let file = ManuallyDrop::new(unsafe { File::from_raw_handle(handle) });
@@ -1712,12 +1876,38 @@ fn stat_handle(handle: HANDLE) -> io::Result<FileStat> {
   // SAFETY: plain old data.
   let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { mem::zeroed() };
   // SAFETY: `info` is valid output storage.
-  let nlink =
-    if unsafe { GetFileInformationByHandle(handle, &mut info) } != FALSE {
-      info.nNumberOfLinks as u64
-    } else {
-      1
-    };
+  let has_info =
+    unsafe { GetFileInformationByHandle(handle, &mut info) } != FALSE;
+  let (nlink, dev, ino, mut accessed, mut modified) = if has_info {
+    (
+      info.nNumberOfLinks as u64,
+      Some(u64::from(info.dwVolumeSerialNumber)),
+      Some(
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+      ),
+      file_time_from_win32(info.ftLastAccessTime),
+      file_time_from_win32(info.ftLastWriteTime),
+    )
+  } else {
+    (1, None, None, None, None)
+  };
+  let mut changed = None;
+  // SAFETY: plain old data.
+  let mut basic: FILE_BASIC_INFO = unsafe { mem::zeroed() };
+  // SAFETY: `basic` is valid output storage for `FileBasicInfo`.
+  let has_basic = unsafe {
+    GetFileInformationByHandleEx(
+      handle,
+      FileBasicInfo,
+      (&mut basic as *mut FILE_BASIC_INFO).cast(),
+      mem::size_of::<FILE_BASIC_INFO>() as u32,
+    )
+  } != FALSE;
+  if has_basic {
+    accessed = file_time_from_ticks(basic.LastAccessTime);
+    modified = file_time_from_ticks(basic.LastWriteTime);
+    changed = file_time_from_ticks(basic.ChangeTime);
+  }
 
   let file_type = metadata.file_type();
   let (file_type, type_bits) = if file_type.is_symlink() {
@@ -1740,6 +1930,11 @@ fn stat_handle(handle: HANDLE) -> io::Result<FileStat> {
     nlink,
     uid: 0,
     gid: 0,
+    dev,
+    ino,
+    accessed,
+    modified,
+    changed,
   })
 }
 

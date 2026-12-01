@@ -697,8 +697,8 @@ impl<M> Run<M>
 where
   M: OpModel + Unpin + 'static,
 {
-  /// Starts the model of an idle future, which the driver has a slot for:
-  /// polls it here first, and moves it into a slot if it has to wait.
+  /// Starts the model of an idle future: polls it here first, and moves it
+  /// into a slot if it has to wait (or waits for capacity if none is free).
   /// Returns what [`poll`](Future::poll) returns when that settles it.
   fn poll_idle(&mut self, cx: &mut Context<'_>) -> Option<Poll<M::Item>> {
     let RunState::Idle(lio, model) =
@@ -709,12 +709,11 @@ where
     // Polled here first: a model that is done once the backend has
     // performed what it started never needs a slot.
     let mut item = None;
-    let trial = lio.trial(model, &mut |got| {
+    let skipped = match lio.trial(model, &mut |got| {
       item = Some(got);
       // One item is all a future takes.
       false
-    });
-    let spawned = match trial {
+    }) {
       Trial::Finished => {
         return Some(match item {
           Some(item) => Poll::Ready(item),
@@ -735,11 +734,19 @@ where
         // The waker is in the slot.
         return Some(Poll::Pending);
       }
-      Trial::Waiting(model, None) | Trial::Skipped(model) => {
-        lio.spawn_awaited(model, cx.waker())
+      Trial::Skipped(model) => Some(model),
+      Trial::Waiting(model, None) => {
+        let spawned = lio.spawn_awaited(model, cx.waker());
+        self.state = RunState::Running(Task { lio: lio.downgrade(), spawned });
+        None
       }
     };
-    self.state = RunState::Running(Task { lio: lio.downgrade(), spawned });
+    if let Some(model) = skipped {
+      // Wait for a slot; the driver wakes us when one frees up.
+      lio.wait_for_capacity(cx.waker());
+      self.state = RunState::Idle(lio, model);
+      return Some(Poll::Pending);
+    }
     None
   }
 }
@@ -752,16 +759,10 @@ where
 
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<M::Item> {
     let this = &mut *self;
-    if let RunState::Idle(lio, _) = &this.state {
-      if lio.is_full() {
-        // Wait for a slot; the driver wakes us when one frees up.
-        lio.wait_for_capacity(cx.waker());
-        return Poll::Pending;
-      }
-      if let Some(settled) = this.poll_idle(cx) {
-        return settled;
-      }
-      // Its item may be in the slot already: asked for below.
+    if matches!(&this.state, RunState::Idle(..))
+      && let Some(settled) = this.poll_idle(cx)
+    {
+      return settled;
     }
     match &this.state {
       RunState::Running(task) => {

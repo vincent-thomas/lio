@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::api::{
-  FileMode, FileType, OpenFlags, ReadDirBuf, UnlinkKind,
+  FileMode, FileTimeUpdate, FileType, OpenFlags, ReadDirBuf, UnlinkKind,
   io::Io,
   ops,
   resource::{FromResource, Resource},
@@ -54,6 +54,29 @@ impl File {
   /// Synchronizes file contents and metadata to stable storage.
   pub fn sync_all(&self) -> Io<ops::Fsync> {
     crate::api::fsync(self)
+  }
+
+  /// Synchronizes file data to stable storage without necessarily flushing
+  /// non-essential metadata.
+  pub fn sync_data(&self) -> Io<ops::Fsync> {
+    crate::api::fdatasync(self)
+  }
+
+  /// Truncates or extends this file to `len` bytes.
+  ///
+  /// A `len` above `i64::MAX` completes with
+  /// [`InvalidInput`](io::ErrorKind::InvalidInput); see [`crate::api::ftruncate`].
+  pub fn set_len(&self, len: u64) -> Io<ops::Ftruncate> {
+    crate::api::ftruncate(self, len)
+  }
+
+  /// Updates the access and modification timestamps of this open file.
+  pub fn set_times(
+    &self,
+    accessed: FileTimeUpdate,
+    modified: FileTimeUpdate,
+  ) -> Io<ops::SetTimes> {
+    crate::api::futimens(self, accessed, modified)
   }
 
   /// Reads metadata for this open file.

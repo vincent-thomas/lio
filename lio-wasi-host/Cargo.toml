@@ -11,6 +11,7 @@ description = "A WASI 0.3 host for wasmtime whose I/O runs on lio"
 
 [dependencies]
 lio = { path = "../lio", features = ["high"] }
+lio-dns = { path = "../lio-dns" }
 wasmtime = { version = "=51.0.0", default-features = false, features = [
   "std",
   "runtime",

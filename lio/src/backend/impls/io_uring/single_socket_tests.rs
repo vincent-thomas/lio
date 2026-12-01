@@ -2,8 +2,8 @@ use super::*;
 use crate::api::resource::Resource;
 use crate::backend::Tracked;
 use crate::backend::op::{
-  BorrowedOp, MsgBuf, MsgBufMut, MsgRecv, MsgSend, RecvFlags, SendFlags,
-  SocketAddrBuf,
+  BorrowedOp, MsgBuf, MsgBufMut, MsgRecv, MsgSend, RawBuf, RawBufMut,
+  ReadFlags, RecvFlags, SendFlags, SocketAddrBuf, WriteFlags,
 };
 use std::net::UdpSocket;
 use std::os::fd::{FromRawFd, IntoRawFd};
@@ -54,15 +54,42 @@ fn lowering_selects_single_buffers_without_arena_allocation() {
     flags: RecvFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, &arena, true).unwrap(),
+    LoweredState::lower_in(&op, &arena, true, true).unwrap(),
     LoweredState::SingleMsg { len: 4, .. }
   ));
   let send = [MsgBuf::from_slice(&data)];
-  let op =
-    Op::Send { fd, msg: MsgSend::new(&send, None), flags: SendFlags::empty() };
+  let op = Op::Send {
+    fd: fd.clone(),
+    msg: MsgSend::new(&send, None),
+    flags: SendFlags::empty(),
+  };
   assert!(matches!(
-    LoweredState::lower_in(&op, &arena, true).unwrap(),
+    LoweredState::lower_in(&op, &arena, true, true).unwrap(),
     LoweredState::SingleMsg { len: 4, .. }
+  ));
+  let raw_mut = [RawBufMut::from_mut(&mut data)];
+  let op = Op::Read {
+    fd: fd.clone(),
+    iovecs: NonNull::from(&raw_mut[0]).cast(),
+    iov_count: 1,
+    offset: Some(0),
+    flags: ReadFlags::empty(),
+  };
+  assert!(matches!(
+    LoweredState::lower_in(&op, &arena, true, true).unwrap(),
+    LoweredState::SingleRw { len: 4, .. }
+  ));
+  let raw = [RawBuf::new(&data)];
+  let op = Op::Write {
+    fd,
+    iovecs: NonNull::from(&raw[0]).cast(),
+    iov_count: 1,
+    offset: Some(0),
+    flags: WriteFlags::empty(),
+  };
+  assert!(matches!(
+    LoweredState::lower_in(&op, &arena, true, true).unwrap(),
+    LoweredState::SingleRw { len: 4, .. }
   ));
   assert_eq!(arena.allocated_bytes(), 0);
 }
@@ -84,7 +111,7 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
       flags: SendFlags::empty(),
     };
     assert!(matches!(
-      LoweredState::lower_in(&op, &arena, supported).unwrap(),
+      LoweredState::lower_in(&op, &arena, supported, true).unwrap(),
       LoweredState::Msg(_)
     ));
   }
@@ -97,14 +124,32 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
     flags: RecvFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, &arena, true).unwrap(),
+    LoweredState::lower_in(&op, &arena, true, true).unwrap(),
     LoweredState::Msg(_)
   ));
-  let op = Op::Recv { fd, msg: MsgRecv::new(&recv), flags: RecvFlags::empty() };
+  let op = Op::Recv {
+    fd: fd.clone(),
+    msg: MsgRecv::new(&recv),
+    flags: RecvFlags::empty(),
+  };
   assert!(matches!(
-    LoweredState::lower_in(&op, &arena, false).unwrap(),
+    LoweredState::lower_in(&op, &arena, false, true).unwrap(),
     LoweredState::Msg(_)
   ));
+  let raw = [RawBuf::new(&data), RawBuf::new(&data)];
+  for (count, supported) in [(2, true), (1, false)] {
+    let op = Op::Write {
+      fd: fd.clone(),
+      iovecs: NonNull::from(&raw[0]).cast(),
+      iov_count: count,
+      offset: Some(0),
+      flags: WriteFlags::empty(),
+    };
+    assert!(matches!(
+      LoweredState::lower_in(&op, &arena, true, supported).unwrap(),
+      LoweredState::Rw(_)
+    ));
+  }
 }
 
 #[test]
@@ -130,7 +175,7 @@ fn oversized_buffers_are_not_truncated_to_u32() {
 }
 
 fn assert_lowered_len(arena: &Bump, op: &Op, len: usize) {
-  let lowered = LoweredState::lower_in(op, arena, true).unwrap();
+  let lowered = LoweredState::lower_in(op, arena, true, true).unwrap();
   let LoweredState::Msg(state) = lowered else {
     panic!("a length above u32::MAX must stay on the message path");
   };
@@ -138,7 +183,7 @@ fn assert_lowered_len(arena: &Bump, op: &Op, len: usize) {
   // is read. The buffer address is dangling and is not dereferenced.
   let state = unsafe { state.as_ref() };
   assert_eq!(state.iov_count, 1);
-  assert_eq!(state.iovecs[0].iov_len, len);
+  assert_eq!(state.iovecs.as_slice()[0].iov_len, len);
 }
 
 #[test]

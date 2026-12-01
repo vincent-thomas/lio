@@ -163,8 +163,9 @@ macro_rules! test_io_backend {
       IoBackend, Tracked,
       op::{
         BorrowedMsgBuf, BorrowedMsgBufMut, BorrowedOp, FileMode, FileStat,
-        LinkKind, OpenFlags, RawBuf, RawBufMut, ReadFlags, RecvFlags, SendFlags,
-        SpawnSpec, UnlinkKind, WriteFlags,
+        FileTime, FileTimeUpdate, LinkKind, FILE_OFFSET_MAX, OpenFlags, RawBuf,
+        RawBufMut, ReadFlags, RecvFlags, SendFlags, SetTimesTarget, SpawnSpec,
+        UnlinkKind, WriteFlags,
       },
     };
     use std::ptr::NonNull;
@@ -671,6 +672,19 @@ macro_rules! test_io_backend {
       return own_raw(dir.into_raw_fd() as isize);
       #[cfg(windows)]
       return own_raw(dir.into_raw_handle() as isize);
+    }
+
+    /// Opens an existing file for reading and writing.
+    fn open_file_rw(path: &std::path::Path) -> Resource {
+      let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+      #[cfg(unix)]
+      return own_raw(file.into_raw_fd() as isize);
+      #[cfg(windows)]
+      return own_raw(file.into_raw_handle() as isize);
     }
 
     /// `path` as an operation takes it.
@@ -1992,7 +2006,69 @@ macro_rules! test_io_backend {
         assert_exact_result(&completed, 82, 0);
         assert!(out.is_file(), "stat should report regular-file metadata");
         assert_eq!(out.len(), 5);
+        assert!(out.dev.is_some(), "stat should populate dev");
+        assert!(out.ino.is_some(), "stat should populate ino");
+        assert!(out.accessed.is_some(), "stat should populate accessed time");
+        assert!(out.modified.is_some(), "stat should populate modified time");
+        assert!(out.changed.is_some(), "stat should populate changed time");
         fs::remove_file(path).ok();
+      }
+
+      #[test]
+      fn hard_links_share_dev_and_ino() {
+        let mut backend = new_backend();
+        backend.init(64).unwrap();
+
+        let original = temp_path("stat-hardlink-orig");
+        let link = temp_path("stat-hardlink-link");
+        let distinct = temp_path("stat-hardlink-other");
+        fs::write(&original, b"abc").unwrap();
+        fs::hard_link(&original, &link).unwrap();
+        fs::write(&distinct, b"xyz").unwrap();
+
+        let mut stat_a = FileStat::zeroed();
+        let mut stat_b = FileStat::zeroed();
+        let mut stat_c = FileStat::zeroed();
+
+        push_op(&mut backend,
+          85,
+          BorrowedOp::stat(__lio_test_lio::backend::op::StatTarget::Path {
+            dir_fd: Resource::cwd(),
+            path: c_path(&original),
+            follow_symlinks: true,
+          }, &mut stat_a),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 85, 0);
+
+        push_op(&mut backend,
+          86,
+          BorrowedOp::stat(__lio_test_lio::backend::op::StatTarget::Path {
+            dir_fd: Resource::cwd(),
+            path: c_path(&link),
+            follow_symlinks: true,
+          }, &mut stat_b),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 86, 0);
+
+        push_op(&mut backend,
+          87,
+          BorrowedOp::stat(__lio_test_lio::backend::op::StatTarget::Path {
+            dir_fd: Resource::cwd(),
+            path: c_path(&distinct),
+            follow_symlinks: true,
+          }, &mut stat_c),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 87, 0);
+
+        assert!(stat_a.dev.is_some() && stat_a.ino.is_some());
+        assert_eq!(stat_a.dev, stat_b.dev);
+        assert_eq!(stat_a.ino, stat_b.ino);
+        assert!(stat_a.nlink >= 2);
+        assert_ne!((stat_a.dev, stat_a.ino), (stat_c.dev, stat_c.ino));
+
+        fs::remove_file(link).ok();
+        fs::remove_file(original).ok();
+        fs::remove_file(distinct).ok();
       }
 
       #[test]
@@ -2041,6 +2117,315 @@ macro_rules! test_io_backend {
         assert!(out.is_symlink(), "nofollow stat should report the symlink");
         fs::remove_file(link).ok();
         fs::remove_file(target).ok();
+      }
+    }
+
+    mod fsync {
+      use super::*;
+
+      #[test]
+      fn fsync_and_fdatasync_succeed_on_regular_file() {
+        let mut backend = new_backend();
+        backend.init(64).unwrap();
+
+        let path = temp_path("fsync-ok");
+        fs::write(&path, b"sync me").unwrap();
+        let file = open_file_rw(&path);
+
+        push_op(&mut backend, 101, BorrowedOp::fsync(file.clone()));
+        assert_exact_result(&wait_for_single_completion(&mut backend), 101, 0);
+
+        push_op(&mut backend, 102, BorrowedOp::fdatasync(file));
+        assert_exact_result(&wait_for_single_completion(&mut backend), 102, 0);
+
+        fs::remove_file(path).ok();
+      }
+
+      #[test]
+      fn invalid_fd_reports_ebadf() {
+        let mut backend = new_backend();
+        backend.init(64).unwrap();
+
+        push_op(&mut backend, 103, BorrowedOp::fsync(invalid_fd_resource()));
+        assert_exact_result(&wait_for_single_completion(&mut backend), 103, expect::BADF);
+
+        push_op(&mut backend, 104, BorrowedOp::fdatasync(invalid_fd_resource()));
+        assert_exact_result(&wait_for_single_completion(&mut backend), 104, expect::BADF);
+      }
+    }
+
+    mod ftruncate {
+      use super::*;
+
+      #[test]
+      fn shrink_and_extend_zero_fills() {
+        let mut backend = new_backend();
+        backend.init(64).unwrap();
+
+        let path = temp_path("ftruncate-ok");
+        fs::write(&path, b"abcdef").unwrap();
+        let file = open_file_rw(&path);
+
+        push_op(&mut backend, 111, BorrowedOp::ftruncate(file.clone(), 2));
+        assert_exact_result(&wait_for_single_completion(&mut backend), 111, 0);
+        assert_eq!(fs::read(&path).unwrap(), b"ab");
+
+        push_op(&mut backend, 112, BorrowedOp::ftruncate(file, 5));
+        assert_exact_result(&wait_for_single_completion(&mut backend), 112, 0);
+        assert_eq!(fs::read(&path).unwrap(), b"ab\0\0\0");
+
+        fs::remove_file(path).ok();
+      }
+
+      #[test]
+      fn len_past_max_file_offset_reports_einval() {
+        let mut backend = new_backend();
+        backend.init(64).unwrap();
+
+        let path = temp_path("ftruncate-inval");
+        fs::write(&path, b"keep").unwrap();
+        let file = open_file_rw(&path);
+
+        push_op(&mut backend, 113, BorrowedOp::ftruncate(file, FILE_OFFSET_MAX + 1));
+        assert_exact_result(&wait_for_single_completion(&mut backend), 113, expect::INVAL);
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+
+        fs::remove_file(path).ok();
+      }
+
+      #[test]
+      fn invalid_fd_reports_ebadf() {
+        let mut backend = new_backend();
+        backend.init(64).unwrap();
+
+        push_op(&mut backend, 114, BorrowedOp::ftruncate(invalid_fd_resource(), 0));
+        assert_exact_result(&wait_for_single_completion(&mut backend), 114, expect::BADF);
+      }
+    }
+
+    mod set_times {
+      use super::*;
+
+      #[test]
+      fn fd_target_applies_at_omit_and_now() {
+        let mut backend = new_backend();
+        backend.init(64).unwrap();
+
+        let path = temp_path("set-times-fd");
+        fs::write(&path, b"times").unwrap();
+        let file = open_file_rw(&path);
+
+        let atime = FileTime::new(1_700_000_010, 0).unwrap();
+        let mtime = FileTime::new(1_700_000_020, 0).unwrap();
+        push_op(
+          &mut backend,
+          121,
+          BorrowedOp::set_times(
+            SetTimesTarget::Fd { fd: file.clone() },
+            FileTimeUpdate::At(atime),
+            FileTimeUpdate::At(mtime),
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 121, 0);
+
+        let mut st = FileStat::zeroed();
+        push_op(
+          &mut backend,
+          122,
+          BorrowedOp::stat(
+            __lio_test_lio::backend::op::StatTarget::Fd { fd: file.clone() },
+            &mut st,
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 122, 0);
+        assert_eq!(st.accessed.map(|t| t.secs), Some(atime.secs));
+        assert_eq!(st.modified.map(|t| t.secs), Some(mtime.secs));
+
+        // Update accessed to Now while omitting modified.
+        push_op(
+          &mut backend,
+          123,
+          BorrowedOp::set_times(
+            SetTimesTarget::Fd { fd: file.clone() },
+            FileTimeUpdate::Now,
+            FileTimeUpdate::Omit,
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 123, 0);
+
+        let mut after = FileStat::zeroed();
+        push_op(
+          &mut backend,
+          124,
+          BorrowedOp::stat(
+            __lio_test_lio::backend::op::StatTarget::Fd { fd: file },
+            &mut after,
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 124, 0);
+        assert_eq!(after.modified.map(|t| t.secs), Some(mtime.secs));
+        assert!(
+          after.accessed.is_some_and(|t| t.secs > atime.secs),
+          "Now should advance accessed time past 1_700_000_010: {:?}",
+          after.accessed
+        );
+
+        fs::remove_file(path).ok();
+      }
+
+      #[test]
+      fn path_target_respects_follow_and_nofollow() {
+        let mut backend = new_backend();
+        backend.init(64).unwrap();
+
+        let target = temp_path("set-times-target");
+        let link = temp_path("set-times-link");
+        fs::write(&target, b"hello").unwrap();
+        symlink_file(&target, &link);
+
+        let followed_time = FileTime::new(1_700_000_100, 0).unwrap();
+        push_op(
+          &mut backend,
+          125,
+          BorrowedOp::set_times(
+            SetTimesTarget::Path {
+              dir_fd: Resource::cwd(),
+              path: c_path(&link),
+              follow_symlinks: true,
+            },
+            FileTimeUpdate::At(followed_time),
+            FileTimeUpdate::At(followed_time),
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 125, 0);
+
+        let mut target_stat = FileStat::zeroed();
+        push_op(
+          &mut backend,
+          126,
+          BorrowedOp::stat(
+            __lio_test_lio::backend::op::StatTarget::Path {
+              dir_fd: Resource::cwd(),
+              path: c_path(&target),
+              follow_symlinks: true,
+            },
+            &mut target_stat,
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 126, 0);
+        assert_eq!(target_stat.modified.map(|t| t.secs), Some(followed_time.secs));
+
+        // Update the symlink itself without following.
+        let link_time = FileTime::new(1_700_000_200, 0).unwrap();
+        push_op(
+          &mut backend,
+          127,
+          BorrowedOp::set_times(
+            SetTimesTarget::Path {
+              dir_fd: Resource::cwd(),
+              path: c_path(&link),
+              follow_symlinks: false,
+            },
+            FileTimeUpdate::At(link_time),
+            FileTimeUpdate::At(link_time),
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 127, 0);
+
+        let mut link_stat = FileStat::zeroed();
+        push_op(
+          &mut backend,
+          128,
+          BorrowedOp::stat(
+            __lio_test_lio::backend::op::StatTarget::Path {
+              dir_fd: Resource::cwd(),
+              path: c_path(&link),
+              follow_symlinks: false,
+            },
+            &mut link_stat,
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 128, 0);
+        assert_eq!(link_stat.modified.map(|t| t.secs), Some(link_time.secs));
+
+        let mut target_after = FileStat::zeroed();
+        push_op(
+          &mut backend,
+          129,
+          BorrowedOp::stat(
+            __lio_test_lio::backend::op::StatTarget::Path {
+              dir_fd: Resource::cwd(),
+              path: c_path(&target),
+              follow_symlinks: true,
+            },
+            &mut target_after,
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 129, 0);
+        assert_eq!(
+          target_after.modified.map(|t| t.secs),
+          Some(followed_time.secs),
+          "nofollow must not change the symlink target's timestamps"
+        );
+
+        fs::remove_file(link).ok();
+        fs::remove_file(target).ok();
+      }
+
+      #[test]
+      fn invalid_nanos_missing_path_and_invalid_fd_report_errors() {
+        let mut backend = new_backend();
+        backend.init(64).unwrap();
+
+        let bad = FileTimeUpdate::At(FileTime { secs: 0, nanos: 1_000_000_000 });
+        push_op(
+          &mut backend,
+          130,
+          BorrowedOp::set_times(
+            SetTimesTarget::Fd { fd: invalid_fd_resource() },
+            bad,
+            FileTimeUpdate::Omit,
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 130, expect::INVAL);
+
+        push_op(
+          &mut backend,
+          131,
+          BorrowedOp::set_times(
+            SetTimesTarget::Fd { fd: invalid_fd_resource() },
+            FileTimeUpdate::Omit,
+            bad,
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 131, expect::INVAL);
+
+        let missing = temp_path("set-times-missing");
+        push_op(
+          &mut backend,
+          132,
+          BorrowedOp::set_times(
+            SetTimesTarget::Path {
+              dir_fd: Resource::cwd(),
+              path: c_path(&missing),
+              follow_symlinks: true,
+            },
+            FileTimeUpdate::Now,
+            FileTimeUpdate::Now,
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 132, expect::NOENT);
+
+        push_op(
+          &mut backend,
+          133,
+          BorrowedOp::set_times(
+            SetTimesTarget::Fd { fd: invalid_fd_resource() },
+            FileTimeUpdate::Now,
+            FileTimeUpdate::Now,
+          ),
+        );
+        assert_exact_result(&wait_for_single_completion(&mut backend), 133, expect::BADF);
       }
     }
 

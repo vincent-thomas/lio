@@ -6,7 +6,6 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::net::{
   IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6,
-  ToSocketAddrs,
 };
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -758,15 +757,9 @@ impl types::HostUdpSocket for WasiCtx {
     Ok(if socket.connected.is_none() {
       Err(ErrorCode::InvalidState)
     } else {
-      match rustix::net::connect_unspec(&socket.resource) {
-        // Dissolving the association reports the family it no longer has.
-        Ok(()) | Err(rustix::io::Errno::AFNOSUPPORT) => {
-          socket.connected = None;
-          Ok(())
-        }
-        // The system still has the peer, so the host goes on saying so.
-        Err(error) => Err(errno(error)),
-      }
+      disconnect_udp(&socket.resource).map(|()| {
+        socket.connected = None;
+      })
     })
   }
 
@@ -947,6 +940,31 @@ impl<T: Send + 'static> types::HostUdpSocketWithStore<T> for LioWasi {
 
 // ─────────────────────────────── name lookup ────────────────────────────────
 
+fn dns_error(error: &lio_dns::Error) -> ip_name_lookup::ErrorCode {
+  use ip_name_lookup::ErrorCode as LookupError;
+  match error {
+    lio_dns::Error::InvalidName(_) | lio_dns::Error::Encode(_) => {
+      LookupError::InvalidArgument
+    }
+    lio_dns::Error::NoRecords { .. } => LookupError::NameUnresolvable,
+    lio_dns::Error::Timeout => LookupError::TemporaryResolverFailure,
+    lio_dns::Error::NoNameservers => LookupError::PermanentResolverFailure,
+    lio_dns::Error::Server(code) => {
+      use lio_dns::proto::op::ResponseCode;
+      match code {
+        ResponseCode::ServFail => LookupError::TemporaryResolverFailure,
+        ResponseCode::FormErr => LookupError::InvalidArgument,
+        _ => LookupError::PermanentResolverFailure,
+      }
+    }
+    lio_dns::Error::Io(io) => match io.kind() {
+      std::io::ErrorKind::PermissionDenied => LookupError::AccessDenied,
+      _ => LookupError::TemporaryResolverFailure,
+    },
+    _ => LookupError::Other(Some(error.to_string())),
+  }
+}
+
 impl ip_name_lookup::Host for WasiCtx {}
 
 impl<T: Send + 'static> ip_name_lookup::HostWithStore<T> for LioWasi {
@@ -959,25 +977,127 @@ impl<T: Send + 'static> ip_name_lookup::HostWithStore<T> for LioWasi {
       return Ok(Err(LookupError::AccessDenied));
     }
     if let Ok(address) = name.parse::<IpAddr>() {
+      if matches!(address, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
+        return Ok(Err(LookupError::InvalidArgument));
+      }
       return Ok(Ok(vec![from_ip(address)]));
     }
     if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '/')
     {
       return Ok(Err(LookupError::InvalidArgument));
     }
-    // lio has no resolver: this asks the system's, and blocks while it
-    // answers.
-    Ok(match (name.as_str(), 0).to_socket_addrs() {
-      Ok(found) => {
-        let mut addresses: Vec<IpAddr> = Vec::new();
-        for address in found {
-          if !addresses.contains(&address.ip()) {
-            addresses.push(address.ip());
+    let resolver = match accessor.with(|mut store| store.get().resolver.clone())
+    {
+      Some(resolver) => resolver,
+      None => {
+        let loaded = match op(lio_dns::Resolver::system()).await {
+          Ok(resolver) => resolver,
+          Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut config = lio_dns::ResolverConfig::new(Vec::new());
+            if let Ok(text) = op(lio::fs::read_to_string("/etc/hosts")).await {
+              config.hosts = lio_dns::Hosts::parse(&text);
+            }
+            lio_dns::Resolver::new(config)
           }
-        }
-        Ok(addresses.into_iter().map(from_ip).collect())
+          Err(err) => return Ok(Err(dns_error(&lio_dns::Error::Io(err)))),
+        };
+        accessor.with(|mut store| {
+          store.get().resolver.get_or_insert_with(|| loaded.clone()).clone()
+        })
       }
-      Err(_) => Err(LookupError::NameUnresolvable),
-    })
+    };
+    let found = match op_waits(resolver.lookup_ip(&name)).await {
+      Ok(found) => found,
+      Err(err) => return Ok(Err(dns_error(&err))),
+    };
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    for address in found {
+      if matches!(address, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
+        continue;
+      }
+      if !addresses.contains(&address) {
+        addresses.push(address);
+      }
+    }
+    if addresses.is_empty() {
+      return Ok(Err(LookupError::NameUnresolvable));
+    }
+    Ok(Ok(addresses.into_iter().map(from_ip).collect()))
+  }
+}
+
+fn disconnect_udp(resource: &Resource) -> Result<(), ErrorCode> {
+  #[cfg(target_vendor = "apple")]
+  {
+    use std::os::fd::AsRawFd;
+    // On Apple platforms, `rustix::net::connect_unspec` passes a zeroed
+    // `sockaddr_storage` (`sa_len == 0`), which fails with `EINVAL`.
+    // `disconnectx` dissolves both IPv4 and IPv6 UDP associations directly.
+    // SAFETY: `resource` holds a valid open socket descriptor.
+    let rc = unsafe {
+      libc::disconnectx(
+        resource.as_raw_fd(),
+        libc::SAE_ASSOCID_ANY,
+        libc::SAE_CONNID_ANY,
+      )
+    };
+    if rc == 0 {
+      Ok(())
+    } else {
+      Err(socket_error(&std::io::Error::last_os_error()))
+    }
+  }
+  #[cfg(not(target_vendor = "apple"))]
+  {
+    match rustix::net::connect_unspec(resource) {
+      // Dissolving the association reports the family it no longer has.
+      Ok(()) | Err(rustix::io::Errno::AFNOSUPPORT) => Ok(()),
+      // The system still has the peer, so the host goes on saying so.
+      Err(error) => Err(errno(error)),
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use ip_name_lookup::ErrorCode as LookupError;
+  use lio_dns::proto::op::ResponseCode;
+
+  #[test]
+  fn dns_errors_map_to_wasi_lookup_errors() {
+    assert!(matches!(
+      dns_error(&lio_dns::Error::NoRecords {
+        name: String::from("x"),
+        code: ResponseCode::NXDomain,
+      }),
+      LookupError::NameUnresolvable
+    ));
+    assert!(matches!(
+      dns_error(&lio_dns::Error::Timeout),
+      LookupError::TemporaryResolverFailure
+    ));
+    assert!(matches!(
+      dns_error(&lio_dns::Error::NoNameservers),
+      LookupError::PermanentResolverFailure
+    ));
+    assert!(matches!(
+      dns_error(&lio_dns::Error::Server(ResponseCode::ServFail)),
+      LookupError::TemporaryResolverFailure
+    ));
+    assert!(matches!(
+      dns_error(&lio_dns::Error::Server(ResponseCode::FormErr)),
+      LookupError::InvalidArgument
+    ));
+    assert!(matches!(
+      dns_error(&lio_dns::Error::Server(ResponseCode::Refused)),
+      LookupError::PermanentResolverFailure
+    ));
+    assert!(matches!(
+      dns_error(&lio_dns::Error::Io(std::io::Error::from(
+        std::io::ErrorKind::PermissionDenied
+      ))),
+      LookupError::AccessDenied
+    ));
   }
 }

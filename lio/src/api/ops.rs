@@ -36,11 +36,11 @@ use crate::api::Pid;
 use crate::api::op::{Action, Completion, CompletionFlags};
 use crate::api::resource::Resource;
 use crate::backend::op::{
-  FileMode, FileStat, MsgBuf, MsgBufMut, MsgRecv, MsgSend, Op, OpenFlags,
-  RawBuf, RawBufMut, ReadDirBuf, ReadFlags, RecvFlags, SendFlags, ShutdownHow,
-  SockDomain, SockProto, SockType, SocketAddrBuf, SocketAddrFamily, SpawnSpec,
-  StatTarget, UnlinkKind, WriteFlags, is_valid_file_offset,
-  socket_addr_from_buf,
+  FileMode, FileStat, FileTimeUpdate, MsgBuf, MsgBufMut, MsgRecv, MsgSend, Op,
+  OpenFlags, RawBuf, RawBufMut, ReadDirBuf, ReadFlags, RecvFlags, SendFlags,
+  SetTimesTarget, ShutdownHow, SockDomain, SockProto, SockType, SocketAddrBuf,
+  SocketAddrFamily, SpawnSpec, StatTarget, UnlinkKind, WriteFlags,
+  is_valid_file_offset, is_valid_file_time, socket_addr_from_buf,
 };
 use crate::driver::Attempt;
 use crate::model::{Cx, Next, OpModel, OpStream, Ticket};
@@ -84,6 +84,13 @@ fn offset_out_of_range_error() -> io::Error {
   io::Error::new(
     io::ErrorKind::InvalidInput,
     "file offset exceeds the largest offset the OS supports (i64::MAX)",
+  )
+}
+
+fn invalid_file_time_error() -> io::Error {
+  io::Error::new(
+    io::ErrorKind::InvalidInput,
+    "timestamp nanoseconds must be less than 1_000_000_000",
   )
 }
 
@@ -633,9 +640,53 @@ impl Cx<'_> {
 
 leaf!(
   /// Flushes a file to disk.
-  [] pub struct Fsync(file: Resource)
-    -> io::Result<()> = status Op::Fsync { fd: file }
+  [] pub struct Fsync(file: Resource, data_only: bool)
+    -> io::Result<()> = status Op::Fsync { fd: file, data_only }
 );
+
+leaf!(
+  /// Truncates or extends an open file to `len` bytes.
+  [] pub struct Ftruncate(file: Resource, len: u64)
+    -> io::Result<()> = cx.ftruncate
+);
+
+impl Cx<'_> {
+  #[inline]
+  pub(crate) fn ftruncate(
+    &mut self,
+    file: Resource,
+    len: u64,
+  ) -> Ticket<io::Result<()>> {
+    if !is_valid_file_offset(Some(len)) {
+      return self.refused(|| Err(offset_out_of_range_error()));
+    }
+    self.status(Op::Ftruncate { fd: file, len })
+  }
+}
+
+leaf!(
+  /// Updates a file's access and modification timestamps.
+  [] pub struct SetTimes(
+    target: SetTimesTarget,
+    accessed: FileTimeUpdate,
+    modified: FileTimeUpdate,
+  ) -> io::Result<()> = cx.set_times
+);
+
+impl Cx<'_> {
+  #[inline]
+  pub(crate) fn set_times(
+    &mut self,
+    target: SetTimesTarget,
+    accessed: FileTimeUpdate,
+    modified: FileTimeUpdate,
+  ) -> Ticket<io::Result<()>> {
+    if !is_valid_file_time(accessed) || !is_valid_file_time(modified) {
+      return self.refused(|| Err(invalid_file_time_error()));
+    }
+    self.status(Op::SetTimes { target, accessed, modified })
+  }
+}
 
 leaf!(
   /// Opens a file relative to a directory.
@@ -1008,7 +1059,18 @@ mod tests {
       || Shutdown::new(file(), ShutdownHow::Write),
       |op| matches!(op, Op::Shutdown { how: ShutdownHow::Write, .. }),
     );
-    reports_status(|| Fsync::new(file()), |op| matches!(op, Op::Fsync { .. }));
+    reports_status(
+      || Fsync::new(file(), false),
+      |op| matches!(op, Op::Fsync { data_only: false, .. }),
+    );
+    reports_status(
+      || Fsync::new(file(), true),
+      |op| matches!(op, Op::Fsync { data_only: true, .. }),
+    );
+    reports_status(
+      || Ftruncate::new(file(), 128),
+      |op| matches!(op, Op::Ftruncate { len: 128, .. }),
+    );
     reports_status(
       || UnlinkAt::new(file(), path("gone"), UnlinkKind::File),
       |op| matches!(op, Op::UnlinkAt { path, kind: UnlinkKind::File, .. } if path.as_bytes() == b"gone"),
@@ -1024,6 +1086,58 @@ mod tests {
     reports_status(
       || LinkAt::new(file(), path("from"), file(), path("to"), LinkKind::Soft),
       |op| matches!(op, Op::LinkAt { kind: LinkKind::Soft, source_path, new_path, .. } if source_path.as_bytes() == b"from" && new_path.as_bytes() == b"to"),
+    );
+  }
+
+  #[test]
+  fn set_times_submits_fd_and_path_targets() {
+    reports_status(
+      || {
+        SetTimes::new(
+          SetTimesTarget::Fd { fd: file() },
+          FileTimeUpdate::Now,
+          FileTimeUpdate::Omit,
+        )
+      },
+      |op| {
+        matches!(
+          op,
+          Op::SetTimes {
+            target: SetTimesTarget::Fd { .. },
+            accessed: FileTimeUpdate::Now,
+            modified: FileTimeUpdate::Omit,
+          }
+        )
+      },
+    );
+    reports_status(
+      || {
+        SetTimes::new(
+          SetTimesTarget::Path {
+            dir_fd: file(),
+            path: path("t"),
+            follow_symlinks: false,
+          },
+          FileTimeUpdate::At(crate::backend::op::FileTime {
+            secs: 42,
+            nanos: 123,
+          }),
+          FileTimeUpdate::Now,
+        )
+      },
+      |op| {
+        matches!(
+          op,
+          Op::SetTimes {
+            target: SetTimesTarget::Path { path, follow_symlinks: false, .. },
+            accessed: FileTimeUpdate::At(crate::backend::op::FileTime {
+              secs: 42,
+              nanos: 123,
+            }),
+            modified: FileTimeUpdate::Now,
+          } if path.as_bytes() == b"t"
+        )
+      },
     );
   }
 
@@ -1092,6 +1206,40 @@ mod tests {
       assert!(matches!(op, Op::Nop), "no write was submitted");
       assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
       assert_eq!(buf, [1; 4]);
+    }
+    for (op, result) in run(|| Ftruncate::new(file(), u64::MAX), 0) {
+      assert!(matches!(op, Op::Nop), "no ftruncate was submitted");
+      assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+    let bad_time = FileTimeUpdate::At(crate::backend::op::FileTime {
+      secs: 0,
+      nanos: 1_000_000_000,
+    });
+    for (op, result) in run(
+      || {
+        SetTimes::new(
+          SetTimesTarget::Fd { fd: file() },
+          bad_time,
+          FileTimeUpdate::Omit,
+        )
+      },
+      0,
+    ) {
+      assert!(matches!(op, Op::Nop), "no set_times was submitted");
+      assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+    for (op, result) in run(
+      || {
+        SetTimes::new(
+          SetTimesTarget::Fd { fd: file() },
+          FileTimeUpdate::Omit,
+          bad_time,
+        )
+      },
+      0,
+    ) {
+      assert!(matches!(op, Op::Nop), "no set_times was submitted");
+      assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
   }
 

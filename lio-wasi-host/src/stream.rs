@@ -200,27 +200,42 @@ pub(crate) struct FileSource<E: Ends> {
   pub(crate) status: Sender<E>,
 }
 
-/// Copies directly from one file descriptor to another through lio, reusing
-/// one buffer with no intermediate copies.
+/// Copies directly from one file descriptor to another through lio, double-
+/// buffering with pooled 1 MiB buffers so `read_at(N+1)` overlaps `write_at(N)`.
 struct FileCopy {
   from: Resource,
   from_offset: u64,
   to: Resource,
   to_offset: u64,
-  state: CopyState,
+  reading: Option<lio::api::Io<Read<Vec<u8>>>>,
+  writing: Option<lio::api::Io<Write<Vec<u8>>>>,
+  queued_write: Option<Vec<u8>>,
+  spare: Option<Vec<u8>>,
+  read_done: Option<Result<(), FsError>>,
+  done: bool,
   read_status: Option<Sender<FsError>>,
   write_status: Option<Sender<FsError>>,
 }
 
-enum CopyState {
-  Reading(lio::api::Io<Read<Vec<u8>>>),
-  Writing(lio::api::Io<Write<Vec<u8>>>),
-  Done,
-}
-
 impl FileCopy {
+  fn recycle_buf(&mut self, buf: Vec<u8>) {
+    if self.read_done.is_none() && self.spare.is_none() {
+      self.spare = Some(buf);
+    } else {
+      crate::gather::return_buf(buf);
+    }
+  }
+
   fn finish(&mut self, read: Result<(), FsError>, write: Result<(), FsError>) {
-    self.state = CopyState::Done;
+    self.done = true;
+    self.reading = None;
+    self.writing = None;
+    if let Some(buf) = self.queued_write.take() {
+      crate::gather::return_buf(buf);
+    }
+    if let Some(buf) = self.spare.take() {
+      crate::gather::return_buf(buf);
+    }
     if let Some(status) = self.read_status.take() {
       status.send(read);
     }
@@ -232,6 +247,14 @@ impl FileCopy {
 
 impl Drop for FileCopy {
   fn drop(&mut self) {
+    self.reading = None;
+    self.writing = None;
+    if let Some(buf) = self.queued_write.take() {
+      crate::gather::return_buf(buf);
+    }
+    if let Some(buf) = self.spare.take() {
+      crate::gather::return_buf(buf);
+    }
     if let Some(status) = self.read_status.take() {
       status.send(Ok(()));
     }
@@ -245,62 +268,101 @@ impl OpModel for FileCopy {
   type Item = ();
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<()> {
+    if self.done {
+      return Step::Done(());
+    }
     loop {
-      match &mut self.state {
-        CopyState::Reading(read) => {
-          let (result, buf) = lio::ready!(read.poll(cx));
-          match result {
-            Ok(0) => {
-              self.finish(Ok(()), Ok(()));
-              return Step::Done(());
-            }
-            Ok(n) => {
-              self.from_offset += n as u64;
-              self.state = CopyState::Writing(api::write_at(
-                &self.to,
-                buf,
-                self.to_offset,
-              ));
-            }
-            Err(error) => {
-              self.finish(Err(fs_error(&error)), Ok(()));
-              return Step::Done(());
-            }
+      let mut progress = false;
+
+      if let Some(write) = self.writing.as_mut()
+        && let Step::Done((result, mut buf)) = write.poll(cx)
+      {
+        self.writing = None;
+        progress = true;
+        match result {
+          Ok(n) if n > 0 && n < buf.len() => {
+            self.to_offset += n as u64;
+            buf.drain(..n);
+            self.writing = Some(api::write_at(&self.to, buf, self.to_offset));
+          }
+          Ok(n) if n == buf.len() => {
+            self.to_offset += n as u64;
+            buf.clear();
+            self.recycle_buf(buf);
+          }
+          Ok(_) => {
+            crate::gather::return_buf(buf);
+            let err = fs_error(&io::Error::from(io::ErrorKind::WriteZero));
+            let read_res = self.read_done.take().unwrap_or(Ok(()));
+            self.finish(read_res, Err(err));
+            return Step::Done(());
+          }
+          Err(error) => {
+            crate::gather::return_buf(buf);
+            let read_res = self.read_done.take().unwrap_or(Ok(()));
+            self.finish(read_res, Err(fs_error(&error)));
+            return Step::Done(());
           }
         }
-        CopyState::Writing(write) => {
-          let (result, mut buf) = lio::ready!(write.poll(cx));
-          match result {
-            Ok(n) if n > 0 && n < buf.len() => {
-              self.to_offset += n as u64;
-              buf.drain(..n);
-              self.state = CopyState::Writing(api::write_at(
-                &self.to,
-                buf,
-                self.to_offset,
-              ));
-            }
-            Ok(n) if n == buf.len() => {
-              self.to_offset += n as u64;
-              buf.clear();
-              self.state = CopyState::Reading(api::read_at(
-                &self.from,
-                buf,
-                self.from_offset,
-              ));
-            }
-            Ok(_) => {
-              let err = fs_error(&io::Error::from(io::ErrorKind::WriteZero));
-              self.finish(Ok(()), Err(err));
-              return Step::Done(());
-            }
-            Err(error) => {
-              self.finish(Ok(()), Err(fs_error(&error)));
-              return Step::Done(());
+      }
+
+      if self.writing.is_none()
+        && let Some(buf) = self.queued_write.take()
+      {
+        self.writing = Some(api::write_at(&self.to, buf, self.to_offset));
+        progress = true;
+      }
+
+      if let Some(read) = self.reading.as_mut()
+        && let Step::Done((result, buf)) = read.poll(cx)
+      {
+        self.reading = None;
+        progress = true;
+        match result {
+          Ok(0) => {
+            crate::gather::return_buf(buf);
+            self.read_done = Some(Ok(()));
+          }
+          Ok(n) => {
+            self.from_offset += n as u64;
+            if self.writing.is_none() {
+              self.writing = Some(api::write_at(&self.to, buf, self.to_offset));
+            } else {
+              assert!(self.queued_write.is_none());
+              self.queued_write = Some(buf);
             }
           }
+          Err(error) => {
+            crate::gather::return_buf(buf);
+            self.read_done = Some(Err(fs_error(&error)));
+          }
         }
-        CopyState::Done => return Step::Done(()),
+      }
+
+      if self.read_done.is_none()
+        && self.reading.is_none()
+        && self.queued_write.is_none()
+      {
+        let buf = self
+          .spare
+          .take()
+          .unwrap_or_else(|| crate::gather::take_buf_with_capacity(MAX_IO));
+        self.reading = Some(api::read_at(&self.from, buf, self.from_offset));
+        progress = true;
+      }
+
+      if self.read_done.is_some()
+        && self.reading.is_none()
+        && self.writing.is_none()
+        && self.queued_write.is_none()
+      {
+        let read_res = self.read_done.take().unwrap_or(Ok(()));
+        self.finish(read_res, Ok(()));
+        return Step::Done(());
+      }
+
+      if !progress {
+        return Step::Pending;
       }
     }
   }
@@ -337,15 +399,19 @@ pub(crate) fn copy_file(
   to_offset: u64,
 ) -> (Status<FsError>, Option<Local<CopyTask>>) {
   let (write_status, ended) = channel();
-  let buf = Vec::with_capacity(MAX_IO);
-  let state =
-    CopyState::Reading(api::read_at(&source.file, buf, source.offset));
+  let buf = crate::gather::take_buf_with_capacity(MAX_IO);
+  let reading = Some(api::read_at(&source.file, buf, source.offset));
   let copy = FileCopy {
     from: source.file,
     from_offset: source.offset,
     to,
     to_offset,
-    state,
+    reading,
+    writing: None,
+    queued_write: None,
+    spare: None,
+    read_done: None,
+    done: false,
     read_status: Some(source.status),
     write_status: Some(write_status),
   };
@@ -434,8 +500,8 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
         });
       }
       let polled = match &mut me.reading {
-        Some(Reading::Read(read)) => Pin::new(&mut **read).poll(cx),
-        Some(Reading::Recv(recv)) => Pin::new(&mut **recv).poll(cx),
+        Some(Reading::Read(read)) => read.poll_with_guess(cx, &mut me.guess),
+        Some(Reading::Recv(recv)) => recv.poll_with_guess(cx, &mut me.guess),
         Some(Reading::Lent) | None => unreachable!("a host read was started"),
       };
       let (result, buf) = match polled {
@@ -603,8 +669,8 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
             Lent::Cancelled => StreamResult::Cancelled,
           }));
         }
-        Some(Reading::Read(read)) => Pin::new(&mut **read).poll(cx),
-        Some(Reading::Recv(recv)) => Pin::new(&mut **recv).poll(cx),
+        Some(Reading::Read(read)) => read.poll_with_guess(cx, &mut me.guess),
+        Some(Reading::Recv(recv)) => recv.poll_with_guess(cx, &mut me.guess),
         None => unreachable!("a read was just started"),
       };
       let (result, buf) = match polled {
@@ -1051,20 +1117,24 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
             Poll::Pending => return Poll::Pending,
           }
         }
-        Some(Writing::Write(write)) => match Pin::new(&mut **write).poll(cx) {
-          Poll::Ready((result, buf)) => {
-            me.buf = buf;
-            result
+        Some(Writing::Write(write)) => {
+          match write.poll_with_guess(cx, &mut me.guess) {
+            Poll::Ready((result, buf)) => {
+              me.buf = buf;
+              result
+            }
+            Poll::Pending => return Poll::Pending,
           }
-          Poll::Pending => return Poll::Pending,
-        },
-        Some(Writing::Send(send)) => match Pin::new(&mut **send).poll(cx) {
-          Poll::Ready((result, buf)) => {
-            me.buf = buf;
-            result
+        }
+        Some(Writing::Send(send)) => {
+          match send.poll_with_guess(cx, &mut me.guess) {
+            Poll::Ready((result, buf)) => {
+              me.buf = buf;
+              result
+            }
+            Poll::Pending => return Poll::Pending,
           }
-          Poll::Pending => return Poll::Pending,
-        },
+        }
         None => unreachable!("a write was just started"),
       };
       me.writing = None;
@@ -1079,5 +1149,380 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
         Err(error) => me.fail(&error),
       };
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::exec::block_on;
+  use crate::test_util::{TempDir, pipe};
+  use lio::Lio;
+  use std::fs::{File, OpenOptions};
+  use std::os::fd::OwnedFd;
+  use std::time::Duration;
+
+  #[test]
+  fn byte_buf_remaining_skip_take_and_recycle() {
+    let empty = ByteBuf::default();
+    assert!(empty.remaining().is_empty());
+
+    let mut buf = ByteBuf::from_vec(b"abcdef".to_vec());
+    assert_eq!(buf.remaining(), b"abcdef");
+
+    buf.skip(2);
+    assert_eq!(buf.remaining(), b"cdef");
+
+    let mut taken = Vec::new();
+    buf.take(3, &mut |slice| {
+      for byte in slice {
+        // SAFETY: `ByteBuf::take` yields initialized bytes from `self.buf`.
+        taken.push(unsafe { byte.assume_init() });
+      }
+    });
+    assert_eq!(taken, b"cde");
+    assert_eq!(buf.remaining(), b"f");
+
+    let recycled = buf.into_empty_vec();
+    assert!(recycled.is_empty());
+    assert!(recycled.capacity() >= 6);
+  }
+
+  #[test]
+  fn origin_distinguishes_extend_move_from_and_empty() {
+    let origin = Origin::default();
+    assert_eq!(origin.remaining_capacity(), 1);
+    assert!(!origin.lifted);
+    assert!(!origin.moved);
+
+    // Empty `extend` records nothing.
+    let mut empty = Origin::default();
+    ReadBuffer::extend(&mut empty, std::iter::empty::<u8>());
+    assert_eq!(
+      (empty.lifted || empty.moved).then_some(empty.lifted && !empty.moved),
+      None
+    );
+
+    // Non-empty `extend` identifies guest memory.
+    let mut lifted = Origin::default();
+    ReadBuffer::extend(&mut lifted, [1u8]);
+    assert_eq!(
+      (lifted.lifted || lifted.moved).then_some(lifted.lifted && !lifted.moved),
+      Some(true)
+    );
+
+    // `move_from` identifies a host buffer.
+    let mut moved = Origin::default();
+    let mut src = ByteBuf::from_vec(vec![1, 2, 3]);
+    ReadBuffer::move_from(&mut moved, &mut src, 1);
+    assert_eq!(
+      (moved.lifted || moved.moved).then_some(moved.lifted && !moved.moved),
+      Some(false)
+    );
+  }
+
+  #[test]
+  fn file_copy_offset_zero_nonzero_and_empty() {
+    let dir = TempDir::new("stream-copy");
+    let lio = Lio::new(64).unwrap();
+    let _installed = lio::install_global(lio.clone());
+
+    // Offset 0: full file copy.
+    let src_path = dir.join("src.bin");
+    let dst_path = dir.join("dst.bin");
+    let payload: Vec<u8> = (0..150_000usize).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src_path, &payload).unwrap();
+
+    let src = Resource::from(OwnedFd::from(File::open(&src_path).unwrap()));
+    let dst = Resource::from(OwnedFd::from(
+      OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&dst_path)
+        .unwrap(),
+    ));
+    let (read_tx, read_status) = channel::<FsError>();
+    let (write_status, active) =
+      copy_file(FileSource { file: src, offset: 0, status: read_tx }, dst, 0);
+    let (r, w) =
+      block_on(&lio, async { (read_status.await, write_status.await) })
+        .unwrap();
+    assert!(matches!(r, Ok(Ok(()))));
+    assert!(matches!(w, Ok(Ok(()))));
+    if let Some(task) = active {
+      assert!(task.is_done());
+    }
+    assert_eq!(std::fs::read(&dst_path).unwrap(), payload);
+
+    // Non-zero source and destination offsets.
+    let src2_path = dir.join("src2.bin");
+    let dst2_path = dir.join("dst2.bin");
+    std::fs::write(&src2_path, b"01234hello world").unwrap();
+    std::fs::write(&dst2_path, b"PREFIX:").unwrap();
+
+    let src2 = Resource::from(OwnedFd::from(File::open(&src2_path).unwrap()));
+    let dst2 = Resource::from(OwnedFd::from(
+      OpenOptions::new().write(true).open(&dst2_path).unwrap(),
+    ));
+    let (read_tx, read_status) = channel::<FsError>();
+    let (write_status, active) =
+      copy_file(FileSource { file: src2, offset: 5, status: read_tx }, dst2, 7);
+    let (r, w) =
+      block_on(&lio, async { (read_status.await, write_status.await) })
+        .unwrap();
+    assert!(matches!(r, Ok(Ok(()))));
+    assert!(matches!(w, Ok(Ok(()))));
+    if let Some(task) = active {
+      assert!(task.is_done());
+    }
+    assert_eq!(std::fs::read(&dst2_path).unwrap(), b"PREFIX:hello world");
+
+    // Empty file copy.
+    let empty_src = dir.join("empty_src.bin");
+    let empty_dst = dir.join("empty_dst.bin");
+    std::fs::write(&empty_src, b"").unwrap();
+    let src3 = Resource::from(OwnedFd::from(File::open(&empty_src).unwrap()));
+    let dst3 = Resource::from(OwnedFd::from(
+      OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&empty_dst)
+        .unwrap(),
+    ));
+    let (read_tx, read_status) = channel::<FsError>();
+    let (write_status, _active) =
+      copy_file(FileSource { file: src3, offset: 0, status: read_tx }, dst3, 0);
+    let (r, w) =
+      block_on(&lio, async { (read_status.await, write_status.await) })
+        .unwrap();
+    assert!(matches!(r, Ok(Ok(()))));
+    assert!(matches!(w, Ok(Ok(()))));
+    assert!(std::fs::read(&empty_dst).unwrap().is_empty());
+  }
+
+  #[test]
+  fn file_copy_reports_read_and_write_errors() {
+    let dir = TempDir::new("stream-copy-err");
+    let lio = Lio::new(64).unwrap();
+    let _installed = lio::install_global(lio.clone());
+
+    // Read error on a directory fd.
+    let dst_path = dir.join("dst.bin");
+    let dir_res =
+      Resource::from(OwnedFd::from(File::open(dir.path()).unwrap()));
+    let dst = Resource::from(OwnedFd::from(
+      OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&dst_path)
+        .unwrap(),
+    ));
+    let (read_tx, read_status) = channel::<FsError>();
+    let (write_status, _active) = copy_file(
+      FileSource { file: dir_res, offset: 0, status: read_tx },
+      dst,
+      0,
+    );
+    let (r, w) =
+      block_on(&lio, async { (read_status.await, write_status.await) })
+        .unwrap();
+    assert!(matches!(r, Ok(Err(FsError::IsDirectory))));
+    assert!(matches!(w, Ok(Ok(()))));
+
+    // Write error on a read-only destination fd.
+    let src_path = dir.join("src.bin");
+    let ro_path = dir.join("ro.bin");
+    std::fs::write(&src_path, b"some bytes").unwrap();
+    std::fs::write(&ro_path, b"").unwrap();
+    let src = Resource::from(OwnedFd::from(File::open(&src_path).unwrap()));
+    let ro_dst = Resource::from(OwnedFd::from(File::open(&ro_path).unwrap()));
+    let (read_tx, read_status) = channel::<FsError>();
+    let (write_status, _active) = copy_file(
+      FileSource { file: src, offset: 0, status: read_tx },
+      ro_dst,
+      0,
+    );
+    let (r, w) =
+      block_on(&lio, async { (read_status.await, write_status.await) })
+        .unwrap();
+    assert!(matches!(r, Ok(Ok(()))));
+    assert!(matches!(w, Ok(Err(FsError::BadDescriptor))));
+  }
+
+  #[test]
+  fn copy_task_drop_cancels_blocked_pipe_without_hanging() {
+    let (rd_fd, _wr_fd) = pipe();
+    let rd = Resource::from(rd_fd);
+    let lio = Lio::new(32).unwrap();
+    let _installed = lio::install_global(lio.clone());
+
+    let done = Rc::new(Cell::new(false));
+    let finished = Rc::clone(&done);
+    let task = api::read(&rd, Vec::<u8>::with_capacity(64))
+      .when_done(move |_| finished.set(true));
+    let copy_task = CopyTask { done: Rc::clone(&done), task: Some(task) };
+
+    lio.try_run().unwrap();
+    assert!(!copy_task.is_done());
+
+    // Dropping `CopyTask` cancels the in-flight operation; draining `lio` must
+    // return cleanly without hanging.
+    drop(copy_task);
+    lio.run_timeout(Duration::from_millis(50)).unwrap();
+    assert!(!done.get());
+  }
+
+  fn poll_status<E: Ends>(status: &mut Status<E>) -> Poll<Result<(), E>> {
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    Pin::new(status).poll(&mut cx).map(|res| res.unwrap())
+  }
+
+  #[test]
+  fn file_copy_overlaps_read_and_write_and_handles_partial_writes() {
+    use lio::backend::testing::ScriptedBackend;
+
+    let backend = ScriptedBackend::new();
+    let lio = Lio::new_with_backend(backend.clone(), 8).unwrap();
+    let _guard = lio::install_global(lio.clone());
+
+    let (read_tx, mut read_status) = channel::<FsError>();
+    let source =
+      FileSource { file: Resource::stdin(), offset: 0, status: read_tx };
+    let (mut write_status, active) = copy_file(source, Resource::stdout(), 0);
+    assert!(active.is_some());
+
+    // First read is in flight.
+    let r1 = backend.in_flight();
+    assert_eq!(r1.len(), 1);
+    backend.complete(r1[0], 10);
+    lio.try_run().unwrap();
+
+    // Both write_at(0) and overlapped read_at(10) are in flight together!
+    let both = backend.in_flight();
+    assert_eq!(both.len(), 2, "read_at(N+1) must overlap write_at(N)");
+    let (w1, r2) = (both[0], both[1]);
+
+    // Partial write (4 of 10 bytes): triggers remainder write while r2 stays in flight.
+    backend.complete(w1, 4);
+    lio.try_run().unwrap();
+    let in_flight = backend.in_flight();
+    assert_eq!(in_flight.len(), 2);
+    let w1_rest = in_flight.into_iter().find(|&id| id != r2).unwrap();
+
+    // r2 hits EOF while w1_rest is still in flight.
+    backend.complete(r2, 0);
+    lio.try_run().unwrap();
+    assert!(poll_status(&mut read_status).is_pending());
+    assert!(poll_status(&mut write_status).is_pending());
+
+    // Finishing the remainder write completes both statuses.
+    backend.complete(w1_rest, 6);
+    lio.try_run().unwrap();
+    assert!(matches!(poll_status(&mut read_status), Poll::Ready(Ok(()))));
+    assert!(matches!(poll_status(&mut write_status), Poll::Ready(Ok(()))));
+    assert!(active.unwrap().is_done());
+
+    // Pooled 1 MiB buffer was returned for reuse.
+    let reused = crate::gather::take_buf();
+    assert!(reused.capacity() >= MAX_IO);
+    crate::gather::return_buf(reused);
+  }
+
+  #[test]
+  fn file_copy_reports_read_error_after_in_flight_write_completes() {
+    use lio::backend::testing::ScriptedBackend;
+
+    let backend = ScriptedBackend::new();
+    let lio = Lio::new_with_backend(backend.clone(), 8).unwrap();
+    let _guard = lio::install_global(lio.clone());
+
+    let (read_tx, mut read_status) = channel::<FsError>();
+    let source =
+      FileSource { file: Resource::stdin(), offset: 0, status: read_tx };
+    let (mut write_status, _active) = copy_file(source, Resource::stdout(), 0);
+
+    let r1 = backend.in_flight()[0];
+    backend.complete(r1, 8);
+    lio.try_run().unwrap();
+
+    let both = backend.in_flight();
+    assert_eq!(both.len(), 2);
+    let (w1, r2) = (both[0], both[1]);
+
+    // Second read fails while first write is still in flight.
+    backend.complete(r2, -(libc::EIO as isize));
+    lio.try_run().unwrap();
+    assert!(poll_status(&mut read_status).is_pending());
+
+    // Once first write completes, read_status receives Err(Io) and write_status receives Ok.
+    backend.complete(w1, 8);
+    lio.try_run().unwrap();
+    assert!(matches!(
+      poll_status(&mut read_status),
+      Poll::Ready(Err(FsError::Io))
+    ));
+    assert!(matches!(poll_status(&mut write_status), Poll::Ready(Ok(()))));
+  }
+
+  #[test]
+  fn file_copy_reports_write_error_and_cancels_in_flight_read() {
+    use lio::backend::testing::ScriptedBackend;
+
+    let backend = ScriptedBackend::new();
+    let lio = Lio::new_with_backend(backend.clone(), 8).unwrap();
+    let _guard = lio::install_global(lio.clone());
+
+    let (read_tx, mut read_status) = channel::<FsError>();
+    let source =
+      FileSource { file: Resource::stdin(), offset: 0, status: read_tx };
+    let (mut write_status, _active) = copy_file(source, Resource::stdout(), 0);
+
+    let r1 = backend.in_flight()[0];
+    backend.complete(r1, 8);
+    lio.try_run().unwrap();
+
+    let both = backend.in_flight();
+    assert_eq!(both.len(), 2);
+    let (w1, r2) = (both[0], both[1]);
+
+    // Write fails: must fail write_status immediately and cancel r2.
+    backend.complete(w1, -(libc::ENOSPC as isize));
+    lio.try_run().unwrap();
+    assert!(matches!(poll_status(&mut read_status), Poll::Ready(Ok(()))));
+    assert!(matches!(
+      poll_status(&mut write_status),
+      Poll::Ready(Err(FsError::InsufficientSpace))
+    ));
+    assert!(backend.cancelled().contains(&r2));
+    backend.complete(r2, -(libc::ECANCELED as isize));
+    lio.try_run().unwrap();
+  }
+
+  #[test]
+  fn op_poll_with_guess_backs_off_when_driven_op_stays_pending() {
+    use lio::backend::testing::ScriptedBackend;
+
+    let backend = ScriptedBackend::new();
+    let lio = Lio::new_with_backend(backend.clone(), 8).unwrap();
+    let _guard = lio::install_global(lio.clone());
+
+    let mut guess = Guess::default();
+    assert!(guess.likely());
+
+    let res = crate::exec::block_on(&lio, async {
+      let mut fut = op(api::nop()).likely(true);
+      let mut cx = Context::from_waker(std::task::Waker::noop());
+      // First poll submits + calls exec::drive(true), stays pending -> records miss.
+      assert!(fut.poll_with_guess(&mut cx, &mut guess).is_pending());
+      // Next call to `likely()` must now back off!
+      assert!(!guess.likely());
+      // Complete the nop so block_on finishes cleanly.
+      backend.complete_all(0);
+      fut.await
+    });
+    assert!(res.unwrap().is_ok());
   }
 }

@@ -5,7 +5,6 @@ pub type TimerId = u64;
 
 /// Time resolution: 1ms per tick.
 pub(crate) const TICK_MS: u64 = 1;
-pub(crate) const TICK_NS: u128 = TICK_MS as u128 * 1_000_000;
 
 /// The time `ticks` ticks span.
 #[inline]
@@ -190,17 +189,13 @@ impl Clock {
   /// How many ticks `duration` is, rounded up: at least one.
   #[inline]
   pub(crate) fn duration_to_ticks(duration: Duration) -> u64 {
-    let nanos = duration.as_nanos();
-    if nanos <= TICK_NS {
-      return 1;
-    }
-    Self::long_duration_to_ticks(nanos)
-  }
-
-  #[cold]
-  #[inline(never)]
-  fn long_duration_to_ticks(nanos: u128) -> u64 {
-    nanos.div_ceil(TICK_NS).min(u64::MAX as u128) as u64
+    const { assert!(TICK_MS == 1) };
+    let subsec_ms = duration.subsec_nanos().div_ceil(1_000_000);
+    duration
+      .as_secs()
+      .saturating_mul(1_000)
+      .saturating_add(u64::from(subsec_ms))
+      .max(1)
   }
 
   #[inline]
@@ -286,6 +281,12 @@ impl Clock {
 
   #[inline]
   pub fn advance_to(&mut self, now_ticks: u64) {
+    // Fast path for the common single-tick advance: check only the next
+    // level-0 slot instead of scanning all four wheel levels.
+    if self.current_tick.checked_add(1) == Some(now_ticks) {
+      self.tick();
+      return;
+    }
     // Every pass but the last ticks to a slot that holds timers, which
     // fires each of them or moves it down a level. Only level 3 takes a
     // timer back, once a turn of it (2^32 ticks), so the passes are at
@@ -366,7 +367,11 @@ impl Clock {
 
   /// Whether timer `id` is still tracked: scheduled, or fired and not
   /// removed yet.
+  #[inline]
   pub(crate) fn contains(&self, id: TimerId) -> bool {
+    if self.timer_count == 0 {
+      return false;
+    }
     self
       .timers
       .get(id as u32 as usize)
@@ -374,6 +379,9 @@ impl Clock {
   }
 
   pub fn remove(&mut self, id: TimerId) -> bool {
+    if self.timer_count == 0 {
+      return false;
+    }
     let index = id as u32 as usize;
     let Some(slot) = self.timers.get(index) else {
       return false;
@@ -903,6 +911,36 @@ mod tests {
     clock.schedule(1, Duration::MAX);
     clock.advance_by(1);
     assert!(collect_expired(&mut clock).is_empty());
+  }
+
+  #[test]
+  fn duration_to_ticks_rounds_up_and_saturates() {
+    assert_eq!(Clock::duration_to_ticks(Duration::ZERO), 1);
+    assert_eq!(Clock::duration_to_ticks(Duration::from_nanos(1)), 1);
+    assert_eq!(Clock::duration_to_ticks(Duration::from_nanos(999_999)), 1);
+    assert_eq!(Clock::duration_to_ticks(Duration::from_millis(1)), 1);
+    assert_eq!(Clock::duration_to_ticks(Duration::from_nanos(1_000_001)), 2);
+    assert_eq!(Clock::duration_to_ticks(Duration::from_secs(1)), 1_000);
+    assert_eq!(Clock::duration_to_ticks(Duration::new(1, 1)), 1_001);
+    assert_eq!(Clock::duration_to_ticks(Duration::MAX), u64::MAX);
+    // Exact boundary at u64::MAX milliseconds.
+    let max_secs = u64::MAX / 1_000;
+    let rem_ms = (u64::MAX % 1_000) as u32;
+    assert_eq!(
+      Clock::duration_to_ticks(Duration::new(
+        max_secs,
+        (rem_ms - 1) * 1_000_000
+      )),
+      u64::MAX - 1
+    );
+    assert_eq!(
+      Clock::duration_to_ticks(Duration::new(max_secs, rem_ms * 1_000_000)),
+      u64::MAX
+    );
+    assert_eq!(
+      Clock::duration_to_ticks(Duration::new(max_secs, rem_ms * 1_000_000 + 1)),
+      u64::MAX
+    );
   }
 
   /// Every wheel level, and the boundaries between them, fire exactly on the

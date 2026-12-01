@@ -140,6 +140,23 @@ impl<T> SlotPool<T> {
     );
   }
 
+  /// Asserts that `slot_idx` is free and returns the key it will have once
+  /// [`commit`](Self::commit)ted, together with its state, in a single lookup.
+  ///
+  /// # Panics
+  ///
+  /// `slot_idx` is not a free slot.
+  #[inline]
+  pub(crate) fn prepare_free(&mut self, slot_idx: u32) -> (SlabKey, &mut T) {
+    let slot = self.at(slot_idx);
+    assert_eq!(
+      slot.status,
+      Status::Free,
+      "slot pool: allocated slot {slot_idx}, which is not free"
+    );
+    (SlabKey { slot: slot_idx, generation: slot.generation }, &mut slot.state)
+  }
+
   /// The next free slot, without taking it.
   #[inline]
   pub(crate) fn peek_free(&self) -> Option<u32> {
@@ -164,9 +181,18 @@ impl<T> SlotPool<T> {
   /// `slot_idx` is not a free slot.
   #[inline]
   pub(crate) fn commit(&mut self, slot_idx: u32) -> SlabKey {
-    self.assert_free(slot_idx);
-    if self.free_head == slot_idx {
-      self.free_head = self.at(slot_idx).next_free;
+    let is_free_head = self.free_head == slot_idx;
+    let slot = self.at(slot_idx);
+    assert_eq!(
+      slot.status,
+      Status::Free,
+      "slot pool: allocated slot {slot_idx}, which is not free"
+    );
+    let next_free = slot.next_free;
+    let generation = slot.generation;
+    slot.status = Status::Occupied;
+    if is_free_head {
+      self.free_head = next_free;
     } else {
       // `peek_free` offers a fresh slot only once the free list is empty.
       assert_eq!(
@@ -178,9 +204,7 @@ impl<T> SlotPool<T> {
       self.next_slot += 1;
     }
     assert_ne!(self.free_head, slot_idx, "slot pool: the free list loops");
-    let slot = self.at(slot_idx);
-    slot.status = Status::Occupied;
-    SlabKey { slot: slot_idx, generation: slot.generation }
+    SlabKey { slot: slot_idx, generation }
   }
 
   /// The state of a slot that exists.
@@ -188,19 +212,6 @@ impl<T> SlotPool<T> {
   pub(crate) fn state_mut(&mut self, index: u32) -> &mut T {
     &mut self.at(index).state
   }
-
-  /// The key a free slot will have once [`commit`](Self::commit)ted.
-  #[inline]
-  pub(crate) fn pending_key(&mut self, slot_idx: u32) -> SlabKey {
-    let slot = self.at(slot_idx);
-    assert_eq!(
-      slot.status,
-      Status::Free,
-      "slot pool: slot {slot_idx} is taken"
-    );
-    SlabKey { slot: slot_idx, generation: slot.generation }
-  }
-
   /// Allocates a slot after `init` has prepared its state.
   ///
   /// The slot is only marked occupied once `init` returns, so a panicking
@@ -235,15 +246,16 @@ impl<T> SlotPool<T> {
   /// `on_remove` runs before the slot is released, so it must not panic.
   /// Move the value out and drop it after this returns: a destructor that
   /// panicked here would leave the slot occupied around a dropped value.
+  #[cfg(test)]
   #[inline]
   pub(crate) fn remove_with<R>(
     &mut self,
     key: SlabKey,
     on_remove: impl FnOnce(&mut T) -> R,
   ) -> Option<R> {
-    let removed = self.retire_with(key, on_remove)?;
-    self.release(key.slot());
-    Some(removed)
+    self
+      .remove_or_retire(key, |_| false, |state, _| on_remove(state))
+      .map(|(removed, _)| removed)
   }
 
   /// Like [`remove_with`](Self::remove_with), but the slot is not reused
@@ -255,27 +267,70 @@ impl<T> SlotPool<T> {
     key: SlabKey,
     on_remove: impl FnOnce(&mut T) -> R,
   ) -> Option<R> {
-    let slot = self.slot_mut(key.slot())?;
+    self
+      .remove_or_retire(key, |_| true, |state, _| on_remove(state))
+      .map(|(removed, _)| removed)
+  }
+
+  /// Removes the slot `key` names in a single lookup: when `should_retire`
+  /// returns `true`, the slot stays retired until [`release`](Self::release)d;
+  /// otherwise it is returned to the free list (or replaced if exhausted)
+  /// immediately.
+  ///
+  /// `on_remove` receives the slot state and the `should_retire` decision,
+  /// and must not panic.
+  #[inline]
+  pub(crate) fn remove_or_retire<R>(
+    &mut self,
+    key: SlabKey,
+    should_retire: impl FnOnce(&T) -> bool,
+    on_remove: impl FnOnce(&mut T, bool) -> R,
+  ) -> Option<(R, bool)> {
+    let slot_idx = key.slot();
+    let init_slot = self.init_slot;
+    let free_head = self.free_head;
+    let slot = self.slot_mut(slot_idx)?;
     if slot.generation != key.generation() || !slot.occupied() {
       return None;
     }
-    let removed = on_remove(&mut slot.state);
-    // A wrapped generation would let a key from 2^32 reuses ago resolve to
-    // whatever occupies the slot next, so a slot is used up instead.
-    match slot.generation.checked_add(1) {
-      Some(generation) => {
-        slot.generation = generation;
-        slot.status = Status::Retired;
+    let retire = should_retire(&slot.state);
+    let removed = on_remove(&mut slot.state, retire);
+    if retire {
+      // A wrapped generation would let a key from 2^32 reuses ago resolve to
+      // whatever occupies the slot next, so a slot is used up instead.
+      match slot.generation.checked_add(1) {
+        Some(generation) => {
+          slot.generation = generation;
+          slot.status = Status::Retired;
+        }
+        None => slot.status = Status::Exhausted,
       }
-      None => slot.status = Status::Exhausted,
+      self.retired += 1;
+    } else {
+      match slot.generation.checked_add(1) {
+        Some(generation) => {
+          slot.generation = generation;
+          slot.status = Status::Free;
+          slot.next_free = free_head;
+          self.free_head = slot_idx;
+        }
+        None => {
+          slot.status = Status::Spent;
+          // The new slot takes over the state, such as arenas already grown.
+          let state = std::mem::replace(&mut slot.state, init_slot());
+          if let Some(free) = self.add_spare(state) {
+            self.at(free).next_free = free_head;
+            self.free_head = free;
+          }
+        }
+      }
     }
-    self.retired += 1;
     // Each retired slot is one allocated so far.
     assert!(
       self.retired as usize <= self.next_slot as usize + self.spares.len()
     );
-    assert!(self.get_mut(key).is_none(), "a retired key stops resolving");
-    Some(removed)
+    assert!(self.get_mut(key).is_none(), "a removed key stops resolving");
+    Some((removed, retire))
   }
 
   /// Makes a slot retired by [`retire_with`](Self::retire_with) available

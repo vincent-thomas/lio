@@ -100,3 +100,70 @@ impl<F: Future + Unpin> Future for Local<F> {
     Pin::new(&mut **self.get_mut()).poll(cx)
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::test_util::counting_waker;
+  use std::future::ready;
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+
+  #[test]
+  fn same_thread_operations() {
+    let mut local = Local::new(String::from("hello"));
+    assert_eq!(&*local, "hello");
+    local.push_str(" world");
+    assert_eq!(&*local, "hello world");
+
+    let cloned = local.clone();
+    assert_eq!(&*cloned, "hello world");
+    assert_eq!(cloned.into_inner(), "hello world");
+    assert_eq!(local.into_inner(), "hello world");
+
+    let mut fut = Local::new(ready(7u32));
+    let (waker, _) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(7));
+  }
+
+  #[test]
+  fn cross_thread_access_panics() {
+    let local = Local::new(42u32);
+    let fut = Local::new(ready(99u32));
+    // Return both `Local` values to the home thread so they are never dropped
+    // on the foreign thread (which would abort).
+    let (local, fut, deref, deref_mut, clone, poll) =
+      std::thread::spawn(move || {
+        let mut local = local;
+        let mut fut = fut;
+        let deref = catch_unwind(AssertUnwindSafe(|| {
+          let _ = *local;
+        }))
+        .is_err();
+        let deref_mut = catch_unwind(AssertUnwindSafe(|| {
+          *local = 100;
+        }))
+        .is_err();
+        let clone = catch_unwind(AssertUnwindSafe(|| {
+          let _ = local.clone();
+        }))
+        .is_err();
+        let poll = catch_unwind(AssertUnwindSafe(|| {
+          let (waker, _) = counting_waker();
+          let mut cx = Context::from_waker(&waker);
+          let _ = Pin::new(&mut fut).poll(&mut cx);
+        }))
+        .is_err();
+        (local, fut, deref, deref_mut, clone, poll)
+      })
+      .join()
+      .unwrap();
+
+    assert!(deref, "Deref on foreign thread must panic");
+    assert!(deref_mut, "DerefMut on foreign thread must panic");
+    assert!(clone, "Clone on foreign thread must panic");
+    assert!(poll, "Future::poll on foreign thread must panic");
+    assert_eq!(*local, 42);
+    drop(fut);
+  }
+}

@@ -24,18 +24,30 @@ pub(crate) struct Op<M: OpModel + Unpin + 'static> {
   likely: bool,
   /// The driver was already given its one chance to finish this at once.
   driven: bool,
+  /// Whether `exec::drive` ran on the first poll.
+  tried: bool,
 }
 
 /// Starts `io`, which usually finishes at once, on the driver installed for
 /// the thread.
 pub(crate) fn op<M: OpModel + Unpin + 'static>(io: Io<M>) -> Op<M> {
-  Op { run: Local::new(io.into_future()), likely: true, driven: false }
+  Op {
+    run: Local::new(io.into_future()),
+    likely: true,
+    driven: false,
+    tried: false,
+  }
 }
 
 /// Starts `io`, which usually has to wait (for a peer, or for time to
 /// pass): its submission is left to share a kernel entry.
 pub(crate) fn op_waits<M: OpModel + Unpin + 'static>(io: Io<M>) -> Op<M> {
-  Op { run: Local::new(io.into_future()), likely: false, driven: false }
+  Op {
+    run: Local::new(io.into_future()),
+    likely: false,
+    driven: false,
+    tried: false,
+  }
 }
 
 impl<M: OpModel + Unpin + 'static> Op<M> {
@@ -43,6 +55,25 @@ impl<M: OpModel + Unpin + 'static> Op<M> {
   pub(crate) fn likely(mut self, likely: bool) -> Self {
     self.likely = likely;
     self
+  }
+
+  /// Polls this operation and, on its first poll, updates `guess` when the
+  /// operation finished immediately or was driven immediately.
+  pub(crate) fn poll_with_guess(
+    &mut self,
+    cx: &mut Context<'_>,
+    guess: &mut Guess,
+  ) -> Poll<M::Item> {
+    let first = !self.driven;
+    let polled = Pin::new(&mut *self).poll(cx);
+    if first {
+      if polled.is_ready() {
+        guess.record(true);
+      } else if self.tried {
+        guess.record(false);
+      }
+    }
+    polled
   }
 }
 
@@ -58,7 +89,8 @@ impl<M: OpModel + Unpin + 'static> Future for Op<M> {
       return Poll::Pending;
     }
     me.driven = true;
-    if !crate::exec::drive(me.likely) {
+    me.tried = crate::exec::drive(me.likely);
+    if !me.tried {
       return Poll::Pending;
     }
     Pin::new(&mut me.run).poll(cx)
@@ -189,5 +221,170 @@ pub(crate) fn socket_error(error: &io::Error) -> SocketError {
     libc::ECONNABORTED => SocketError::ConnectionAborted,
     libc::EMSGSIZE => SocketError::DatagramTooLarge,
     _ => SocketError::Other(Some(error.to_string())),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn guess_default_waits_backoff_cap_and_reset() {
+    let mut g = Guess::default();
+    assert!(g.likely());
+    assert!(g.likely());
+
+    // Exponential backoff: 1, 3, 7, 15, 31, 63, then capped at 63.
+    for expected_skips in [1usize, 3, 7, 15, 31, 63, 63, 63] {
+      g.record(false);
+      for i in 0..expected_skips {
+        assert!(
+          !g.likely(),
+          "expected skip {i}/{expected_skips} to return false"
+        );
+      }
+      assert!(
+        g.likely(),
+        "expected call after {expected_skips} skips to return true"
+      );
+    }
+
+    // Recording a hit resets misses and skip back to 0.
+    g.record(false);
+    g.record(true);
+    assert!(g.likely());
+    assert!(g.likely());
+
+    // `Guess::waits()` starts with misses=1, skip=1.
+    let mut w = Guess::waits();
+    assert!(!w.likely());
+    assert!(w.likely());
+    w.record(false);
+    for _ in 0..3 {
+      assert!(!w.likely());
+    }
+    assert!(w.likely());
+  }
+
+  #[test]
+  fn fs_error_maps_errnos_and_kinds() {
+    let errno_cases = [
+      (libc::EACCES, FsError::Access),
+      (libc::EALREADY, FsError::Already),
+      (libc::EBADF, FsError::BadDescriptor),
+      (libc::EBUSY, FsError::Busy),
+      (libc::EDEADLK, FsError::Deadlock),
+      (libc::EDQUOT, FsError::Quota),
+      (libc::EEXIST, FsError::Exist),
+      (libc::EFBIG, FsError::FileTooLarge),
+      (libc::EILSEQ, FsError::IllegalByteSequence),
+      (libc::EINPROGRESS, FsError::InProgress),
+      (libc::EINTR, FsError::Interrupted),
+      (libc::EINVAL, FsError::Invalid),
+      (libc::EIO, FsError::Io),
+      (libc::EISDIR, FsError::IsDirectory),
+      (libc::ELOOP, FsError::Loop),
+      (libc::EMLINK, FsError::TooManyLinks),
+      (libc::EMSGSIZE, FsError::MessageSize),
+      (libc::ENAMETOOLONG, FsError::NameTooLong),
+      (libc::ENODEV, FsError::NoDevice),
+      (libc::ENOENT, FsError::NoEntry),
+      (libc::ENOLCK, FsError::NoLock),
+      (libc::ENOMEM, FsError::InsufficientMemory),
+      (libc::ENOSPC, FsError::InsufficientSpace),
+      (libc::ENOTDIR, FsError::NotDirectory),
+      (libc::ENOTEMPTY, FsError::NotEmpty),
+      (libc::ENOTRECOVERABLE, FsError::NotRecoverable),
+      (libc::ENOTSUP, FsError::Unsupported),
+      (libc::ENOTTY, FsError::NoTty),
+      (libc::ENXIO, FsError::NoSuchDevice),
+      (libc::EOVERFLOW, FsError::Overflow),
+      (libc::EPERM, FsError::NotPermitted),
+      (libc::EPIPE, FsError::Pipe),
+      (libc::EROFS, FsError::ReadOnly),
+      (libc::ESPIPE, FsError::InvalidSeek),
+      (libc::ETXTBSY, FsError::TextFileBusy),
+      (libc::EXDEV, FsError::CrossDevice),
+      (9999, FsError::Io),
+    ];
+    for (code, expected) in errno_cases {
+      let actual = fs_error(&io::Error::from_raw_os_error(code));
+      assert_eq!(
+        std::mem::discriminant(&actual),
+        std::mem::discriminant(&expected),
+        "errno {code}: got {actual:?}, expected {expected:?}"
+      );
+    }
+
+    let kind_cases = [
+      (io::ErrorKind::NotFound, FsError::NoEntry),
+      (io::ErrorKind::PermissionDenied, FsError::NotPermitted),
+      (io::ErrorKind::AlreadyExists, FsError::Exist),
+      (io::ErrorKind::InvalidInput, FsError::Invalid),
+      (io::ErrorKind::Other, FsError::Io),
+    ];
+    for (kind, expected) in kind_cases {
+      let actual = fs_error(&io::Error::from(kind));
+      assert_eq!(
+        std::mem::discriminant(&actual),
+        std::mem::discriminant(&expected),
+        "kind {kind:?}: got {actual:?}, expected {expected:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn socket_error_maps_errnos_and_kinds() {
+    let errno_cases = [
+      (libc::EACCES, SocketError::AccessDenied),
+      (libc::EPERM, SocketError::AccessDenied),
+      (libc::EOPNOTSUPP, SocketError::NotSupported),
+      (libc::EAFNOSUPPORT, SocketError::NotSupported),
+      (libc::EPROTONOSUPPORT, SocketError::NotSupported),
+      (libc::EINVAL, SocketError::InvalidArgument),
+      (libc::EDESTADDRREQ, SocketError::InvalidArgument),
+      (libc::ENOMEM, SocketError::OutOfMemory),
+      (libc::ENOBUFS, SocketError::OutOfMemory),
+      (libc::ETIMEDOUT, SocketError::Timeout),
+      (libc::EISCONN, SocketError::InvalidState),
+      (libc::ENOTCONN, SocketError::InvalidState),
+      (libc::EALREADY, SocketError::InvalidState),
+      (libc::EADDRNOTAVAIL, SocketError::AddressNotBindable),
+      (libc::EADDRINUSE, SocketError::AddressInUse),
+      (libc::EHOSTUNREACH, SocketError::RemoteUnreachable),
+      (libc::ENETUNREACH, SocketError::RemoteUnreachable),
+      (libc::ENETDOWN, SocketError::RemoteUnreachable),
+      (libc::EHOSTDOWN, SocketError::RemoteUnreachable),
+      (libc::ECONNREFUSED, SocketError::ConnectionRefused),
+      (libc::EPIPE, SocketError::ConnectionBroken),
+      (libc::ECONNRESET, SocketError::ConnectionReset),
+      (libc::ECONNABORTED, SocketError::ConnectionAborted),
+      (libc::EMSGSIZE, SocketError::DatagramTooLarge),
+    ];
+    for (code, expected) in errno_cases {
+      let actual = socket_error(&io::Error::from_raw_os_error(code));
+      assert_eq!(
+        std::mem::discriminant(&actual),
+        std::mem::discriminant(&expected),
+        "errno {code}: got {actual:?}, expected {expected:?}"
+      );
+    }
+    assert!(matches!(
+      socket_error(&io::Error::from_raw_os_error(9999)),
+      SocketError::Other(Some(_))
+    ));
+
+    assert!(matches!(
+      socket_error(&io::Error::from(io::ErrorKind::InvalidInput)),
+      SocketError::InvalidArgument
+    ));
+    assert!(matches!(
+      socket_error(&io::Error::from(io::ErrorKind::TimedOut)),
+      SocketError::Timeout
+    ));
+    assert!(matches!(
+      socket_error(&io::Error::other("custom")),
+      SocketError::Other(Some(msg)) if msg.contains("custom")
+    ));
   }
 }
