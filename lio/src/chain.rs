@@ -28,6 +28,7 @@ use std::net::SocketAddr;
 use std::ptr::NonNull;
 use std::time::Duration;
 
+use crate::alloc::AllocHandle;
 use crate::api::op::Completion;
 use crate::api::resource::{
   AsDescriptor, Descriptor, DirectResource, Resource,
@@ -424,18 +425,18 @@ enum SeqFd {
 
 enum SeqFds {
   Inline { items: [SeqFd; SEQ_INLINE_FDS], len: u8 },
-  Heap(Vec<SeqFd>),
+  Heap(Vec<SeqFd, AllocHandle>),
 }
 
 impl SeqFds {
-  fn new(fd_count: usize) -> Self {
+  fn new_in(fd_count: usize, alloc: AllocHandle) -> Self {
     if fd_count <= SEQ_INLINE_FDS {
       Self::Inline {
         items: [const { SeqFd::Unopened }; SEQ_INLINE_FDS],
         len: fd_count as u8,
       }
     } else {
-      let mut fds = Vec::with_capacity(fd_count);
+      let mut fds = Vec::with_capacity_in(fd_count, alloc);
       fds.resize_with(fd_count, || SeqFd::Unopened);
       Self::Heap(fds)
     }
@@ -471,8 +472,8 @@ pub struct SeqCtx {
 }
 
 impl SeqCtx {
-  fn new(fd_count: usize) -> Self {
-    Self { fds: SeqFds::new(fd_count), failed: false }
+  fn new_in(fd_count: usize, alloc: AllocHandle) -> Self {
+    Self { fds: SeqFds::new_in(fd_count, alloc), failed: false }
   }
 }
 
@@ -2929,7 +2930,10 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
     }
 
     let seq = self.node.into_seq(false);
-    let mut runner = SeqRunner { node: seq, seq: SeqCtx::new(fd_count) };
+    let mut runner = SeqRunner {
+      node: seq,
+      seq: SeqCtx::new_in(fd_count, self.cx.lio().alloc_handle()),
+    };
     match runner.poll_chain(self.cx) {
       Step::Done(out) => Ticket::done(out),
       Step::Pending => Ticket::from_chain(self.cx.lio(), runner),

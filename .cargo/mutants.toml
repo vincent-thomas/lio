@@ -3,6 +3,7 @@
 # left out: their behavior depends on the platform they run on, and their
 # own tests run there.
 examine_globs = [
+  "lio/src/alloc/*.rs",
   "lio/src/slab.rs",
   "lio/src/registration.rs",
   "lio/src/lio.rs",

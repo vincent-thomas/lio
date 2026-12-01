@@ -24,15 +24,14 @@
 //! private to lio, so the result an operation produces is always the result
 //! of what it submitted.
 
+use crate::alloc::{AllocDeque, AllocRc};
 use crate::ready;
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::ffi::{CString, OsString};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::rc::Rc;
 use std::time::Duration;
 
 use crate::api::Pid;
@@ -1341,13 +1340,13 @@ impl Cx<'_> {
 }
 
 struct AcceptMultiQueue {
-  ready: VecDeque<DirectResource>,
+  ready: AllocDeque<DirectResource>,
 }
 
 enum AcceptMultiMode {
   Idle,
   Multi {
-    queue: Rc<RefCell<AcceptMultiQueue>>,
+    queue: AllocRc<RefCell<AcceptMultiQueue>>,
     ticket: Option<Ticket<Option<io::Error>>>,
   },
   Fallback(AcceptDirect),
@@ -1375,12 +1374,12 @@ impl AcceptMultiDirect {
 
   fn arm_multi(
     listener: &Descriptor,
-    queue: &Rc<RefCell<AcceptMultiQueue>>,
+    queue: &AllocRc<RefCell<AcceptMultiQueue>>,
     cx: &mut Cx<'_>,
   ) -> Ticket<Option<io::Error>> {
     let weak_lio = cx.lio().downgrade();
     cx.submit(
-      (listener.clone(), Rc::clone(queue), weak_lio),
+      (listener.clone(), AllocRc::clone(queue), weak_lio),
       |(listener, _, _)| {
         // SAFETY: the alias is kept from being dropped by `action_lent_hinted!`,
         // and the operation's state holds `listener` until completion.
@@ -1392,7 +1391,7 @@ impl AcceptMultiDirect {
       },
       |(_, queue, lio), done| {
         let more = done.flags().contains(CompletionFlags::MORE);
-        if Rc::strong_count(queue) == 1 {
+        if AllocRc::strong_count(queue) == 1 {
           if done.result() >= 0
             && let Some(lio) = lio.upgrade()
           {
@@ -1479,8 +1478,13 @@ impl OpStream for AcceptMultiDirect {
   fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<Self::Item> {
     if matches!(self.mode, AcceptMultiMode::Idle) {
       if cx.lio().supports_multishot_accept() {
-        let queue =
-          Rc::new(RefCell::new(AcceptMultiQueue { ready: VecDeque::new() }));
+        let alloc = cx.lio().alloc_handle();
+        let queue = AllocRc::new_in(
+          RefCell::new(AcceptMultiQueue {
+            ready: AllocDeque::new_in(alloc.clone()),
+          }),
+          alloc,
+        );
         let ticket = Self::arm_multi(&self.listener, &queue, cx);
         self.mode = AcceptMultiMode::Multi { queue, ticket: Some(ticket) };
       } else {
@@ -1515,6 +1519,7 @@ mod tests {
   use crate::backend::testing::{Checked, POISON, ScriptedBackend};
   use crate::model;
   use std::cell::RefCell;
+  use std::collections::VecDeque;
   use std::rc::Rc;
 
   const EIO: isize = -5;
@@ -2089,7 +2094,7 @@ mod tests {
     fn start(
       &mut self,
       queued: crate::backend::Queued<'_>,
-      _step_bump: &mut bumpalo::Bump,
+      _step_arena: &mut crate::alloc::Arena,
       _done: &mut crate::backend::Done<'_>,
     ) -> crate::backend::Started {
       let (started, key, _) = queued.begin();

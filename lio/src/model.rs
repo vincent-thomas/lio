@@ -79,13 +79,14 @@
 //! takes one slot and allocates nothing. An operation started while that
 //! one is still busy takes a slot of its own.
 
+use std::alloc::{AllocError, Allocator};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::Lio;
-use bumpalo::Bump;
+use crate::alloc::{AllocHandle, Arena, oom};
 
 use crate::api::op::Action;
 use crate::driver::{Attempt, OpRef, PlaceOp, Spawned, Trial, WeakLio};
@@ -459,7 +460,7 @@ impl<'a> Cx<'a> {
     attempted: bool,
   ) -> Ticket<Out> {
     self.ticket(
-      move |reg: &mut Registration, arena: &mut Bump, waiter| {
+      move |reg: &mut Registration, arena: &mut Arena, waiter| {
         reg.start_op(arena, state, action, complete, waiter)
       },
       attempted,
@@ -500,7 +501,7 @@ impl<'a> Cx<'a> {
       Attempt::NotOffered => false,
     };
     self.ticket(
-      move |reg: &mut Registration, arena: &mut Bump, waiter| {
+      move |reg: &mut Registration, arena: &mut Arena, waiter| {
         reg.start_lending_op(arena, state, action, complete, waiter)
       },
       attempted,
@@ -517,7 +518,7 @@ impl<'a> Cx<'a> {
     complete: ReturnFn<S, R, Out>,
   ) -> Ticket<Out> {
     self.ticket(
-      move |reg: &mut Registration, arena: &mut Bump, waiter| {
+      move |reg: &mut Registration, arena: &mut Arena, waiter| {
         reg.start_lending_op(arena, state, action, complete, waiter)
       },
       false,
@@ -604,35 +605,45 @@ fn chain_buf_layout(cap: usize) -> std::alloc::Layout {
 pub(crate) struct RawChainBuf {
   ptr: std::ptr::NonNull<u8>,
   cap: usize,
+  alloc: AllocHandle,
 }
 
 impl RawChainBuf {
-  fn alloc(min_size: usize) -> Self {
+  fn alloc_in(min_size: usize, alloc: AllocHandle) -> Self {
     let cap = min_size.max(CHAIN_BUF_MIN_CAP).next_power_of_two();
     let layout = chain_buf_layout(cap);
-    // SAFETY: `layout` has non-zero size and power-of-two alignment.
-    let ptr = unsafe { std::alloc::alloc(layout) };
-    let Some(ptr) = std::ptr::NonNull::new(ptr) else {
-      std::alloc::handle_alloc_error(layout);
+    let ptr = match alloc.allocate(layout) {
+      Ok(block) => block.cast::<u8>(),
+      Err(AllocError) => oom(layout),
     };
-    Self { ptr, cap }
+    Self { ptr, cap, alloc }
   }
 
   pub(crate) fn dealloc(self) {
     let layout = chain_buf_layout(self.cap);
-    // SAFETY: `self.ptr` was allocated with `layout` in `RawChainBuf::alloc`.
-    unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
+    // SAFETY: `self.ptr` was allocated with `layout` in `RawChainBuf::alloc_in`.
+    unsafe { self.alloc.deallocate(self.ptr, layout) };
   }
 }
 
 pub(crate) struct ChainPool {
-  bufs: Vec<RawChainBuf>,
+  bufs: Vec<RawChainBuf, AllocHandle>,
+  alloc: AllocHandle,
   limit: usize,
 }
 
 impl ChainPool {
+  #[cfg(test)]
   pub(crate) fn with_capacity(cap: usize) -> Self {
-    Self { bufs: Vec::new(), limit: cap.min(CHAIN_POOL_MAX) }
+    Self::with_capacity_in(cap, AllocHandle::global())
+  }
+
+  pub(crate) fn with_capacity_in(cap: usize, alloc: AllocHandle) -> Self {
+    Self {
+      bufs: Vec::new_in(alloc.clone()),
+      alloc,
+      limit: cap.min(CHAIN_POOL_MAX),
+    }
   }
 
   pub(crate) fn take(&mut self, min_size: usize) -> RawChainBuf {
@@ -641,7 +652,7 @@ impl ChainPool {
         return self.bufs.swap_remove(idx);
       }
     }
-    RawChainBuf::alloc(min_size)
+    RawChainBuf::alloc_in(min_size, self.alloc.clone())
   }
 
   pub(crate) fn recycle(&mut self, buf: RawChainBuf) {
@@ -660,15 +671,20 @@ impl ChainPool {
 
 impl Drop for ChainPool {
   fn drop(&mut self) {
-    for buf in self.bufs.drain(..) {
+    while let Some(buf) = self.bufs.pop() {
       buf.dealloc();
     }
   }
 }
 
 enum ChainBox<T> {
-  Pooled { ptr: std::ptr::NonNull<dyn ChainPoll<T>>, cap: usize, lio: WeakLio },
-  Boxed(Box<dyn ChainPoll<T>>),
+  Pooled {
+    ptr: std::ptr::NonNull<dyn ChainPoll<T>>,
+    cap: usize,
+    alloc: AllocHandle,
+    lio: WeakLio,
+  },
+  Boxed(Box<dyn ChainPoll<T>, AllocHandle>),
 }
 
 impl<T> ChainBox<T> {
@@ -676,7 +692,7 @@ impl<T> ChainBox<T> {
     let size = std::mem::size_of::<R>();
     let align = std::mem::align_of::<R>();
     if size == 0 || align > CHAIN_BUF_ALIGN {
-      return Self::Boxed(Box::new(runner));
+      return Self::Boxed(Box::new_in(runner, lio.alloc_handle()));
     }
     let raw = lio.take_chain_buf(size);
     assert!(raw.cap >= size);
@@ -687,7 +703,7 @@ impl<T> ChainBox<T> {
     let dyn_ptr: *mut dyn ChainPoll<T> = typed;
     // SAFETY: `typed` was derived from `raw.ptr`, which is non-null.
     let ptr = unsafe { std::ptr::NonNull::new_unchecked(dyn_ptr) };
-    Self::Pooled { ptr, cap: raw.cap, lio: lio.downgrade() }
+    Self::Pooled { ptr, cap: raw.cap, alloc: raw.alloc, lio: lio.downgrade() }
   }
 
   #[inline]
@@ -702,27 +718,29 @@ impl<T> ChainBox<T> {
 
 impl<T> Drop for ChainBox<T> {
   fn drop(&mut self) {
-    let Self::Pooled { ptr, cap, lio } = self else {
+    let Self::Pooled { ptr, cap, alloc, lio } = self else {
       return;
     };
-    struct FreeOnUnwind {
-      ptr: std::ptr::NonNull<u8>,
-      cap: usize,
-    }
+    struct FreeOnUnwind(Option<RawChainBuf>);
     impl Drop for FreeOnUnwind {
       fn drop(&mut self) {
-        RawChainBuf { ptr: self.ptr, cap: self.cap }.dealloc();
+        if let Some(buf) = self.0.take() {
+          buf.dealloc();
+        }
       }
     }
     let ptr = *ptr;
     let cap = *cap;
+    let alloc = std::mem::take(alloc);
     let raw_ptr = ptr.cast::<u8>();
-    let unwind_guard = FreeOnUnwind { ptr: raw_ptr, cap };
+    let mut unwind_guard =
+      FreeOnUnwind(Some(RawChainBuf { ptr: raw_ptr, cap, alloc }));
     // SAFETY: `ptr` points to an initialized `ChainPoll<T>` inside `raw_ptr`
     // and is dropped once here.
     unsafe { std::ptr::drop_in_place(ptr.as_ptr()) };
-    std::mem::forget(unwind_guard);
-    let buf = RawChainBuf { ptr: raw_ptr, cap };
+    let Some(buf) = unwind_guard.0.take() else {
+      unreachable!("unwind guard always holds the buffer");
+    };
     if let Some(lio) = lio.upgrade() {
       lio.recycle_chain_buf(buf);
     } else {
@@ -996,8 +1014,8 @@ impl<M> Run<M>
 where
   M: OpModel + Unpin + 'static,
 {
-  /// Starts the model of an idle future: polls it here first, and moves it
-  /// into a slot if it has to wait (or waits for capacity if none is free).
+  /// Starts the model of an idle future, which the driver has a slot for:
+  /// polls it here first, and moves it into a slot if it has to wait.
   /// Returns what [`poll`](Future::poll) returns when that settles it.
   fn poll_idle(&mut self, cx: &mut Context<'_>) -> Option<Poll<M::Item>> {
     let RunState::Idle(lio, model) =
@@ -1058,7 +1076,7 @@ where
 
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<M::Item> {
     let this = &mut *self;
-    if matches!(&this.state, RunState::Idle(..))
+    if let RunState::Idle(..) = &this.state
       && let Some(settled) = this.poll_idle(cx)
     {
       return settled;

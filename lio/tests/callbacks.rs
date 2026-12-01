@@ -274,7 +274,7 @@ impl lio::backend::IoBackend for InOrderBackend {
   fn start(
     &mut self,
     op: lio::backend::Queued<'_>,
-    _step_bump: &mut bumpalo::Bump,
+    _step_arena: &mut lio::alloc::Arena,
     _done: &mut lio::backend::Done<'_>,
   ) -> lio::backend::Started {
     let (started, key, _) = op.begin();

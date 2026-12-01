@@ -17,8 +17,7 @@ use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::task::Waker;
 
-use bumpalo::Bump;
-
+use crate::alloc::Arena;
 use crate::api::op::{Action, Completion, CompletionFlags};
 use crate::buf::IOV_COUNT_MAX;
 use crate::model::{Cx, Drive, Turn};
@@ -386,7 +385,7 @@ impl Registration {
 
   /// A model that runs `model`, passing every item it produces to `sink`
   /// until the model is done or `sink` returns `false`.
-  pub(crate) fn running_task<M, F>(arena: &mut Bump, model: M, sink: F) -> Task
+  pub(crate) fn running_task<M, F>(arena: &mut Arena, model: M, sink: F) -> Task
   where
     M: Drive + 'static,
     F: FnMut(M::Item) -> bool + 'static,
@@ -407,7 +406,7 @@ impl Registration {
   ///
   /// The slot is held until [`take_mail`](Self::take_mail) has returned the
   /// item or [`release_mail`](Self::release_mail) was called.
-  pub(crate) fn awaited_task<M>(arena: &mut Bump, model: M) -> Task
+  pub(crate) fn awaited_task<M>(arena: &mut Arena, model: M) -> Task
   where
     M: Drive + 'static,
   {
@@ -711,7 +710,7 @@ impl Registration {
   /// until the next operation in this slot.
   pub(crate) fn start_op<S: 'static, Out: 'static>(
     &mut self,
-    arena: &mut Bump,
+    arena: &mut Arena,
     state: S,
     action: ActionFn<S>,
     complete: CompleteFn<S, Out>,
@@ -738,7 +737,7 @@ impl Registration {
   /// hundred bytes, which would otherwise be copied in with `state`.
   pub(crate) fn start_lending_op<S: 'static, R: 'static, Out: 'static>(
     &mut self,
-    arena: &mut Bump,
+    arena: &mut Arena,
     state: S,
     action: LendFn<S, R>,
     complete: ReturnFn<S, R, Out>,
@@ -1099,7 +1098,7 @@ impl Registration {
 
   /// A slot holding one nop, in flight, whose memory holds `guard`.
   #[cfg(test)]
-  pub(crate) fn nop_in<G: 'static>(arena: &mut Bump, guard: G) -> Self {
+  pub(crate) fn nop_in<G: 'static>(arena: &mut Arena, guard: G) -> Self {
     let mut registration = Self::vacant();
     registration.start_op(
       arena,
@@ -1147,7 +1146,10 @@ mod tests {
 
   /// A slot holding one in-flight nop that reports the raw result and whose
   /// memory holds a `Counted`.
-  fn counted(arena: &mut Bump, drops: &Rc<Cell<usize>>) -> (Registration, u64) {
+  fn counted(
+    arena: &mut Arena,
+    drops: &Rc<Cell<usize>>,
+  ) -> (Registration, u64) {
     let mut registration = Registration::vacant();
     let seq = registration.start_op(
       arena,
@@ -1182,7 +1184,7 @@ mod tests {
   fn a_model_is_queued_once_until_it_is_polled_and_never_once_done() {
     assert!(!Registration::vacant().notify(), "no model to poll");
 
-    let mut arena = Bump::new();
+    let mut arena = Arena::new();
     let mut reg = Registration::with_task(Registration::running_task(
       &mut arena,
       Now,
@@ -1206,7 +1208,7 @@ mod tests {
       guard.take()
     }
     let drops = Rc::new(Cell::new(0));
-    let mut arena = Bump::new();
+    let mut arena = Arena::new();
     let mut reg = Registration::vacant();
     let seq = reg.start_op(
       &mut arena,
@@ -1230,7 +1232,7 @@ mod tests {
   #[cfg_attr(miri, ignore = "leaks the operation's memory on purpose")]
   fn an_operation_whose_result_could_not_be_read_frees_its_slot() {
     let drops = Rc::new(Cell::new(0));
-    let mut arena = Bump::new();
+    let mut arena = Arena::new();
     let (mut reg, seq) = counted(&mut arena, &drops);
     assert!(reg.begin_completion().is_some());
     reg.completion_panicked();
@@ -1243,7 +1245,7 @@ mod tests {
 
   #[test]
   fn the_action_is_the_one_the_memory_builds() {
-    let mut arena = Bump::new();
+    let mut arena = Arena::new();
     let mut reg = Registration::nop_in(&mut arena, ());
     let mut seen = 0;
     reg.with_action(&mut |action| {
@@ -1257,7 +1259,7 @@ mod tests {
   #[test]
   fn a_result_waits_for_its_ticket_and_frees_the_slot_when_taken() {
     let drops = Rc::new(Cell::new(0));
-    let mut arena = Bump::new();
+    let mut arena = Arena::new();
     let (mut reg, seq) = counted(&mut arena, &drops);
     assert!(!reg.can_start_op());
     assert!(!reg.is_spent());
@@ -1282,7 +1284,7 @@ mod tests {
   #[test]
   fn an_abandoned_operation_s_result_is_dropped_when_it_arrives() {
     let drops = Rc::new(Cell::new(0));
-    let mut arena = Bump::new();
+    let mut arena = Arena::new();
     let (mut reg, seq) = counted(&mut arena, &drops);
     assert!(matches!(reg.abandon(seq + 1), Abandon::Stale));
     assert!(matches!(reg.abandon(seq), Abandon::InFlight));
@@ -1300,7 +1302,7 @@ mod tests {
       guard.take()
     }
     let drops = Rc::new(Cell::new(0));
-    let mut arena = Bump::new();
+    let mut arena = Arena::new();
     let mut reg = Registration::vacant();
     let seq = reg.start_op(
       &mut arena,
@@ -1325,7 +1327,7 @@ mod tests {
   #[test]
   fn dropping_a_slot_drops_what_its_operation_holds() {
     let drops = Rc::new(Cell::new(0));
-    let mut arena = Bump::new();
+    let mut arena = Arena::new();
     let (reg, _) = counted(&mut arena, &drops);
     drop(reg);
     assert_eq!(drops.get(), 1);
@@ -1340,7 +1342,7 @@ mod tests {
 
   #[test]
   fn a_slot_s_operations_are_told_apart_by_sequence() {
-    let mut arena = Bump::new();
+    let mut arena = Arena::new();
     let mut reg = Registration::vacant();
     let first =
       reg.start_op(&mut arena, (), |_| Action::nop(), |_, c| c.result(), 0);
@@ -1357,7 +1359,7 @@ mod tests {
 
   #[test]
   fn end_multi_completion_keeps_op_in_flight_and_respects_abandonment() {
-    let mut arena = Bump::new();
+    let mut arena = Arena::new();
     let mut reg = Registration::vacant();
     let waiter = 7;
     let seq = reg.start_op(
@@ -1385,7 +1387,7 @@ mod tests {
 
   #[test]
   fn take_with_cancelled_preserves_cancelled_flag_and_resets_for_next_op() {
-    let mut arena = Bump::new();
+    let mut arena = Arena::new();
     let mut reg = Registration::vacant();
     let seq1 =
       reg.start_op(&mut arena, (), |_| Action::nop(), |_, c| c.result(), 5);

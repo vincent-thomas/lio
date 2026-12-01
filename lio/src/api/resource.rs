@@ -87,9 +87,9 @@
 
 use std::cell::Cell;
 use std::io;
-use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::alloc::AllocRc;
 use crate::driver::WeakLio;
 
 /// The native value behind a [`Resource`]: a file descriptor on Unix, a
@@ -724,7 +724,7 @@ impl Drop for FixedInner {
 
 #[derive(Clone)]
 enum DirectRepr {
-  Fixed(Rc<FixedInner>),
+  Fixed(AllocRc<FixedInner>),
   Os(Resource),
 }
 
@@ -748,23 +748,31 @@ pub struct DirectResource(DirectRepr);
 
 impl DirectResource {
   pub(crate) fn from_fixed_slot(slot: u32, lio: WeakLio) -> Self {
-    Self(DirectRepr::Fixed(Rc::new(FixedInner {
-      slot,
-      opened: Cell::new(true),
-      handled: Cell::new(false),
-      open_err: Cell::new(None),
-      lio,
-    })))
+    let alloc = lio.alloc_handle();
+    Self(DirectRepr::Fixed(AllocRc::new_in(
+      FixedInner {
+        slot,
+        opened: Cell::new(true),
+        handled: Cell::new(false),
+        open_err: Cell::new(None),
+        lio,
+      },
+      alloc,
+    )))
   }
 
   pub(crate) fn pending_chain_slot(slot: u32, lio: WeakLio) -> Self {
-    Self(DirectRepr::Fixed(Rc::new(FixedInner {
-      slot,
-      opened: Cell::new(false),
-      handled: Cell::new(false),
-      open_err: Cell::new(None),
-      lio,
-    })))
+    let alloc = lio.alloc_handle();
+    Self(DirectRepr::Fixed(AllocRc::new_in(
+      FixedInner {
+        slot,
+        opened: Cell::new(false),
+        handled: Cell::new(false),
+        open_err: Cell::new(None),
+        lio,
+      },
+      alloc,
+    )))
   }
 
   pub(crate) fn from_os(resource: Resource) -> Self {
@@ -774,7 +782,7 @@ impl DirectResource {
   /// Returns the number of strong references to this direct resource.
   pub fn count(&self) -> usize {
     match &self.0 {
-      DirectRepr::Fixed(inner) => Rc::strong_count(inner),
+      DirectRepr::Fixed(inner) => AllocRc::strong_count(inner),
       DirectRepr::Os(res) => res.count(),
     }
   }
@@ -789,7 +797,7 @@ impl DirectResource {
   pub fn will_close(&self) -> bool {
     match &self.0 {
       DirectRepr::Fixed(inner) => {
-        Rc::strong_count(inner) == 1
+        AllocRc::strong_count(inner) == 1
           && inner.opened.get()
           && !inner.handled.get()
       }
@@ -856,7 +864,7 @@ impl DirectResource {
   pub(crate) fn take_fixed_for_close(self) -> Option<(u32, WeakLio)> {
     match &self.0 {
       DirectRepr::Fixed(inner)
-        if Rc::strong_count(inner) == 1
+        if AllocRc::strong_count(inner) == 1
           && inner.opened.get()
           && !inner.handled.get() =>
       {

@@ -25,7 +25,6 @@ backend_impls = ["dep:lio-uring", "dep:lio-wasi"]
 [dependencies]
 
 # Required
-bumpalo = { version = "3", default-features = false, features = ["boxed"] }
 libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

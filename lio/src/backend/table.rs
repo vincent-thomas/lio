@@ -6,11 +6,13 @@
 //! from then on knows it by an [`OpKey`]. Reporting it is a call on [`Done`],
 //! which is the table as a backend sees it.
 
+use std::alloc::{AllocError, Allocator};
 use std::io;
 use std::time::Duration;
 
-use bumpalo::Bump;
-
+use crate::alloc::{
+  AllocHandle, AllocRc, Arena, try_vec_resize_with, try_vec_with_capacity_in,
+};
 use crate::api::resource::ResourceClose;
 use crate::backend::op::{BorrowedOp, Op};
 
@@ -69,17 +71,26 @@ impl OpCompleted {
 /// another thread hands it an [`OpKey`].
 #[derive(Clone, Debug)]
 pub(crate) struct Keep {
-  alive: std::rc::Rc<()>,
+  alive: AllocRc<()>,
 }
 
 impl Keep {
+  #[cfg(test)]
   pub(crate) fn new() -> Self {
-    Self { alive: std::rc::Rc::new(()) }
+    Self::new_in(AllocHandle::global())
+  }
+
+  pub(crate) fn try_new_in(alloc: AllocHandle) -> Result<Self, AllocError> {
+    Ok(Self { alive: AllocRc::try_new_in((), alloc)? })
+  }
+
+  pub(crate) fn new_in(alloc: AllocHandle) -> Self {
+    Self { alive: AllocRc::new_in((), alloc) }
   }
 
   /// Another owner still has a copy.
   pub(crate) fn held_elsewhere(&self) -> bool {
-    std::rc::Rc::strong_count(&self.alive) > 1
+    AllocRc::strong_count(&self.alive) > 1
   }
 }
 
@@ -279,7 +290,7 @@ struct Entry {
 #[derive(Debug)]
 pub struct Done<'a> {
   entries: &'a mut [Entry],
-  ready: &'a mut Vec<OpCompleted>,
+  ready: &'a mut Vec<OpCompleted, AllocHandle>,
   live: &'a mut usize,
 }
 
@@ -615,7 +626,7 @@ pub trait IoBackend {
   ///
   /// A begun operation may be performed here and reported through `done`
   /// right away, or handed to the kernel or a worker and reported from a
-  /// later call. `step_bump` is the operation's own arena: what is
+  /// later call. `step_arena` is the operation's own arena: what is
   /// allocated there stays in place until the operation is reported.
   ///
   /// Never more than the initialized capacity are begun and unreported at
@@ -623,7 +634,7 @@ pub trait IoBackend {
   fn start(
     &mut self,
     op: Queued<'_>,
-    step_bump: &mut Bump,
+    step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started;
 
@@ -723,15 +734,15 @@ pub trait IoBackend {
     &mut self,
     op: Queued<'_>,
     hints: SubmitHints,
-    step_bump: &mut Bump,
+    step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
     let _ = hints;
-    self.start(op, step_bump, done)
+    self.start(op, step_arena, done)
   }
 }
 
-impl<B: IoBackend + ?Sized> IoBackend for Box<B> {
+impl<B: IoBackend + ?Sized, A: Allocator> IoBackend for Box<B, A> {
   #[inline]
   fn init(&mut self, cap: usize) -> io::Result<()> {
     (**self).init(cap)
@@ -751,10 +762,10 @@ impl<B: IoBackend + ?Sized> IoBackend for Box<B> {
   fn start(
     &mut self,
     op: Queued<'_>,
-    step_bump: &mut Bump,
+    step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
-    (**self).start(op, step_bump, done)
+    (**self).start(op, step_arena, done)
   }
 
   #[inline]
@@ -822,10 +833,10 @@ impl<B: IoBackend + ?Sized> IoBackend for Box<B> {
     &mut self,
     op: Queued<'_>,
     hints: SubmitHints,
-    step_bump: &mut Bump,
+    step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
-    (**self).start_hinted(op, hints, step_bump, done)
+    (**self).start_hinted(op, hints, step_arena, done)
   }
 }
 
@@ -847,26 +858,33 @@ pub struct Tracked<B> {
   // Before the table: a backend that stops its work when dropped may still
   // touch what it allocated in the arenas.
   backend: B,
-  entries: Vec<Entry>,
+  entries: Vec<Entry, AllocHandle>,
   /// One per slot: the step arena of the operation there.
-  arenas: Vec<Bump>,
+  arenas: Vec<Arena, AllocHandle>,
   cap: usize,
   /// Operations started, and not reported.
   live: usize,
   /// Reported, and not collected by `wait` yet.
-  ready: Vec<OpCompleted>,
+  ready: Vec<OpCompleted, AllocHandle>,
+  alloc: AllocHandle,
 }
 
 impl<B: IoBackend> Tracked<B> {
   /// Wraps `backend`. [`init`](Self::init) comes next.
   pub fn new(backend: B) -> Self {
+    Self::new_in(backend, AllocHandle::global())
+  }
+
+  /// Wraps `backend`, backing the table's internal storage with `alloc`.
+  pub(crate) fn new_in(backend: B, alloc: AllocHandle) -> Self {
     Self {
       backend,
-      entries: Vec::new(),
-      arenas: Vec::new(),
+      entries: Vec::new_in(alloc.clone()),
+      arenas: Vec::new_in(alloc.clone()),
       cap: 0,
       live: 0,
-      ready: Vec::new(),
+      ready: Vec::new_in(alloc.clone()),
+      alloc,
     }
   }
 
@@ -883,13 +901,24 @@ impl<B: IoBackend> Tracked<B> {
       self.live
     );
     self.backend.init(cap)?;
-    self.entries.clear();
-    self.entries.resize_with(cap, Entry::vacant);
-    self.arenas.clear();
-    self.arenas.resize_with(cap, Bump::new);
+    let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+    let mut entries = Vec::new_in(self.alloc.clone());
+    try_vec_resize_with(&mut entries, cap, || Ok(Entry::vacant()))
+      .map_err(oom)?;
+    let mut arenas = Vec::new_in(self.alloc.clone());
+    let alloc = &self.alloc;
+    try_vec_resize_with(&mut arenas, cap, || {
+      Ok(Arena::with_handle(alloc.clone()))
+    })
+    .map_err(oom)?;
+    let ready_cap = cap.checked_next_power_of_two().unwrap_or(cap);
+    let ready =
+      try_vec_with_capacity_in(ready_cap, self.alloc.clone()).map_err(oom)?;
+    self.entries = entries;
+    self.arenas = arenas;
+    self.ready = ready;
     self.cap = cap;
     self.live = 0;
-    self.ready = Vec::with_capacity(cap);
     Ok(())
   }
 
@@ -897,7 +926,7 @@ impl<B: IoBackend> Tracked<B> {
   ///
   /// The driver puts operations' memory in the arenas, so it drops them
   /// after its registrations, and the backend before both.
-  pub(crate) fn into_parts(self) -> (B, Vec<Bump>) {
+  pub(crate) fn into_parts(self) -> (B, Vec<Arena, AllocHandle>) {
     (self.backend, self.arenas)
   }
 
@@ -946,7 +975,8 @@ impl<B: IoBackend> Tracked<B> {
   fn grow(&mut self, slot: usize) {
     assert!(slot >= self.entries.len(), "IoBackend: grown for a slot it has");
     self.entries.resize_with(slot + 1, Entry::vacant);
-    self.arenas.resize_with(slot + 1, Bump::new);
+    let alloc = &self.alloc;
+    self.arenas.resize_with(slot + 1, || Arena::with_handle(alloc.clone()));
   }
 
   /// The step arena of the slot of `id`.
@@ -954,7 +984,7 @@ impl<B: IoBackend> Tracked<B> {
   /// The driver puts an operation's memory there before it pushes it, and
   /// resets it before the next operation in that slot.
   #[inline]
-  pub(crate) fn arena(&mut self, id: u64) -> &mut Bump {
+  pub(crate) fn arena(&mut self, id: u64) -> &mut Arena {
     let slot = self.slot_of(id);
     &mut self.arenas[slot]
   }
@@ -1032,7 +1062,7 @@ impl<B: IoBackend> Tracked<B> {
     keep: Keep,
     attempted: bool,
   ) {
-    let Self { backend, entries, arenas, ready, live, cap } = self;
+    let Self { backend, entries, arenas, ready, live, cap, alloc: _ } = self;
     let entry = &mut entries[slot];
     // Paired with `claim`: the slot holds no operation in flight.
     assert!(entry.keep.is_none());
@@ -1100,7 +1130,8 @@ impl<B: IoBackend> Tracked<B> {
     // backend lowered for the operation there.
     let slot = self.claim(id);
     self.arenas[slot].reset();
-    self.start_with_hints(slot, op, SubmitHints::default(), Keep::new(), false);
+    let keep = Keep::new_in(self.alloc.clone());
+    self.start_with_hints(slot, op, SubmitHints::default(), keep, false);
   }
 
   /// Asks for operation `id` to finish early.
@@ -1135,6 +1166,41 @@ impl<B: IoBackend> Tracked<B> {
     completed: &mut Vec<OpCompleted>,
   ) -> io::Result<()> {
     completed.clear();
+    let mut done = Done {
+      entries: &mut self.entries,
+      ready: &mut self.ready,
+      live: &mut self.live,
+    };
+    let waited = self.backend.wait(timeout, &mut done);
+    let count = self.ready.len();
+    if count != 0 {
+      completed.reserve(count);
+      // SAFETY: `completed` was cleared above (`len == 0`) and now has
+      // capacity for at least `count` elements; `self.ready` is a distinct
+      // allocation with `count` initialized elements. Setting `self.ready`'s
+      // length to 0 moves ownership into `completed` without dropping elements
+      // while preserving `self.ready`'s preallocated capacity.
+      unsafe {
+        std::ptr::copy_nonoverlapping(
+          self.ready.as_ptr(),
+          completed.as_mut_ptr(),
+          count,
+        );
+        completed.set_len(count);
+        self.ready.set_len(0);
+      }
+    }
+    waited
+  }
+
+  /// Waits for the backend, swapping reported completions straight into
+  /// `completed` without copying.
+  pub(crate) fn wait_into(
+    &mut self,
+    timeout: Option<Duration>,
+    completed: &mut Vec<OpCompleted, AllocHandle>,
+  ) -> io::Result<()> {
+    completed.clear();
     // What was reported since the last wait is in `ready`: the backend
     // reports the rest straight into `completed`.
     std::mem::swap(completed, &mut self.ready);
@@ -1151,12 +1217,13 @@ impl<B: IoBackend> Tracked<B> {
   /// what the driver does with one.
   #[cfg(test)]
   pub(crate) fn forge(&mut self, id: u64, result: isize) {
+    let keep = Keep::new_in(self.alloc.clone());
     self.ready.push(OpCompleted {
       registration_id: id,
       result,
       cancelled: false,
       more: false,
-      _keep: Keep::new(),
+      _keep: keep,
     });
   }
 }
@@ -1191,7 +1258,7 @@ mod tests {
     fn start(
       &mut self,
       op: Queued<'_>,
-      _: &mut Bump,
+      _: &mut Arena,
       _: &mut Done<'_>,
     ) -> Started {
       let id = op.id();
@@ -1297,7 +1364,7 @@ mod tests {
     // The slot's next operation is with the backend when the old key is
     // reported again.
     push(&mut io, 1);
-    let mut completed = Vec::new();
+    let mut completed = Vec::new_in(AllocHandle::global());
     let mut done = Done {
       entries: &mut io.entries,
       ready: &mut completed,
@@ -1436,7 +1503,7 @@ mod tests {
     fn start(
       &mut self,
       op: Queued<'_>,
-      _: &mut Bump,
+      _: &mut Arena,
       _: &mut Done<'_>,
     ) -> Started {
       op.begin().0
@@ -1560,5 +1627,25 @@ mod tests {
     assert_eq!(out.len(), 2);
     assert!(!out[0].has_more());
     assert!(!out[1].has_more());
+  }
+
+  #[test]
+  fn wait_preserves_ready_capacity() {
+    let mut io = tracked(4);
+    let initial_cap = io.ready.capacity();
+    assert!(initial_cap >= 4);
+
+    let mut completed = Vec::new();
+    io.wait(Some(Duration::ZERO), &mut completed).unwrap();
+    assert!(completed.is_empty());
+    assert_eq!(io.ready.capacity(), initial_cap);
+
+    push(&mut io, 1);
+    io.cancel(1);
+    io.wait(Some(Duration::ZERO), &mut completed).unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].registration_id(), 1);
+    assert!(io.ready.is_empty());
+    assert_eq!(io.ready.capacity(), initial_cap);
   }
 }
