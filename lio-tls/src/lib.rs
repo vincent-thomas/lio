@@ -64,10 +64,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::ops::DerefMut;
 use std::sync::Arc;
 
 use lio::api::Io;
+use lio::api::resource::AsDescriptor;
 use lio::model::{Cx, OpModel, Step};
 use lio::net::TcpStream;
 use lio::ready;
@@ -78,7 +80,7 @@ use rustls::{
 
 pub mod ops;
 
-use ops::{Handshake, Recv, Send};
+use ops::{ConnectHandshake, Handshake, Recv, Send};
 
 /// How many bytes one receive from the socket asks for.
 const RECV_SIZE: usize = 16 * 1024;
@@ -94,6 +96,18 @@ impl TlsConnector {
     Self { config }
   }
 
+  fn build_client_connection(
+    &self,
+    domain: &str,
+  ) -> io::Result<ClientConnection> {
+    let server_name =
+      rustls::pki_types::ServerName::try_from(domain.to_string()).map_err(
+        |_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS name"),
+      )?;
+    ClientConnection::new(self.config.clone(), server_name)
+      .map_err(io::Error::other)
+  }
+
   /// Performs the client handshake over `stream`, for the server named
   /// `domain`.
   ///
@@ -104,15 +118,21 @@ impl TlsConnector {
     domain: &str,
     stream: TcpStream,
   ) -> Io<Handshake<ClientConnection>> {
-    let conn = rustls::pki_types::ServerName::try_from(domain.to_string())
-      .map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS name")
-      })
-      .and_then(|server_name| {
-        ClientConnection::new(self.config.clone(), server_name)
-          .map_err(io::Error::other)
-      });
+    let conn = self.build_client_connection(domain);
     Io::from_op(Handshake::new(conn.map(|conn| TlsStream::new(stream, conn))))
+  }
+
+  /// Fails with [`io::ErrorKind::InvalidInput`] without I/O when `domain` is
+  /// not a valid DNS name or IP address.
+  pub fn connect_addr(
+    &self,
+    domain: &str,
+    addr: SocketAddr,
+  ) -> Io<ConnectHandshake> {
+    Io::from_op(ConnectHandshake::new(
+      addr,
+      self.build_client_connection(domain),
+    ))
   }
 }
 
@@ -135,12 +155,12 @@ impl TlsAcceptor {
   }
 }
 
-/// A TLS session over a TCP socket.
+/// A TLS session over a stream transport.
 ///
 /// `C` is the rustls connection: [`ClientConnection`] for a
 /// [`ClientTlsStream`], [`ServerConnection`] for a [`ServerTlsStream`].
-pub struct TlsStream<C> {
-  tcp: TcpStream,
+pub struct TlsStream<C, T = TcpStream> {
+  transport: T,
   conn: C,
   /// Kept between sends and receives so that they do not allocate. Empty
   /// while an operation on the socket holds it.
@@ -149,24 +169,27 @@ pub struct TlsStream<C> {
 }
 
 /// A TLS client stream.
-pub type ClientTlsStream = TlsStream<ClientConnection>;
+pub type ClientTlsStream<T = TcpStream> = TlsStream<ClientConnection, T>;
 
 /// A TLS server stream.
-pub type ServerTlsStream = TlsStream<ServerConnection>;
+pub type ServerTlsStream<T = TcpStream> = TlsStream<ServerConnection, T>;
 
-impl<C> TlsStream<C> {
-  fn new(tcp: TcpStream, conn: C) -> Self {
-    Self {
-      tcp,
-      conn,
-      send_buf: Vec::new(),
-      recv_buf: Vec::with_capacity(RECV_SIZE),
-    }
+impl<C, T> TlsStream<C, T> {
+  fn new(transport: T, conn: C) -> Self {
+    Self::from_parts(transport, conn, Vec::new(), Vec::with_capacity(RECV_SIZE))
   }
 
-  /// Returns a reference to the underlying TCP socket.
-  pub fn get_ref(&self) -> &TcpStream {
-    &self.tcp
+  pub(crate) fn from_parts(
+    transport: T,
+    conn: C,
+    send_buf: Vec<u8>,
+    recv_buf: Vec<u8>,
+  ) -> Self {
+    Self { transport, conn, send_buf, recv_buf }
+  }
+
+  pub fn transport(&self) -> &T {
+    &self.transport
   }
 
   /// Returns a reference to the rustls connection, to read what the
@@ -177,16 +200,24 @@ impl<C> TlsStream<C> {
   }
 }
 
-impl<C, D> TlsStream<C>
+impl<C> TlsStream<C, TcpStream> {
+  /// Returns a reference to the underlying TCP socket.
+  pub fn get_ref(&self) -> &TcpStream {
+    &self.transport
+  }
+}
+
+impl<C, D, T> TlsStream<C, T>
 where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
+  T: AsDescriptor + 'static,
 {
   /// Sends all of `buf` as plaintext over the TLS session.
   ///
   /// The operation yields the number of bytes sent, `buf` and the stream.
   /// It is done once the encrypted bytes have been handed to the socket.
-  pub fn send<B: AsRef<[u8]>>(self, buf: B) -> Io<Send<C, B>> {
+  pub fn send<B: AsRef<[u8]>>(self, buf: B) -> Io<Send<C, B, T>> {
     Io::from_op(Send::new(self, buf))
   }
 
@@ -195,7 +226,7 @@ where
   /// The operation yields the number of bytes received, `buf` and the
   /// stream. Zero bytes means the peer closed the session with a
   /// `close_notify` (or that `buf` is empty).
-  pub fn recv<B: AsMut<[u8]>>(self, buf: B) -> Io<Recv<C, B>> {
+  pub fn recv<B: AsMut<[u8]>>(self, buf: B) -> Io<Recv<C, B, T>> {
     Io::from_op(Recv::new(self, buf))
   }
 }
@@ -210,26 +241,58 @@ macro_rules! tri {
     }
   };
 }
-/// A stream and the socket operation it has in flight, if any.
-///
-/// Only the models in [`ops`] hold one. They are done only when no socket
-/// operation is in flight, so the stream they hand back is whole.
-struct Session<C> {
-  stream: TlsStream<C>,
-  sending: Option<Io<lio::api::ops::Send<Vec<u8>>>>,
-  receiving: Option<Io<lio::api::ops::Recv<Vec<u8>>>>,
-}
-
-impl<C, D> Session<C>
+pub(crate) fn process_tls_bytes<C, D>(
+  conn: &mut C,
+  result: io::Result<usize>,
+  buf: &[u8],
+) -> io::Result<()>
 where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
 {
-  fn new(stream: TlsStream<C>) -> Self {
+  let n = result?;
+  if n == 0 {
+    return Err(io::Error::new(
+      io::ErrorKind::UnexpectedEof,
+      "connection closed",
+    ));
+  }
+  let mut tls = &buf[..n];
+  while !tls.is_empty() {
+    if conn.read_tls(&mut tls)? == 0 {
+      break;
+    }
+    conn.process_new_packets().map_err(io::Error::other)?;
+  }
+  Ok(())
+}
+
+/// A stream and the socket operation it has in flight, if any.
+///
+/// Only the models in [`ops`] hold one. They are done only when no socket
+/// operation is in flight, so the stream they hand back is whole.
+struct Session<C, T = TcpStream> {
+  stream: TlsStream<C, T>,
+  sending: Option<Io<lio::api::ops::Send<Vec<u8>>>>,
+  receiving: Option<Io<lio::api::ops::Recv<Vec<u8>>>>,
+}
+
+impl<C, D, T> Session<C, T>
+where
+  C: DerefMut<Target = ConnectionCommon<D>>,
+  D: SideData,
+  T: AsDescriptor + 'static,
+{
+  fn new(stream: TlsStream<C, T>) -> Self {
     Self { stream, sending: None, receiving: None }
   }
 
-  fn into_stream(self) -> TlsStream<C> {
+  fn with_pending_send(stream: TlsStream<C, T>, chunk: Vec<u8>) -> Self {
+    let sending = Some(lio::api::send(&stream.transport, chunk, None));
+    Self { stream, sending, receiving: None }
+  }
+
+  fn into_stream(self) -> TlsStream<C, T> {
     self.stream
   }
 
@@ -248,7 +311,8 @@ where
           }
           n if n < chunk.len() => {
             chunk.drain(..n);
-            self.sending = Some(self.stream.tcp.send(chunk));
+            self.sending =
+              Some(lio::api::send(&self.stream.transport, chunk, None));
             continue;
           }
           _ => {
@@ -264,7 +328,7 @@ where
       while self.stream.conn.wants_write() {
         tri!(self.stream.conn.write_tls(&mut chunk));
       }
-      self.sending = Some(self.stream.tcp.send(chunk));
+      self.sending = Some(lio::api::send(&self.stream.transport, chunk, None));
     }
   }
 
@@ -274,26 +338,11 @@ where
       let mut buf = std::mem::take(&mut self.stream.recv_buf);
       buf.clear();
       buf.reserve(RECV_SIZE);
-      self.stream.tcp.recv(buf)
+      lio::api::recv(&self.stream.transport, buf, None)
     });
     let (result, buf) = ready!(receiving.poll(cx));
     self.receiving = None;
-    let processed = result.and_then(|n| {
-      if n == 0 {
-        return Err(io::Error::new(
-          io::ErrorKind::UnexpectedEof,
-          "connection closed",
-        ));
-      }
-      let mut tls = &buf[..];
-      while !tls.is_empty() {
-        if self.stream.conn.read_tls(&mut tls)? == 0 {
-          break;
-        }
-        self.stream.conn.process_new_packets().map_err(io::Error::other)?;
-      }
-      Ok(())
-    });
+    let processed = process_tls_bytes(&mut self.stream.conn, result, &buf);
     self.stream.recv_buf = buf;
     Step::Done(processed)
   }
