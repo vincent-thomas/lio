@@ -3,69 +3,80 @@
 
 use std::{
   io, mem,
-  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-  time::Duration,
+  net::SocketAddr,
+  time::{Duration, Instant},
 };
 
 use hickory_proto::op::{Edns, Message, MessageType, Query, ResponseCode};
 use lio::{
+  BufResult,
   api::{
-    self, Io, SockDomain, SockProto, SockType, ops,
-    resource::{FromResource, Resource},
+    self, Io, SockDomain, SockProto, SockType, ops, resource::DirectResource,
   },
-  model::{Cx, OpModel, Step},
-  net::UdpSocket,
+  model::{Cx, OpModel, Step, Ticket},
 };
 
 use crate::Error;
 
-/// The UDP payload size advertised with EDNS: what fits in one packet on
-/// any path (the DNS flag day 2020 value).
 const UDP_PAYLOAD: u16 = 1232;
-
-/// Room for one datagram. Larger than advertised, for servers that ignore
-/// the advertisement.
 const UDP_RECV: usize = 4096;
-
-/// Room for one read of a TCP answer.
 const TCP_RECV: usize = 4096;
 
-/// One query to one nameserver.
-///
-/// The answer comes over UDP unless it is truncated, then over TCP. A
-/// datagram from another address, or one that does not answer this query,
-/// is dropped and the next one awaited. The whole exchange, and the TCP
-/// part again, gets `timeout`; when it runs out the operation in flight is
-/// cancelled.
+type UdpChainOut = (
+  io::Result<()>,
+  io::Result<()>,
+  BufResult<usize, Vec<u8>>,
+  BufResult<usize, Vec<u8>>,
+  io::Result<DirectResource>,
+);
+
+type TcpChainOut = (
+  io::Result<()>,
+  io::Result<()>,
+  BufResult<usize, Vec<u8>>,
+  io::Result<DirectResource>,
+);
+
 pub(crate) struct Exchange {
   server: SocketAddr,
   query: Query,
   id: u16,
-  /// The encoded message, without the TCP length prefix.
   bytes: Vec<u8>,
   timeout: Duration,
-  timer: Io<ops::Sleep>,
   state: State,
 }
 
 enum State {
-  UdpSocket(Io<ops::Socket>),
-  UdpBind(UdpSocket, Io<ops::Bind>),
-  UdpSend(UdpSocket, Io<ops::Send<Vec<u8>>>),
-  UdpRecv(UdpSocket, Io<ops::RecvFrom<Vec<u8>>>),
-  TcpSocket(Io<ops::Socket>),
-  TcpConnect(Resource, Io<ops::Connect>),
-  TcpSend(Resource, Io<ops::Send<Vec<u8>>>),
-  /// The bytes so far, length prefix included.
-  TcpRecv(Resource, Io<ops::Recv<Vec<u8>>>, Vec<u8>),
+  Start,
+  UdpChain {
+    ticket: Ticket<UdpChainOut>,
+    deadline: Option<Instant>,
+  },
+  UdpRetry {
+    socket: DirectResource,
+    ticket: Ticket<BufResult<usize, Vec<u8>>>,
+    deadline: Option<Instant>,
+  },
+  TcpChain {
+    ticket: Ticket<TcpChainOut>,
+    timer: Io<ops::Sleep>,
+  },
+  TcpSend {
+    socket: DirectResource,
+    send: Io<ops::Send<Vec<u8>>>,
+    timer: Io<ops::Sleep>,
+  },
+  TcpRecv {
+    socket: DirectResource,
+    recv: Io<ops::Recv<Vec<u8>>>,
+    got: Vec<u8>,
+    timer: Io<ops::Sleep>,
+  },
   Finished,
 }
 
-/// What one step of the state machine did.
 enum Advance {
-  /// Moved on; poll the new state.
   Next(State),
-  /// Waits for the operation in this state.
   Wait(State),
   Done(Result<Message, Error>),
 }
@@ -89,20 +100,13 @@ impl Exchange {
       id: message.metadata.id,
       bytes,
       timeout,
-      timer: api::sleep(timeout),
-      state: State::UdpSocket(api::socket(
-        domain(server),
-        SockType::DGRAM,
-        SockProto::UDP,
-      )),
+      state: State::Start,
     })
   }
 
-  /// Whether `message` answers this exchange's query.
   fn answers(&self, message: &Message) -> bool {
     let question = match message.queries.as_slice() {
       [question] => question == &self.query,
-      // Some servers leave the question out of an error.
       [] => message.metadata.response_code != ResponseCode::NoError,
       _ => false,
     };
@@ -111,143 +115,225 @@ impl Exchange {
       && question
   }
 
-  fn recv_datagram(socket: UdpSocket) -> State {
-    let recv = socket.recvfrom(Vec::with_capacity(UDP_RECV));
-    State::UdpRecv(socket, recv)
+  fn start_udp(&self, cx: &mut Cx<'_>) -> State {
+    let server = self.server;
+    let bytes = self.bytes.clone();
+    let timeout = self.timeout;
+    let deadline = Instant::now().checked_add(timeout);
+    let ticket = cx
+      .chain()
+      .socket(domain(server), SockType::DGRAM, SockProto::UDP, |sock, c| {
+        c.connect(&sock, server)
+          .send(&sock, bytes, None)
+          .recv(&sock, Vec::with_capacity(UDP_RECV), None)
+          .timeout(timeout)
+          .keep(sock)
+      })
+      .submit();
+    State::UdpChain { ticket, deadline }
+  }
+
+  fn retry_udp(
+    &self,
+    socket: DirectResource,
+    mut buf: Vec<u8>,
+    deadline: Option<Instant>,
+    cx: &mut Cx<'_>,
+  ) -> Advance {
+    let Some(remaining) = remaining_timeout(deadline, self.timeout) else {
+      return Advance::Done(Err(Error::Timeout));
+    };
+    buf.clear();
+    let ticket =
+      cx.chain().recv(&socket, buf, None).timeout(remaining).submit();
+    Advance::Next(State::UdpRetry { socket, ticket, deadline })
+  }
+
+  fn handle_udp_datagram(
+    &self,
+    len: usize,
+    buf: Vec<u8>,
+    socket: DirectResource,
+    deadline: Option<Instant>,
+    cx: &mut Cx<'_>,
+  ) -> Advance {
+    let Some(message) = buf
+      .get(..len)
+      .and_then(|datagram| Message::from_vec(datagram).ok())
+      .filter(|message| self.answers(message))
+    else {
+      return self.retry_udp(socket, buf, deadline, cx);
+    };
+    if !message.metadata.truncation {
+      return Advance::Done(Ok(message));
+    }
+    self.start_tcp(cx)
+  }
+
+  fn start_tcp(&self, cx: &mut Cx<'_>) -> Advance {
+    let Ok(len) = u16::try_from(self.bytes.len()) else {
+      return Advance::Done(Err(Error::Io(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "query longer than a DNS message can be",
+      ))));
+    };
+    let mut framed = Vec::with_capacity(2 + self.bytes.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(&self.bytes);
+    let server = self.server;
+    let ticket = cx
+      .chain()
+      .socket(domain(server), SockType::STREAM, SockProto::TCP, |sock, c| {
+        c.connect(&sock, server).send(&sock, framed, None).keep(sock)
+      })
+      .submit();
+    Advance::Next(State::TcpChain { ticket, timer: api::sleep(self.timeout) })
+  }
+
+  fn advance_udp_chain(
+    &self,
+    mut ticket: Ticket<UdpChainOut>,
+    deadline: Option<Instant>,
+    cx: &mut Cx<'_>,
+  ) -> Advance {
+    let Step::Done((sock_res, conn_res, (send_res, _), (recv_res, buf), kept)) =
+      ticket.poll(cx)
+    else {
+      return Advance::Wait(State::UdpChain { ticket, deadline });
+    };
+    if let Err(err) = sock_res.and(conn_res).and(send_res.map(|_| ())) {
+      return Advance::Done(Err(Error::Io(err)));
+    }
+    match recv_res {
+      Ok(len) => match kept {
+        Ok(socket) => self.handle_udp_datagram(len, buf, socket, deadline, cx),
+        Err(err) => Advance::Done(Err(Error::Io(err))),
+      },
+      Err(err) => Advance::Done(Err(map_recv_error(err))),
+    }
+  }
+
+  fn advance_udp_retry(
+    &self,
+    socket: DirectResource,
+    mut ticket: Ticket<BufResult<usize, Vec<u8>>>,
+    deadline: Option<Instant>,
+    cx: &mut Cx<'_>,
+  ) -> Advance {
+    let Step::Done((recv_res, buf)) = ticket.poll(cx) else {
+      return Advance::Wait(State::UdpRetry { socket, ticket, deadline });
+    };
+    match recv_res {
+      Ok(len) => self.handle_udp_datagram(len, buf, socket, deadline, cx),
+      Err(err) => Advance::Done(Err(map_recv_error(err))),
+    }
+  }
+
+  fn advance_tcp_chain(
+    &self,
+    mut ticket: Ticket<TcpChainOut>,
+    timer: Io<ops::Sleep>,
+    cx: &mut Cx<'_>,
+  ) -> Advance {
+    let Step::Done((sock_res, conn_res, (send_res, rest), kept)) =
+      ticket.poll(cx)
+    else {
+      return poll_tcp_timer(timer, cx, |timer| State::TcpChain {
+        ticket,
+        timer,
+      });
+    };
+    if let Err(err) = sock_res.and(conn_res) {
+      return Advance::Done(Err(Error::Io(err)));
+    }
+    let socket = match kept {
+      Ok(socket) => socket,
+      Err(err) => return Advance::Done(Err(Error::Io(err))),
+    };
+    handle_tcp_send(socket, send_res, rest, timer)
+  }
+
+  fn advance_tcp_send(
+    &self,
+    socket: DirectResource,
+    mut send: Io<ops::Send<Vec<u8>>>,
+    timer: Io<ops::Sleep>,
+    cx: &mut Cx<'_>,
+  ) -> Advance {
+    let Step::Done((send_res, rest)) = send.poll(cx) else {
+      return poll_tcp_timer(timer, cx, |timer| State::TcpSend {
+        socket,
+        send,
+        timer,
+      });
+    };
+    handle_tcp_send(socket, send_res, rest, timer)
+  }
+
+  fn advance_tcp_recv(
+    &self,
+    socket: DirectResource,
+    mut recv: Io<ops::Recv<Vec<u8>>>,
+    mut got: Vec<u8>,
+    timer: Io<ops::Sleep>,
+    cx: &mut Cx<'_>,
+  ) -> Advance {
+    let Step::Done((result, mut buf)) = recv.poll(cx) else {
+      return poll_tcp_timer(timer, cx, |timer| State::TcpRecv {
+        socket,
+        recv,
+        got,
+        timer,
+      });
+    };
+    match result {
+      Ok(0) => {
+        return Advance::Done(Err(Error::Io(
+          io::ErrorKind::UnexpectedEof.into(),
+        )));
+      }
+      Ok(len) => got.extend_from_slice(buf.get(..len).unwrap_or(&buf)),
+      Err(err) => return Advance::Done(Err(Error::Io(err))),
+    }
+    let framed = match got.as_slice() {
+      [hi, lo, rest @ ..] => {
+        rest.get(..usize::from(u16::from_be_bytes([*hi, *lo])))
+      }
+      _ => None,
+    };
+    let Some(framed) = framed else {
+      buf.clear();
+      let recv = api::recv(&socket, buf, None);
+      return Advance::Next(State::TcpRecv { socket, recv, got, timer });
+    };
+    match Message::from_vec(framed) {
+      Ok(message) if self.answers(&message) => Advance::Done(Ok(message)),
+      Ok(_) => {
+        Advance::Done(Err(invalid_data("the answer is to another query")))
+      }
+      Err(err) => Advance::Done(Err(invalid_data(err.to_string()))),
+    }
   }
 
   fn advance(&mut self, state: State, cx: &mut Cx<'_>) -> Advance {
-    use Advance::{Done, Next, Wait};
-
-    /// The operation's result, or `Wait` with the state put back.
-    macro_rules! wait {
-      ($op:expr, $state:expr) => {
-        match $op.poll(cx) {
-          Step::Done(out) => out,
-          Step::Pending => return Wait($state),
-        }
-      };
-    }
-
     match state {
-      State::UdpSocket(mut op) => match wait!(op, State::UdpSocket(op)) {
-        Ok(resource) => {
-          let socket = UdpSocket::from_resource(resource);
-          let bind = api::bind(&socket, unspecified(self.server));
-          Next(State::UdpBind(socket, bind))
-        }
-        Err(err) => Done(Err(Error::Io(err))),
-      },
-      State::UdpBind(socket, mut op) => {
-        match wait!(op, State::UdpBind(socket, op)) {
-          Ok(()) => {
-            let send = socket.sendto(self.bytes.clone(), self.server);
-            Next(State::UdpSend(socket, send))
-          }
-          Err(err) => Done(Err(Error::Io(err))),
-        }
+      State::Start => Advance::Next(self.start_udp(cx)),
+      State::UdpChain { ticket, deadline } => {
+        self.advance_udp_chain(ticket, deadline, cx)
       }
-      State::UdpSend(socket, mut op) => {
-        match wait!(op, State::UdpSend(socket, op)) {
-          (Ok(_), _bytes) => Next(Self::recv_datagram(socket)),
-          (Err(err), _bytes) => Done(Err(Error::Io(err))),
-        }
+      State::UdpRetry { socket, ticket, deadline } => {
+        self.advance_udp_retry(socket, ticket, deadline, cx)
       }
-      State::UdpRecv(socket, mut op) => {
-        let (result, buf, from) = wait!(op, State::UdpRecv(socket, op));
-        let len = match result {
-          Ok(len) => len,
-          Err(err) => return Done(Err(Error::Io(err))),
-        };
-        if from != Some(self.server) {
-          return Next(Self::recv_datagram(socket));
-        }
-        let Some(message) = buf
-          .get(..len)
-          .and_then(|datagram| Message::from_vec(datagram).ok())
-          .filter(|message| self.answers(message))
-        else {
-          return Next(Self::recv_datagram(socket));
-        };
-        if !message.metadata.truncation {
-          return Done(Ok(message));
-        }
-        // The answer did not fit: ask again over TCP, with a fresh timeout.
-        self.timer = api::sleep(self.timeout);
-        Next(State::TcpSocket(api::socket(
-          domain(self.server),
-          SockType::STREAM,
-          SockProto::TCP,
-        )))
+      State::TcpChain { ticket, timer } => {
+        self.advance_tcp_chain(ticket, timer, cx)
       }
-      State::TcpSocket(mut op) => match wait!(op, State::TcpSocket(op)) {
-        Ok(socket) => {
-          let connect = api::connect(&socket, self.server);
-          Next(State::TcpConnect(socket, connect))
-        }
-        Err(err) => Done(Err(Error::Io(err))),
-      },
-      State::TcpConnect(socket, mut op) => {
-        match wait!(op, State::TcpConnect(socket, op)) {
-          Ok(()) => {
-            let Ok(len) = u16::try_from(self.bytes.len()) else {
-              return Done(Err(Error::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "query longer than a DNS message can be",
-              ))));
-            };
-            let mut framed = Vec::with_capacity(2 + self.bytes.len());
-            framed.extend_from_slice(&len.to_be_bytes());
-            framed.extend_from_slice(&self.bytes);
-            let send = api::send(&socket, framed, None);
-            Next(State::TcpSend(socket, send))
-          }
-          Err(err) => Done(Err(Error::Io(err))),
-        }
+      State::TcpSend { socket, send, timer } => {
+        self.advance_tcp_send(socket, send, timer, cx)
       }
-      State::TcpSend(socket, mut op) => {
-        match wait!(op, State::TcpSend(socket, op)) {
-          (Ok(0), _) => Done(Err(Error::Io(io::ErrorKind::WriteZero.into()))),
-          (Ok(sent), mut rest) if sent < rest.len() => {
-            rest.drain(..sent);
-            let send = api::send(&socket, rest, None);
-            Next(State::TcpSend(socket, send))
-          }
-          (Ok(_), _) => {
-            let recv = api::recv(&socket, Vec::with_capacity(TCP_RECV), None);
-            Next(State::TcpRecv(socket, recv, Vec::new()))
-          }
-          (Err(err), _) => Done(Err(Error::Io(err))),
-        }
+      State::TcpRecv { socket, recv, got, timer } => {
+        self.advance_tcp_recv(socket, recv, got, timer, cx)
       }
-      State::TcpRecv(socket, mut op, mut got) => {
-        let (result, buf) = wait!(op, State::TcpRecv(socket, op, got));
-        match result {
-          Ok(0) => {
-            return Done(Err(Error::Io(io::ErrorKind::UnexpectedEof.into())));
-          }
-          Ok(len) => got.extend_from_slice(buf.get(..len).unwrap_or(&buf)),
-          Err(err) => return Done(Err(Error::Io(err))),
-        }
-        let framed = match got.as_slice() {
-          [hi, lo, rest @ ..] => {
-            rest.get(..usize::from(u16::from_be_bytes([*hi, *lo])))
-          }
-          _ => None,
-        };
-        let Some(framed) = framed else {
-          let recv = api::recv(&socket, Vec::with_capacity(TCP_RECV), None);
-          return Next(State::TcpRecv(socket, recv, got));
-        };
-        match Message::from_vec(framed) {
-          Ok(message) if self.answers(&message) => Done(Ok(message)),
-          Ok(_) => Done(Err(invalid_data("the answer is to another query"))),
-          Err(err) => Done(Err(invalid_data(err.to_string()))),
-        }
-      }
-      State::Finished => {
-        unreachable!("Exchange: polled after it finished")
-      }
+      State::Finished => unreachable!("Exchange: polled after it finished"),
     }
   }
 }
@@ -262,17 +348,64 @@ impl OpModel for Exchange {
         Advance::Next(next) => self.state = next,
         Advance::Wait(waiting) => {
           self.state = waiting;
-          break;
+          return Step::Pending;
         }
         Advance::Done(result) => return Step::Done(result),
       }
     }
-    match self.timer.poll(cx) {
-      Step::Pending => Step::Pending,
-      // Dropping the state cancels the operation in flight.
-      Step::Done(Ok(())) => Step::Done(Err(Error::Timeout)),
-      Step::Done(Err(err)) => Step::Done(Err(Error::Io(err))),
+  }
+}
+
+fn handle_tcp_send(
+  socket: DirectResource,
+  send_res: io::Result<usize>,
+  mut rest: Vec<u8>,
+  timer: Io<ops::Sleep>,
+) -> Advance {
+  match send_res {
+    Ok(0) => Advance::Done(Err(Error::Io(io::ErrorKind::WriteZero.into()))),
+    Ok(sent) if sent < rest.len() => {
+      rest.drain(..sent);
+      let send = api::send(&socket, rest, None);
+      Advance::Next(State::TcpSend { socket, send, timer })
     }
+    Ok(_) => {
+      let recv = api::recv(&socket, Vec::with_capacity(TCP_RECV), None);
+      Advance::Next(State::TcpRecv { socket, recv, got: Vec::new(), timer })
+    }
+    Err(err) => Advance::Done(Err(Error::Io(err))),
+  }
+}
+
+fn poll_tcp_timer(
+  mut timer: Io<ops::Sleep>,
+  cx: &mut Cx<'_>,
+  rebuild: impl FnOnce(Io<ops::Sleep>) -> State,
+) -> Advance {
+  match timer.poll(cx) {
+    Step::Pending => Advance::Wait(rebuild(timer)),
+    Step::Done(Ok(())) => Advance::Done(Err(Error::Timeout)),
+    Step::Done(Err(err)) => Advance::Done(Err(Error::Io(err))),
+  }
+}
+
+fn remaining_timeout(
+  deadline: Option<Instant>,
+  fallback: Duration,
+) -> Option<Duration> {
+  match deadline {
+    Some(deadline) => {
+      deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+    }
+    None => Some(fallback),
+  }
+}
+
+fn map_recv_error(err: io::Error) -> Error {
+  if err.kind() == io::ErrorKind::TimedOut {
+    Error::Timeout
+  } else {
+    Error::Io(err)
   }
 }
 
@@ -281,15 +414,6 @@ fn domain(server: SocketAddr) -> SockDomain {
     SocketAddr::V4(_) => SockDomain::IPV4,
     SocketAddr::V6(_) => SockDomain::IPV6,
   }
-}
-
-/// Any local address and port of `server`'s family.
-fn unspecified(server: SocketAddr) -> SocketAddr {
-  let ip = match server {
-    SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-    SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-  };
-  SocketAddr::new(ip, 0)
 }
 
 fn invalid_data(msg: impl Into<String>) -> Error {

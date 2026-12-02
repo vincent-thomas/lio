@@ -413,7 +413,7 @@ fn socket_of(res: &Resource) -> ws::SOCKET {
 }
 
 /// Returns `Ok` when `socket` is a socket, or the Winsock error otherwise.
-fn probe_socket(socket: ws::SOCKET) -> Result<(), isize> {
+fn probe_socket(socket: ws::SOCKET) -> Result<i32, isize> {
   let mut ty = 0i32;
   let mut len = mem::size_of::<i32>() as i32;
   // SAFETY: `ty`/`len` are valid output storage for `SO_TYPE`.
@@ -426,7 +426,7 @@ fn probe_socket(socket: ws::SOCKET) -> Result<(), isize> {
       &mut len,
     )
   };
-  if rc == 0 { Ok(()) } else { Err(last_wsa_error()) }
+  if rc == 0 { Ok(ty) } else { Err(last_wsa_error()) }
 }
 
 fn ensure_wsa() -> io::Result<()> {
@@ -858,17 +858,18 @@ impl Iocp {
     addr: &SocketAddrBuf,
   ) -> Option<isize> {
     let socket = socket_of(fd);
-    if let Err(code) = probe_socket(socket) {
-      return Some(code);
-    }
+    let sock_type = match probe_socket(socket) {
+      Ok(ty) => ty,
+      Err(code) => return Some(code),
+    };
     let (storage, len) = match socket_addr_buf_to_storage(addr) {
       Ok(lowered) => lowered,
       Err(err) => return Some(io_error(err)),
     };
 
-    // ConnectEx only supports connection-oriented IP sockets; Unix-domain
-    // connects are local and complete synchronously.
-    if addr.family == SocketAddrFamily::Unix {
+    // ConnectEx only supports connection-oriented IP sockets; Unix-domain and
+    // datagram connects are local and complete synchronously.
+    if addr.family == SocketAddrFamily::Unix || sock_type == ws::SOCK_DGRAM {
       // SAFETY: `storage` holds a valid address of `len` bytes.
       let rc = unsafe {
         ws::connect(socket, (&storage as *const Storage).cast(), len)
