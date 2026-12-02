@@ -148,6 +148,7 @@ struct LioInner {
   /// How many models are being polled, one inside another.
   polling: u32,
   chain_pool: crate::model::ChainPool,
+  recv_buf_pool: crate::buf::RecvBufPool,
 }
 
 /// Starts what was waiting for a slot. Runs with the driver borrowed.
@@ -439,6 +440,7 @@ impl Drop for LioInner {
 #[derive(Clone)]
 pub struct Lio {
   inner: Rc<RefCell<LioInner>>,
+  deferred_buf_returns: Rc<RefCell<Vec<(u16, u16)>>>,
 }
 
 /// A handle that does not keep the driver alive.
@@ -448,12 +450,13 @@ pub struct Lio {
 #[derive(Clone)]
 pub(crate) struct WeakLio {
   inner: Weak<RefCell<LioInner>>,
+  deferred_buf_returns: Weak<RefCell<Vec<(u16, u16)>>>,
 }
 
 impl WeakLio {
   /// A handle to no driver.
   pub(crate) fn none() -> Self {
-    Self { inner: Weak::new() }
+    Self { inner: Weak::new(), deferred_buf_returns: Weak::new() }
   }
 
   /// Whether this is a handle to `lio`.
@@ -462,13 +465,19 @@ impl WeakLio {
   }
 
   pub(crate) fn upgrade(&self) -> Option<Lio> {
-    self.inner.upgrade().map(|inner| Lio { inner })
+    Some(Lio {
+      inner: self.inner.upgrade()?,
+      deferred_buf_returns: self.deferred_buf_returns.upgrade()?,
+    })
   }
 }
 
 impl Lio {
   pub(crate) fn downgrade(&self) -> WeakLio {
-    WeakLio { inner: Rc::downgrade(&self.inner) }
+    WeakLio {
+      inner: Rc::downgrade(&self.inner),
+      deferred_buf_returns: Rc::downgrade(&self.deferred_buf_returns),
+    }
   }
 
   #[inline]
@@ -500,6 +509,55 @@ impl Lio {
   #[inline]
   pub(crate) fn supports_multishot_accept(&self) -> bool {
     self.inner.borrow().io.backend().supports_multishot_accept()
+  }
+
+  #[inline]
+  pub(crate) fn supports_multishot_recv(&self) -> bool {
+    self.inner.borrow().io.backend().supports_multishot_recv()
+  }
+
+  #[inline]
+  pub(crate) fn take_provided_buf(
+    &self,
+    buf_group: u16,
+    buf_id: u16,
+    len: usize,
+  ) -> Option<crate::backend::ProvidedBuf> {
+    self
+      .inner
+      .borrow_mut()
+      .io
+      .backend_mut()
+      .take_provided_buf(buf_group, buf_id, len)
+  }
+
+  fn flush_deferred_buf_returns(&self, inner: &mut LioInner) {
+    let mut deferred = self.deferred_buf_returns.borrow_mut();
+    for (buf_group, buf_id) in deferred.drain(..) {
+      inner.io.backend_mut().return_provided_buf(buf_group, buf_id);
+    }
+  }
+
+  #[inline]
+  pub(crate) fn return_provided_buf(&self, buf_group: u16, buf_id: u16) {
+    if let Ok(mut inner) = self.inner.try_borrow_mut() {
+      self.flush_deferred_buf_returns(&mut inner);
+      inner.io.backend_mut().return_provided_buf(buf_group, buf_id);
+    } else {
+      self.deferred_buf_returns.borrow_mut().push((buf_group, buf_id));
+    }
+  }
+
+  #[inline]
+  pub(crate) fn take_recv_buf(&self) -> Vec<u8> {
+    self.inner.borrow_mut().recv_buf_pool.take()
+  }
+
+  #[inline]
+  pub(crate) fn recycle_recv_buf(&self, buf: Vec<u8>) {
+    if let Ok(mut inner) = self.inner.try_borrow_mut() {
+      inner.recv_buf_pool.recycle(buf);
+    }
   }
 
   #[inline]
@@ -646,8 +704,12 @@ impl Lio {
       started_left: 0,
       polling: 0,
       chain_pool: crate::model::ChainPool::with_capacity(cap),
+      recv_buf_pool: crate::buf::RecvBufPool::with_capacity(cap),
     };
-    Ok(Self { inner: Rc::new(RefCell::new(inner)) })
+    Ok(Self {
+      inner: Rc::new(RefCell::new(inner)),
+      deferred_buf_returns: Rc::new(RefCell::new(Vec::new())),
+    })
   }
 
   /// Runs `model`, passing every item it produces to `sink` until the model
@@ -1211,8 +1273,9 @@ impl Lio {
     };
     inner.started_left -= 1;
     let cancelled = done.is_cancelled();
-    let completion =
-      Completion::new(done.result()).with_resource_close(inner.resource_close);
+    let completion = Completion::new(done.result())
+      .with_buf_id(done.buf_id())
+      .with_resource_close(inner.resource_close);
     // The table's share of the operation's memory goes with its report.
     drop(done);
     let begun = inner.store.get_mut(id).and_then(|reg| reg.begin_completion());
@@ -1656,7 +1719,8 @@ impl Lio {
   }
 
   fn run_inner(&self, timeout: Option<Duration>) -> io::Result<usize> {
-    let inner = self.inner.borrow_mut();
+    let mut inner = self.inner.borrow_mut();
+    self.flush_deferred_buf_returns(&mut inner);
     // Nothing in flight, nothing queued, no timer: a turn would bring
     // nothing. Only a run that was asked to wait a while still does.
     if timeout.is_none_or(|timeout| timeout.is_zero()) && Self::is_idle(&inner)
@@ -1882,6 +1946,7 @@ impl Lio {
           CompletionFlags::empty()
         };
         let completion = Completion::with_flags(c.result(), flags)
+          .with_buf_id(c.buf_id())
           .with_resource_close(resource_close);
         (c.registration_id(), completion, false, c.has_more(), c.is_cancelled())
       } else if let Some(id) = inner.ready_timers.pop_front() {
@@ -3875,6 +3940,27 @@ mod tests {
     fn supports_multishot_accept(&self) -> bool {
       self.0.borrow().multishot
     }
+    fn supports_multishot_recv(&self) -> bool {
+      self.0.borrow().multishot
+    }
+    fn take_provided_buf(
+      &mut self,
+      buf_group: u16,
+      buf_id: u16,
+      len: usize,
+    ) -> Option<crate::backend::ProvidedBuf> {
+      if !self.0.borrow().multishot {
+        return None;
+      }
+      let slab = Rc::new(crate::backend::ProvidedSlab::new_zeroed(len.max(1)));
+      // SAFETY: freshly allocated zeroed slab owned exclusively by `ProvidedBuf`.
+      Some(unsafe {
+        crate::backend::ProvidedBuf::new(slab, 0, len, buf_group, buf_id)
+      })
+    }
+    fn return_provided_buf(&mut self, _buf_group: u16, buf_id: u16) {
+      self.0.borrow_mut().released.push(u32::from(buf_id));
+    }
     fn alloc_fixed_slot(&mut self) -> Option<u32> {
       self.0.borrow().slot
     }
@@ -3913,11 +3999,25 @@ mod tests {
       false,
     ));
     assert!(lio.supports_multishot_accept());
+    assert!(lio.supports_multishot_recv());
+    let taken = lio.take_provided_buf(0, 5, 3).unwrap();
+    assert_eq!(taken.buf_id(), 5);
+    lio.return_provided_buf(0, 5);
+    {
+      let _borrowed = lio.inner.borrow_mut();
+      lio.return_provided_buf(0, 11);
+    }
+    lio.try_run().unwrap();
+    {
+      let _borrowed = lio.inner.borrow_mut();
+      lio.return_provided_buf(0, 12);
+    }
+    lio.return_provided_buf(0, 13);
     assert_eq!(lio.alloc_fixed_slot(), Some(7));
     assert!(lio.reserve_chain(3));
     lio.release_fixed_slot(7);
     lio.close_fixed_slot(9);
-    assert_eq!(state.borrow().released, vec![7]);
+    assert_eq!(state.borrow().released, vec![5, 11, 12, 13, 7]);
     assert_eq!(state.borrow().closed, vec![9]);
 
     {
@@ -3937,6 +4037,8 @@ mod tests {
       false,
     ));
     assert!(!lio.supports_multishot_accept());
+    assert!(!lio.supports_multishot_recv());
+    assert!(lio.take_provided_buf(0, 0, 3).is_none());
     assert_eq!(lio.alloc_fixed_slot(), None);
     assert!(!lio.reserve_chain(3));
 

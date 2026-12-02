@@ -1120,6 +1120,7 @@ impl Poller {
       Op::CloseDirect { .. }
       | Op::LinkTimeout { .. }
       | Op::AcceptMulti { .. }
+      | Op::RecvMulti { .. }
       | Op::Nop => None,
     }
   }
@@ -1153,7 +1154,8 @@ impl Poller {
       Op::Spawn { .. } => return true,
       Op::CloseDirect { .. }
       | Op::LinkTimeout { .. }
-      | Op::AcceptMulti { .. } => return true,
+      | Op::AcceptMulti { .. }
+      | Op::RecvMulti { .. } => return true,
       _ => return false,
     };
 
@@ -1518,7 +1520,8 @@ impl Poller {
       }
       Op::CloseDirect { .. }
       | Op::LinkTimeout { .. }
-      | Op::AcceptMulti { .. } => -(libc::ENOTSUP as isize),
+      | Op::AcceptMulti { .. }
+      | Op::RecvMulti { .. } => -(libc::ENOTSUP as isize),
       Op::Nop => 0,
       _ => unreachable!("filesystem op handled by exec_fs_op"),
     }

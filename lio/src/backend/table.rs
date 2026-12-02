@@ -6,7 +6,9 @@
 //! from then on knows it by an [`OpKey`]. Reporting it is a call on [`Done`],
 //! which is the table as a backend sees it.
 
+use std::cell::UnsafeCell;
 use std::io;
+use std::rc::Rc;
 use std::time::Duration;
 
 use bumpalo::Bump;
@@ -21,11 +23,93 @@ use crate::backend::op::{BorrowedOp, Op};
 /// operation's lease: the driver frees the operation's memory once it has
 /// read this.
 #[derive(Debug)]
+pub struct ProvidedSlab {
+  buf: Box<[UnsafeCell<u8>]>,
+}
+
+impl ProvidedSlab {
+  pub fn new_zeroed(len: usize) -> Self {
+    assert!(len > 0, "provided buffer slab must be non-empty");
+    let mut vec = Vec::with_capacity(len);
+    vec.resize_with(len, || UnsafeCell::new(0));
+    Self { buf: vec.into_boxed_slice() }
+  }
+
+  #[inline]
+  pub fn as_ptr(&self) -> *mut u8 {
+    UnsafeCell::raw_get(self.buf.as_ptr())
+  }
+
+  #[inline]
+  pub fn byte_len(&self) -> usize {
+    self.buf.len()
+  }
+}
+
+#[derive(Debug)]
+pub struct ProvidedBuf {
+  slab: Rc<ProvidedSlab>,
+  offset: usize,
+  len: usize,
+  buf_group: u16,
+  buf_id: u16,
+}
+
+impl ProvidedBuf {
+  /// # Safety
+  /// The caller must guarantee that `offset..offset + len` in `slab` is
+  /// initialized and will not be mutated while this `ProvidedBuf` is alive.
+  pub unsafe fn new(
+    slab: Rc<ProvidedSlab>,
+    offset: usize,
+    len: usize,
+    buf_group: u16,
+    buf_id: u16,
+  ) -> Self {
+    let Some(end) = offset.checked_add(len) else {
+      panic!("provided buffer range overflow");
+    };
+    assert!(end <= slab.byte_len(), "provided buffer slice out of bounds");
+    Self { slab, offset, len, buf_group, buf_id }
+  }
+
+  #[inline]
+  pub fn as_slice(&self) -> &[u8] {
+    // SAFETY: bounds were asserted in `new`, the slab stays alive via `Rc`,
+    // and the creator guaranteed exclusive read access to `offset..offset+len`.
+    unsafe {
+      std::slice::from_raw_parts(self.slab.as_ptr().add(self.offset), self.len)
+    }
+  }
+
+  #[inline]
+  pub fn buf_group(&self) -> u16 {
+    self.buf_group
+  }
+
+  #[inline]
+  pub fn buf_id(&self) -> u16 {
+    self.buf_id
+  }
+
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.len
+  }
+
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+}
+
+#[derive(Debug)]
 pub struct OpCompleted {
   registration_id: u64,
   result: isize,
   cancelled: bool,
   more: bool,
+  buf_id: Option<u16>,
   _keep: Keep,
 }
 
@@ -55,6 +139,11 @@ impl OpCompleted {
   #[inline]
   pub fn has_more(&self) -> bool {
     self.more
+  }
+
+  #[inline]
+  pub fn buf_id(&self) -> Option<u16> {
+    self.buf_id
   }
 }
 
@@ -285,7 +374,13 @@ pub struct Done<'a> {
 
 impl Done<'_> {
   #[inline]
-  fn report(&mut self, key: OpKey, result: isize, cancelled: bool) {
+  fn report(
+    &mut self,
+    key: OpKey,
+    result: isize,
+    cancelled: bool,
+    buf_id: Option<u16>,
+  ) {
     let Some(entry) = self.entries.get_mut(key.slot()) else {
       return;
     };
@@ -303,6 +398,28 @@ impl Done<'_> {
       result,
       cancelled,
       more: false,
+      buf_id,
+      _keep: keep,
+    });
+  }
+
+  #[inline]
+  fn report_more(&mut self, key: OpKey, result: isize, buf_id: Option<u16>) {
+    let Some(entry) = self.entries.get_mut(key.slot()) else {
+      return;
+    };
+    if entry.generation != key.generation() {
+      return;
+    }
+    let Some(keep) = entry.keep.as_ref().cloned() else {
+      return;
+    };
+    self.ready.push(OpCompleted {
+      registration_id: entry.id,
+      result,
+      cancelled: false,
+      more: true,
+      buf_id,
       _keep: keep,
     });
   }
@@ -319,22 +436,15 @@ impl Done<'_> {
   /// final report.
   #[inline]
   pub unsafe fn more(&mut self, key: OpKey, result: isize) {
-    let Some(entry) = self.entries.get_mut(key.slot()) else {
-      return;
-    };
-    if entry.generation != key.generation() {
-      return;
-    }
-    let Some(keep) = entry.keep.as_ref().cloned() else {
-      return;
-    };
-    self.ready.push(OpCompleted {
-      registration_id: entry.id,
-      result,
-      cancelled: false,
-      more: true,
-      _keep: keep,
-    });
+    self.report_more(key, result, None);
+  }
+
+  /// # Safety
+  /// Same contract as [`more`](Self::more), plus `buf_id` must identify a
+  /// provided buffer released by this completion.
+  #[inline]
+  pub unsafe fn more_buf(&mut self, key: OpKey, result: isize, buf_id: u16) {
+    self.report_more(key, result, Some(buf_id));
   }
 
   /// Reports the operation with `result`: non-negative for success, a
@@ -351,7 +461,20 @@ impl Done<'_> {
   ///   owns, which [`IoBackend::resource_close`] closes.
   #[inline]
   pub unsafe fn complete(&mut self, key: OpKey, result: isize) {
-    self.report(key, result, false);
+    self.report(key, result, false, None);
+  }
+
+  /// # Safety
+  /// Same contract as [`complete`](Self::complete), plus `buf_id` must
+  /// identify a provided buffer released by this completion.
+  #[inline]
+  pub unsafe fn complete_buf(
+    &mut self,
+    key: OpKey,
+    result: isize,
+    buf_id: u16,
+  ) {
+    self.report(key, result, false, Some(buf_id));
   }
 
   /// Reports the operation as stopped by [`IoBackend::cancel`] before it
@@ -364,7 +487,7 @@ impl Done<'_> {
   #[inline]
   pub unsafe fn cancelled(&mut self, key: OpKey, result: isize) {
     assert!(result < 0, "IoBackend: a stopped operation reports an error");
-    self.report(key, result, true);
+    self.report(key, result, true, None);
   }
 
   /// How many reports wait for the driver to collect them. A backend that
@@ -692,6 +815,24 @@ pub trait IoBackend {
     false
   }
 
+  #[inline]
+  fn supports_multishot_recv(&self) -> bool {
+    false
+  }
+
+  #[inline]
+  fn take_provided_buf(
+    &mut self,
+    _buf_group: u16,
+    _buf_id: u16,
+    _len: usize,
+  ) -> Option<ProvidedBuf> {
+    None
+  }
+
+  #[inline]
+  fn return_provided_buf(&mut self, _buf_group: u16, _buf_id: u16) {}
+
   /// Allocates a free caller-managed direct descriptor slot, if available.
   #[inline]
   fn alloc_fixed_slot(&mut self) -> Option<u32> {
@@ -795,6 +936,26 @@ impl<B: IoBackend + ?Sized> IoBackend for Box<B> {
   #[inline]
   fn supports_multishot_accept(&self) -> bool {
     (**self).supports_multishot_accept()
+  }
+
+  #[inline]
+  fn supports_multishot_recv(&self) -> bool {
+    (**self).supports_multishot_recv()
+  }
+
+  #[inline]
+  fn take_provided_buf(
+    &mut self,
+    buf_group: u16,
+    buf_id: u16,
+    len: usize,
+  ) -> Option<ProvidedBuf> {
+    (**self).take_provided_buf(buf_group, buf_id, len)
+  }
+
+  #[inline]
+  fn return_provided_buf(&mut self, buf_group: u16, buf_id: u16) {
+    (**self).return_provided_buf(buf_group, buf_id)
   }
 
   #[inline]
@@ -1057,7 +1218,7 @@ impl<B: IoBackend> Tracked<B> {
     };
     if let Outcome::Refused(result) = started.0 {
       // The backend never had the key, so it cannot have reported it.
-      done.report(key, result, false);
+      done.report(key, result, false, None);
       // So this report is the one `take_started` finds.
       assert!(entries[slot].keep.is_none());
       assert_eq!(ready.last().map(OpCompleted::registration_id), Some(id));
@@ -1156,6 +1317,7 @@ impl<B: IoBackend> Tracked<B> {
       result,
       cancelled: false,
       more: false,
+      buf_id: None,
       _keep: Keep::new(),
     });
   }
@@ -1417,13 +1579,22 @@ mod tests {
     assert!(!SubmitHints { chained: true, ..Default::default() }.is_plain());
   }
 
+  #[derive(Default)]
+  struct CapsLog {
+    released: Vec<u32>,
+    closed: Vec<u32>,
+    returned: Vec<(u16, u16)>,
+  }
+
   struct Caps {
     direct: bool,
     chains: bool,
     multishot: bool,
+    multishot_recv: bool,
     slot: Option<u32>,
     reserve: bool,
-    log: std::rc::Rc<std::cell::RefCell<(Vec<u32>, Vec<u32>)>>,
+    slab: Rc<ProvidedSlab>,
+    log: std::rc::Rc<std::cell::RefCell<CapsLog>>,
   }
 
   impl IoBackend for Caps {
@@ -1458,14 +1629,34 @@ mod tests {
     fn supports_multishot_accept(&self) -> bool {
       self.multishot
     }
+    fn supports_multishot_recv(&self) -> bool {
+      self.multishot_recv
+    }
+    fn take_provided_buf(
+      &mut self,
+      buf_group: u16,
+      buf_id: u16,
+      len: usize,
+    ) -> Option<ProvidedBuf> {
+      if !self.multishot_recv {
+        return None;
+      }
+      // SAFETY: test slab is zero-initialized and never mutated concurrently.
+      Some(unsafe {
+        ProvidedBuf::new(Rc::clone(&self.slab), 0, len, buf_group, buf_id)
+      })
+    }
+    fn return_provided_buf(&mut self, buf_group: u16, buf_id: u16) {
+      self.log.borrow_mut().returned.push((buf_group, buf_id));
+    }
     fn alloc_fixed_slot(&mut self) -> Option<u32> {
       self.slot
     }
     fn release_fixed_slot(&mut self, slot: u32) {
-      self.log.borrow_mut().0.push(slot);
+      self.log.borrow_mut().released.push(slot);
     }
     fn close_fixed_slot(&mut self, slot: u32) {
-      self.log.borrow_mut().1.push(slot);
+      self.log.borrow_mut().closed.push(slot);
     }
     fn reserve_chain(&mut self, _: usize) -> bool {
       self.reserve
@@ -1484,36 +1675,48 @@ mod tests {
       false
     ));
     assert!(!default_backend.supports_multishot_accept());
+    assert!(!default_backend.supports_multishot_recv());
+    assert!(default_backend.take_provided_buf(0, 0, 4).is_none());
+    default_backend.return_provided_buf(0, 0);
     assert_eq!(default_backend.alloc_fixed_slot(), None);
     assert!(default_backend.reserve_chain(4));
 
-    let log =
-      std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
+    let log = std::rc::Rc::new(std::cell::RefCell::new(CapsLog::default()));
+    let slab = Rc::new(ProvidedSlab::new_zeroed(16));
     let mut boxed_on: Box<dyn IoBackend> = Box::new(Caps {
       direct: true,
       chains: true,
       multishot: true,
+      multishot_recv: true,
       slot: Some(7),
       reserve: true,
+      slab: Rc::clone(&slab),
       log: log.clone(),
     });
     assert!(boxed_on.supports_direct_fds());
     assert!(boxed_on.supports_chains());
     assert!(boxed_on.can_link_op(ChainOpKind::Io, LinkFlag::Soft, true, false));
     assert!(boxed_on.supports_multishot_accept());
+    assert!(boxed_on.supports_multishot_recv());
+    let taken = boxed_on.take_provided_buf(0, 3, 4).unwrap();
+    assert_eq!((taken.buf_group(), taken.buf_id(), taken.len()), (0, 3, 4));
+    boxed_on.return_provided_buf(0, 3);
     assert_eq!(boxed_on.alloc_fixed_slot(), Some(7));
     assert!(boxed_on.reserve_chain(3));
     boxed_on.release_fixed_slot(7);
     boxed_on.close_fixed_slot(9);
-    assert_eq!(log.borrow().0, vec![7]);
-    assert_eq!(log.borrow().1, vec![9]);
+    assert_eq!(log.borrow().released, vec![7]);
+    assert_eq!(log.borrow().closed, vec![9]);
+    assert_eq!(log.borrow().returned, vec![(0, 3)]);
 
     let mut boxed_off: Box<dyn IoBackend> = Box::new(Caps {
       direct: false,
       chains: false,
       multishot: false,
+      multishot_recv: false,
       slot: None,
       reserve: false,
+      slab,
       log,
     });
     assert!(!boxed_off.supports_direct_fds());
@@ -1525,8 +1728,36 @@ mod tests {
       false
     ));
     assert!(!boxed_off.supports_multishot_accept());
+    assert!(!boxed_off.supports_multishot_recv());
+    assert!(boxed_off.take_provided_buf(0, 0, 4).is_none());
     assert_eq!(boxed_off.alloc_fixed_slot(), None);
     assert!(!boxed_off.reserve_chain(3));
+  }
+
+  #[test]
+  fn done_buf_id_propagates_on_more_and_complete() {
+    let mut io = tracked(2);
+    push(&mut io, 1);
+    let (_, key1) = io.backend().begun[0];
+    let mut done = Done {
+      entries: &mut io.entries,
+      ready: &mut io.ready,
+      live: &mut io.live,
+    };
+    // SAFETY: a nop has no addresses.
+    unsafe {
+      done.more_buf(key1, 5, 7);
+      done.complete_buf(key1, 3, 8);
+    }
+    let mut out = Vec::new();
+    io.wait(Some(Duration::ZERO), &mut out).unwrap();
+    assert_eq!(out.len(), 2);
+    assert!(out[0].has_more());
+    assert_eq!(out[0].result(), 5);
+    assert_eq!(out[0].buf_id(), Some(7));
+    assert!(!out[1].has_more());
+    assert_eq!(out[1].result(), 3);
+    assert_eq!(out[1].buf_id(), Some(8));
   }
 
   #[test]
@@ -1560,5 +1791,31 @@ mod tests {
     assert_eq!(out.len(), 2);
     assert!(!out[0].has_more());
     assert!(!out[1].has_more());
+  }
+
+  #[test]
+  fn provided_buf_empty_and_non_empty_report_length() {
+    let slab = Rc::new(ProvidedSlab::new_zeroed(16));
+    assert_eq!(slab.byte_len(), 16);
+    // SAFETY: freshly allocated zeroed slab has no concurrent writers.
+    let empty = unsafe { ProvidedBuf::new(Rc::clone(&slab), 0, 0, 1, 2) };
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert_eq!((empty.buf_group(), empty.buf_id()), (1, 2));
+    assert!(empty.as_slice().is_empty());
+
+    // SAFETY: freshly allocated zeroed slab has no concurrent writers.
+    let nonempty = unsafe { ProvidedBuf::new(slab, 4, 4, 2, 3) };
+    assert!(!nonempty.is_empty());
+    assert_eq!(nonempty.len(), 4);
+    assert_eq!((nonempty.buf_group(), nonempty.buf_id()), (2, 3));
+    assert_eq!(nonempty.as_slice(), &[0, 0, 0, 0]);
+  }
+
+  #[test]
+  #[should_panic(expected = "provided buffer slab must be non-empty")]
+  #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic")]
+  fn provided_slab_rejects_zero_length() {
+    let _ = ProvidedSlab::new_zeroed(0);
   }
 }

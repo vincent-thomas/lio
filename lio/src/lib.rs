@@ -32,6 +32,7 @@ pub mod time;
 
 pub use buf::{
   BufResult, Initialized, IoBuf, IoBufMut, IoBufMutVec, IoBufVec, IoSlicesMut,
+  RecvBuf,
 };
 
 mod registration;
