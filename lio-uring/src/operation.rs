@@ -84,9 +84,9 @@ macro_rules! opcode {
                 }
             }
 
-            /// The opcode of the operation. This can be passed to
-            /// [`Probe::is_supported`](crate::Probe::is_supported) to check if this operation is
-            /// supported with the current kernel.
+            /// The opcode of the operation. Include it in the slice passed to
+            /// [`LioUring::supports_opcodes`](crate::LioUring::supports_opcodes) to check if this
+            /// operation is supported with the current kernel.
             pub const CODE: u8 = $opcode as _;
 
             $(
@@ -256,7 +256,7 @@ opcode! {
 
 opcode! {
     /// Read from a file into a fixed buffer that has been previously registered with
-    /// [`Submitter::register_buffers`](crate::Submitter::register_buffers).
+    /// [`LioUring::register_buffers`](crate::LioUring::register_buffers).
     ///
     /// The return values match those documented in the `preadv2(2)` man pages.
     #[derive(Debug)]
@@ -299,7 +299,7 @@ opcode! {
 
 opcode! {
     /// Write to a file from a fixed buffer that have been previously registered with
-    /// [`Submitter::register_buffers`](crate::Submitter::register_buffers).
+    /// [`LioUring::register_buffers`](crate::LioUring::register_buffers).
     ///
     /// The return values match those documented in the `pwritev2(2)` man pages.
     #[derive(Debug)]
@@ -392,7 +392,7 @@ opcode! {
 opcode! {
     /// Remove an existing [poll](PollAdd) request.
     ///
-    /// If found, the `result` method of the `cqueue::Entry` will return 0.
+    /// If found, [`Completion::result`](crate::Completion::result) will return 0.
     /// If not found, `result` will return `-libc::ENOENT`.
     #[derive(Debug)]
     pub struct PollRemove {
@@ -892,7 +892,7 @@ opcode! {
 
 opcode! {
     /// This command is an alternative to using
-    /// [`Submitter::register_files_update`](crate::Submitter::register_files_update) which then
+    /// [`LioUring::register_files_update`](crate::LioUring::register_files_update) which then
     /// works in an async fashion, like the rest of the io_uring commands.
     pub struct FilesUpdate {
         fds: { *const RawFd },
@@ -1856,11 +1856,12 @@ opcode! {
     /// specifying its size, turning the request into a `sendto(2)`
     ///
     /// A fixed (pre-mapped) buffer can optionally be used from pre-mapped buffers that have been
-    /// previously registered with [`Submitter::register_buffers`](crate::Submitter::register_buffers).
+    /// previously registered with [`LioUring::register_buffers`](crate::LioUring::register_buffers).
     ///
     /// This operation might result in two completion queue entries.
     /// See the `IORING_OP_SEND_ZC` section at [io_uring_enter][] for the exact semantics.
-    /// Notifications posted by this operation can be checked with [notif](crate::cqueue::notif).
+    /// A notification completion has `IORING_CQE_F_NOTIF` set in
+    /// [`Completion::flags`](crate::Completion::flags).
     ///
     /// [io_uring_enter]: https://man7.org/linux/man-pages/man2/io_uring_enter.2.html
     pub struct SendZc {
