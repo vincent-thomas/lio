@@ -365,6 +365,24 @@ fn filled<B: IoBufMutVec, R>(
   (result, buf)
 }
 
+#[inline]
+fn total_buf_len<B: IoBufVec>(buf: &B) -> usize {
+  let count = buf.buf_count().min(crate::buf::IOV_COUNT_MAX);
+  let mut total = 0usize;
+  for i in 0..count {
+    total = total.saturating_add(buf.buf(i).len());
+  }
+  total
+}
+
+#[inline]
+fn is_short_or_err<B: IoBufVec>(out: &BufResult<usize, B>) -> bool {
+  match out.0 {
+    Ok(written) => written < total_buf_len(&out.1),
+    Err(_) => true,
+  }
+}
+
 fn resolve_linked(
   target: &TargetRef,
   slots: &ChainSlots,
@@ -503,7 +521,7 @@ pub trait ChainStep: 'static {
   #[doc(hidden)]
   fn cancelled(self) -> Self::Out;
   #[doc(hidden)]
-  fn is_err(out: &Self::Out) -> bool;
+  fn breaks_soft_link(out: &Self::Out) -> bool;
   #[doc(hidden)]
   fn apply_timeout(out: &mut Self::Out);
   #[doc(hidden)]
@@ -597,7 +615,7 @@ impl<B: IoBufMutVec> ChainStep for ReadStep<B> {
     (Err(cancelled_error()), self.buf)
   }
 
-  fn is_err(out: &Self::Out) -> bool {
+  fn breaks_soft_link(out: &Self::Out) -> bool {
     out.0.is_err()
   }
 
@@ -674,8 +692,8 @@ impl<B: IoBufVec + 'static> ChainStep for WriteStep<B> {
     (Err(cancelled_error()), self.buf)
   }
 
-  fn is_err(out: &Self::Out) -> bool {
-    out.0.is_err()
+  fn breaks_soft_link(out: &Self::Out) -> bool {
+    is_short_or_err(out)
   }
 
   fn apply_timeout(out: &mut Self::Out) {
@@ -747,7 +765,7 @@ impl<B: IoBufMutVec> ChainStep for RecvStep<B> {
     (Err(cancelled_error()), self.buf)
   }
 
-  fn is_err(out: &Self::Out) -> bool {
+  fn breaks_soft_link(out: &Self::Out) -> bool {
     out.0.is_err()
   }
 
@@ -816,12 +834,21 @@ impl<B: IoBufVec + 'static> ChainStep for SendStep<B> {
     (Err(cancelled_error()), self.buf)
   }
 
-  fn is_err(out: &Self::Out) -> bool {
-    out.0.is_err()
+  fn breaks_soft_link(out: &Self::Out) -> bool {
+    is_short_or_err(out)
   }
 
   fn apply_timeout(out: &mut Self::Out) {
     apply_timeout_result(&mut out.0);
+  }
+
+  fn can_link(
+    &self,
+    lio: &crate::Lio,
+    link: crate::backend::LinkFlag,
+    has_next: bool,
+  ) -> bool {
+    lio.can_link_op(crate::backend::ChainOpKind::Send, link, has_next, false)
   }
 }
 
@@ -982,7 +1009,7 @@ impl ChainStep for StatusOp {
     Err(cancelled_error())
   }
 
-  fn is_err(out: &Self::Out) -> bool {
+  fn breaks_soft_link(out: &Self::Out) -> bool {
     out.is_err()
   }
 
@@ -1079,7 +1106,7 @@ impl ChainStep for StatStep {
     Err(cancelled_error())
   }
 
-  fn is_err(out: &Self::Out) -> bool {
+  fn breaks_soft_link(out: &Self::Out) -> bool {
     out.is_err()
   }
 
@@ -1169,7 +1196,7 @@ impl ChainStep for OpenAtStep {
     Err(cancelled_error())
   }
 
-  fn is_err(out: &Self::Out) -> bool {
+  fn breaks_soft_link(out: &Self::Out) -> bool {
     out.is_err()
   }
 
@@ -1245,7 +1272,7 @@ impl ChainStep for AcceptStep {
     Err(cancelled_error())
   }
 
-  fn is_err(out: &Self::Out) -> bool {
+  fn breaks_soft_link(out: &Self::Out) -> bool {
     out.is_err()
   }
 
@@ -1310,7 +1337,7 @@ impl ChainStep for SocketStep {
     Err(cancelled_error())
   }
 
-  fn is_err(out: &Self::Out) -> bool {
+  fn breaks_soft_link(out: &Self::Out) -> bool {
     out.is_err()
   }
 
@@ -1553,7 +1580,7 @@ where
                 StepSeqPhase::Running { ticket, sleep, timed_out: false };
             }
             Err(out) => {
-              if S::is_err(&out)
+              if S::breaks_soft_link(&out)
                 && self.has_next
                 && matches!(self.link, crate::backend::LinkFlag::Soft)
               {
@@ -1571,7 +1598,7 @@ where
             if *timed_out && cancelled {
               S::apply_timeout(&mut out);
             }
-            if S::is_err(&out)
+            if S::breaks_soft_link(&out)
               && self.has_next
               && matches!(self.link, crate::backend::LinkFlag::Soft)
             {
@@ -1871,7 +1898,7 @@ where
               };
             }
             Err(out) => {
-              if S::is_err(&out)
+              if S::breaks_soft_link(&out)
                 && self.has_next
                 && matches!(self.link, crate::backend::LinkFlag::Soft)
               {
@@ -1886,7 +1913,7 @@ where
           if let Step::Done((raw, cancelled)) = ticket.poll_with_cancelled(cx) {
             let out =
               S::finish_create_seq(*fd_id, raw, *timed_out && cancelled, seq);
-            if S::is_err(&out)
+            if S::breaks_soft_link(&out)
               && self.has_next
               && matches!(self.link, crate::backend::LinkFlag::Soft)
             {
@@ -2934,5 +2961,209 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
       Step::Done(out) => Ticket::done(out),
       Step::Pending => Ticket::from_chain(self.cx.lio(), runner),
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::cell::RefCell;
+  use std::io;
+  use std::rc::Rc;
+
+  use crate::Lio;
+  use crate::api;
+  use crate::api::resource::Resource;
+  use crate::backend::op::Op;
+  use crate::backend::testing::{Checked, ScriptedBackend};
+  use crate::model::{Cx, OpModel, Step, Ticket};
+
+  struct ChainModel<F, T> {
+    start: Option<F>,
+    ticket: Option<Ticket<T>>,
+  }
+
+  impl<F, T> ChainModel<F, T>
+  where
+    F: FnOnce(&mut Cx<'_>) -> Ticket<T>,
+  {
+    fn new(start: F) -> Self {
+      Self { start: Some(start), ticket: None }
+    }
+  }
+
+  impl<F, T> OpModel for ChainModel<F, T>
+  where
+    F: FnOnce(&mut Cx<'_>) -> Ticket<T>,
+  {
+    type Item = T;
+
+    fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+      if let Some(start) = self.start.take() {
+        self.ticket = Some(start(cx));
+      }
+      self.ticket.as_mut().unwrap().poll(cx)
+    }
+  }
+
+  fn scripted() -> (ScriptedBackend, Lio) {
+    let backend = ScriptedBackend::new();
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8).unwrap();
+    (backend, lio)
+  }
+
+  fn spawn_chain<F, T>(lio: &Lio, start: F) -> Rc<RefCell<Option<T>>>
+  where
+    F: FnOnce(&mut Cx<'_>) -> Ticket<T> + 'static,
+    T: 'static,
+  {
+    let out = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&out);
+    let _task = api::run(ChainModel::new(start))
+      .with_lio(lio)
+      .when_done(move |item| *slot.borrow_mut() = Some(item));
+    out
+  }
+
+  fn complete_next(backend: &ScriptedBackend, lio: &Lio, result: isize) -> Op {
+    lio.try_run().unwrap();
+    let in_flight = backend.in_flight();
+    assert_eq!(in_flight.len(), 1);
+    let id = in_flight[0];
+    let op = backend.op(id).unwrap();
+    backend.complete(id, result);
+    lio.try_run().unwrap();
+    lio.try_run().unwrap();
+    op
+  }
+
+  #[test]
+  fn short_send_cancels_soft_linked_recv() {
+    let (backend, lio) = scripted();
+    let sock = Resource::stdin();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .send(&sock, b"hello world".to_vec(), None)
+        .recv(&sock, Vec::<u8>::with_capacity(16), None)
+        .submit()
+    });
+
+    assert!(matches!(complete_next(&backend, &lio, 5), Op::Send { .. }));
+    assert_eq!(backend.pushed().len(), 1);
+    assert!(backend.in_flight().is_empty());
+
+    let ((send_res, sbuf), (recv_res, rbuf)) = out.borrow_mut().take().unwrap();
+    assert_eq!(send_res.unwrap(), 5);
+    assert_eq!(sbuf, b"hello world");
+    assert_eq!(recv_res.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert!(rbuf.is_empty());
+  }
+
+  #[test]
+  fn short_send_hard_link_still_runs_recv() {
+    let (backend, lio) = scripted();
+    let sock = Resource::stdin();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .send(&sock, b"hello world".to_vec(), None)
+        .always()
+        .recv(&sock, Vec::<u8>::with_capacity(16), None)
+        .submit()
+    });
+
+    assert!(matches!(complete_next(&backend, &lio, 5), Op::Send { .. }));
+    assert!(matches!(complete_next(&backend, &lio, 4), Op::Recv { .. }));
+    assert_eq!(backend.pushed().len(), 2);
+
+    let ((send_res, _), (recv_res, rbuf)) = out.borrow_mut().take().unwrap();
+    assert_eq!(send_res.unwrap(), 5);
+    assert_eq!(recv_res.unwrap(), 4);
+    assert_eq!(rbuf.len(), 4);
+  }
+
+  #[test]
+  fn full_send_runs_soft_linked_recv() {
+    let (backend, lio) = scripted();
+    let sock = Resource::stdin();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .send(&sock, b"hello".to_vec(), None)
+        .recv(&sock, Vec::<u8>::with_capacity(16), None)
+        .submit()
+    });
+
+    assert!(matches!(complete_next(&backend, &lio, 5), Op::Send { .. }));
+    assert!(matches!(complete_next(&backend, &lio, 3), Op::Recv { .. }));
+
+    let ((send_res, _), (recv_res, rbuf)) = out.borrow_mut().take().unwrap();
+    assert_eq!(send_res.unwrap(), 5);
+    assert_eq!(recv_res.unwrap(), 3);
+    assert_eq!(rbuf.len(), 3);
+  }
+
+  #[test]
+  fn short_write_cancels_soft_linked_step_and_hard_link_runs() {
+    let (backend, lio) = scripted();
+    let file = Resource::stdout();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .write(&file, b"abcdef".to_vec())
+        .write(&file, b"gh".to_vec())
+        .submit()
+    });
+
+    assert!(matches!(complete_next(&backend, &lio, 3), Op::Write { .. }));
+    assert_eq!(backend.pushed().len(), 1);
+    let ((w1, _), (w2, _)) = out.borrow_mut().take().unwrap();
+    assert_eq!(w1.unwrap(), 3);
+    assert_eq!(w2.unwrap_err().kind(), io::ErrorKind::Interrupted);
+
+    let (backend, lio) = scripted();
+    let file = Resource::stdout();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .write(&file, b"abcdef".to_vec())
+        .always()
+        .write(&file, b"gh".to_vec())
+        .submit()
+    });
+
+    assert!(matches!(complete_next(&backend, &lio, 3), Op::Write { .. }));
+    assert!(matches!(complete_next(&backend, &lio, 2), Op::Write { .. }));
+    let ((w1, _), (w2, _)) = out.borrow_mut().take().unwrap();
+    assert_eq!(w1.unwrap(), 3);
+    assert_eq!(w2.unwrap(), 2);
+  }
+
+  #[test]
+  fn short_vectored_write_breaks_soft_link_until_all_buffers_written() {
+    let (backend, lio) = scripted();
+    let file = Resource::stdout();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .write(&file, [b"ab".to_vec(), b"cdef".to_vec()])
+        .write(&file, b"gh".to_vec())
+        .submit()
+    });
+
+    assert!(matches!(complete_next(&backend, &lio, 2), Op::Write { .. }));
+    assert_eq!(backend.pushed().len(), 1);
+    let ((w1, _), (w2, _)) = out.borrow_mut().take().unwrap();
+    assert_eq!(w1.unwrap(), 2);
+    assert_eq!(w2.unwrap_err().kind(), io::ErrorKind::Interrupted);
+
+    let (backend, lio) = scripted();
+    let file = Resource::stdout();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .write(&file, [b"ab".to_vec(), b"cdef".to_vec()])
+        .write(&file, b"gh".to_vec())
+        .submit()
+    });
+
+    assert!(matches!(complete_next(&backend, &lio, 6), Op::Write { .. }));
+    assert!(matches!(complete_next(&backend, &lio, 2), Op::Write { .. }));
+    let ((w1, _), (w2, _)) = out.borrow_mut().take().unwrap();
+    assert_eq!(w1.unwrap(), 6);
+    assert_eq!(w2.unwrap(), 2);
   }
 }

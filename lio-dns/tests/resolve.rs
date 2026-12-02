@@ -507,3 +507,42 @@ fn lookup_works_with_small_driver_capacity() {
   assert_eq!(answer.answers[0].data, RData::A(A("192.0.2.1".parse().unwrap())));
   server.asked();
 }
+
+#[test]
+fn a_truncated_answer_completes_in_one_tcp_write() {
+  let lio = Lio::new(64).unwrap();
+  let _guard = install_global(lio.clone());
+  let (tcp, udp) = loop {
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()) {
+      break (tcp, udp);
+    }
+  };
+  let server = Server::udp_on(udp, 1, |socket, from, request| {
+    let mut truncated = reply(request, ResponseCode::NoError, vec![]);
+    truncated.metadata.truncation = true;
+    socket.send_to(&truncated.to_vec().unwrap(), from).unwrap();
+  });
+  let tcp_server = thread::spawn(move || {
+    let (mut stream, _) = tcp.accept().unwrap();
+    let mut len = [0; 2];
+    stream.read_exact(&mut len).unwrap();
+    let mut request = vec![0; usize::from(u16::from_be_bytes(len))];
+    stream.read_exact(&mut request).unwrap();
+    let request = Message::from_vec(&request).unwrap();
+    let answer = zone(&request).to_vec().unwrap();
+    let mut framed =
+      u16::try_from(answer.len()).unwrap().to_be_bytes().to_vec();
+    framed.extend_from_slice(&answer);
+    stream.write_all(&framed).unwrap();
+    stream.flush().unwrap();
+  });
+  let resolver = resolver(&[server.addr]);
+
+  let answer =
+    block_on(&lio, resolver.lookup("host.test", RecordType::A)).unwrap();
+
+  assert_eq!(answer.answers[0].data, RData::A(A("192.0.2.1".parse().unwrap())));
+  server.asked();
+  tcp_server.join().unwrap();
+}
