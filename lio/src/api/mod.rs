@@ -56,6 +56,7 @@ pub use crate::backend::op::{
   SendFlags, SetTimesTarget, ShutdownHow, SockDomain, SockProto, SockType,
   UnlinkKind, WriteFlags,
 };
+pub use crate::buf::RecvBuf;
 pub use io::{
   Driver, Installed, Io, IoStream, Items, Receiver, StreamReceiver,
 };
@@ -306,6 +307,19 @@ where
   Io::from_op(ops::Recv::new(
     res.to_descriptor(),
     buf,
+    flags.unwrap_or(RecvFlags::empty()),
+  ))
+}
+
+/// Continuously receives chunks from a socket into [`RecvBuf`] handles,
+/// ending on peer EOF or error.
+#[inline]
+pub fn recv_multi(
+  res: &impl AsDescriptor,
+  flags: Option<RecvFlags>,
+) -> IoStream<ops::RecvMulti> {
+  IoStream::from_op(ops::RecvMulti::new(
+    res.to_descriptor(),
     flags.unwrap_or(RecvFlags::empty()),
   ))
 }

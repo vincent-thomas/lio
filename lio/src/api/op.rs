@@ -18,6 +18,7 @@ use std::time::Duration;
 pub struct Completion {
   result: isize,
   flags: CompletionFlags,
+  buf_id: Option<u16>,
   /// How a resource carried by `result` is closed: the producing backend's
   /// close function.
   resource_close: ResourceClose,
@@ -33,7 +34,12 @@ impl Completion {
     result: isize,
     flags: CompletionFlags,
   ) -> Self {
-    Self { result, flags, resource_close: ResourceClose::native() }
+    Self {
+      result,
+      flags,
+      buf_id: None,
+      resource_close: ResourceClose::native(),
+    }
   }
 
   /// The operation's result: non-negative on success, a negated OS error
@@ -45,6 +51,15 @@ impl Completion {
   /// The flags the driver set on this completion.
   pub const fn flags(&self) -> CompletionFlags {
     self.flags
+  }
+
+  pub(crate) const fn with_buf_id(mut self, buf_id: Option<u16>) -> Self {
+    self.buf_id = buf_id;
+    self
+  }
+
+  pub const fn buf_id(&self) -> Option<u16> {
+    self.buf_id
   }
 
   /// Sets how a resource carried by this completion is closed.

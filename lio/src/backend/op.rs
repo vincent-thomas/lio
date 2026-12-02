@@ -1328,6 +1328,11 @@ pub enum Op {
     /// Whether to install accepted connections into the direct descriptor table.
     direct: bool,
   },
+  RecvMulti {
+    fd: Resource,
+    buf_group: u16,
+    flags: RecvFlags,
+  },
   Nop,
 }
 

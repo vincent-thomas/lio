@@ -47,9 +47,11 @@ use crate::backend::op::{
   is_valid_file_offset, is_valid_file_time, socket_addr_from_buf,
 };
 use crate::driver::Attempt;
-use crate::model::{Cx, Next, OpModel, OpStream, Ticket};
+use crate::model::{Cx, Next, OpModel, OpStream, Step, Ticket};
 use crate::registration::Regions;
-use crate::{BufResult, Initialized, IoBufMutVec, IoBufVec, IoSlicesMut};
+use crate::{
+  BufResult, Initialized, IoBufMutVec, IoBufVec, IoSlicesMut, RecvBuf,
+};
 
 pub use crate::backend::op::LinkKind;
 
@@ -1506,6 +1508,342 @@ impl OpStream for AcceptMultiDirect {
   }
 }
 
+const RECV_MULTI_BUF_GROUP: u16 = 0;
+
+struct RecvMultiQueue {
+  ready: VecDeque<io::Result<RecvBuf>>,
+  eof: bool,
+}
+
+enum RecvMultiMode {
+  Idle,
+  Multi {
+    queue: Rc<RefCell<RecvMultiQueue>>,
+    ticket: Option<Ticket<Option<io::Error>>>,
+    fallback_once: bool,
+  },
+  MultiFallback {
+    queue: Rc<RefCell<RecvMultiQueue>>,
+    recv: Recv<Vec<u8>>,
+  },
+  Fallback(Option<Recv<Vec<u8>>>),
+  Ended,
+}
+
+#[must_use = "a stream does nothing until it is started or polled"]
+pub struct RecvMulti {
+  socket: Descriptor,
+  flags: RecvFlags,
+  mode: RecvMultiMode,
+}
+
+impl RecvMulti {
+  pub(crate) fn new(socket: Descriptor, flags: RecvFlags) -> Self {
+    Self { socket, flags, mode: RecvMultiMode::Idle }
+  }
+
+  fn return_buf(buf_id: Option<u16>, lio: &crate::driver::WeakLio) {
+    if let Some(bid) = buf_id
+      && let Some(lio) = lio.upgrade()
+    {
+      lio.return_provided_buf(RECV_MULTI_BUF_GROUP, bid);
+    }
+  }
+
+  fn complete_multi(
+    queue: &Rc<RefCell<RecvMultiQueue>>,
+    lio: &crate::driver::WeakLio,
+    done: Completion,
+  ) -> Option<io::Error> {
+    let more = done.flags().contains(CompletionFlags::MORE);
+    let result = done.result();
+    let buf_id = done.buf_id();
+    if Rc::strong_count(queue) == 1 {
+      Self::return_buf(buf_id, lio);
+      return None;
+    }
+    if result > 0 {
+      let Some(bid) = buf_id else {
+        queue.borrow_mut().ready.push_back(Err(io::Error::other(
+          "multishot recv completed without a provided buffer",
+        )));
+        return None;
+      };
+      let Some(lio_strong) = lio.upgrade() else {
+        queue.borrow_mut().ready.push_back(Err(io::Error::other(
+          "multishot recv driver dropped before buffer takeover",
+        )));
+        return None;
+      };
+      if let Some(buf) =
+        lio_strong.take_provided_buf(RECV_MULTI_BUF_GROUP, bid, result as usize)
+      {
+        queue
+          .borrow_mut()
+          .ready
+          .push_back(Ok(RecvBuf::from_provided(buf, lio.clone())));
+      } else {
+        lio_strong.return_provided_buf(RECV_MULTI_BUF_GROUP, bid);
+        queue.borrow_mut().ready.push_back(Err(io::Error::other(
+          "multishot recv provided buffer unavailable",
+        )));
+      }
+      None
+    } else if result == 0 {
+      Self::return_buf(buf_id, lio);
+      queue.borrow_mut().eof = true;
+      None
+    } else {
+      Self::return_buf(buf_id, lio);
+      if !more { Some(done.os_error()) } else { None }
+    }
+  }
+
+  fn arm_multi(
+    socket: &Descriptor,
+    flags: RecvFlags,
+    queue: &Rc<RefCell<RecvMultiQueue>>,
+    cx: &mut Cx<'_>,
+  ) -> Ticket<Option<io::Error>> {
+    let weak_lio = cx.lio().downgrade();
+    cx.submit(
+      (socket.clone(), flags, Rc::clone(queue), weak_lio),
+      |(socket, flags, _, _)| {
+        // SAFETY: the alias is kept from being dropped by `action_lent_hinted!`,
+        // and the operation's state holds `socket` until completion.
+        let (fd, fixed_fd) = unsafe { socket.alias_for_op() };
+        action_lent_hinted!(
+          Op::RecvMulti { fd, buf_group: RECV_MULTI_BUF_GROUP, flags: *flags },
+          SubmitHints { fixed_fd, ..SubmitHints::default() }
+        )
+      },
+      |(_, _, queue, lio), done| Self::complete_multi(queue, lio, done),
+    )
+  }
+
+  fn take_queued(
+    queue: &RefCell<RecvMultiQueue>,
+  ) -> Option<Next<io::Result<RecvBuf>>> {
+    let mut q = queue.borrow_mut();
+    if let Some(item) = q.ready.pop_front() {
+      return Some(Next::Item(item));
+    }
+    if q.eof {
+      return Some(Next::End);
+    }
+    None
+  }
+
+  fn finish_multi_done(
+    &mut self,
+    terminal_err: Option<io::Error>,
+    cancelled: bool,
+    end_on_empty: bool,
+  ) -> Option<Next<io::Result<RecvBuf>>> {
+    let RecvMultiMode::Multi { queue, .. } = &self.mode else {
+      unreachable!("finish_multi_done requires Multi mode");
+    };
+    if let Some(next) = Self::take_queued(queue) {
+      if matches!(next, Next::End | Next::Item(Err(_))) {
+        self.mode = RecvMultiMode::Ended;
+      } else {
+        assert!(terminal_err.is_none());
+      }
+      return Some(next);
+    }
+    if !cancelled && let Some(err) = terminal_err {
+      self.mode = RecvMultiMode::Ended;
+      return Some(Next::Item(Err(err)));
+    }
+    if end_on_empty {
+      self.mode = RecvMultiMode::Ended;
+      return Some(Next::End);
+    }
+    None
+  }
+
+  fn enter_multi_fallback(
+    &mut self,
+    cx: &mut Cx<'_>,
+  ) -> Next<io::Result<RecvBuf>> {
+    let RecvMultiMode::Multi { queue, .. } = &self.mode else {
+      unreachable!("enter_multi_fallback requires Multi mode");
+    };
+    let queue = Rc::clone(queue);
+    let buf = cx.lio().take_recv_buf();
+    let recv = Recv::new(self.socket.clone(), buf, self.flags);
+    self.mode = RecvMultiMode::MultiFallback { queue, recv };
+    self.poll_multi_fallback(cx)
+  }
+
+  fn poll_multi_fallback(
+    &mut self,
+    cx: &mut Cx<'_>,
+  ) -> Next<io::Result<RecvBuf>> {
+    let RecvMultiMode::MultiFallback { queue, recv } = &mut self.mode else {
+      unreachable!("poll_multi_fallback requires MultiFallback mode");
+    };
+    let (res, buf) = ready!(recv.poll(cx));
+    let queue = Rc::clone(queue);
+    match res {
+      Ok(0) => {
+        cx.lio().recycle_recv_buf(buf);
+        self.mode = RecvMultiMode::Ended;
+        Next::End
+      }
+      Ok(_) => {
+        self.mode =
+          RecvMultiMode::Multi { queue, ticket: None, fallback_once: false };
+        Next::Item(Ok(RecvBuf::from_pooled(buf, cx.lio().downgrade())))
+      }
+      Err(err) => {
+        cx.lio().recycle_recv_buf(buf);
+        self.mode = RecvMultiMode::Ended;
+        Next::Item(Err(err))
+      }
+    }
+  }
+
+  fn poll_multi(&mut self, cx: &mut Cx<'_>) -> Next<io::Result<RecvBuf>> {
+    let RecvMultiMode::Multi { queue, ticket, fallback_once } = &mut self.mode
+    else {
+      unreachable!("poll_multi requires Multi mode");
+    };
+    if let Some(next) = Self::take_queued(queue) {
+      if matches!(next, Next::End | Next::Item(Err(_))) {
+        self.mode = RecvMultiMode::Ended;
+      }
+      return next;
+    }
+
+    if let Some(t) = ticket.as_mut() {
+      match t.poll_with_cancelled(cx) {
+        Step::Pending => {
+          if let Some(next) = Self::take_queued(queue) {
+            if matches!(next, Next::End | Next::Item(Err(_))) {
+              self.mode = RecvMultiMode::Ended;
+            }
+            return next;
+          }
+          return Next::Pending;
+        }
+        Step::Done((terminal_err, cancelled)) => {
+          *ticket = None;
+          if cancelled {
+            *fallback_once = true;
+          }
+          if let Some(next) =
+            self.finish_multi_done(terminal_err, cancelled, false)
+          {
+            return next;
+          }
+        }
+      }
+    }
+
+    let RecvMultiMode::Multi { queue, ticket, fallback_once } = &mut self.mode
+    else {
+      unreachable!("poll_multi requires Multi mode");
+    };
+    if *fallback_once {
+      return self.enter_multi_fallback(cx);
+    }
+
+    let mut new_ticket = Self::arm_multi(&self.socket, self.flags, queue, cx);
+    match new_ticket.poll_with_cancelled(cx) {
+      Step::Pending => {
+        *ticket = Some(new_ticket);
+        if let Some(next) = Self::take_queued(queue) {
+          if matches!(next, Next::End | Next::Item(Err(_))) {
+            self.mode = RecvMultiMode::Ended;
+          }
+          return next;
+        }
+        Next::Pending
+      }
+      Step::Done((terminal_err, cancelled)) => {
+        if cancelled {
+          *fallback_once = true;
+          if let Some(next) =
+            self.finish_multi_done(terminal_err, cancelled, false)
+          {
+            return next;
+          }
+          return self.enter_multi_fallback(cx);
+        }
+        self
+          .finish_multi_done(terminal_err, cancelled, true)
+          .unwrap_or(Next::End)
+      }
+    }
+  }
+}
+
+impl Drop for RecvMulti {
+  fn drop(&mut self) {
+    match &mut self.mode {
+      RecvMultiMode::Multi { queue, .. }
+      | RecvMultiMode::MultiFallback { queue, .. } => {
+        queue.borrow_mut().ready.clear();
+      }
+      _ => {}
+    }
+  }
+}
+
+impl OpStream for RecvMulti {
+  type Item = io::Result<RecvBuf>;
+
+  fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<Self::Item> {
+    if matches!(self.mode, RecvMultiMode::Idle) {
+      if cx.lio().supports_multishot_recv() {
+        let queue = Rc::new(RefCell::new(RecvMultiQueue {
+          ready: VecDeque::new(),
+          eof: false,
+        }));
+        let ticket = Self::arm_multi(&self.socket, self.flags, &queue, cx);
+        self.mode = RecvMultiMode::Multi {
+          queue,
+          ticket: Some(ticket),
+          fallback_once: false,
+        };
+      } else {
+        self.mode = RecvMultiMode::Fallback(None);
+      }
+    }
+
+    match &mut self.mode {
+      RecvMultiMode::Idle => unreachable!("mode initialized above"),
+      RecvMultiMode::Ended => Next::End,
+      RecvMultiMode::Fallback(slot) => {
+        let recv = slot.get_or_insert_with(|| {
+          let buf = cx.lio().take_recv_buf();
+          Recv::new(self.socket.clone(), buf, self.flags)
+        });
+        let (res, buf) = ready!(recv.poll(cx));
+        *slot = None;
+        match res {
+          Ok(0) => {
+            cx.lio().recycle_recv_buf(buf);
+            self.mode = RecvMultiMode::Ended;
+            Next::End
+          }
+          Ok(_) => {
+            Next::Item(Ok(RecvBuf::from_pooled(buf, cx.lio().downgrade())))
+          }
+          Err(err) => {
+            cx.lio().recycle_recv_buf(buf);
+            self.mode = RecvMultiMode::Ended;
+            Next::Item(Err(err))
+          }
+        }
+      }
+      RecvMultiMode::Multi { .. } => self.poll_multi(cx),
+      RecvMultiMode::MultiFallback { .. } => self.poll_multi_fallback(cx),
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -2236,5 +2574,562 @@ mod tests {
     let results = seen.borrow();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].as_ref().unwrap_err().raw_os_error(), Some(5));
+  }
+
+  const MOCK_SLOT_SIZE: usize = 64;
+  const MOCK_SLOTS: usize = 4;
+
+  struct MockRecvEvent {
+    result: isize,
+    more: bool,
+    cancelled: bool,
+    buf_id: Option<u16>,
+    payload: Option<Vec<u8>>,
+  }
+
+  struct MockRecvInFlight {
+    key: crate::backend::OpKey,
+    buf: Option<(*mut u8, usize)>,
+  }
+
+  struct MockRecvState {
+    multishot: bool,
+    defer_cancel: bool,
+    fail_take_buf: bool,
+    started: usize,
+    slab: Rc<crate::backend::ProvidedSlab>,
+    in_flight: Vec<MockRecvInFlight>,
+    events: VecDeque<MockRecvEvent>,
+    returned: Vec<(u16, u16)>,
+    recv_ptrs: Vec<usize>,
+  }
+
+  #[derive(Clone)]
+  struct MockRecvBackend(Rc<RefCell<MockRecvState>>);
+
+  impl MockRecvBackend {
+    fn new(multishot: bool) -> Self {
+      Self(Rc::new(RefCell::new(MockRecvState {
+        multishot,
+        defer_cancel: false,
+        fail_take_buf: false,
+        started: 0,
+        slab: Rc::new(crate::backend::ProvidedSlab::new_zeroed(
+          MOCK_SLOTS * MOCK_SLOT_SIZE,
+        )),
+        in_flight: Vec::new(),
+        events: VecDeque::new(),
+        returned: Vec::new(),
+        recv_ptrs: Vec::new(),
+      })))
+    }
+
+    fn set_defer_cancel(&self, defer: bool) {
+      self.0.borrow_mut().defer_cancel = defer;
+    }
+
+    fn set_fail_take_buf(&self, fail: bool) {
+      self.0.borrow_mut().fail_take_buf = fail;
+    }
+
+    fn push_multi_no_buf(&self, len: isize, more: bool) {
+      self.0.borrow_mut().events.push_back(MockRecvEvent {
+        result: len,
+        more,
+        cancelled: false,
+        buf_id: None,
+        payload: None,
+      });
+    }
+
+    fn push_multi(&self, bid: u16, payload: &[u8], more: bool) {
+      self.0.borrow_mut().events.push_back(MockRecvEvent {
+        result: payload.len() as isize,
+        more,
+        cancelled: false,
+        buf_id: Some(bid),
+        payload: Some(payload.to_vec()),
+      });
+    }
+
+    fn push_terminal(
+      &self,
+      result: isize,
+      cancelled: bool,
+      buf_id: Option<u16>,
+      payload: Option<&[u8]>,
+    ) {
+      self.0.borrow_mut().events.push_back(MockRecvEvent {
+        result,
+        more: false,
+        cancelled,
+        buf_id,
+        payload: payload.map(<[u8]>::to_vec),
+      });
+    }
+
+    fn started(&self) -> usize {
+      self.0.borrow().started
+    }
+
+    fn returned(&self) -> Vec<(u16, u16)> {
+      self.0.borrow().returned.clone()
+    }
+
+    fn recv_ptrs(&self) -> Vec<usize> {
+      self.0.borrow().recv_ptrs.clone()
+    }
+  }
+
+  impl crate::backend::IoBackend for MockRecvBackend {
+    fn init(&mut self, _cap: usize) -> io::Result<()> {
+      Ok(())
+    }
+
+    fn resource_close(&self) -> crate::api::resource::ResourceClose {
+      crate::api::resource::ResourceClose::noop()
+    }
+
+    fn start(
+      &mut self,
+      op: crate::backend::Queued<'_>,
+      _step_bump: &mut bumpalo::Bump,
+      _done: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      let (started, key, op) = op.begin();
+      let buf = match op {
+        Op::Recv { msg, .. } => {
+          // SAFETY: `msg.bufs` points to at least one live `MsgBufMut`.
+          let first = unsafe { msg.bufs.as_ref() };
+          let ptr = first.as_ptr();
+          self.0.borrow_mut().recv_ptrs.push(ptr as usize);
+          Some((ptr, first.len()))
+        }
+        _ => None,
+      };
+      let mut state = self.0.borrow_mut();
+      state.started += 1;
+      state.in_flight.push(MockRecvInFlight { key, buf });
+      started
+    }
+
+    fn cancel(
+      &mut self,
+      key: crate::backend::OpKey,
+      done: &mut crate::backend::Done<'_>,
+    ) {
+      let mut state = self.0.borrow_mut();
+      if state.defer_cancel {
+        return;
+      }
+      if let Some(pos) = state.in_flight.iter().position(|e| e.key == key) {
+        state.in_flight.remove(pos);
+        // SAFETY: mock backend owns no user memory after removing `key`.
+        unsafe { done.cancelled(key, -125) };
+      }
+    }
+
+    fn wait(
+      &mut self,
+      _timeout: Option<Duration>,
+      done: &mut crate::backend::Done<'_>,
+    ) -> io::Result<()> {
+      let mut state = self.0.borrow_mut();
+      while let Some(ev) = state.events.pop_front() {
+        let Some(first) = state.in_flight.first() else {
+          state.events.push_front(ev);
+          break;
+        };
+        let key = first.key;
+        let fallback_buf = first.buf;
+        if let Some(payload) = &ev.payload {
+          if let Some(bid) = ev.buf_id {
+            let offset = usize::from(bid) * MOCK_SLOT_SIZE;
+            // SAFETY: slot `bid` is within `slab` and owned by the mock kernel.
+            unsafe {
+              std::ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                state.slab.as_ptr().add(offset),
+                payload.len(),
+              );
+            }
+          } else if let Some((ptr, cap)) = fallback_buf {
+            assert!(payload.len() <= cap);
+            // SAFETY: `ptr` is the caller's live `Recv` buffer.
+            unsafe {
+              std::ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                ptr,
+                payload.len(),
+              );
+            }
+          }
+        }
+        if ev.more {
+          // SAFETY: multishot op stays in flight; `buf_id` belongs to this CQE.
+          unsafe {
+            match ev.buf_id {
+              Some(bid) => done.more_buf(key, ev.result, bid),
+              None => done.more(key, ev.result),
+            }
+          }
+        } else {
+          state.in_flight.remove(0);
+          // SAFETY: op finished; mock backend no longer accesses its buffers.
+          unsafe {
+            if ev.cancelled {
+              done.cancelled(key, ev.result);
+            } else if let Some(bid) = ev.buf_id {
+              done.complete_buf(key, ev.result, bid);
+            } else {
+              done.complete(key, ev.result);
+            }
+          }
+        }
+      }
+      Ok(())
+    }
+
+    fn supports_multishot_recv(&self) -> bool {
+      self.0.borrow().multishot
+    }
+
+    fn take_provided_buf(
+      &mut self,
+      buf_group: u16,
+      buf_id: u16,
+      len: usize,
+    ) -> Option<crate::backend::ProvidedBuf> {
+      let state = self.0.borrow();
+      if state.fail_take_buf {
+        return None;
+      }
+      let offset = usize::from(buf_id) * MOCK_SLOT_SIZE;
+      // SAFETY: slot `buf_id` was filled before this CQE and stays exclusively
+      // read by the returned `ProvidedBuf` until `return_provided_buf`.
+      Some(unsafe {
+        crate::backend::ProvidedBuf::new(
+          Rc::clone(&state.slab),
+          offset,
+          len,
+          buf_group,
+          buf_id,
+        )
+      })
+    }
+
+    fn return_provided_buf(&mut self, buf_group: u16, buf_id: u16) {
+      self.0.borrow_mut().returned.push((buf_group, buf_id));
+    }
+  }
+
+  #[test]
+  fn recv_multi_delivers_multiple_provided_buffers_and_returns_on_drop() {
+    let backend = MockRecvBackend::new(true);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let seen: Rc<RefCell<Vec<io::Result<RecvBuf>>>> =
+      Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+
+    let stream = RecvMulti::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+      RecvFlags::empty(),
+    );
+    let _task = model::spawn_stream(&lio, stream, move |item| {
+      sink.borrow_mut().push(item);
+    });
+    assert_eq!(backend.started(), 1);
+
+    backend.push_multi(0, b"hello", true);
+    backend.push_multi(1, b" world", true);
+    lio.try_run().unwrap();
+
+    backend.push_multi(2, b"!", true);
+    backend.push_terminal(0, false, None, None);
+    lio.try_run().unwrap();
+
+    assert_eq!(backend.started(), 1);
+    assert!(backend.returned().is_empty());
+
+    let mut bufs: Vec<RecvBuf> =
+      seen.borrow_mut().drain(..).map(|r| r.unwrap()).collect();
+    assert_eq!(bufs.len(), 3);
+    assert_eq!(&*bufs[0], b"hello");
+    assert_eq!(bufs[0].as_ref(), b"hello");
+    assert_eq!(bufs[0].as_slice(), b"hello");
+    assert_eq!(bufs[0].len(), 5);
+    assert!(!bufs[0].is_empty());
+    assert!(format!("{:?}", bufs[0]).contains("RecvBuf"));
+
+    let buf2 = bufs.pop().unwrap();
+    let buf1 = bufs.pop().unwrap();
+    let buf0 = bufs.pop().unwrap();
+
+    drop(buf0);
+    assert_eq!(backend.returned(), vec![(0, 0)]);
+
+    let owned = buf1.into_vec();
+    assert_eq!(owned, b" world");
+    assert_eq!(backend.returned(), vec![(0, 0), (0, 1)]);
+
+    drop(buf2);
+    assert_eq!(backend.returned(), vec![(0, 0), (0, 1), (0, 2)]);
+  }
+
+  #[test]
+  fn recv_buf_outlives_lio_safely() {
+    let backend = MockRecvBackend::new(true);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let held: Rc<RefCell<Option<RecvBuf>>> = Rc::new(RefCell::new(None));
+    let sink = Rc::clone(&held);
+
+    let stream = RecvMulti::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+      RecvFlags::empty(),
+    );
+    let task = model::spawn_stream(&lio, stream, move |item| {
+      *sink.borrow_mut() = Some(item.unwrap());
+    });
+    backend.push_multi(0, b"survives", true);
+    lio.try_run().unwrap();
+
+    let buf = held.borrow_mut().take().unwrap();
+    task.cancel();
+    lio.try_run().unwrap();
+    drop(lio);
+
+    assert_eq!(buf.as_slice(), b"survives");
+    assert_eq!(buf.len(), 8);
+    drop(buf);
+  }
+
+  #[test]
+  fn recv_multi_falls_back_to_pooled_recv_on_enobufs_then_resumes_multishot() {
+    let backend = MockRecvBackend::new(true);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let seen: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+
+    let stream = RecvMulti::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+      RecvFlags::empty(),
+    );
+    let task = model::spawn_stream(&lio, stream, move |item| {
+      sink.borrow_mut().push(item.unwrap().into_vec());
+    });
+    assert_eq!(backend.started(), 1);
+    assert!(backend.recv_ptrs().is_empty());
+
+    backend.push_multi(0, b"chunk1", true);
+    backend.push_terminal(-105, true, None, None);
+    lio.try_run().unwrap();
+    assert_eq!(backend.started(), 2);
+    assert_eq!(backend.recv_ptrs().len(), 1);
+    assert_eq!(*seen.borrow(), vec![b"chunk1".to_vec()]);
+    assert_eq!(backend.returned(), vec![(0, 0)]);
+
+    backend.push_terminal(6, false, None, Some(b"pooled"));
+    lio.try_run().unwrap();
+    assert_eq!(backend.started(), 3);
+    assert_eq!(backend.recv_ptrs().len(), 1);
+    assert_eq!(*seen.borrow(), vec![b"chunk1".to_vec(), b"pooled".to_vec()]);
+
+    backend.push_multi(1, b"chunk2", false);
+    lio.try_run().unwrap();
+    assert_eq!(backend.started(), 4);
+    assert_eq!(
+      *seen.borrow(),
+      vec![b"chunk1".to_vec(), b"pooled".to_vec(), b"chunk2".to_vec()]
+    );
+    assert_eq!(backend.returned(), vec![(0, 0), (0, 1)]);
+
+    task.cancel();
+    lio.try_run().unwrap();
+  }
+
+  #[test]
+  fn recv_multi_drains_queued_buffers_before_eof_and_error() {
+    let backend = MockRecvBackend::new(true);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let seen: Rc<RefCell<Vec<io::Result<Vec<u8>>>>> =
+      Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+
+    let stream = RecvMulti::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+      RecvFlags::empty(),
+    );
+    let _task = model::spawn_stream(&lio, stream, move |item| {
+      sink.borrow_mut().push(item.map(RecvBuf::into_vec));
+    });
+
+    backend.push_multi(0, b"last", true);
+    backend.push_terminal(0, false, Some(1), None);
+    lio.try_run().unwrap();
+
+    assert_eq!(backend.started(), 1);
+    assert_eq!(seen.borrow().len(), 1);
+    assert_eq!(seen.borrow()[0].as_ref().unwrap(), b"last");
+    assert_eq!(backend.returned(), vec![(0, 0), (0, 1)]);
+
+    let backend_err = MockRecvBackend::new(true);
+    let lio_err =
+      Lio::new_with_backend(Checked::new(backend_err.clone()), 4).unwrap();
+    let seen_err: Rc<RefCell<Vec<io::Result<Vec<u8>>>>> =
+      Rc::new(RefCell::new(Vec::new()));
+    let sink_err = Rc::clone(&seen_err);
+    let stream_err = RecvMulti::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+      RecvFlags::empty(),
+    );
+    let _task_err = model::spawn_stream(&lio_err, stream_err, move |item| {
+      sink_err.borrow_mut().push(item.map(RecvBuf::into_vec));
+    });
+
+    backend_err.push_multi(0, b"before-err", true);
+    backend_err.push_terminal(EIO, false, Some(2), None);
+    lio_err.try_run().unwrap();
+
+    assert_eq!(backend_err.started(), 1);
+    let results = seen_err.borrow();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].as_ref().unwrap(), b"before-err");
+    assert_eq!(results[1].as_ref().unwrap_err().raw_os_error(), Some(5));
+    assert_eq!(backend_err.returned(), vec![(0, 0), (0, 2)]);
+  }
+
+  #[test]
+  fn recv_multi_fallback_recycles_pooled_buffers_and_ends_on_eof_or_error() {
+    let backend = MockRecvBackend::new(false);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let seen: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+
+    let stream = RecvMulti::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+      RecvFlags::empty(),
+    );
+    let _task = model::spawn_stream(&lio, stream, move |item| {
+      let buf = item.unwrap();
+      sink.borrow_mut().push(buf.as_slice().to_vec());
+    });
+    assert_eq!(backend.started(), 1);
+
+    backend.push_terminal(3, false, None, Some(b"one"));
+    lio.try_run().unwrap();
+    backend.push_terminal(3, false, None, Some(b"two"));
+    lio.try_run().unwrap();
+    backend.push_terminal(5, false, None, Some(b"three"));
+    lio.try_run().unwrap();
+    backend.push_terminal(0, false, None, None);
+    lio.try_run().unwrap();
+
+    assert_eq!(
+      *seen.borrow(),
+      vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]
+    );
+    let ptrs = backend.recv_ptrs();
+    assert_eq!(ptrs.len(), 4);
+    assert_eq!(ptrs[0], ptrs[1]);
+    assert_eq!(ptrs[1], ptrs[2]);
+    assert_eq!(ptrs[2], ptrs[3]);
+
+    let backend_err = MockRecvBackend::new(false);
+    let lio_err =
+      Lio::new_with_backend(Checked::new(backend_err.clone()), 4).unwrap();
+    let got_err: Rc<RefCell<Vec<io::Result<Vec<u8>>>>> =
+      Rc::new(RefCell::new(Vec::new()));
+    let sink_err = Rc::clone(&got_err);
+    let stream_err = RecvMulti::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+      RecvFlags::empty(),
+    );
+    let _task_err = model::spawn_stream(&lio_err, stream_err, move |item| {
+      sink_err.borrow_mut().push(item.map(RecvBuf::into_vec));
+    });
+    backend_err.push_terminal(4, false, None, Some(b"move"));
+    lio_err.try_run().unwrap();
+    backend_err.push_terminal(EIO, false, None, None);
+    lio_err.try_run().unwrap();
+
+    let results = got_err.borrow();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].as_ref().unwrap(), b"move");
+    assert_eq!(results[1].as_ref().unwrap_err().raw_os_error(), Some(5));
+  }
+
+  #[test]
+  fn recv_multi_drop_returns_queued_and_racing_buffers() {
+    let backend = MockRecvBackend::new(true);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let seen: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+
+    let stream = RecvMulti::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+      RecvFlags::empty(),
+    );
+    let task = model::spawn_stream(&lio, stream, move |item| {
+      sink.borrow_mut().push(item.unwrap().into_vec());
+    });
+    backend.push_multi(0, b"first", true);
+    lio.try_run().unwrap();
+    assert_eq!(backend.returned(), vec![(0, 0)]);
+
+    backend.set_defer_cancel(true);
+    task.cancel();
+    backend.push_multi(1, b"racing", false);
+    lio.try_run().unwrap();
+    assert_eq!(backend.returned(), vec![(0, 0), (0, 1)]);
+  }
+
+  #[test]
+  fn recv_multi_returns_buf_and_errors_when_take_provided_buf_fails() {
+    let backend = MockRecvBackend::new(true);
+    backend.set_fail_take_buf(true);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let seen: Rc<RefCell<Vec<io::Result<Vec<u8>>>>> =
+      Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+
+    let stream = RecvMulti::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+      RecvFlags::empty(),
+    );
+    let _task = model::spawn_stream(&lio, stream, move |item| {
+      sink.borrow_mut().push(item.map(RecvBuf::into_vec));
+    });
+
+    backend.push_multi(3, b"payload", true);
+    lio.try_run().unwrap();
+
+    assert_eq!(backend.returned(), vec![(0, 3)]);
+    let results = seen.borrow();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_err());
+  }
+
+  #[test]
+  fn recv_multi_errors_when_positive_completion_lacks_buf_id() {
+    let backend = MockRecvBackend::new(true);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let seen: Rc<RefCell<Vec<io::Result<Vec<u8>>>>> =
+      Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+
+    let stream = RecvMulti::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+      RecvFlags::empty(),
+    );
+    let _task = model::spawn_stream(&lio, stream, move |item| {
+      sink.borrow_mut().push(item.map(RecvBuf::into_vec));
+    });
+
+    backend.push_multi_no_buf(5, true);
+    lio.try_run().unwrap();
+
+    let results = seen.borrow();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_err());
   }
 }

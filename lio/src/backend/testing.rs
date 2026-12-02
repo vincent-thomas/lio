@@ -505,6 +505,25 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     self.inner.supports_multishot_accept()
   }
 
+  fn supports_multishot_recv(&self) -> bool {
+    self.inner.supports_multishot_recv()
+  }
+
+  fn take_provided_buf(
+    &mut self,
+    buf_group: u16,
+    buf_id: u16,
+    len: usize,
+  ) -> Option<crate::backend::ProvidedBuf> {
+    self.cap("take_provided_buf");
+    self.inner.take_provided_buf(buf_group, buf_id, len)
+  }
+
+  fn return_provided_buf(&mut self, buf_group: u16, buf_id: u16) {
+    self.cap("return_provided_buf");
+    self.inner.return_provided_buf(buf_group, buf_id);
+  }
+
   fn alloc_fixed_slot(&mut self) -> Option<u32> {
     self.cap("alloc_fixed_slot");
     self.inner.alloc_fixed_slot()
@@ -985,6 +1004,27 @@ mod tests {
     fn supports_multishot_accept(&self) -> bool {
       self.multishot
     }
+    fn supports_multishot_recv(&self) -> bool {
+      self.multishot
+    }
+    fn take_provided_buf(
+      &mut self,
+      buf_group: u16,
+      buf_id: u16,
+      len: usize,
+    ) -> Option<crate::backend::ProvidedBuf> {
+      if !self.multishot {
+        return None;
+      }
+      let slab = Rc::new(crate::backend::ProvidedSlab::new_zeroed(len.max(1)));
+      // SAFETY: freshly allocated zeroed slab owned exclusively by `ProvidedBuf`.
+      Some(unsafe {
+        crate::backend::ProvidedBuf::new(slab, 0, len, buf_group, buf_id)
+      })
+    }
+    fn return_provided_buf(&mut self, _buf_group: u16, buf_id: u16) {
+      self.released.push(u32::from(buf_id));
+    }
     fn alloc_fixed_slot(&mut self) -> Option<u32> {
       self.slot
     }
@@ -1021,11 +1061,15 @@ mod tests {
       false,
     ));
     assert!(io.backend().supports_multishot_accept());
+    assert!(io.backend().supports_multishot_recv());
+    let taken = io.backend_mut().take_provided_buf(0, 4, 2).unwrap();
+    assert_eq!(taken.buf_id(), 4);
+    io.backend_mut().return_provided_buf(0, 4);
     assert_eq!(io.backend_mut().alloc_fixed_slot(), Some(7));
     assert!(io.backend_mut().reserve_chain(3));
     io.backend_mut().release_fixed_slot(7);
     io.backend_mut().close_fixed_slot(9);
-    assert_eq!(io.backend().inner.released, vec![7]);
+    assert_eq!(io.backend().inner.released, vec![4, 7]);
     assert_eq!(io.backend().inner.closed, vec![9]);
 
     let mut off = Checked::new(CapsBackend {
@@ -1048,6 +1092,8 @@ mod tests {
       false,
     ));
     assert!(!off.supports_multishot_accept());
+    assert!(!off.supports_multishot_recv());
+    assert!(off.take_provided_buf(0, 0, 2).is_none());
     assert_eq!(off.alloc_fixed_slot(), None);
     assert!(!off.reserve_chain(3));
   }
