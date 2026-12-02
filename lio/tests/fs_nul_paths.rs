@@ -47,3 +47,12 @@ fn read_to_string_rejects_a_nul_path() {
   let mut recv = fs::read_to_string(BAD).with_lio(&lio).send();
   assert_invalid_input(poll_recv(&mut lio, &mut recv));
 }
+
+#[test]
+fn write_rejects_a_nul_path() {
+  let mut lio = Lio::new(8).unwrap();
+  let mut recv = fs::write(BAD, b"data").with_lio(&lio).send();
+  assert_invalid_input(poll_recv(&mut lio, &mut recv));
+  let mut recv = fs::write_sync(BAD, b"data").with_lio(&lio).send();
+  assert_invalid_input(poll_recv(&mut lio, &mut recv));
+}

@@ -10,11 +10,11 @@ use crate::api::{
   FileMode, FileTimeUpdate, FileType, OpenFlags, ReadDirBuf, UnlinkKind,
   io::Io,
   ops,
-  resource::{FromResource, Resource},
+  resource::{Descriptor, DirectResource, FromResource, Resource},
 };
-use crate::model::{Cx, OpModel, Step};
+use crate::model::{Cx, OpModel, Step, Ticket};
 use crate::ready;
-use crate::{Initialized, IoBufMutVec, IoSlicesMut};
+use crate::{BufResult, Initialized, IoBuf, IoBufMutVec, IoSlicesMut};
 
 const DEFAULT_READ_DIR_SCRATCH_BYTES: usize = 4096;
 const DEFAULT_READ_DIR_ENTRIES_CAP: usize = 32;
@@ -916,6 +916,264 @@ impl OpModel for ReadToString {
   }
 }
 
+fn write_zero_error() -> io::Error {
+  io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")
+}
+
+struct WriteTail {
+  buf: Vec<u8>,
+  offset: usize,
+}
+
+impl WriteTail {
+  fn new(buf: Vec<u8>, offset: usize) -> Self {
+    assert!(offset < buf.len(), "write tail must be non-empty");
+    Self { buf, offset }
+  }
+
+  fn remaining(&self) -> usize {
+    self.buf.len() - self.offset
+  }
+}
+
+// SAFETY: `Vec<u8>` does not move its allocation under a shared borrow, and
+// `offset` is immutable while the write owns `WriteTail`.
+unsafe impl IoBuf for WriteTail {
+  fn as_slice(&self) -> &[u8] {
+    &self.buf[self.offset..]
+  }
+}
+
+type WriteChainTicket = Ticket<(
+  io::Result<()>,
+  BufResult<usize, Vec<u8>>,
+  io::Result<DirectResource>,
+)>;
+
+type WriteSyncChainTicket = Ticket<(
+  io::Result<()>,
+  BufResult<usize, Vec<u8>>,
+  io::Result<()>,
+  io::Result<DirectResource>,
+)>;
+
+pub struct WriteFile {
+  state: WriteFileState,
+  sync: bool,
+}
+
+enum WriteFileState {
+  InvalidPath(ops::Nop),
+  Init { path: CString, contents: Vec<u8> },
+  Empty(Ticket<io::Result<()>>),
+  EmptySync(Ticket<(io::Result<()>, io::Result<()>)>),
+  Write(WriteChainTicket),
+  WriteSync(WriteSyncChainTicket),
+  WritingRest { file: DirectResource, write: ops::Write<WriteTail> },
+  Syncing(ops::Fsync),
+  Done,
+}
+
+enum WriteStep {
+  Done(io::Result<()>),
+  Next(WriteFileState),
+}
+
+impl WriteFileState {
+  fn writing_rest(file: DirectResource, buf: Vec<u8>, offset: usize) -> Self {
+    let write = ops::Write::new(
+      Descriptor::Direct(file.clone()),
+      WriteTail::new(buf, offset),
+      Some(offset as u64),
+    );
+    Self::WritingRest { file, write }
+  }
+}
+
+impl WriteFile {
+  fn new(path: &Path, contents: Vec<u8>, sync: bool) -> Self {
+    let state = match path_to_cstring(path) {
+      Some(path) => WriteFileState::Init { path, contents },
+      None => WriteFileState::InvalidPath(ops::Nop::new()),
+    };
+    Self { state, sync }
+  }
+
+  fn start_chain(
+    cx: &mut Cx<'_>,
+    path: CString,
+    contents: Vec<u8>,
+    sync: bool,
+  ) -> WriteFileState {
+    let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
+    if contents.is_empty() {
+      if sync {
+        WriteFileState::EmptySync(
+          cx.chain()
+            .openat(&Resource::cwd(), path, flags, DEFAULT_FILE_MODE, |f, c| {
+              c.fsync(&f).close(f)
+            })
+            .submit(),
+        )
+      } else {
+        WriteFileState::Empty(
+          cx.chain()
+            .openat(&Resource::cwd(), path, flags, DEFAULT_FILE_MODE, |f, c| {
+              c.close(f)
+            })
+            .submit(),
+        )
+      }
+    } else if sync {
+      WriteFileState::WriteSync(
+        cx.chain()
+          .openat(&Resource::cwd(), path, flags, DEFAULT_FILE_MODE, |f, c| {
+            c.write_at(&f, contents, 0).fsync(&f).keep(f)
+          })
+          .submit(),
+      )
+    } else {
+      WriteFileState::Write(
+        cx.chain()
+          .openat(&Resource::cwd(), path, flags, DEFAULT_FILE_MODE, |f, c| {
+            c.write_at(&f, contents, 0).keep(f)
+          })
+          .submit(),
+      )
+    }
+  }
+
+  fn finish_chain(
+    open_res: io::Result<()>,
+    (write_res, buf): BufResult<usize, Vec<u8>>,
+    fsync_res: io::Result<()>,
+    file_res: io::Result<DirectResource>,
+  ) -> WriteStep {
+    if let Err(err) = open_res {
+      return WriteStep::Done(Err(err));
+    }
+    let written = match write_res {
+      Ok(n) => n,
+      Err(err) => return WriteStep::Done(Err(err)),
+    };
+    assert!(written <= buf.len(), "backend wrote past end of buffer");
+    if written == 0 {
+      return WriteStep::Done(Err(write_zero_error()));
+    }
+    if written == buf.len() {
+      return WriteStep::Done(fsync_res);
+    }
+    let file = match file_res {
+      Ok(file) => file,
+      Err(err) => return WriteStep::Done(Err(err)),
+    };
+    WriteStep::Next(WriteFileState::writing_rest(file, buf, written))
+  }
+
+  fn finish_tail(
+    file: DirectResource,
+    (res, tail): BufResult<usize, WriteTail>,
+    sync: bool,
+  ) -> WriteStep {
+    let written = match res {
+      Ok(n) => n,
+      Err(err) => return WriteStep::Done(Err(err)),
+    };
+    assert!(written <= tail.remaining(), "backend wrote past end of buffer");
+    if written == 0 {
+      return WriteStep::Done(Err(write_zero_error()));
+    }
+    let next_offset = tail.offset + written;
+    if next_offset < tail.buf.len() {
+      return WriteStep::Next(WriteFileState::writing_rest(
+        file,
+        tail.buf,
+        next_offset,
+      ));
+    }
+    if sync {
+      return WriteStep::Next(WriteFileState::Syncing(ops::Fsync::new(
+        Descriptor::Direct(file),
+        false,
+      )));
+    }
+    WriteStep::Done(Ok(()))
+  }
+}
+
+impl OpModel for WriteFile {
+  type Item = io::Result<()>;
+
+  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+    loop {
+      let step = match &mut self.state {
+        WriteFileState::InvalidPath(nop) => {
+          let _ = ready!(nop.poll(cx));
+          WriteStep::Done(Err(ops::nul_path_error()))
+        }
+        WriteFileState::Init { path, contents } => {
+          let path = std::mem::take(path);
+          let contents = std::mem::take(contents);
+          WriteStep::Next(Self::start_chain(cx, path, contents, self.sync))
+        }
+        WriteFileState::Empty(ticket) => {
+          WriteStep::Done(ready!(ticket.poll(cx)))
+        }
+        WriteFileState::EmptySync(ticket) => {
+          let (open_res, fsync_res) = ready!(ticket.poll(cx));
+          WriteStep::Done(open_res.and(fsync_res))
+        }
+        WriteFileState::Write(ticket) => {
+          let (open_res, write_out, file_res) = ready!(ticket.poll(cx));
+          Self::finish_chain(open_res, write_out, Ok(()), file_res)
+        }
+        WriteFileState::WriteSync(ticket) => {
+          let (open_res, write_out, fsync_res, file_res) =
+            ready!(ticket.poll(cx));
+          Self::finish_chain(open_res, write_out, fsync_res, file_res)
+        }
+        WriteFileState::WritingRest { file, write } => {
+          let out = ready!(write.poll(cx));
+          Self::finish_tail(file.clone(), out, self.sync)
+        }
+        WriteFileState::Syncing(fsync) => {
+          WriteStep::Done(ready!(fsync.poll(cx)))
+        }
+        WriteFileState::Done => panic!("WriteFile polled after completion"),
+      };
+      match step {
+        WriteStep::Done(res) => {
+          self.state = WriteFileState::Done;
+          return Step::Done(res);
+        }
+        WriteStep::Next(next) => self.state = next,
+      }
+    }
+  }
+}
+
+/// Writes `contents` to `path` relative to the current working directory,
+/// creating the file if needed and truncating any existing contents.
+///
+/// A path containing a NUL byte fails with [`io::ErrorKind::InvalidInput`].
+pub fn write<P: AsRef<Path>>(
+  path: P,
+  contents: impl Into<Vec<u8>>,
+) -> Io<WriteFile> {
+  Io::from_op(WriteFile::new(path.as_ref(), contents.into(), false))
+}
+
+/// Like [`write`], and flushes the file's data and metadata (`fsync`) before
+/// completing.
+///
+/// A path containing a NUL byte fails with [`io::ErrorKind::InvalidInput`].
+pub fn write_sync<P: AsRef<Path>>(
+  path: P,
+  contents: impl Into<Vec<u8>>,
+) -> Io<WriteFile> {
+  Io::from_op(WriteFile::new(path.as_ref(), contents.into(), true))
+}
+
 /// Opens a directory reader relative to the current working directory.
 ///
 /// A path containing a NUL byte fails with [`io::ErrorKind::InvalidInput`].
@@ -1090,5 +1348,266 @@ mod open_options_tests {
     };
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     assert!(backend.in_flight().is_empty());
+  }
+}
+
+#[cfg(test)]
+mod write_file_tests {
+  use super::*;
+  use crate::backend::op::Op as BackendOp;
+  use crate::backend::testing::ScriptedBackend;
+  use std::{cell::RefCell, rc::Rc};
+
+  fn start_write(
+    lio: &crate::Lio,
+    io: Io<WriteFile>,
+  ) -> Rc<RefCell<Option<io::Result<()>>>> {
+    let result = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&result);
+    io.with_lio(lio).when_done(move |res| *out.borrow_mut() = Some(res));
+    result
+  }
+
+  fn next_op(backend: &ScriptedBackend, lio: &crate::Lio) -> (u64, BackendOp) {
+    lio.try_run().unwrap();
+    let in_flight = backend.in_flight();
+    assert_eq!(in_flight.len(), 1);
+    let id = in_flight[0];
+    let op = backend.op(id).expect("in-flight op missing");
+    (id, op)
+  }
+
+  fn write_bytes_and_offset(op: BackendOp) -> (Vec<u8>, Option<u64>) {
+    let BackendOp::Write { iovecs, iov_count, offset, .. } = op else {
+      panic!("expected Op::Write");
+    };
+    assert_eq!(iov_count, 1);
+    // SAFETY: the op is still in flight, so the lent iovec and buffer live.
+    let raw = unsafe { iovecs.as_ref() };
+    // SAFETY: `raw` points to the initialized bytes of the write buffer.
+    let bytes = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
+    (bytes.to_vec(), offset)
+  }
+
+  #[test]
+  fn short_write_continues_until_complete() {
+    let backend = ScriptedBackend::new();
+    let lio = crate::Lio::new_with_backend(backend.clone(), 4).unwrap();
+    let result = start_write(&lio, write("out.bin", b"0123456789"));
+
+    let (id, op) = next_op(&backend, &lio);
+    let BackendOp::OpenAt { flags, mode, .. } = op else {
+      panic!("expected Op::OpenAt");
+    };
+    assert_eq!(
+      flags,
+      OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE
+    );
+    assert_eq!(mode, DEFAULT_FILE_MODE);
+    backend.complete(id, 10);
+
+    let (id, op) = next_op(&backend, &lio);
+    assert_eq!(write_bytes_and_offset(op), (b"0123456789".to_vec(), Some(0)));
+    backend.complete(id, 3);
+
+    let (id, op) = next_op(&backend, &lio);
+    assert_eq!(write_bytes_and_offset(op), (b"3456789".to_vec(), Some(3)));
+    backend.complete(id, 4);
+
+    let (id, op) = next_op(&backend, &lio);
+    assert_eq!(write_bytes_and_offset(op), (b"789".to_vec(), Some(7)));
+    backend.complete(id, 3);
+
+    lio.try_run().unwrap();
+    assert!(result.borrow_mut().take().unwrap().is_ok());
+    assert!(backend.in_flight().is_empty());
+  }
+
+  #[test]
+  fn write_sync_short_write_syncs_after_remaining_bytes() {
+    let backend = ScriptedBackend::new();
+    let lio = crate::Lio::new_with_backend(backend.clone(), 4).unwrap();
+    let result = start_write(&lio, write_sync("out.bin", b"abcdefgh"));
+
+    let (id, op) = next_op(&backend, &lio);
+    assert!(matches!(op, BackendOp::OpenAt { .. }));
+    backend.complete(id, 11);
+
+    let (id, op) = next_op(&backend, &lio);
+    assert_eq!(write_bytes_and_offset(op), (b"abcdefgh".to_vec(), Some(0)));
+    backend.complete(id, 3);
+
+    let (id, op) = next_op(&backend, &lio);
+    assert!(matches!(op, BackendOp::Fsync { data_only: false, .. }));
+    backend.complete(id, crate::backend::testing::CANCELLED);
+
+    let (id, op) = next_op(&backend, &lio);
+    assert_eq!(write_bytes_and_offset(op), (b"defgh".to_vec(), Some(3)));
+    backend.complete(id, 5);
+
+    let (id, op) = next_op(&backend, &lio);
+    assert!(matches!(op, BackendOp::Fsync { data_only: false, .. }));
+    backend.complete(id, 0);
+
+    lio.try_run().unwrap();
+    assert!(result.borrow_mut().take().unwrap().is_ok());
+    assert!(backend.in_flight().is_empty());
+  }
+
+  #[test]
+  fn write_zero_fails_on_initial_and_tail_writes() {
+    let backend = ScriptedBackend::new();
+    let lio = crate::Lio::new_with_backend(backend.clone(), 4).unwrap();
+
+    let result = start_write(&lio, write("out.bin", b"hello"));
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 10);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 0);
+    lio.try_run().unwrap();
+    let err = result.borrow_mut().take().unwrap().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+
+    let result = start_write(&lio, write("out.bin", b"hello"));
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 10);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 2);
+    let (id, op) = next_op(&backend, &lio);
+    assert_eq!(write_bytes_and_offset(op), (b"llo".to_vec(), Some(2)));
+    backend.complete(id, 0);
+    lio.try_run().unwrap();
+    let err = result.borrow_mut().take().unwrap().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    assert!(backend.in_flight().is_empty());
+  }
+
+  #[test]
+  fn empty_write_skips_write_and_write_sync_fsyncs() {
+    let backend = ScriptedBackend::new();
+    let lio = crate::Lio::new_with_backend(backend.clone(), 4).unwrap();
+
+    let result = start_write(&lio, write("empty.bin", []));
+    let (id, op) = next_op(&backend, &lio);
+    assert!(matches!(op, BackendOp::OpenAt { .. }));
+    backend.complete(id, 10);
+    lio.try_run().unwrap();
+    assert!(result.borrow_mut().take().unwrap().is_ok());
+    assert!(backend.in_flight().is_empty());
+
+    let result = start_write(&lio, write_sync("empty.bin", []));
+    let (id, op) = next_op(&backend, &lio);
+    assert!(matches!(op, BackendOp::OpenAt { .. }));
+    backend.complete(id, 10);
+    let (id, op) = next_op(&backend, &lio);
+    assert!(matches!(op, BackendOp::Fsync { data_only: false, .. }));
+    backend.complete(id, 0);
+    lio.try_run().unwrap();
+    assert!(result.borrow_mut().take().unwrap().is_ok());
+    assert!(backend.in_flight().is_empty());
+  }
+
+  #[test]
+  fn write_sync_propagates_fsync_errors() {
+    let backend = ScriptedBackend::new();
+    let lio = crate::Lio::new_with_backend(backend.clone(), 4).unwrap();
+
+    let result = start_write(&lio, write_sync("a.bin", []));
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 10);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, -5);
+    lio.try_run().unwrap();
+    assert_eq!(
+      result.borrow_mut().take().unwrap().unwrap_err().raw_os_error(),
+      Some(5)
+    );
+
+    let result = start_write(&lio, write_sync("b.bin", b"abcd"));
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 10);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 4);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, -5);
+    lio.try_run().unwrap();
+    assert_eq!(
+      result.borrow_mut().take().unwrap().unwrap_err().raw_os_error(),
+      Some(5)
+    );
+
+    let result = start_write(&lio, write_sync("c.bin", b"abcd"));
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 10);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 2);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 0);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 2);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, -5);
+    lio.try_run().unwrap();
+    assert_eq!(
+      result.borrow_mut().take().unwrap().unwrap_err().raw_os_error(),
+      Some(5)
+    );
+  }
+
+  #[test]
+  fn open_and_write_errors_propagate() {
+    let backend = ScriptedBackend::new();
+    let lio = crate::Lio::new_with_backend(backend.clone(), 4).unwrap();
+
+    let result = start_write(&lio, write("missing/file", b"ab"));
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, -2);
+    lio.try_run().unwrap();
+    assert_eq!(
+      result.borrow_mut().take().unwrap().unwrap_err().raw_os_error(),
+      Some(2)
+    );
+
+    let result = start_write(&lio, write("full", b"ab"));
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 10);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, -28);
+    lio.try_run().unwrap();
+    assert_eq!(
+      result.borrow_mut().take().unwrap().unwrap_err().raw_os_error(),
+      Some(28)
+    );
+
+    let result = start_write(&lio, write("tail", b"ab"));
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 10);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, 1);
+    let (id, _) = next_op(&backend, &lio);
+    backend.complete(id, -28);
+    lio.try_run().unwrap();
+    assert_eq!(
+      result.borrow_mut().take().unwrap().unwrap_err().raw_os_error(),
+      Some(28)
+    );
+  }
+
+  #[test]
+  fn nul_path_completes_via_nop_without_io() {
+    let backend = ScriptedBackend::new();
+    let lio = crate::Lio::new_with_backend(backend.clone(), 4).unwrap();
+
+    for io in [write("bad\0path", b"x"), write_sync("bad\0path", b"x")] {
+      let result = start_write(&lio, io);
+      assert!(result.borrow().is_none());
+      let (id, op) = next_op(&backend, &lio);
+      assert!(matches!(op, BackendOp::Nop));
+      backend.complete(id, 0);
+      lio.try_run().unwrap();
+      let err = result.borrow_mut().take().unwrap().unwrap_err();
+      assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+      assert!(backend.in_flight().is_empty());
+    }
   }
 }
