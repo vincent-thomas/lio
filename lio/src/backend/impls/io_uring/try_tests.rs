@@ -207,3 +207,63 @@ fn numbers_past_the_first_word_are_kept() {
   assert!(cold.words.is_empty());
   assert!(!cold.take(1000));
 }
+
+#[test]
+fn direct_close_user_data_does_not_collide_with_op_keys() {
+  for slot in [0u32, 1, 256, 32_767, u32::MAX] {
+    let encoded = direct_close_user_data(slot);
+    assert_ne!(encoded, CANCEL_USER_DATA);
+    assert_eq!(decode_direct_close_user_data(encoded), Some(slot));
+  }
+  assert_eq!(decode_direct_close_user_data(CANCEL_USER_DATA), None);
+
+  for generation in [0u32, 1, 0xFFFF_FFFD, 0xFFFF_FFFE, 0xFFFF_FFFF] {
+    for op_slot in [0u32, 1, 256, 16_384, 32_767] {
+      let key =
+        OpKey::from_u64((u64::from(generation) << 32) | u64::from(op_slot));
+      assert_op_user_data(key);
+    }
+  }
+}
+
+#[test]
+fn reap_in_disambiguates_high_generation_op_keys_from_direct_closes() {
+  let op_key = OpKey::from_u64((0xFFFF_FFFEu64 << 32) | 300);
+  let mut pending = PerOp::new(512);
+  pending.insert(
+    op_key,
+    PendingOp { keep: PendingKeep::None, lowered: LoweredState::Plain },
+  );
+  let mut tries = Tries::default();
+  let mut fixed = FixedFiles {
+    enabled: true,
+    alloc_range_enabled: true,
+    alloc_count: 256,
+    total: 512,
+    free_slots: Vec::new(),
+    pending_closes: Vec::new(),
+  };
+
+  IoUring::reap_in(
+    &mut pending,
+    &mut tries,
+    &mut fixed,
+    op_key.as_u64(),
+    0,
+    false,
+    None,
+  );
+  assert!(pending.is_empty());
+  assert!(fixed.free_slots.is_empty());
+
+  IoUring::reap_in(
+    &mut pending,
+    &mut tries,
+    &mut fixed,
+    direct_close_user_data(300),
+    0,
+    false,
+    None,
+  );
+  assert_eq!(fixed.free_slots, vec![300]);
+}
