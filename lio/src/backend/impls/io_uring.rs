@@ -101,6 +101,7 @@ enum PendingKeep {
     _dir_fd: crate::api::resource::Resource,
     _path: std::ffi::CString,
     direct: bool,
+    sync_direct: bool,
   },
   /// Keeps directory descriptor and path buffer alive for `UnlinkAt`/`MkdirAt`.
   Path {
@@ -121,7 +122,7 @@ enum PendingKeep {
 }
 
 impl PendingKeep {
-  fn take(op: &mut Op, direct: bool) -> Self {
+  fn take(op: &mut Op, direct: bool, sync_direct: bool) -> Self {
     match mem::replace(op, Op::Nop) {
       Op::Read { fd, .. }
       | Op::Write { fd, .. }
@@ -136,7 +137,7 @@ impl PendingKeep {
       | Op::Ftruncate { fd, .. } => Self::Resource { _resource: fd },
       Op::AcceptMulti { fd, .. } => Self::AcceptMulti { _resource: fd },
       Op::OpenAt { dir_fd, path, .. } => {
-        Self::OpenAt { _dir_fd: dir_fd, _path: path, direct }
+        Self::OpenAt { _dir_fd: dir_fd, _path: path, direct, sync_direct }
       }
       Op::UnlinkAt { dir_fd, path, .. } | Op::MkdirAt { dir_fd, path, .. } => {
         Self::Path { _dir_fd: dir_fd, _path: path }
@@ -810,6 +811,9 @@ struct Tries {
   reads: TryGate,
   /// Positional writes. A write at the file position is not tried.
   writes: TryGate,
+  direct_opens: TryGate,
+  pending_sync_direct_opens: u32,
+  submitted_sync_direct_open: bool,
   /// Files opened through the ring, until their first read.
   cold: ColdFiles,
 }
@@ -851,6 +855,36 @@ impl Tries {
   /// is when the kernel's path cache could not serve its try.
   fn opened(&mut self, result: isize, cold: bool) {
     self.cold.set(result, cold);
+  }
+
+  fn open_async_flag(&mut self, op: &Op, hints: SubmitHints) -> (bool, bool) {
+    if !matches!(op, Op::OpenAt { .. }) {
+      return (false, false);
+    }
+    if hints.is_plain() {
+      return (true, false);
+    }
+    if self.direct_opens.backoff > 0 && self.pending_sync_direct_opens > 0 {
+      return (true, false);
+    }
+    if self.direct_opens.admit() { (false, true) } else { (true, false) }
+  }
+
+  fn start_sync_direct_open(&mut self) {
+    self.pending_sync_direct_opens += 1;
+    self.submitted_sync_direct_open = true;
+  }
+
+  fn finish_sync_direct_open(&mut self) {
+    assert!(self.pending_sync_direct_opens > 0);
+    self.pending_sync_direct_opens -= 1;
+  }
+
+  fn record_direct_open_batch(&mut self) {
+    if self.submitted_sync_direct_open {
+      self.submitted_sync_direct_open = false;
+      self.direct_opens.record(self.pending_sync_direct_opens == 0);
+    }
   }
 }
 
@@ -1097,9 +1131,13 @@ impl IoUring {
       return;
     };
     pending.lowered.finalize(result);
-    // Only a non-direct open whose try failed goes on the ring: see `Tries`.
-    if matches!(pending.keep, PendingKeep::OpenAt { direct: false, .. }) {
-      tries.opened(result as isize, true);
+    if let PendingKeep::OpenAt { direct, sync_direct, .. } = &pending.keep {
+      if !*direct {
+        tries.opened(result as isize, true);
+      }
+      if *sync_direct {
+        tries.finish_sync_direct_open();
+      }
     }
     let Some(done) = done else {
       return;
@@ -1410,7 +1448,7 @@ impl IoUring {
       .map_or_else(|| fd.as_raw_fd(), |slot| slot as std::os::fd::RawFd)
   }
 
-  fn sqe_flags_for(op: &Op, hints: SubmitHints) -> SqeFlags {
+  fn sqe_flags_for(op: &Op, hints: SubmitHints, async_flag: bool) -> SqeFlags {
     if matches!(
       op,
       Op::OpenAt { .. }
@@ -1434,10 +1472,7 @@ impl IoUring {
       LinkFlag::Soft => flags = flags | SqeFlags::IO_LINK,
       LinkFlag::Hard => flags = flags | SqeFlags::IO_HARDLINK,
     }
-    // A plain open reaches the ring only when its try missed the kernel's
-    // path cache (see `Tries`). Handing it directly to io-wq avoids a second
-    // cached lookup.
-    if hints.is_plain() && matches!(op, Op::OpenAt { .. }) {
+    if async_flag {
       flags = flags | SqeFlags::ASYNC;
     }
     flags
@@ -1959,6 +1994,7 @@ impl IoUring {
         Some(&mut *done),
       );
     }
+    self.tries.record_direct_open_batch();
     Ok(total)
   }
 
@@ -2089,6 +2125,39 @@ impl IoUring {
       }
     }
     Ok(())
+  }
+
+  fn push_ring_op(
+    &mut self,
+    key: OpKey,
+    op: &mut Op,
+    lowered: LoweredState,
+    hints: SubmitHints,
+    done: &mut Done<'_>,
+  ) {
+    lowered.prepare();
+    assert_op_user_data(key);
+    let (async_flag, sync_direct_open) = self.tries.open_async_flag(op, hints);
+    let flags = Self::sqe_flags_for(op, hints, async_flag);
+    let ring = self.ring();
+    // SAFETY: the entry points into the operation's memory and into its
+    // step arena. Both stay in place until the key is reported, which
+    // happens when the kernel's completion for it is reaped.
+    let push = |ring: &mut LioUring| unsafe {
+      ring.push_with_flags(lowered.create_entry(op, hints), key.as_u64(), flags)
+    };
+    let pushed = push(ring).or_else(|_| ring.submit().and_then(|_| push(ring)));
+    if let Err(err) = pushed {
+      Self::finish_here(done, key, -(err.raw() as isize));
+      return;
+    }
+    if sync_direct_open {
+      self.tries.start_sync_direct_open();
+    }
+    let keep =
+      PendingKeep::take(op, hints.target_slot.is_some(), sync_direct_open);
+    self.pending.insert(key, PendingOp { keep, lowered });
+    self.needs_submit = true;
   }
 }
 
@@ -2243,26 +2312,7 @@ impl IoBackend for IoUring {
       return started;
     }
 
-    lowered.prepare();
-    assert_op_user_data(key);
-    let flags = Self::sqe_flags_for(op, hints);
-    let ring = self.ring();
-    // SAFETY: the entry points into the operation's memory and into its
-    // step arena. Both stay in place until the key is reported, which
-    // happens when the kernel's completion for it is reaped.
-    let push = |ring: &mut LioUring| unsafe {
-      ring.push_with_flags(lowered.create_entry(op, hints), key.as_u64(), flags)
-    };
-    // A full queue is submitted to make room, and the request pushed again.
-    let pushed = push(ring).or_else(|_| ring.submit().and_then(|_| push(ring)));
-    if let Err(err) = pushed {
-      Self::finish_here(done, key, -(err.raw() as isize));
-      return started;
-    }
-    // Kept until the kernel reports the request.
-    let keep = PendingKeep::take(op, hints.target_slot.is_some());
-    self.pending.insert(key, PendingOp { keep, lowered });
-    self.needs_submit = true;
+    self.push_ring_op(key, op, lowered, hints, done);
     started
   }
 
@@ -2325,6 +2375,8 @@ impl IoBackend for IoUring {
             Some(&mut *done),
           );
           self.drain_ring(done)?;
+        } else {
+          self.tries.record_direct_open_batch();
         }
       }
     }
