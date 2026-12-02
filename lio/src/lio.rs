@@ -147,6 +147,7 @@ struct LioInner {
   started_left: u32,
   /// How many models are being polled, one inside another.
   polling: u32,
+  chain_pool: crate::model::ChainPool,
 }
 
 /// Starts what was waiting for a slot. Runs with the driver borrowed.
@@ -531,6 +532,23 @@ impl Lio {
     self.inner.borrow_mut().io.backend_mut().reserve_chain(len)
   }
 
+  #[inline]
+  pub(crate) fn take_chain_buf(
+    &self,
+    min_size: usize,
+  ) -> crate::model::RawChainBuf {
+    self.inner.borrow_mut().chain_pool.take(min_size)
+  }
+
+  #[inline]
+  pub(crate) fn recycle_chain_buf(&self, buf: crate::model::RawChainBuf) {
+    if let Ok(mut inner) = self.inner.try_borrow_mut() {
+      inner.chain_pool.recycle(buf);
+    } else {
+      buf.dealloc();
+    }
+  }
+
   /// Requests early cancellation of an in-flight operation without abandoning
   /// its ticket, so the caller can still receive the cancelled completion and
   /// recover any owned buffers.
@@ -627,6 +645,7 @@ impl Lio {
       capacity_waiters: Vec::new(),
       started_left: 0,
       polling: 0,
+      chain_pool: crate::model::ChainPool::with_capacity(cap),
     };
     Ok(Self { inner: Rc::new(RefCell::new(inner)) })
   }
@@ -4062,5 +4081,22 @@ mod tests {
     state.borrow_mut().script.push((second_key, 0, false));
     lio.try_run().unwrap();
     assert!(done.get());
+  }
+
+  #[test]
+  fn chain_buf_pool_reuses_and_deallocates_when_driver_is_borrowed() {
+    let lio = Lio::new_with_backend(ScriptedBackend::auto(0), 4).unwrap();
+    let buf = lio.take_chain_buf(48);
+    assert_eq!(lio.inner.borrow().chain_pool.len(), 0);
+    lio.recycle_chain_buf(buf);
+    assert_eq!(lio.inner.borrow().chain_pool.len(), 1);
+
+    let reused = lio.take_chain_buf(48);
+    assert_eq!(lio.inner.borrow().chain_pool.len(), 0);
+    {
+      let _borrowed = lio.inner.borrow_mut();
+      lio.recycle_chain_buf(reused);
+    }
+    assert_eq!(lio.inner.borrow().chain_pool.len(), 0);
   }
 }

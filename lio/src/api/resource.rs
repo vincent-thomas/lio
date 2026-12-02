@@ -699,28 +699,33 @@ impl std::fmt::Debug for Resource {
   }
 }
 
-/// Internal backing of a [`DirectResource`].
-enum DirectKind {
-  /// A fixed file slot local to one [`Lio`](crate::Lio) ring.
-  Fixed { slot: u32, closed: Cell<bool>, lio: WeakLio },
-  /// Transparent fallback to an OS [`Resource`] on backends without a
-  /// fixed-file table (or when the fixed-file table is full).
-  Os(Resource),
+struct FixedInner {
+  slot: u32,
+  opened: Cell<bool>,
+  handled: Cell<bool>,
+  open_err: Cell<Option<i32>>,
+  lio: WeakLio,
 }
 
-struct DirectInner {
-  kind: DirectKind,
-}
-
-impl Drop for DirectInner {
+impl Drop for FixedInner {
   fn drop(&mut self) {
-    if let DirectKind::Fixed { slot, closed, lio } = &self.kind
-      && !closed.get()
-      && let Some(lio) = lio.upgrade()
-    {
-      lio.close_fixed_slot(*slot);
+    if self.handled.get() {
+      return;
+    }
+    if let Some(lio) = self.lio.upgrade() {
+      if self.opened.get() {
+        lio.close_fixed_slot(self.slot);
+      } else {
+        lio.release_fixed_slot(self.slot);
+      }
     }
   }
+}
+
+#[derive(Clone)]
+enum DirectRepr {
+  Fixed(Rc<FixedInner>),
+  Os(Resource),
 }
 
 /// A ring-local direct file descriptor.
@@ -739,63 +744,124 @@ impl Drop for DirectInner {
 /// [`ScriptedBackend`](crate::backend::testing::ScriptedBackend)), a
 /// `DirectResource` transparently wraps a [`Resource`].
 #[derive(Clone)]
-pub struct DirectResource(Rc<DirectInner>);
+pub struct DirectResource(DirectRepr);
 
 impl DirectResource {
-  /// Wraps a newly opened ring-local fixed file slot.
   pub(crate) fn from_fixed_slot(slot: u32, lio: WeakLio) -> Self {
-    Self(Rc::new(DirectInner {
-      kind: DirectKind::Fixed { slot, closed: Cell::new(false), lio },
-    }))
+    Self(DirectRepr::Fixed(Rc::new(FixedInner {
+      slot,
+      opened: Cell::new(true),
+      handled: Cell::new(false),
+      open_err: Cell::new(None),
+      lio,
+    })))
   }
 
-  /// Wraps a regular OS [`Resource`] as a fallback `DirectResource`.
+  pub(crate) fn pending_chain_slot(slot: u32, lio: WeakLio) -> Self {
+    Self(DirectRepr::Fixed(Rc::new(FixedInner {
+      slot,
+      opened: Cell::new(false),
+      handled: Cell::new(false),
+      open_err: Cell::new(None),
+      lio,
+    })))
+  }
+
   pub(crate) fn from_os(resource: Resource) -> Self {
-    Self(Rc::new(DirectInner { kind: DirectKind::Os(resource) }))
+    Self(DirectRepr::Os(resource))
   }
 
   /// Returns the number of strong references to this direct resource.
   pub fn count(&self) -> usize {
-    Rc::strong_count(&self.0)
+    match &self.0 {
+      DirectRepr::Fixed(inner) => Rc::strong_count(inner),
+      DirectRepr::Os(res) => res.count(),
+    }
   }
 
   /// Whether this resource is backed by a ring-local fixed file slot
   /// (as opposed to an OS [`Resource`] fallback).
   pub fn is_direct(&self) -> bool {
-    matches!(self.0.kind, DirectKind::Fixed { .. })
+    matches!(self.0, DirectRepr::Fixed(_))
   }
 
   /// Whether dropping this handle will close the underlying descriptor.
   pub fn will_close(&self) -> bool {
-    if self.count() != 1 {
-      return false;
-    }
-    match &self.0.kind {
-      DirectKind::Fixed { closed, .. } => !closed.get(),
-      DirectKind::Os(res) => res.will_close(),
+    match &self.0 {
+      DirectRepr::Fixed(inner) => {
+        Rc::strong_count(inner) == 1
+          && inner.opened.get()
+          && !inner.handled.get()
+      }
+      DirectRepr::Os(res) => res.will_close(),
     }
   }
 
   /// Returns the underlying OS [`Resource`] if this handle is using the
   /// non-direct fallback, or `None` if it is a ring-local fixed file slot.
   pub fn as_os_resource(&self) -> Option<&Resource> {
-    match &self.0.kind {
-      DirectKind::Os(res) => Some(res),
-      DirectKind::Fixed { .. } => None,
+    match &self.0 {
+      DirectRepr::Os(res) => Some(res),
+      DirectRepr::Fixed(_) => None,
     }
   }
 
-  /// If `self` is the unique owner of an open fixed-file slot, marks it as
-  /// explicitly closed (disarming `Drop`) and returns `(slot, lio)`.
-  /// Otherwise drops `self` normally and returns `None`.
-  pub(crate) fn take_fixed_for_close(self) -> Option<(u32, WeakLio)> {
-    if Rc::strong_count(&self.0) != 1 {
-      return None;
+  pub(crate) fn fixed_slot(&self) -> Option<u32> {
+    match &self.0 {
+      DirectRepr::Fixed(inner) => Some(inner.slot),
+      DirectRepr::Os(_) => None,
     }
-    match &self.0.kind {
-      DirectKind::Fixed { slot, closed, lio } if !closed.get() => {
-        closed.set(true);
-        Some((*slot, lio.clone()))
+  }
+
+  pub(crate) fn record_chain_open(&self, done: &crate::api::op::Completion) {
+    let DirectRepr::Fixed(inner) = &self.0 else {
+      unreachable!("chain open recorded on non-fixed DirectResource");
+    };
+    if done.result() >= 0 {
+      inner.opened.set(true);
+    } else {
+      inner.open_err.set(done.os_error().raw_os_error());
+    }
+  }
+
+  pub(crate) fn finish_chain_close(&self, done: &crate::api::op::Completion) {
+    let DirectRepr::Fixed(inner) = &self.0 else {
+      unreachable!("chain close recorded on non-fixed DirectResource");
+    };
+    if done.result() >= 0 || !inner.opened.get() {
+      inner.handled.set(true);
+      if let Some(lio) = inner.lio.upgrade() {
+        lio.release_fixed_slot(inner.slot);
+      }
+    }
+  }
+
+  pub(crate) fn into_kept(self) -> io::Result<Self> {
+    let DirectRepr::Fixed(inner) = &self.0 else {
+      unreachable!("chain keep called on non-fixed DirectResource");
+    };
+    if inner.opened.get() {
+      Ok(self)
+    } else {
+      let err = match inner.open_err.get() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => {
+          io::Error::new(io::ErrorKind::Interrupted, "operation cancelled")
+        }
+      };
+      Err(err)
+    }
+  }
+
+  pub(crate) fn take_fixed_for_close(self) -> Option<(u32, WeakLio)> {
+    match &self.0 {
+      DirectRepr::Fixed(inner)
+        if Rc::strong_count(inner) == 1
+          && inner.opened.get()
+          && !inner.handled.get() =>
+      {
+        inner.handled.set(true);
+        Some((inner.slot, inner.lio.clone()))
       }
       _ => None,
     }
@@ -804,11 +870,11 @@ impl DirectResource {
 
 impl std::fmt::Debug for DirectResource {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match &self.0.kind {
-      DirectKind::Fixed { slot, .. } => {
-        f.debug_tuple("DirectResource::Fixed").field(slot).finish()
+    match &self.0 {
+      DirectRepr::Fixed(inner) => {
+        f.debug_tuple("DirectResource::Fixed").field(&inner.slot).finish()
       }
-      DirectKind::Os(_) => f.write_str("DirectResource::Os"),
+      DirectRepr::Os(_) => f.write_str("DirectResource::Os"),
     }
   }
 }
@@ -839,17 +905,14 @@ impl Descriptor {
         // SAFETY: caller keeps `self` alive and never drops the alias.
         (unsafe { res.alias() }, None)
       }
-      Descriptor::Direct(direct) => match &direct.0.kind {
-        DirectKind::Os(res) => {
+      Descriptor::Direct(direct) => match &direct.0 {
+        DirectRepr::Os(res) => {
           // SAFETY: caller keeps `self` alive and never drops the alias.
           (unsafe { res.alias() }, None)
         }
-        DirectKind::Fixed { slot, closed, .. } => {
-          let fixed = (!closed.get()).then_some(*slot);
-          // SAFETY: `INVALID` is a borrowed sentinel whose Drop does nothing;
-          // wait: we must not drop an Arc that wasn't counted, so return an
-          // owned sentinel only when not aliased! Here we use a cached
-          // thread-local invalid resource and alias it.
+        DirectRepr::Fixed(inner) => {
+          let fixed = (!inner.handled.get()).then_some(inner.slot);
+          // SAFETY: caller keeps `self` alive and never drops the alias.
           (unsafe { Self::invalid_alias() }, fixed)
         }
       },
@@ -862,10 +925,10 @@ impl Descriptor {
   pub(crate) fn resource_for_op(&self) -> (Resource, Option<u32>) {
     match self {
       Descriptor::Os(res) => (res.clone(), None),
-      Descriptor::Direct(direct) => match &direct.0.kind {
-        DirectKind::Os(res) => (res.clone(), None),
-        DirectKind::Fixed { slot, closed, .. } => {
-          let fixed = (!closed.get()).then_some(*slot);
+      Descriptor::Direct(direct) => match &direct.0 {
+        DirectRepr::Os(res) => (res.clone(), None),
+        DirectRepr::Fixed(inner) => {
+          let fixed = (!inner.handled.get()).then_some(inner.slot);
           (Resource::invalid(), fixed)
         }
       },

@@ -586,6 +586,151 @@ pub(crate) trait ChainPoll<T> {
   fn poll_chain(&mut self, cx: &mut Cx<'_>) -> Step<T>;
 }
 
+const CHAIN_BUF_ALIGN: usize = 16;
+const CHAIN_BUF_MIN_CAP: usize = 64;
+const CHAIN_POOL_MAX: usize = 64;
+
+#[inline]
+fn chain_buf_layout(cap: usize) -> std::alloc::Layout {
+  assert!(cap > 0);
+  assert_eq!(cap % CHAIN_BUF_ALIGN, 0);
+  let Ok(layout) = std::alloc::Layout::from_size_align(cap, CHAIN_BUF_ALIGN)
+  else {
+    unreachable!("chain buffer layout overflow");
+  };
+  layout
+}
+
+pub(crate) struct RawChainBuf {
+  ptr: std::ptr::NonNull<u8>,
+  cap: usize,
+}
+
+impl RawChainBuf {
+  fn alloc(min_size: usize) -> Self {
+    let cap = min_size.max(CHAIN_BUF_MIN_CAP).next_power_of_two();
+    let layout = chain_buf_layout(cap);
+    // SAFETY: `layout` has non-zero size and power-of-two alignment.
+    let ptr = unsafe { std::alloc::alloc(layout) };
+    let Some(ptr) = std::ptr::NonNull::new(ptr) else {
+      std::alloc::handle_alloc_error(layout);
+    };
+    Self { ptr, cap }
+  }
+
+  pub(crate) fn dealloc(self) {
+    let layout = chain_buf_layout(self.cap);
+    // SAFETY: `self.ptr` was allocated with `layout` in `RawChainBuf::alloc`.
+    unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
+  }
+}
+
+pub(crate) struct ChainPool {
+  bufs: Vec<RawChainBuf>,
+  limit: usize,
+}
+
+impl ChainPool {
+  pub(crate) fn with_capacity(cap: usize) -> Self {
+    Self { bufs: Vec::new(), limit: cap.min(CHAIN_POOL_MAX) }
+  }
+
+  pub(crate) fn take(&mut self, min_size: usize) -> RawChainBuf {
+    for idx in (0..self.bufs.len()).rev() {
+      if self.bufs[idx].cap >= min_size {
+        return self.bufs.swap_remove(idx);
+      }
+    }
+    RawChainBuf::alloc(min_size)
+  }
+
+  pub(crate) fn recycle(&mut self, buf: RawChainBuf) {
+    if self.bufs.len() < self.limit {
+      self.bufs.push(buf);
+    } else {
+      buf.dealloc();
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn len(&self) -> usize {
+    self.bufs.len()
+  }
+}
+
+impl Drop for ChainPool {
+  fn drop(&mut self) {
+    for buf in self.bufs.drain(..) {
+      buf.dealloc();
+    }
+  }
+}
+
+enum ChainBox<T> {
+  Pooled { ptr: std::ptr::NonNull<dyn ChainPoll<T>>, cap: usize, lio: WeakLio },
+  Boxed(Box<dyn ChainPoll<T>>),
+}
+
+impl<T> ChainBox<T> {
+  fn new_in<R: ChainPoll<T> + 'static>(lio: &Lio, runner: R) -> Self {
+    let size = std::mem::size_of::<R>();
+    let align = std::mem::align_of::<R>();
+    if size == 0 || align > CHAIN_BUF_ALIGN {
+      return Self::Boxed(Box::new(runner));
+    }
+    let raw = lio.take_chain_buf(size);
+    assert!(raw.cap >= size);
+    let typed = raw.ptr.as_ptr().cast::<R>();
+    // SAFETY: `raw.ptr` is non-null, aligned to `CHAIN_BUF_ALIGN` (>= `align`),
+    // and valid for `raw.cap` (>= `size`) bytes.
+    unsafe { typed.write(runner) };
+    let dyn_ptr: *mut dyn ChainPoll<T> = typed;
+    // SAFETY: `typed` was derived from `raw.ptr`, which is non-null.
+    let ptr = unsafe { std::ptr::NonNull::new_unchecked(dyn_ptr) };
+    Self::Pooled { ptr, cap: raw.cap, lio: lio.downgrade() }
+  }
+
+  #[inline]
+  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<T> {
+    match self {
+      // SAFETY: `ptr` points to a live, uniquely owned `ChainPoll<T>` until drop.
+      Self::Pooled { ptr, .. } => unsafe { ptr.as_mut().poll_chain(cx) },
+      Self::Boxed(boxed) => boxed.poll_chain(cx),
+    }
+  }
+}
+
+impl<T> Drop for ChainBox<T> {
+  fn drop(&mut self) {
+    let Self::Pooled { ptr, cap, lio } = self else {
+      return;
+    };
+    struct FreeOnUnwind {
+      ptr: std::ptr::NonNull<u8>,
+      cap: usize,
+    }
+    impl Drop for FreeOnUnwind {
+      fn drop(&mut self) {
+        RawChainBuf { ptr: self.ptr, cap: self.cap }.dealloc();
+      }
+    }
+    let ptr = *ptr;
+    let cap = *cap;
+    let raw_ptr = ptr.cast::<u8>();
+    let unwind_guard = FreeOnUnwind { ptr: raw_ptr, cap };
+    // SAFETY: `ptr` points to an initialized `ChainPoll<T>` inside `raw_ptr`
+    // and is dropped once here.
+    unsafe { std::ptr::drop_in_place(ptr.as_ptr()) };
+    std::mem::forget(unwind_guard);
+    let buf = RawChainBuf { ptr: raw_ptr, cap };
+    if let Some(lio) = lio.upgrade() {
+      lio.recycle_chain_buf(buf);
+    } else {
+      buf.dealloc();
+    }
+  }
+}
+
 enum TicketKind<T> {
   Single {
     op: OpRef,
@@ -595,7 +740,7 @@ enum TicketKind<T> {
     /// paired with whether the completion was marked cancelled.
     done: Option<(T, bool)>,
   },
-  Chain(Box<dyn ChainPoll<T>>),
+  Chain(ChainBox<T>),
   Done,
 }
 
@@ -634,10 +779,15 @@ impl<T> Ticket<T> {
     }
   }
 
-  /// Wraps a type-erased chain state machine in a `Ticket`.
   #[inline]
-  pub(crate) fn from_chain(chain: Box<dyn ChainPoll<T>>) -> Self {
-    Ticket { kind: TicketKind::Chain(chain), _out: PhantomData }
+  pub(crate) fn from_chain<R: ChainPoll<T> + 'static>(
+    lio: &Lio,
+    runner: R,
+  ) -> Self {
+    Ticket {
+      kind: TicketKind::Chain(ChainBox::new_in(lio, runner)),
+      _out: PhantomData,
+    }
   }
 
   /// Takes an already-completed immediate result, if any.
@@ -690,7 +840,7 @@ impl<T> Ticket<T> {
         }
         None => Step::Pending,
       },
-      TicketKind::Chain(chain) => match chain.poll_chain(cx) {
+      TicketKind::Chain(chain) => match chain.poll(cx) {
         Step::Done(out) => {
           self.kind = TicketKind::Done;
           Step::Done((out, false))
@@ -1123,4 +1273,136 @@ macro_rules! join {
   ($first:expr, $($rest:expr),+ $(,)?) => {
     $crate::api::run($crate::model::Join::new(($first, $($rest,)+)))
   };
+}
+
+#[cfg(test)]
+mod chain_box_tests {
+  use std::cell::Cell;
+  use std::rc::Rc;
+
+  use crate::Lio;
+  use crate::backend::testing::ScriptedBackend;
+  use crate::model::{
+    CHAIN_BUF_MIN_CAP, ChainBox, ChainPoll, ChainPool, Cx, Step,
+  };
+
+  struct DummyRunner {
+    value: u64,
+    dropped: Rc<Cell<usize>>,
+  }
+
+  impl ChainPoll<u64> for DummyRunner {
+    fn poll_chain(&mut self, _cx: &mut Cx<'_>) -> Step<u64> {
+      Step::Done(self.value)
+    }
+  }
+
+  impl Drop for DummyRunner {
+    fn drop(&mut self) {
+      self.dropped.set(self.dropped.get() + 1);
+    }
+  }
+
+  struct ZstRunner;
+
+  impl ChainPoll<u32> for ZstRunner {
+    fn poll_chain(&mut self, _cx: &mut Cx<'_>) -> Step<u32> {
+      Step::Done(7)
+    }
+  }
+
+  #[repr(align(32))]
+  struct OverAlignedRunner([u8; 32]);
+
+  impl ChainPoll<u8> for OverAlignedRunner {
+    fn poll_chain(&mut self, _cx: &mut Cx<'_>) -> Step<u8> {
+      Step::Done(self.0[0])
+    }
+  }
+
+  struct PanicOnDrop(u64);
+
+  impl ChainPoll<()> for PanicOnDrop {
+    fn poll_chain(&mut self, _cx: &mut Cx<'_>) -> Step<()> {
+      let _ = self.0;
+      Step::Pending
+    }
+  }
+
+  impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+      panic!("boom on drop");
+    }
+  }
+
+  #[test]
+  fn chain_pool_reuses_and_bounds_buffers() {
+    let mut pool = ChainPool::with_capacity(2);
+    let a = pool.take(16);
+    assert_eq!(a.cap, CHAIN_BUF_MIN_CAP);
+    let addr = a.ptr.as_ptr() as usize;
+    pool.recycle(a);
+
+    let reused = pool.take(32);
+    assert_eq!(reused.ptr.as_ptr() as usize, addr);
+
+    let b = pool.take(256);
+    let c = pool.take(128);
+    pool.recycle(reused);
+    pool.recycle(b);
+    pool.recycle(c);
+    assert_eq!(pool.bufs.len(), 2);
+  }
+
+  #[test]
+  fn chain_box_recycles_on_drop_and_handles_dropped_driver() {
+    let lio = Lio::new_with_backend(ScriptedBackend::auto(0), 4).unwrap();
+    let dropped = Rc::new(Cell::new(0));
+
+    let first = ChainBox::new_in(
+      &lio,
+      DummyRunner { value: 42, dropped: dropped.clone() },
+    );
+    let first_addr = match &first {
+      ChainBox::Pooled { ptr, .. } => ptr.as_ptr() as *const () as usize,
+      ChainBox::Boxed(_) => panic!("expected pooled chain box"),
+    };
+    drop(first);
+    assert_eq!(dropped.get(), 1);
+
+    let second = ChainBox::new_in(
+      &lio,
+      DummyRunner { value: 99, dropped: dropped.clone() },
+    );
+    let second_addr = match &second {
+      ChainBox::Pooled { ptr, .. } => ptr.as_ptr() as *const () as usize,
+      ChainBox::Boxed(_) => panic!("expected pooled chain box"),
+    };
+    assert_eq!(second_addr, first_addr);
+
+    drop(lio);
+    drop(second);
+    assert_eq!(dropped.get(), 2);
+  }
+
+  #[test]
+  fn chain_box_falls_back_to_boxed_for_zst_and_over_aligned() {
+    let lio = Lio::new_with_backend(ScriptedBackend::auto(0), 4).unwrap();
+    let zst = ChainBox::new_in(&lio, ZstRunner);
+    assert!(matches!(zst, ChainBox::Boxed(_)));
+    let aligned = ChainBox::new_in(&lio, OverAlignedRunner([5; 32]));
+    assert!(matches!(aligned, ChainBox::Boxed(_)));
+  }
+
+  #[test]
+  #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic")]
+  fn chain_box_frees_buffer_when_runner_drop_panics() {
+    let lio = Lio::new_with_backend(ScriptedBackend::auto(0), 4).unwrap();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let boxed = ChainBox::new_in(&lio, PanicOnDrop(1));
+      assert!(matches!(boxed, ChainBox::Pooled { .. }));
+      drop(boxed);
+    }));
+    assert!(res.is_err());
+  }
 }
