@@ -501,8 +501,8 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     self.inner.can_link_op(kind, link, has_next, uses_direct)
   }
 
-  fn supports_multishot_accept(&self) -> bool {
-    self.inner.supports_multishot_accept()
+  fn supports_multishot_accept(&self, direct: bool) -> bool {
+    self.inner.supports_multishot_accept(direct)
   }
 
   fn alloc_fixed_slot(&mut self) -> Option<u32> {
@@ -982,8 +982,8 @@ mod tests {
     fn supports_chains(&self) -> bool {
       self.chains
     }
-    fn supports_multishot_accept(&self) -> bool {
-      self.multishot
+    fn supports_multishot_accept(&self, direct: bool) -> bool {
+      if direct { self.multishot && self.direct } else { self.multishot }
     }
     fn alloc_fixed_slot(&mut self) -> Option<u32> {
       self.slot
@@ -1020,7 +1020,8 @@ mod tests {
       true,
       false,
     ));
-    assert!(io.backend().supports_multishot_accept());
+    assert!(io.backend().supports_multishot_accept(false));
+    assert!(io.backend().supports_multishot_accept(true));
     assert_eq!(io.backend_mut().alloc_fixed_slot(), Some(7));
     assert!(io.backend_mut().reserve_chain(3));
     io.backend_mut().release_fixed_slot(7);
@@ -1047,9 +1048,24 @@ mod tests {
       true,
       false,
     ));
-    assert!(!off.supports_multishot_accept());
+    assert!(!off.supports_multishot_accept(false));
+    assert!(!off.supports_multishot_accept(true));
     assert_eq!(off.alloc_fixed_slot(), None);
     assert!(!off.reserve_chain(3));
+
+    let mut os_only = Checked::new(CapsBackend {
+      direct: false,
+      chains: false,
+      multishot: true,
+      slot: None,
+      reserve: false,
+      refuse: false,
+      released: Vec::new(),
+      closed: Vec::new(),
+    });
+    os_only.init(2).unwrap();
+    assert!(os_only.supports_multishot_accept(false));
+    assert!(!os_only.supports_multishot_accept(true));
   }
 
   #[test]

@@ -353,6 +353,14 @@ pub fn accept(res: &impl AsDescriptor) -> Io<ops::Accept> {
   Io::from_op(ops::Accept::new(res.to_descriptor()))
 }
 
+/// Continuously accepts incoming connections into OS [`Resource`] handles,
+/// using `io_uring` multishot accept where supported and falling back to
+/// repeated [`accept`] calls elsewhere.
+#[inline]
+pub fn accept_multi(res: &impl AsDescriptor) -> IoStream<ops::AcceptMulti> {
+  IoStream::from_op(ops::AcceptMulti::new(res.to_descriptor()))
+}
+
 /// Accepts a single incoming connection into a ring-local [`DirectResource`]
 /// (falling back to an OS socket on backends without a fixed-file table).
 #[inline]

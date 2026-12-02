@@ -498,8 +498,8 @@ impl Lio {
   }
 
   #[inline]
-  pub(crate) fn supports_multishot_accept(&self) -> bool {
-    self.inner.borrow().io.backend().supports_multishot_accept()
+  pub(crate) fn supports_multishot_accept(&self, direct: bool) -> bool {
+    self.inner.borrow().io.backend().supports_multishot_accept(direct)
   }
 
   #[inline]
@@ -3872,8 +3872,9 @@ mod tests {
     fn supports_chains(&self) -> bool {
       self.0.borrow().chains
     }
-    fn supports_multishot_accept(&self) -> bool {
-      self.0.borrow().multishot
+    fn supports_multishot_accept(&self, direct: bool) -> bool {
+      let s = self.0.borrow();
+      if direct { s.multishot && s.direct } else { s.multishot }
     }
     fn alloc_fixed_slot(&mut self) -> Option<u32> {
       self.0.borrow().slot
@@ -3912,7 +3913,8 @@ mod tests {
       true,
       false,
     ));
-    assert!(lio.supports_multishot_accept());
+    assert!(lio.supports_multishot_accept(false));
+    assert!(lio.supports_multishot_accept(true));
     assert_eq!(lio.alloc_fixed_slot(), Some(7));
     assert!(lio.reserve_chain(3));
     lio.release_fixed_slot(7);
@@ -3924,10 +3926,14 @@ mod tests {
       let mut s = state.borrow_mut();
       s.direct = false;
       s.chains = false;
-      s.multishot = false;
+      s.multishot = true;
       s.slot = None;
       s.reserve = false;
     }
+    assert!(lio.supports_multishot_accept(false));
+    assert!(!lio.supports_multishot_accept(true));
+
+    state.borrow_mut().multishot = false;
     assert!(!lio.supports_direct_fds());
     assert!(!lio.supports_chains());
     assert!(!lio.can_link_op(
@@ -3936,7 +3942,8 @@ mod tests {
       true,
       false,
     ));
-    assert!(!lio.supports_multishot_accept());
+    assert!(!lio.supports_multishot_accept(false));
+    assert!(!lio.supports_multishot_accept(true));
     assert_eq!(lio.alloc_fixed_slot(), None);
     assert!(!lio.reserve_chain(3));
 
