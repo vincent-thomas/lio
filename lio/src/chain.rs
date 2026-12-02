@@ -22,12 +22,10 @@
 //!   `&fd` for operations inside the chain, and consumed by value with
 //!   [`.close(fd)`](Chain::close) or [`.keep(fd)`](Chain::keep).
 
-use std::cell::Cell;
 use std::ffi::CString;
 use std::io;
 use std::net::SocketAddr;
 use std::ptr::NonNull;
-use std::rc::Rc;
 use std::time::Duration;
 
 use crate::api::op::Completion;
@@ -41,7 +39,6 @@ use crate::backend::op::{
   SockProto, SockType, SocketAddrBuf, StatTarget, UnlinkKind, WriteFlags,
   socket_addr_from_buf, socket_addr_into_buf,
 };
-use crate::driver::WeakLio;
 use crate::model::{ChainPoll, Cx, Step, Ticket};
 use crate::registration::Regions;
 use crate::{BufResult, Initialized, IoBufMutVec, IoBufVec, IoSlicesMut};
@@ -233,6 +230,9 @@ impl ChainClose for DirectResource {
 // Fixed-file slot lifecycle & error helpers
 // ============================================================================
 
+const MAX_CHAIN_FDS: usize = 12;
+const SEQ_INLINE_FDS: usize = 4;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Disposition {
   Open,
@@ -240,60 +240,78 @@ enum Disposition {
   Kept,
 }
 
-/// Reference-counted guard for one fixed-file slot created inside a linked
-/// `io_uring` chain.
-///
-/// Every in-flight SQE in the chain that references this slot holds an
-/// `Rc<ChainSlotGuard>`, guaranteeing the slot is never closed or recycled
-/// while any kernel request still references it.
+struct FdDispositions {
+  items: [Disposition; MAX_CHAIN_FDS],
+  len: u8,
+}
+
+impl FdDispositions {
+  #[inline]
+  const fn new() -> Self {
+    Self { items: [Disposition::Open; MAX_CHAIN_FDS], len: 0 }
+  }
+
+  #[inline]
+  fn len(&self) -> usize {
+    usize::from(self.len)
+  }
+
+  #[inline]
+  fn push(&mut self, disp: Disposition) -> u16 {
+    let idx = usize::from(self.len);
+    assert!(idx < MAX_CHAIN_FDS);
+    self.items[idx] = disp;
+    self.len += 1;
+    idx as u16
+  }
+}
+
+impl std::ops::Index<usize> for FdDispositions {
+  type Output = Disposition;
+
+  #[inline]
+  fn index(&self, index: usize) -> &Self::Output {
+    assert!(index < usize::from(self.len));
+    &self.items[index]
+  }
+}
+
+impl std::ops::IndexMut<usize> for FdDispositions {
+  #[inline]
+  fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+    assert!(index < usize::from(self.len));
+    &mut self.items[index]
+  }
+}
+
 #[doc(hidden)]
-pub struct ChainSlotGuard {
-  slot: u32,
-  opened: Cell<bool>,
-  handled: Cell<bool>,
-  open_err: Cell<Option<i32>>,
-  lio: WeakLio,
+pub struct ChainSlots {
+  items: [Option<DirectResource>; MAX_CHAIN_FDS],
+  len: u8,
 }
 
-impl ChainSlotGuard {
-  fn new(slot: u32, lio: WeakLio) -> Rc<Self> {
-    Rc::new(Self {
-      slot,
-      opened: Cell::new(false),
-      handled: Cell::new(false),
-      open_err: Cell::new(None),
-      lio,
-    })
+impl ChainSlots {
+  #[inline]
+  fn new() -> Self {
+    Self { items: [const { None }; MAX_CHAIN_FDS], len: 0 }
   }
 
-  fn record_open(&self, done: &Completion) {
-    if done.result() >= 0 {
-      self.opened.set(true);
-    } else {
-      self.open_err.set(done.os_error().raw_os_error());
-    }
+  #[inline]
+  fn push(&mut self, direct: DirectResource) {
+    let idx = usize::from(self.len);
+    assert!(idx < MAX_CHAIN_FDS);
+    self.items[idx] = Some(direct);
+    self.len += 1;
   }
 
-  fn open_error(&self) -> io::Error {
-    match self.open_err.get() {
-      Some(code) => io::Error::from_raw_os_error(code),
-      None => cancelled_error(),
-    }
-  }
-}
-
-impl Drop for ChainSlotGuard {
-  fn drop(&mut self) {
-    if self.handled.get() {
-      return;
-    }
-    if let Some(lio) = self.lio.upgrade() {
-      if self.opened.get() {
-        lio.close_fixed_slot(self.slot);
-      } else {
-        lio.release_fixed_slot(self.slot);
-      }
-    }
+  #[inline]
+  fn get(&self, id: u16) -> &DirectResource {
+    let idx = usize::from(id);
+    assert!(idx < usize::from(self.len));
+    let Some(slot) = self.items[idx].as_ref() else {
+      unreachable!("chain fixed slot missing");
+    };
+    slot
   }
 }
 
@@ -347,21 +365,19 @@ fn filled<B: IoBufMutVec, R>(
   (result, buf)
 }
 
-/// Resolves a [`TargetRef`] for a linked `io_uring` SQE, returning
-/// `(guard_opt, external_opt, raw_fd, fixed_slot)`.
 fn resolve_linked(
   target: &TargetRef,
-  slots: &[Rc<ChainSlotGuard>],
-) -> (Option<Rc<ChainSlotGuard>>, Option<Descriptor>, Resource, Option<u32>) {
+  slots: &ChainSlots,
+) -> (Descriptor, Resource, Option<u32>) {
   match target {
     TargetRef::Chain(id) => {
-      let guard = Rc::clone(&slots[*id as usize]);
-      let slot = guard.slot;
-      (Some(guard), None, Resource::invalid(), Some(slot))
+      let direct = slots.get(*id).clone();
+      let slot = direct.fixed_slot();
+      (Descriptor::Direct(direct), Resource::invalid(), slot)
     }
     TargetRef::External(desc) => {
       let (fd, fixed) = desc.resource_for_op();
-      (None, Some(desc.clone()), fd, fixed)
+      (desc.clone(), fd, fixed)
     }
   }
 }
@@ -406,17 +422,57 @@ enum SeqFd {
   Consumed,
 }
 
+enum SeqFds {
+  Inline { items: [SeqFd; SEQ_INLINE_FDS], len: u8 },
+  Heap(Vec<SeqFd>),
+}
+
+impl SeqFds {
+  fn new(fd_count: usize) -> Self {
+    if fd_count <= SEQ_INLINE_FDS {
+      Self::Inline {
+        items: [const { SeqFd::Unopened }; SEQ_INLINE_FDS],
+        len: fd_count as u8,
+      }
+    } else {
+      let mut fds = Vec::with_capacity(fd_count);
+      fds.resize_with(fd_count, || SeqFd::Unopened);
+      Self::Heap(fds)
+    }
+  }
+}
+
+impl std::ops::Deref for SeqFds {
+  type Target = [SeqFd];
+
+  #[inline]
+  fn deref(&self) -> &[SeqFd] {
+    match self {
+      Self::Inline { items, len } => &items[..usize::from(*len)],
+      Self::Heap(vec) => vec.as_slice(),
+    }
+  }
+}
+
+impl std::ops::DerefMut for SeqFds {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut [SeqFd] {
+    match self {
+      Self::Inline { items, len } => &mut items[..usize::from(*len)],
+      Self::Heap(vec) => vec.as_mut_slice(),
+    }
+  }
+}
+
 #[doc(hidden)]
 pub struct SeqCtx {
-  fds: Vec<SeqFd>,
+  fds: SeqFds,
   failed: bool,
 }
 
 impl SeqCtx {
   fn new(fd_count: usize) -> Self {
-    let mut fds = Vec::with_capacity(fd_count);
-    fds.resize_with(fd_count, || SeqFd::Unopened);
-    Self { fds, failed: false }
+    Self { fds: SeqFds::new(fd_count), failed: false }
   }
 }
 
@@ -433,7 +489,7 @@ pub trait ChainStep: 'static {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     link: crate::backend::LinkFlag,
   ) -> Ticket<Self::Out>;
 
@@ -490,13 +546,13 @@ impl<B: IoBufMutVec> ChainStep for ReadStep<B> {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     link: crate::backend::LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (guard, ext, fd, fixed) = resolve_linked(&self.target, slots);
+    let (desc, fd, fixed) = resolve_linked(&self.target, slots);
     cx.submit_lending_direct(
-      (guard, ext, fd, Some(self.buf), self.offset, fixed, link),
-      |(_, _, fd, buf, offset, fixed, link),
+      (desc, fd, Some(self.buf), self.offset, fixed, link),
+      |(_, fd, buf, offset, fixed, link),
        regions: &mut Regions<RawBufMut<'static>>| {
         lend_writable(held(buf.as_mut()), regions, |ptr, len| {
           // SAFETY: buffer lives in the pinned lending payload until completion.
@@ -520,7 +576,7 @@ impl<B: IoBufMutVec> ChainStep for ReadStep<B> {
           }
         )
       },
-      |(_, _, _, buf, _, _, _), regions, done| {
+      |(_, _, buf, _, _, _), regions, done| {
         filled(held(buf.take()), regions, &done, |r| (r.ptr, r.len))
       },
     )
@@ -565,13 +621,13 @@ impl<B: IoBufVec + 'static> ChainStep for WriteStep<B> {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     link: crate::backend::LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (guard, ext, fd, fixed) = resolve_linked(&self.target, slots);
+    let (desc, fd, fixed) = resolve_linked(&self.target, slots);
     cx.submit_lending_direct(
-      (guard, ext, fd, Some(self.buf), self.offset, fixed, link),
-      |(_, _, fd, buf, offset, fixed, link),
+      (desc, fd, Some(self.buf), self.offset, fixed, link),
+      |(_, fd, buf, offset, fixed, link),
        regions: &mut Regions<RawBuf<'static>>| {
         let b = held(buf.as_ref());
         regions.lend((0..b.buf_count()).map(|i| {
@@ -599,7 +655,7 @@ impl<B: IoBufVec + 'static> ChainStep for WriteStep<B> {
           }
         )
       },
-      |(_, _, _, buf, _, _, _), _, done| (done.count(), held(buf.take())),
+      |(_, _, buf, _, _, _), _, done| (done.count(), held(buf.take())),
     )
   }
 
@@ -642,14 +698,13 @@ impl<B: IoBufMutVec> ChainStep for RecvStep<B> {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     link: crate::backend::LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (guard, ext, fd, fixed) = resolve_linked(&self.target, slots);
+    let (desc, fd, fixed) = resolve_linked(&self.target, slots);
     cx.submit_lending_direct(
-      (guard, ext, fd, Some(self.buf), self.flags, fixed, link),
-      |(_, _, fd, buf, flags, fixed, link),
-       regions: &mut Regions<MsgBufMut>| {
+      (desc, fd, Some(self.buf), self.flags, fixed, link),
+      |(_, fd, buf, flags, fixed, link), regions: &mut Regions<MsgBufMut>| {
         lend_writable(held(buf.as_mut()), regions, |ptr, len| {
           // SAFETY: buffer lives in the pinned lending payload until completion.
           unsafe { MsgBufMut::from_raw_parts(ptr, len) }
@@ -671,7 +726,7 @@ impl<B: IoBufMutVec> ChainStep for RecvStep<B> {
           }
         )
       },
-      |(_, _, _, buf, _, _, _), regions, done| {
+      |(_, _, buf, _, _, _), regions, done| {
         filled(held(buf.take()), regions, &done, |r| (r.ptr.as_ptr(), r.len))
       },
     )
@@ -716,13 +771,13 @@ impl<B: IoBufVec + 'static> ChainStep for SendStep<B> {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     link: crate::backend::LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (guard, ext, fd, fixed) = resolve_linked(&self.target, slots);
+    let (desc, fd, fixed) = resolve_linked(&self.target, slots);
     cx.submit_lending_direct(
-      (guard, ext, fd, Some(self.buf), self.flags, fixed, link),
-      |(_, _, fd, buf, flags, fixed, link), regions: &mut Regions<MsgBuf>| {
+      (desc, fd, Some(self.buf), self.flags, fixed, link),
+      |(_, fd, buf, flags, fixed, link), regions: &mut Regions<MsgBuf>| {
         let b = held(buf.as_ref());
         regions.lend((0..b.buf_count()).map(|i| MsgBuf::from_slice(b.buf(i))));
         let lent = regions.lent_or(|| {
@@ -742,7 +797,7 @@ impl<B: IoBufVec + 'static> ChainStep for SendStep<B> {
           }
         )
       },
-      |(_, _, _, buf, _, _, _), _, done| (done.count(), held(buf.take())),
+      |(_, _, buf, _, _, _), _, done| (done.count(), held(buf.take())),
     )
   }
 
@@ -814,34 +869,33 @@ impl ChainStep for StatusOp {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     link: crate::backend::LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (guard, ext, op, fixed) = match self {
+    let (desc, op, fixed) = match self {
       StatusOp::Fsync { target, data_only } => {
-        let (g, e, fd, fixed) = resolve_linked(&target, slots);
-        (g, e, Op::Fsync { fd, data_only }, fixed)
+        let (d, fd, fixed) = resolve_linked(&target, slots);
+        (Some(d), Op::Fsync { fd, data_only }, fixed)
       }
       StatusOp::Ftruncate { target, len } => {
-        let (g, e, fd, fixed) = resolve_linked(&target, slots);
-        (g, e, Op::Ftruncate { fd, len }, fixed)
+        let (d, fd, fixed) = resolve_linked(&target, slots);
+        (Some(d), Op::Ftruncate { fd, len }, fixed)
       }
       StatusOp::Connect { target, addr } => {
-        let (g, e, fd, fixed) = resolve_linked(&target, slots);
-        (g, e, Op::Connect { fd, addr }, fixed)
+        let (d, fd, fixed) = resolve_linked(&target, slots);
+        (Some(d), Op::Connect { fd, addr }, fixed)
       }
       StatusOp::Shutdown { target, how } => {
-        let (g, e, fd, fixed) = resolve_linked(&target, slots);
-        (g, e, Op::Shutdown { fd, how }, fixed)
+        let (d, fd, fixed) = resolve_linked(&target, slots);
+        (Some(d), Op::Shutdown { fd, how }, fixed)
       }
       StatusOp::UnlinkAt { dir, path, kind } => {
-        (None, None, Op::UnlinkAt { dir_fd: dir, path, kind }, None)
+        (None, Op::UnlinkAt { dir_fd: dir, path, kind }, None)
       }
       StatusOp::MkdirAt { dir, path, mode } => {
-        (None, None, Op::MkdirAt { dir_fd: dir, path, mode }, None)
+        (None, Op::MkdirAt { dir_fd: dir, path, mode }, None)
       }
       StatusOp::RenameAt { old_dir, old_path, new_dir, new_path } => (
-        None,
         None,
         Op::RenameAt {
           old_dir_fd: old_dir,
@@ -853,8 +907,8 @@ impl ChainStep for StatusOp {
       ),
     };
     cx.submit(
-      (guard, ext, Some(op), fixed, link),
-      |(_, _, op, fixed, link)| {
+      (desc, Some(op), fixed, link),
+      |(_, op, fixed, link)| {
         action_io_hinted!(
           held(op.take()),
           SubmitHints {
@@ -966,24 +1020,21 @@ impl ChainStep for StatStep {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     link: crate::backend::LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (guard, ext, target, fixed) = match self {
+    let (desc, target, fixed) = match self {
       StatStep::Fd(target) => {
-        let (g, e, fd, fixed) = resolve_linked(&target, slots);
-        (g, e, StatTarget::Fd { fd }, fixed)
+        let (d, fd, fixed) = resolve_linked(&target, slots);
+        (Some(d), StatTarget::Fd { fd }, fixed)
       }
-      StatStep::Path { dir, path, follow_symlinks } => (
-        None,
-        None,
-        StatTarget::Path { dir_fd: dir, path, follow_symlinks },
-        None,
-      ),
+      StatStep::Path { dir, path, follow_symlinks } => {
+        (None, StatTarget::Path { dir_fd: dir, path, follow_symlinks }, None)
+      }
     };
     cx.submit(
-      (guard, ext, Some(target), FileStat::zeroed(), fixed, link),
-      |(_, _, target, out, fixed, link)| {
+      (desc, Some(target), FileStat::zeroed(), fixed, link),
+      |(_, target, out, fixed, link)| {
         action_io_hinted!(
           Op::Stat { target: held(target.take()), out: NonNull::from(out) },
           SubmitHints {
@@ -994,7 +1045,7 @@ impl ChainStep for StatStep {
           }
         )
       },
-      |(_, _, _, out, _, _), done| done.status().map(|()| *out),
+      |(_, _, out, _, _), done| done.status().map(|()| *out),
     )
   }
 
@@ -1075,11 +1126,11 @@ impl ChainStep for OpenAtStep {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     link: crate::backend::LinkFlag,
   ) -> Ticket<Self::Out> {
-    let target_guard = Rc::clone(&slots[self.fd_id as usize]);
-    let target_slot = target_guard.slot;
+    let target_direct = slots.get(self.fd_id).clone();
+    let target_slot = target_direct.fixed_slot();
     let op = Op::OpenAt {
       dir_fd: self.dir,
       path: self.path,
@@ -1087,20 +1138,20 @@ impl ChainStep for OpenAtStep {
       mode: self.mode,
     };
     cx.submit(
-      (target_guard, Some(op), target_slot, link),
+      (target_direct, Some(op), target_slot, link),
       |(_, op, target_slot, link)| {
         action_io_hinted!(
           held(op.take()),
           SubmitHints {
-            target_slot: Some(*target_slot),
+            target_slot: *target_slot,
             link: *link,
             chained: true,
             ..SubmitHints::default()
           }
         )
       },
-      |(target_guard, _, _, _), done| {
-        target_guard.record_open(&done);
+      |(target_direct, _, _, _), done| {
+        target_direct.record_chain_open(&done);
         done.status()
       },
     )
@@ -1143,38 +1194,37 @@ impl ChainStep for AcceptStep {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     link: crate::backend::LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (l_guard, l_ext, fd, fixed_l) = resolve_linked(&self.listener, slots);
-    let target_guard = Rc::clone(&slots[self.fd_id as usize]);
-    let target_slot = target_guard.slot;
+    let (l_desc, fd, fixed_l) = resolve_linked(&self.listener, slots);
+    let target_direct = slots.get(self.fd_id).clone();
+    let target_slot = target_direct.fixed_slot();
     cx.submit(
       (
-        l_guard,
-        l_ext,
+        l_desc,
         fd,
-        target_guard,
+        target_direct,
         SocketAddrBuf::unspecified(),
         fixed_l,
         target_slot,
         link,
       ),
-      |(_, _, fd, _, addr, fixed_l, target_slot, link)| {
+      |(_, fd, _, addr, fixed_l, target_slot, link)| {
         // SAFETY: `fd` lives in the pinned payload until completion.
         let alias = unsafe { fd.alias() };
         action_lent_hinted!(
           Op::Accept { fd: alias, addr: NonNull::from(addr) },
           SubmitHints {
             fixed_fd: *fixed_l,
-            target_slot: Some(*target_slot),
+            target_slot: *target_slot,
             link: *link,
             chained: true,
           }
         )
       },
-      |(_, _, _, target_guard, addr, _, _, _), done| {
-        target_guard.record_open(&done);
+      |(_, _, target_direct, addr, _, _, _), done| {
+        target_direct.record_chain_open(&done);
         done.status()?;
         socket_addr_from_buf(addr).map_err(|_| {
           io::Error::new(io::ErrorKind::Unsupported, "not an IP socket address")
@@ -1222,27 +1272,27 @@ impl ChainStep for SocketStep {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     link: crate::backend::LinkFlag,
   ) -> Ticket<Self::Out> {
-    let target_guard = Rc::clone(&slots[self.fd_id as usize]);
-    let target_slot = target_guard.slot;
+    let target_direct = slots.get(self.fd_id).clone();
+    let target_slot = target_direct.fixed_slot();
     let op = Op::Socket { domain: self.domain, ty: self.ty, proto: self.proto };
     cx.submit(
-      (target_guard, Some(op), target_slot, link),
+      (target_direct, Some(op), target_slot, link),
       |(_, op, target_slot, link)| {
         action_io_hinted!(
           held(op.take()),
           SubmitHints {
-            target_slot: Some(*target_slot),
+            target_slot: *target_slot,
             link: *link,
             chained: true,
             ..SubmitHints::default()
           }
         )
       },
-      |(target_guard, _, _, _), done| {
-        target_guard.record_open(&done);
+      |(target_direct, _, _, _), done| {
+        target_direct.record_chain_open(&done);
         done.status()
       },
     )
@@ -1310,7 +1360,7 @@ pub trait ChainNode: 'static {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     has_next: bool,
   ) -> Self::Linked;
 
@@ -1365,7 +1415,7 @@ impl ChainNode for EmptyNode {
   fn submit_linked(
     self,
     _cx: &mut Cx<'_>,
-    _slots: &[Rc<ChainSlotGuard>],
+    _slots: &ChainSlots,
     _has_next: bool,
   ) -> Self::Linked {
     EmptyNode
@@ -1569,7 +1619,7 @@ where
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     has_next: bool,
   ) -> Self::Linked {
     let prev = self.prev.submit_linked(cx, slots, true);
@@ -1884,7 +1934,7 @@ where
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     has_next: bool,
   ) -> Self::Linked {
     let prev = self.prev.submit_linked(cx, slots, true);
@@ -2009,15 +2059,17 @@ impl<P: SeqNode> SeqNode for CloseSeq<P> {
 fn submit_close_target_linked(
   cx: &mut Cx<'_>,
   target: CloseTarget,
-  slots: &[Rc<ChainSlotGuard>],
+  slots: &ChainSlots,
   edge: crate::backend::LinkFlag,
 ) -> Ticket<io::Result<()>> {
   match target {
     CloseTarget::Chain(id) => {
-      let guard = Rc::clone(&slots[id as usize]);
-      let slot = guard.slot;
+      let direct = slots.get(id).clone();
+      let Some(slot) = direct.fixed_slot() else {
+        unreachable!("chain close target must be fixed slot");
+      };
       cx.submit(
-        (guard, slot, edge),
+        (direct, slot, edge),
         |(_, slot, edge)| {
           action_io_hinted!(
             Op::CloseDirect { slot: *slot },
@@ -2028,13 +2080,8 @@ fn submit_close_target_linked(
             }
           )
         },
-        |(guard, slot, _), done| {
-          if done.result() >= 0 || !guard.opened.get() {
-            guard.handled.set(true);
-            if let Some(lio) = guard.lio.upgrade() {
-              lio.release_fixed_slot(*slot);
-            }
-          }
+        |(direct, _, _), done| {
+          direct.finish_chain_close(&done);
           done.status()
         },
       )
@@ -2096,7 +2143,7 @@ impl<Prev: ChainNode> ChainNode for CloseNode<Prev> {
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     has_next: bool,
   ) -> Self::Linked {
     if !self.active {
@@ -2151,7 +2198,7 @@ pub struct KeepNode<Prev> {
 #[doc(hidden)]
 pub struct KeepLinked<P> {
   prev: P,
-  guard: Option<Rc<ChainSlotGuard>>,
+  direct: Option<DirectResource>,
 }
 
 impl<P> LinkedNode for KeepLinked<P>
@@ -2166,14 +2213,8 @@ where
       Step::Done(out) => out,
       Step::Pending => return Step::Pending,
     };
-    let guard = held(self.guard.take());
-    let kept = if guard.opened.get() {
-      guard.handled.set(true);
-      Ok(DirectResource::from_fixed_slot(guard.slot, guard.lio.clone()))
-    } else {
-      Err(guard.open_error())
-    };
-    Step::Done(prev_out.append(kept))
+    let direct = held(self.direct.take());
+    Step::Done(prev_out.append(direct.into_kept()))
   }
 }
 
@@ -2229,12 +2270,12 @@ where
   fn submit_linked(
     self,
     cx: &mut Cx<'_>,
-    slots: &[Rc<ChainSlotGuard>],
+    slots: &ChainSlots,
     has_next: bool,
   ) -> Self::Linked {
-    let guard = Rc::clone(&slots[self.fd_id as usize]);
+    let direct = slots.get(self.fd_id).clone();
     let prev = self.prev.submit_linked(cx, slots, has_next);
-    KeepLinked { prev, guard: Some(guard) }
+    KeepLinked { prev, direct: Some(direct) }
   }
 
   fn into_seq(self, has_next: bool) -> Self::Seq {
@@ -2260,7 +2301,6 @@ where
 
 struct LinkedRunner<L> {
   node: L,
-  _slots: Vec<Rc<ChainSlotGuard>>,
 }
 
 impl<L> ChainPoll<<L::Out as ChainOutput>::Final> for LinkedRunner<L>
@@ -2310,7 +2350,7 @@ where
 pub struct Chain<'b, 'a, N> {
   cx: &'b mut Cx<'a>,
   node: N,
-  fds: Vec<Disposition>,
+  fds: FdDispositions,
 }
 
 impl<'a> Cx<'a> {
@@ -2321,7 +2361,7 @@ impl<'a> Cx<'a> {
   /// the flat tuple of step results.
   #[inline]
   pub fn chain<'b>(&'b mut self) -> Chain<'b, 'a, EmptyNode> {
-    Chain { cx: self, node: EmptyNode, fds: Vec::new() }
+    Chain { cx: self, node: EmptyNode, fds: FdDispositions::new() }
   }
 }
 
@@ -2663,8 +2703,7 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
       Chain<'b, 'a, CreateNode<N, OpenAtStep>>,
     ) -> Chain<'b, 'a, N2>,
   {
-    let fd_id = self.fds.len() as u16;
-    self.fds.push(Disposition::Open);
+    let fd_id = self.fds.push(Disposition::Open);
     let inner = Chain {
       cx: self.cx,
       node: CreateNode {
@@ -2720,8 +2759,7 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
       Chain<'b, 'a, CreateNode<N, AcceptStep>>,
     ) -> Chain<'b, 'a, N2>,
   {
-    let fd_id = self.fds.len() as u16;
-    self.fds.push(Disposition::Open);
+    let fd_id = self.fds.push(Disposition::Open);
     let inner = Chain {
       cx: self.cx,
       node: CreateNode {
@@ -2773,8 +2811,7 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
       Chain<'b, 'a, CreateNode<N, SocketStep>>,
     ) -> Chain<'b, 'a, N2>,
   {
-    let fd_id = self.fds.len() as u16;
-    self.fds.push(Disposition::Open);
+    let fd_id = self.fds.push(Disposition::Open);
     let inner = Chain {
       cx: self.cx,
       node: CreateNode {
@@ -2867,35 +2904,35 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
       && self.cx.lio().reserve_chain(op_count);
 
     if can_link {
-      let weak_lio = self.cx.lio().downgrade();
-      let mut slots = Vec::with_capacity(fd_count);
+      let mut slots = ChainSlots::new();
       let mut all_alloc = true;
-      for _ in 0..fd_count {
-        if let Some(slot) = self.cx.lio().alloc_fixed_slot() {
-          slots.push(ChainSlotGuard::new(slot, weak_lio.clone()));
-        } else {
-          all_alloc = false;
-          break;
+      if fd_count > 0 {
+        let weak_lio = self.cx.lio().downgrade();
+        for _ in 0..fd_count {
+          if let Some(slot) = self.cx.lio().alloc_fixed_slot() {
+            slots
+              .push(DirectResource::pending_chain_slot(slot, weak_lio.clone()));
+          } else {
+            all_alloc = false;
+            break;
+          }
         }
       }
       if all_alloc {
         let linked = self.node.submit_linked(self.cx, &slots, false);
-        return Ticket::from_chain(Box::new(LinkedRunner {
-          node: linked,
-          _slots: slots,
-        }));
+        return Ticket::from_chain(
+          self.cx.lio(),
+          LinkedRunner { node: linked },
+        );
       }
-      // Drop partially allocated guards -> releases fixed slots cleanly.
       drop(slots);
     }
 
-    // Portable sequential fallback (also handles empty chains cleanly).
     let seq = self.node.into_seq(false);
     let mut runner = SeqRunner { node: seq, seq: SeqCtx::new(fd_count) };
-    // Start the first step immediately so the model is woken on completion.
     match runner.poll_chain(self.cx) {
       Step::Done(out) => Ticket::done(out),
-      Step::Pending => Ticket::from_chain(Box::new(runner)),
+      Step::Pending => Ticket::from_chain(self.cx.lio(), runner),
     }
   }
 }
