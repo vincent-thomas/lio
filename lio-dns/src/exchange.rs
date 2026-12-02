@@ -34,6 +34,7 @@ type TcpChainOut = (
   io::Result<()>,
   io::Result<()>,
   BufResult<usize, Vec<u8>>,
+  BufResult<usize, Vec<u8>>,
   io::Result<DirectResource>,
 );
 
@@ -184,7 +185,10 @@ impl Exchange {
     let ticket = cx
       .chain()
       .socket(domain(server), SockType::STREAM, SockProto::TCP, |sock, c| {
-        c.connect(&sock, server).send(&sock, framed, None).keep(sock)
+        c.connect(&sock, server)
+          .send(&sock, framed, None)
+          .recv(&sock, Vec::with_capacity(TCP_RECV), None)
+          .keep(sock)
       })
       .submit();
     Advance::Next(State::TcpChain { ticket, timer: api::sleep(self.timeout) })
@@ -235,8 +239,13 @@ impl Exchange {
     timer: Io<ops::Sleep>,
     cx: &mut Cx<'_>,
   ) -> Advance {
-    let Step::Done((sock_res, conn_res, (send_res, rest), kept)) =
-      ticket.poll(cx)
+    let Step::Done((
+      sock_res,
+      conn_res,
+      (send_res, mut rest),
+      (recv_res, buf),
+      kept,
+    )) = ticket.poll(cx)
     else {
       return poll_tcp_timer(timer, cx, |timer| State::TcpChain {
         ticket,
@@ -250,7 +259,16 @@ impl Exchange {
       Ok(socket) => socket,
       Err(err) => return Advance::Done(Err(Error::Io(err))),
     };
-    handle_tcp_send(socket, send_res, rest, timer)
+    match send_res {
+      Ok(0) => Advance::Done(Err(Error::Io(io::ErrorKind::WriteZero.into()))),
+      Ok(sent) if sent < rest.len() => {
+        rest.drain(..sent);
+        let send = api::send(&socket, rest, None);
+        Advance::Next(State::TcpSend { socket, send, timer })
+      }
+      Ok(_) => self.handle_tcp_recv(socket, recv_res, buf, Vec::new(), timer),
+      Err(err) => Advance::Done(Err(Error::Io(err))),
+    }
   }
 
   fn advance_tcp_send(
@@ -274,11 +292,11 @@ impl Exchange {
     &self,
     socket: DirectResource,
     mut recv: Io<ops::Recv<Vec<u8>>>,
-    mut got: Vec<u8>,
+    got: Vec<u8>,
     timer: Io<ops::Sleep>,
     cx: &mut Cx<'_>,
   ) -> Advance {
-    let Step::Done((result, mut buf)) = recv.poll(cx) else {
+    let Step::Done((result, buf)) = recv.poll(cx) else {
       return poll_tcp_timer(timer, cx, |timer| State::TcpRecv {
         socket,
         recv,
@@ -286,22 +304,43 @@ impl Exchange {
         timer,
       });
     };
-    match result {
+    self.handle_tcp_recv(socket, result, buf, got, timer)
+  }
+
+  fn handle_tcp_recv(
+    &self,
+    socket: DirectResource,
+    result: io::Result<usize>,
+    mut buf: Vec<u8>,
+    mut got: Vec<u8>,
+    timer: Io<ops::Sleep>,
+  ) -> Advance {
+    let len = match result {
       Ok(0) => {
         return Advance::Done(Err(Error::Io(
           io::ErrorKind::UnexpectedEof.into(),
         )));
       }
-      Ok(len) => got.extend_from_slice(buf.get(..len).unwrap_or(&buf)),
+      Ok(len) => len,
       Err(err) => return Advance::Done(Err(Error::Io(err))),
-    }
-    let framed = match got.as_slice() {
+    };
+    let chunk = buf.get(..len).unwrap_or(&buf);
+    let data = if got.is_empty() {
+      chunk
+    } else {
+      got.extend_from_slice(chunk);
+      got.as_slice()
+    };
+    let framed = match data {
       [hi, lo, rest @ ..] => {
         rest.get(..usize::from(u16::from_be_bytes([*hi, *lo])))
       }
       _ => None,
     };
     let Some(framed) = framed else {
+      if got.is_empty() {
+        got.extend_from_slice(chunk);
+      }
       buf.clear();
       let recv = api::recv(&socket, buf, None);
       return Advance::Next(State::TcpRecv { socket, recv, got, timer });

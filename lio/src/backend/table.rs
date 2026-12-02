@@ -502,6 +502,8 @@ pub enum LinkFlag {
 pub enum ChainOpKind {
   /// Standard file, socket, or descriptor-creating operation.
   Io,
+  /// Socket send (`IORING_OP_SEND` / `IORING_OP_SENDMSG`).
+  Send,
   /// Path-based filesystem mutation (`unlinkat`, `mkdirat`, `renameat`).
   FsPath,
   /// Metadata query (`fstat`, `statat`).

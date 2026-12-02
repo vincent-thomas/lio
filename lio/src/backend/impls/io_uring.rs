@@ -497,7 +497,7 @@ impl LoweredState {
         }
         Op::Send { fd, flags, .. } => {
           Send::new(IoUring::sqe_fd(fd, hints), ptr.as_ptr(), len)
-            .flags(crate::backend::native::send_flags(*flags))
+            .flags(IoUring::send_sqe_flags(*flags, hints))
             .build()
         }
         _ => unreachable!("single message requires send/recv op"),
@@ -732,6 +732,7 @@ pub struct IoUring {
   single_socket: bool,
   single_rw: bool,
   ftruncate_supported: bool,
+  send_waitall_supported: bool,
   deferred_completions: bool,
   /// Ring-local fixed-file slot allocator and kernel alloc range.
   fixed: FixedFiles,
@@ -1617,6 +1618,20 @@ impl IoUring {
     }
   }
 
+  #[inline]
+  fn send_sqe_flags(
+    flags: crate::backend::op::SendFlags,
+    hints: SubmitHints,
+  ) -> i32 {
+    let mut os_flags = crate::backend::native::send_flags(flags);
+    // Soft-linked sends use MSG_WAITALL so io_uring completes the full write
+    // or fails the link on a short send, matching SeqRunner's breaks_soft_link.
+    if matches!(hints.link, LinkFlag::Soft) {
+      os_flags |= libc::MSG_WAITALL;
+    }
+    os_flags
+  }
+
   fn create_msg_entry(
     op: &Op,
     hints: SubmitHints,
@@ -1631,7 +1646,7 @@ impl IoUring {
       .build(),
       Op::Send { fd, flags, .. } => {
         SendMsg::new(Self::sqe_fd(fd, hints), &native_msg.hdr)
-          .flags(crate::backend::native::send_flags(*flags) as u32)
+          .flags(Self::send_sqe_flags(*flags, hints) as u32)
           .build()
       }
       _ => unreachable!("msg entry requires recv/send op"),
@@ -2248,6 +2263,9 @@ impl IoBackend for IoUring {
     self.single_socket = ring.supports_opcodes(&[Send::CODE, Recv::CODE]);
     self.single_rw = ring.supports_opcodes(&[Read::CODE, Write::CODE]);
     self.ftruncate_supported = ring.supports_opcodes(&[Ftruncate::CODE]);
+    // MSG_WAITALL short-send link failure landed in Linux 5.18; IORING_OP_SOCKET
+    // landed in 5.19 and serves as a probeable floor.
+    self.send_waitall_supported = ring.supports_opcodes(&[Socket::CODE]);
     self.fixed.init(&mut ring, cap);
     self.ring = Some(ring);
     self.needs_submit = false;
@@ -2408,6 +2426,10 @@ impl IoBackend for IoUring {
     }
     match kind {
       ChainOpKind::Io => true,
+      ChainOpKind::Send => {
+        !(has_next && matches!(link, LinkFlag::Soft))
+          || self.send_waitall_supported
+      }
       // Linux 6.12's `io_uring/fs.c` (`io_unlinkat`, `io_mkdirat`,
       // `io_renameat`) does not set `REQ_F_FAIL` on error, so an outgoing
       // soft link (`IOSQE_IO_LINK`) would fail to cancel the successor.
