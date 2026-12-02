@@ -733,6 +733,8 @@ pub struct IoUring {
   single_rw: bool,
   ftruncate_supported: bool,
   send_waitall_supported: bool,
+  bind_supported: bool,
+  listen_supported: bool,
   deferred_completions: bool,
   /// Ring-local fixed-file slot allocator and kernel alloc range.
   fixed: FixedFiles,
@@ -1777,6 +1779,27 @@ impl IoUring {
     })
   }
 
+  fn net_here(op: &Op) -> Option<isize> {
+    Some(match op {
+      Op::Socket { domain, ty, proto } => {
+        let (domain, ty, proto) =
+          crate::backend::impls::sockaddr::socket_to_raw(*domain, *ty, *proto)
+            .ok()?;
+        syscall!(raw socket(domain, ty | libc::SOCK_CLOEXEC, proto))
+      }
+      Op::Bind { fd, addr } => {
+        let (storage, len) =
+          crate::backend::impls::sockaddr::socket_addr_buf_to_storage(addr)
+            .ok()?;
+        syscall!(raw bind(fd.as_raw_fd(), (&raw const storage).cast(), len))
+      }
+      Op::Listen { fd, backlog } => {
+        syscall!(raw listen(fd.as_raw_fd(), *backlog))
+      }
+      _ => return None,
+    })
+  }
+
   /// Makes the operation's system call on this thread, in a form that
   /// cannot wait, and returns its result if it had one.
   ///
@@ -1884,6 +1907,9 @@ impl IoUring {
       if let Op::OpenAt { .. } = op {
         tries.opened(result, false);
       }
+      return Some(result);
+    }
+    if let Some(result) = Self::net_here(op) {
       return Some(result);
     }
     Self::try_here(tries, op, lowered)
@@ -2226,6 +2252,9 @@ impl IoBackend for IoUring {
       | Op::LinkAt { .. } => {
         Self::here(&mut self.tries, op, LoweredState::Path)
       }
+      Op::Socket { .. } | Op::Bind { .. } | Op::Listen { .. } => {
+        Self::net_here(op)
+      }
       // What `start` performs with a system call of its own, which never
       // goes on the ring.
       Op::ReadDir { .. } | Op::ReadlinkAt { .. } | Op::GetCwd { .. } => {
@@ -2266,6 +2295,8 @@ impl IoBackend for IoUring {
     // MSG_WAITALL short-send link failure landed in Linux 5.18; IORING_OP_SOCKET
     // landed in 5.19 and serves as a probeable floor.
     self.send_waitall_supported = ring.supports_opcodes(&[Socket::CODE]);
+    self.bind_supported = ring.supports_opcodes(&[Bind::CODE]);
+    self.listen_supported = ring.supports_opcodes(&[Listen::CODE]);
     self.fixed.init(&mut ring, cap);
     self.ring = Some(ring);
     self.needs_submit = false;
@@ -2439,6 +2470,8 @@ impl IoBackend for IoUring {
       ChainOpKind::Stat => {
         !uses_direct && !(has_next && matches!(link, LinkFlag::Soft))
       }
+      ChainOpKind::Bind => self.bind_supported,
+      ChainOpKind::Listen => self.listen_supported,
     }
   }
 

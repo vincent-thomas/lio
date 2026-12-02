@@ -852,8 +852,6 @@ impl<B: IoBufVec + 'static> ChainStep for SendStep<B> {
   }
 }
 
-// --- Status steps (Fsync, Ftruncate, Connect, Shutdown, UnlinkAt, MkdirAt, RenameAt) ---
-
 #[doc(hidden)]
 pub enum StatusOp {
   Fsync {
@@ -867,6 +865,14 @@ pub enum StatusOp {
   Connect {
     target: TargetRef,
     addr: SocketAddrBuf,
+  },
+  Bind {
+    target: TargetRef,
+    addr: SocketAddrBuf,
+  },
+  Listen {
+    target: TargetRef,
+    backlog: i32,
   },
   Shutdown {
     target: TargetRef,
@@ -911,6 +917,14 @@ impl ChainStep for StatusOp {
       StatusOp::Connect { target, addr } => {
         let (d, fd, fixed) = resolve_linked(&target, slots);
         (Some(d), Op::Connect { fd, addr }, fixed)
+      }
+      StatusOp::Bind { target, addr } => {
+        let (d, fd, fixed) = resolve_linked(&target, slots);
+        (Some(d), Op::Bind { fd, addr }, fixed)
+      }
+      StatusOp::Listen { target, backlog } => {
+        let (d, fd, fixed) = resolve_linked(&target, slots);
+        (Some(d), Op::Listen { fd, backlog }, fixed)
       }
       StatusOp::Shutdown { target, how } => {
         let (d, fd, fixed) = resolve_linked(&target, slots);
@@ -974,6 +988,18 @@ impl ChainStep for StatusOp {
         };
         Ok(cx.connect(desc, addr))
       }
+      StatusOp::Bind { target, addr } => {
+        let Some(desc) = resolve_seq(&target, &seq.fds) else {
+          return Err(Err(cancelled_error()));
+        };
+        Ok(cx.bind(desc, addr))
+      }
+      StatusOp::Listen { target, backlog } => {
+        let Some(desc) = resolve_seq(&target, &seq.fds) else {
+          return Err(Err(cancelled_error()));
+        };
+        Ok(cx.listen(desc, backlog))
+      }
       StatusOp::Shutdown { target, how } => {
         let Some(desc) = resolve_seq(&target, &seq.fds) else {
           return Err(Err(cancelled_error()));
@@ -1027,6 +1053,8 @@ impl ChainStep for StatusOp {
       StatusOp::UnlinkAt { .. }
       | StatusOp::MkdirAt { .. }
       | StatusOp::RenameAt { .. } => crate::backend::ChainOpKind::FsPath,
+      StatusOp::Bind { .. } => crate::backend::ChainOpKind::Bind,
+      StatusOp::Listen { .. } => crate::backend::ChainOpKind::Listen,
       _ => crate::backend::ChainOpKind::Io,
     };
     lio.can_link_op(kind, link, has_next, false)
@@ -2602,6 +2630,35 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
     })
   }
 
+  #[inline]
+  pub fn bind(
+    self,
+    fd: &impl ChainTarget,
+    addr: SocketAddr,
+  ) -> Chain<'b, 'a, StepNode<N, StatusOp>>
+  where
+    N::Out: TupleAppend<io::Result<()>>,
+    <N::Out as TupleAppend<io::Result<()>>>::Output: 'static,
+  {
+    self.push_step(StatusOp::Bind {
+      target: fd.to_chain_target(),
+      addr: socket_addr_into_buf(addr),
+    })
+  }
+
+  #[inline]
+  pub fn listen(
+    self,
+    fd: &impl ChainTarget,
+    backlog: i32,
+  ) -> Chain<'b, 'a, StepNode<N, StatusOp>>
+  where
+    N::Out: TupleAppend<io::Result<()>>,
+    <N::Out as TupleAppend<io::Result<()>>>::Output: 'static,
+  {
+    self.push_step(StatusOp::Listen { target: fd.to_chain_target(), backlog })
+  }
+
   /// Shuts down part or all of socket `fd`.
   #[inline]
   pub fn shutdown(
@@ -3165,5 +3222,323 @@ mod tests {
     let ((w1, _), (w2, _)) = out.borrow_mut().take().unwrap();
     assert_eq!(w1.unwrap(), 6);
     assert_eq!(w2.unwrap(), 2);
+  }
+}
+
+#[cfg(test)]
+mod bind_listen_tests {
+  use super::*;
+  use crate::backend::{
+    ChainOpKind, Done, IoBackend, LinkFlag, OpKey, Queued, Started, SubmitHints,
+  };
+  use crate::model::OpModel;
+  use bumpalo::Bump;
+  use std::cell::RefCell;
+  use std::rc::Rc;
+
+  #[derive(Debug, PartialEq, Eq)]
+  enum RecordedOp {
+    Socket,
+    Bind(SocketAddr),
+    Listen(i32),
+    CloseDirect(u32),
+  }
+
+  struct MockState {
+    chains: bool,
+    next_slot: u32,
+    submitted: Vec<(OpKey, RecordedOp, SubmitHints)>,
+    completions: Vec<(OpKey, isize, bool)>,
+    released: Vec<u32>,
+    closed: Vec<u32>,
+  }
+
+  struct MockBackend(Rc<RefCell<MockState>>);
+
+  impl IoBackend for MockBackend {
+    fn init(&mut self, _: usize) -> io::Result<()> {
+      Ok(())
+    }
+    fn resource_close(&self) -> crate::api::resource::ResourceClose {
+      crate::api::resource::ResourceClose::noop()
+    }
+    fn start(
+      &mut self,
+      op: Queued<'_>,
+      bump: &mut Bump,
+      done: &mut Done<'_>,
+    ) -> Started {
+      self.start_hinted(op, SubmitHints::default(), bump, done)
+    }
+    fn start_hinted(
+      &mut self,
+      op: Queued<'_>,
+      hints: SubmitHints,
+      _: &mut Bump,
+      _: &mut Done<'_>,
+    ) -> Started {
+      let (started, key, op) = op.begin();
+      let kind = match op {
+        Op::Socket { .. } => RecordedOp::Socket,
+        Op::Bind { addr, .. } => {
+          RecordedOp::Bind(socket_addr_from_buf(addr).unwrap())
+        }
+        Op::Listen { backlog, .. } => RecordedOp::Listen(*backlog),
+        Op::CloseDirect { slot } => RecordedOp::CloseDirect(*slot),
+        other => panic!("unexpected op: {other:?}"),
+      };
+      self.0.borrow_mut().submitted.push((key, kind, hints));
+      started
+    }
+    fn cancel(&mut self, _: OpKey, _: &mut Done<'_>) {}
+    fn wait(
+      &mut self,
+      _: Option<Duration>,
+      done: &mut Done<'_>,
+    ) -> io::Result<()> {
+      let items = std::mem::take(&mut self.0.borrow_mut().completions);
+      for (key, res, cancelled) in items {
+        // SAFETY: mock ops borrow no caller memory.
+        unsafe {
+          if cancelled {
+            done.cancelled(key, res);
+          } else {
+            done.complete(key, res);
+          }
+        }
+      }
+      Ok(())
+    }
+    fn supports_direct_fds(&self) -> bool {
+      self.0.borrow().chains
+    }
+    fn supports_chains(&self) -> bool {
+      self.0.borrow().chains
+    }
+    fn can_link_op(
+      &self,
+      _: ChainOpKind,
+      _: LinkFlag,
+      _: bool,
+      _: bool,
+    ) -> bool {
+      self.0.borrow().chains
+    }
+    fn alloc_fixed_slot(&mut self) -> Option<u32> {
+      let mut state = self.0.borrow_mut();
+      let slot = state.next_slot;
+      state.next_slot += 1;
+      Some(slot)
+    }
+    fn release_fixed_slot(&mut self, slot: u32) {
+      self.0.borrow_mut().released.push(slot);
+    }
+    fn close_fixed_slot(&mut self, slot: u32) {
+      self.0.borrow_mut().closed.push(slot);
+    }
+    fn reserve_chain(&mut self, _: usize) -> bool {
+      self.0.borrow().chains
+    }
+  }
+
+  struct OnceChain<F, T> {
+    start: Option<F>,
+    ticket: Option<Ticket<T>>,
+  }
+
+  impl<F, T> OpModel for OnceChain<F, T>
+  where
+    F: FnOnce(&mut Cx<'_>) -> Ticket<T>,
+  {
+    type Item = T;
+
+    fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+      if let Some(start) = self.start.take() {
+        self.ticket = Some(start(cx));
+      }
+      Step::Done(crate::ready!(self.ticket.as_mut().unwrap().poll(cx)))
+    }
+  }
+
+  fn mock_lio(chains: bool) -> (Rc<RefCell<MockState>>, crate::Lio) {
+    let state = Rc::new(RefCell::new(MockState {
+      chains,
+      next_slot: 10,
+      submitted: Vec::new(),
+      completions: Vec::new(),
+      released: Vec::new(),
+      closed: Vec::new(),
+    }));
+    let lio =
+      crate::Lio::new_with_backend(MockBackend(Rc::clone(&state)), 16).unwrap();
+    (state, lio)
+  }
+
+  #[test]
+  fn linked_socket_bind_listen_keep_submits_fixed_linked_sqes() {
+    let (state, lio) = mock_lio(true);
+    let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let out = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&out);
+
+    let _h = lio.spawn(
+      OnceChain {
+        start: Some(move |cx: &mut Cx<'_>| {
+          cx.chain()
+            .socket(
+              SockDomain::IPV4,
+              SockType::STREAM,
+              SockProto::TCP,
+              move |s, c| c.bind(&s, addr).listen(&s, 64).keep(s),
+            )
+            .submit()
+        }),
+        ticket: None,
+      },
+      move |res| {
+        *slot.borrow_mut() = Some(res);
+        true
+      },
+    );
+
+    let keys: Vec<OpKey> = {
+      let s = state.borrow();
+      assert_eq!(s.submitted.len(), 3);
+      assert_eq!(s.submitted[0].1, RecordedOp::Socket);
+      assert_eq!(s.submitted[0].2.target_slot, Some(10));
+      assert_eq!(s.submitted[0].2.fixed_fd, None);
+      assert_eq!(s.submitted[0].2.link, LinkFlag::Soft);
+      assert!(s.submitted[0].2.chained);
+
+      assert_eq!(s.submitted[1].1, RecordedOp::Bind(addr));
+      assert_eq!(s.submitted[1].2.target_slot, None);
+      assert_eq!(s.submitted[1].2.fixed_fd, Some(10));
+      assert_eq!(s.submitted[1].2.link, LinkFlag::Soft);
+      assert!(s.submitted[1].2.chained);
+
+      assert_eq!(s.submitted[2].1, RecordedOp::Listen(64));
+      assert_eq!(s.submitted[2].2.target_slot, None);
+      assert_eq!(s.submitted[2].2.fixed_fd, Some(10));
+      assert_eq!(s.submitted[2].2.link, LinkFlag::None);
+      assert!(s.submitted[2].2.chained);
+
+      s.submitted.iter().map(|(k, _, _)| *k).collect()
+    };
+
+    state.borrow_mut().completions =
+      keys.into_iter().map(|k| (k, 0, false)).collect();
+    lio.try_run().unwrap();
+
+    let (s_res, b_res, l_res, kept) = out.borrow_mut().take().unwrap();
+    s_res.unwrap();
+    b_res.unwrap();
+    l_res.unwrap();
+    let direct = kept.unwrap();
+    assert!(direct.is_direct());
+    assert_eq!(direct.fixed_slot(), Some(10));
+    drop(direct);
+    assert_eq!(state.borrow().closed, vec![10]);
+  }
+
+  #[test]
+  fn linked_socket_bind_error_cancels_listen_and_closes_slot() {
+    let (state, lio) = mock_lio(true);
+    let addr: SocketAddr = "127.0.0.1:8081".parse().unwrap();
+    let out = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&out);
+
+    let _h = lio.spawn(
+      OnceChain {
+        start: Some(move |cx: &mut Cx<'_>| {
+          cx.chain()
+            .socket(
+              SockDomain::IPV4,
+              SockType::STREAM,
+              SockProto::TCP,
+              move |s, c| c.bind(&s, addr).listen(&s, 64).close(s),
+            )
+            .submit()
+        }),
+        ticket: None,
+      },
+      move |res| {
+        *slot.borrow_mut() = Some(res);
+        true
+      },
+    );
+
+    let keys: Vec<OpKey> = {
+      let s = state.borrow();
+      assert_eq!(s.submitted.len(), 4);
+      assert_eq!(s.submitted[2].2.link, LinkFlag::Hard);
+      assert_eq!(s.submitted[3].1, RecordedOp::CloseDirect(10));
+      s.submitted.iter().map(|(k, _, _)| *k).collect()
+    };
+
+    state.borrow_mut().completions = vec![
+      (keys[0], 0, false),
+      (keys[1], -98, false),
+      (keys[2], -125, true),
+      (keys[3], -125, true),
+    ];
+    lio.try_run().unwrap();
+
+    let (s_res, b_res, l_res) = out.borrow_mut().take().unwrap();
+    s_res.unwrap();
+    assert!(b_res.is_err());
+    assert!(l_res.is_err());
+    assert_eq!(state.borrow().closed, vec![10]);
+  }
+
+  #[test]
+  fn seq_socket_bind_error_cancels_listen() {
+    let (state, lio) = mock_lio(false);
+    let addr: SocketAddr = "127.0.0.1:8082".parse().unwrap();
+    let out = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&out);
+
+    let _h = lio.spawn(
+      OnceChain {
+        start: Some(move |cx: &mut Cx<'_>| {
+          cx.chain()
+            .socket(
+              SockDomain::IPV4,
+              SockType::STREAM,
+              SockProto::TCP,
+              move |s, c| c.bind(&s, addr).listen(&s, 64).close(s),
+            )
+            .submit()
+        }),
+        ticket: None,
+      },
+      move |res| {
+        *slot.borrow_mut() = Some(res);
+        true
+      },
+    );
+
+    let sock_key = {
+      let s = state.borrow();
+      assert_eq!(s.submitted.len(), 1);
+      assert_eq!(s.submitted[0].1, RecordedOp::Socket);
+      s.submitted[0].0
+    };
+    state.borrow_mut().completions.push((sock_key, 42, false));
+    lio.try_run().unwrap();
+
+    let bind_key = {
+      let s = state.borrow();
+      assert_eq!(s.submitted.len(), 2);
+      assert_eq!(s.submitted[1].1, RecordedOp::Bind(addr));
+      s.submitted[1].0
+    };
+    state.borrow_mut().completions.push((bind_key, -98, false));
+    lio.try_run().unwrap();
+
+    assert_eq!(state.borrow().submitted.len(), 2);
+    let (s_res, b_res, l_res) = out.borrow_mut().take().unwrap();
+    s_res.unwrap();
+    assert!(b_res.is_err());
+    assert!(l_res.is_err());
   }
 }

@@ -304,3 +304,51 @@ fn direct_open_async_gate_backs_off_when_opens_remain_pending_and_resets() {
   assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
   assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
 }
+
+#[test]
+fn attempt_handles_socket_bind_listen_inline_and_declines_invalid() {
+  use crate::backend::Tracked;
+  use crate::backend::op::{
+    SockDomain, SockProto, SockType, SocketAddrBuf, socket_addr_into_buf,
+  };
+  use std::net::SocketAddr;
+  use std::os::fd::{FromRawFd, OwnedFd};
+
+  let mut backend = Tracked::new(IoUring::new());
+  backend.init(8).unwrap();
+
+  let fd = backend
+    .attempt(&Op::Socket {
+      domain: SockDomain::IPV4,
+      ty: SockType::STREAM,
+      proto: SockProto::TCP,
+    })
+    .unwrap();
+  assert!(fd >= 0);
+  let sock = Resource::from(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+
+  let fd_flags = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_GETFD) };
+  assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+  let fl_flags = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_GETFL) };
+  assert_eq!(fl_flags & libc::O_NONBLOCK, 0);
+
+  let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+  let bind_op = Op::Bind { fd: sock.clone(), addr: socket_addr_into_buf(addr) };
+  assert_eq!(backend.attempt(&bind_op), Some(0));
+
+  let listen_op = Op::Listen { fd: sock.clone(), backlog: 16 };
+  assert_eq!(backend.attempt(&listen_op), Some(0));
+
+  assert_eq!(
+    backend.attempt(&Op::Socket {
+      domain: SockDomain::UNIX,
+      ty: SockType::STREAM,
+      proto: SockProto::TCP,
+    }),
+    None,
+  );
+  assert_eq!(
+    backend.attempt(&Op::Bind { fd: sock, addr: SocketAddrBuf::unspecified() }),
+    None,
+  );
+}
