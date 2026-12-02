@@ -438,3 +438,72 @@ fn load_reads_resolv_conf_and_hosts() {
   assert_eq!(missing_hosts.config().hosts.get("printer"), None);
   assert_eq!(missing_conf.kind(), std::io::ErrorKind::NotFound);
 }
+
+#[test]
+fn stray_datagram_then_silence_times_out() {
+  let lio = Lio::new(64).unwrap();
+  let _guard = install_global(lio.clone());
+  let server = Server::udp(1, |socket, from, request| {
+    let mut wrong_id = zone(request);
+    wrong_id.metadata.id = request.metadata.id.wrapping_add(1);
+    socket.send_to(&wrong_id.to_vec().unwrap(), from).unwrap();
+  });
+  let mut config = ResolverConfig::new(vec![server.addr]);
+  config.timeout = Duration::from_millis(120);
+  config.attempts = 1;
+  let resolver = Resolver::new(config);
+
+  let err =
+    block_on(&lio, resolver.lookup("host.test", RecordType::A)).unwrap_err();
+
+  assert!(matches!(err, Error::Timeout), "{err:?}");
+  server.asked();
+}
+
+#[test]
+fn truncated_tcp_fallback_times_out_when_server_stalls() {
+  let lio = Lio::new(64).unwrap();
+  let _guard = install_global(lio.clone());
+  let (tcp, udp) = loop {
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()) {
+      break (tcp, udp);
+    }
+  };
+  let server = Server::udp_on(udp, 1, |socket, from, request| {
+    let mut truncated = reply(request, ResponseCode::NoError, vec![]);
+    truncated.metadata.truncation = true;
+    socket.send_to(&truncated.to_vec().unwrap(), from).unwrap();
+  });
+  let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+  let tcp_server = thread::spawn(move || {
+    let (_stream, _) = tcp.accept().unwrap();
+    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+  });
+  let mut config = ResolverConfig::new(vec![server.addr]);
+  config.timeout = Duration::from_millis(120);
+  config.attempts = 1;
+  let resolver = Resolver::new(config);
+
+  let err =
+    block_on(&lio, resolver.lookup("host.test", RecordType::A)).unwrap_err();
+
+  let _ = release_tx.send(());
+  assert!(matches!(err, Error::Timeout), "{err:?}");
+  server.asked();
+  tcp_server.join().unwrap();
+}
+
+#[test]
+fn lookup_works_with_small_driver_capacity() {
+  let lio = Lio::new(2).unwrap();
+  let _guard = install_global(lio.clone());
+  let server = Server::zone(1);
+  let resolver = resolver(&[server.addr]);
+
+  let answer =
+    block_on(&lio, resolver.lookup("host.test", RecordType::A)).unwrap();
+
+  assert_eq!(answer.answers[0].data, RData::A(A("192.0.2.1".parse().unwrap())));
+  server.asked();
+}
