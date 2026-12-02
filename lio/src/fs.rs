@@ -1438,10 +1438,6 @@ mod write_file_tests {
     backend.complete(id, 3);
 
     let (id, op) = next_op(&backend, &lio);
-    assert!(matches!(op, BackendOp::Fsync { data_only: false, .. }));
-    backend.complete(id, crate::backend::testing::CANCELLED);
-
-    let (id, op) = next_op(&backend, &lio);
     assert_eq!(write_bytes_and_offset(op), (b"defgh".to_vec(), Some(3)));
     backend.complete(id, 5);
 
@@ -1541,11 +1537,11 @@ mod write_file_tests {
     backend.complete(id, 10);
     let (id, _) = next_op(&backend, &lio);
     backend.complete(id, 2);
-    let (id, _) = next_op(&backend, &lio);
-    backend.complete(id, 0);
-    let (id, _) = next_op(&backend, &lio);
+    let (id, op) = next_op(&backend, &lio);
+    assert_eq!(write_bytes_and_offset(op), (b"cd".to_vec(), Some(2)));
     backend.complete(id, 2);
-    let (id, _) = next_op(&backend, &lio);
+    let (id, op) = next_op(&backend, &lio);
+    assert!(matches!(op, BackendOp::Fsync { data_only: false, .. }));
     backend.complete(id, -5);
     lio.try_run().unwrap();
     assert_eq!(
