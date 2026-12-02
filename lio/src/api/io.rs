@@ -52,6 +52,7 @@
 
 use super::oneshot;
 use crate::{
+  alloc::{AllocDeque, AllocRc},
   driver,
   driver::Lio,
   model::{self, OpModel, OpStream, Task},
@@ -59,10 +60,8 @@ use crate::{
 
 use std::{
   cell::RefCell,
-  collections::VecDeque,
   future::Future,
   pin::Pin,
-  rc::Rc,
   sync::mpsc as std_mpsc,
   task::{Context, Poll},
   time::{Duration, Instant},
@@ -519,13 +518,13 @@ where
   T: OpStream,
 {
   Pending(T),
-  Inflight { task: Task, slot: Rc<RefCell<StreamSlot<T::Item>>> },
+  Inflight { task: Task, slot: AllocRc<RefCell<StreamSlot<T::Item>>> },
   Done,
 }
 
 struct StreamSlot<T> {
   slot: LocalFutureSlot<T>,
-  queued: VecDeque<T>,
+  queued: AllocDeque<T>,
   ended: bool,
 }
 
@@ -556,7 +555,7 @@ impl<T> StreamSlot<T> {
 /// Marks the stream ended when the model's item sink is dropped, which is
 /// when the model is.
 struct StreamEnd<T> {
-  slot: Rc<RefCell<StreamSlot<T>>>,
+  slot: AllocRc<RefCell<StreamSlot<T>>>,
 }
 
 impl<T> Drop for StreamEnd<T> {
@@ -675,13 +674,17 @@ impl<T: OpStream + 'static> Future for ItemsNextFuture<'_, T> {
             stream.state = ItemsState::Pending(op);
             return Poll::Pending;
           }
-          let slot = Rc::new(RefCell::new(StreamSlot {
-            slot: LocalFutureSlot { item: None, waker: None },
-            queued: VecDeque::new(),
-            ended: false,
-          }));
-          let sink = Rc::clone(&slot);
-          let end = StreamEnd { slot: Rc::clone(&slot) };
+          let alloc = lio.alloc_handle();
+          let slot = AllocRc::new_in(
+            RefCell::new(StreamSlot {
+              slot: LocalFutureSlot { item: None, waker: None },
+              queued: AllocDeque::new_in(alloc.clone()),
+              ended: false,
+            }),
+            alloc,
+          );
+          let sink = AllocRc::clone(&slot);
+          let end = StreamEnd { slot: AllocRc::clone(&slot) };
           let task = model::spawn_stream(&lio, op, move |item| {
             let _end = &end;
             let waker = {

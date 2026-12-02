@@ -51,7 +51,7 @@ impl UdpSocket {
   /// fixed. If the sender address matters, use [`recvfrom`](Self::recvfrom).
   pub fn recv<V>(&self, vec: V) -> Io<Recv<V>>
   where
-    V: buf::IoBufMutVec + std::marker::Send + Sync + 'static,
+    V: buf::IoBufMutVec + 'static,
   {
     self.0.recv(vec)
   }
@@ -59,7 +59,7 @@ impl UdpSocket {
   /// Receives one datagram together with the sender's address.
   pub fn recvfrom<V>(&self, vec: V) -> Io<RecvFrom<V>>
   where
-    V: buf::IoBufMutVec + std::marker::Send + Sync + 'static,
+    V: buf::IoBufMutVec + 'static,
   {
     self.0.recvfrom(vec)
   }
@@ -70,7 +70,7 @@ impl UdpSocket {
   /// unconnected use, prefer [`sendto`](Self::sendto).
   pub fn send<V>(&self, vec: V) -> Io<Send<V>>
   where
-    V: buf::IoBufVec + std::marker::Send + Sync + 'static,
+    V: buf::IoBufVec + 'static,
   {
     self.0.send(vec)
   }
@@ -78,7 +78,7 @@ impl UdpSocket {
   /// Sends one datagram to a specific destination address.
   pub fn sendto<V>(&self, vec: V, addr: SocketAddr) -> Io<Send<V>>
   where
-    V: buf::IoBufVec + std::marker::Send + Sync + 'static,
+    V: buf::IoBufVec + 'static,
   {
     self.0.sendto(vec, addr)
   }

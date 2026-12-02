@@ -602,7 +602,7 @@ impl Cx<'_> {
 
 leaf!(
   /// Sends an owned buffer on a socket.
-  [B: IoBufVec + std::marker::Send + Sync + 'static] pub struct Send<B>(
+  [B: IoBufVec + 'static] pub struct Send<B>(
     socket: Descriptor,
     buf: B,
     to: Option<SocketAddr>,
@@ -716,7 +716,7 @@ impl Cx<'_> {
 
 leaf!(
   /// Writes an owned buffer. Produces the byte count and the buffer.
-  [B: IoBufVec + std::marker::Send + Sync + 'static] pub struct Write<B>(
+  [B: IoBufVec + 'static] pub struct Write<B>(
     file: Descriptor,
     buf: B,
     offset: Option<u64>,

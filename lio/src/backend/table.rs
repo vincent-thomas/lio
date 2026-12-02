@@ -400,22 +400,37 @@ impl Done<'_> {
 /// a stale key never reaches another operation's state.
 #[derive(Debug)]
 pub struct PerOp<T> {
-  slots: Vec<Option<(OpKey, T)>>,
+  slots: Vec<Option<(OpKey, T)>, AllocHandle>,
   len: usize,
 }
 
 impl<T> Default for PerOp<T> {
   fn default() -> Self {
-    Self { slots: Vec::new(), len: 0 }
+    Self { slots: Vec::new_in(AllocHandle::global()), len: 0 }
   }
 }
 
 impl<T> PerOp<T> {
   /// Room for the operations of a backend initialized with capacity `cap`.
   pub fn new(cap: usize) -> Self {
-    let mut slots = Vec::new();
+    Self::new_in(cap, AllocHandle::global())
+  }
+
+  /// Room for `cap` operations backed by `alloc`.
+  pub fn new_in(cap: usize, alloc: AllocHandle) -> Self {
+    let mut slots = Vec::new_in(alloc);
     slots.resize_with(cap, || None);
     Self { slots, len: 0 }
+  }
+
+  /// Fallibly allocates room for `cap` operations backed by `alloc`.
+  pub fn try_new_in(
+    cap: usize,
+    alloc: AllocHandle,
+  ) -> Result<Self, AllocError> {
+    let mut slots = Vec::new_in(alloc);
+    try_vec_resize_with(&mut slots, cap, || Ok(None))?;
+    Ok(Self { slots, len: 0 })
   }
 
   /// Stores `value` for `key`, and returns what the slot held: the state of
@@ -599,6 +614,14 @@ pub trait IoBackend {
   /// Must be called once before any other methods.
   fn init(&mut self, cap: usize) -> io::Result<()>;
 
+  /// Like [`init`](Self::init), passing the driver's [`AllocHandle`] so the
+  /// backend can route its own allocations through the caller's allocator.
+  #[inline]
+  fn init_in(&mut self, cap: usize, alloc: AllocHandle) -> io::Result<()> {
+    let _ = alloc;
+    self.init(cap)
+  }
+
   /// How resources produced by this backend's completions are closed.
   ///
   /// [`ResourceClose::native`] closes them as OS descriptors or handles. A
@@ -748,6 +771,11 @@ impl<B: IoBackend + ?Sized, A: Allocator> IoBackend for Box<B, A> {
   #[inline]
   fn init(&mut self, cap: usize) -> io::Result<()> {
     (**self).init(cap)
+  }
+
+  #[inline]
+  fn init_in(&mut self, cap: usize, alloc: AllocHandle) -> io::Result<()> {
+    (**self).init_in(cap, alloc)
   }
 
   #[inline]
@@ -902,7 +930,7 @@ impl<B: IoBackend> Tracked<B> {
       "IoBackend: initialized with {} operations in flight",
       self.live
     );
-    self.backend.init(cap)?;
+    self.backend.init_in(cap, self.alloc.clone())?;
     let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
     let mut entries = Vec::new_in(self.alloc.clone());
     try_vec_resize_with(&mut entries, cap, || Ok(Entry::vacant()))

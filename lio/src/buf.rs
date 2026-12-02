@@ -19,6 +19,7 @@
 //!
 //! - [`IOV_COUNT_MAX`]: Maximum number of buffers for vectored I/O (16).
 
+use std::alloc::Allocator;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 
@@ -71,7 +72,7 @@ impl<'a> Initialized<'a> {
   /// Panics if `self` does not describe `vec`'s current allocation, or if the
   /// initialized length exceeds `vec`'s capacity. A proof minted for one
   /// buffer cannot resize another.
-  pub fn apply_to_vec(self, vec: &mut Vec<u8>) {
+  pub fn apply_to_vec<A: Allocator>(self, vec: &mut Vec<u8, A>) {
     assert!(
       vec.as_mut_ptr() == self.ptr,
       "initialized proof does not match this Vec"
@@ -124,10 +125,11 @@ pub type BufResult<T, B> = (std::io::Result<T>, B);
 ///
 /// # Safety
 ///
-/// `as_slice` returns bytes that stay at that address until the buffer is
-/// dropped or the operation completes. A shared borrow does not reallocate
+/// `as_slice` returns bytes that stay at that address and are not mutated until
+/// the buffer is dropped or the operation completes, including while read by
+/// the kernel or backend worker threads. A shared borrow does not reallocate
 /// or move them.
-pub unsafe trait IoBuf: Send + Sync + 'static {
+pub unsafe trait IoBuf: 'static {
   /// Returns the bytes to write.
   fn as_slice(&self) -> &[u8];
 }
@@ -160,8 +162,9 @@ pub unsafe trait IoBufMut: IoBuf {
   fn commit(&mut self, initialized: Initialized<'_>);
 }
 
-// SAFETY: `Vec<u8>` does not move its allocation under a shared borrow.
-unsafe impl IoBuf for Vec<u8> {
+// SAFETY: `Vec<u8, A>` does not move its allocation under a shared borrow, and
+// its bytes remain exclusively owned until dropped on the driver thread.
+unsafe impl<A: Allocator + 'static> IoBuf for Vec<u8, A> {
   fn as_slice(&self) -> &[u8] {
     self
   }
@@ -169,7 +172,7 @@ unsafe impl IoBuf for Vec<u8> {
 
 // SAFETY: `as_uninit_mut` covers the allocation. `commit` accepts only a
 // proof for that allocation.
-unsafe impl IoBufMut for Vec<u8> {
+unsafe impl<A: Allocator + 'static> IoBufMut for Vec<u8, A> {
   fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
     let cap = self.capacity();
     // SAFETY: the allocation holds `cap` bytes, and `MaybeUninit<u8>` permits
@@ -183,7 +186,7 @@ unsafe impl IoBufMut for Vec<u8> {
 }
 
 // SAFETY: a boxed slice does not move its allocation under a shared borrow.
-unsafe impl IoBuf for Box<[u8]> {
+unsafe impl<A: Allocator + 'static> IoBuf for Box<[u8], A> {
   fn as_slice(&self) -> &[u8] {
     self
   }
@@ -340,7 +343,7 @@ impl<'a> Iterator for IoSlicesMutIter<'a> {
 /// frame.bufs_mut(&mut regions);
 /// assert_eq!(regions.len(), 2);
 /// ```
-pub unsafe trait IoBufMutVec: Send + Sync + 'static {
+pub unsafe trait IoBufMutVec: 'static {
   /// Pushes the writable region of each buffer, in order, as
   /// [`IoBufMut::as_uninit_mut`] does for a single buffer.
   fn bufs_mut<'a>(&'a mut self, out: &mut IoSlicesMut<'a>);

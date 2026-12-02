@@ -167,7 +167,7 @@ pub fn close(res: DirectResource) -> Io<ops::CloseDirect> {
 #[inline]
 pub fn read<B>(res: &impl AsDescriptor, buf: B) -> Io<ops::Read<B>>
 where
-  B: IoBufMutVec + Send + Sync + 'static,
+  B: IoBufMutVec + 'static,
 {
   Io::from_op(ops::Read::new(res.to_descriptor(), buf, None))
 }
@@ -184,7 +184,7 @@ pub fn read_at<B>(
   offset: u64,
 ) -> Io<ops::Read<B>>
 where
-  B: IoBufMutVec + Send + Sync + 'static,
+  B: IoBufMutVec + 'static,
 {
   Io::from_op(ops::Read::new(res.to_descriptor(), buf, Some(offset)))
 }
@@ -195,7 +195,7 @@ where
 #[inline]
 pub fn write<B>(res: &impl AsDescriptor, buf: B) -> Io<ops::Write<B>>
 where
-  B: IoBufVec + Send + Sync + 'static,
+  B: IoBufVec + 'static,
 {
   Io::from_op(ops::Write::new(res.to_descriptor(), buf, None))
 }
@@ -214,7 +214,7 @@ pub fn write_at<B>(
   offset: u64,
 ) -> Io<ops::Write<B>>
 where
-  B: IoBufVec + Send + Sync + 'static,
+  B: IoBufVec + 'static,
 {
   Io::from_op(ops::Write::new(res.to_descriptor(), buf, Some(offset)))
 }
@@ -301,7 +301,7 @@ pub fn recv<B>(
   flags: Option<RecvFlags>,
 ) -> Io<ops::Recv<B>>
 where
-  B: IoBufMutVec + Send + Sync + 'static,
+  B: IoBufMutVec + 'static,
 {
   Io::from_op(ops::Recv::new(
     res.to_descriptor(),
@@ -318,7 +318,7 @@ pub fn send<B>(
   flags: Option<SendFlags>,
 ) -> Io<ops::Send<B>>
 where
-  B: IoBufVec + Send + Sync + 'static,
+  B: IoBufVec + 'static,
 {
   Io::from_op(ops::Send::new(
     res.to_descriptor(),
@@ -338,7 +338,7 @@ pub fn recvfrom<B>(
   flags: Option<RecvFlags>,
 ) -> Io<ops::RecvFrom<B>>
 where
-  B: IoBufMutVec + Send + Sync + 'static,
+  B: IoBufMutVec + 'static,
 {
   Io::from_op(ops::RecvFrom::new(
     res.to_descriptor(),
@@ -579,7 +579,7 @@ pub fn sendto<B>(
   flags: Option<SendFlags>,
 ) -> Io<ops::Send<B>>
 where
-  B: IoBufVec + Send + Sync + 'static,
+  B: IoBufVec + 'static,
 {
   Io::from_op(ops::Send::new(
     res.to_descriptor(),
