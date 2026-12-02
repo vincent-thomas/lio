@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::alloc::Arena;
+use crate::alloc::{AllocHandle, Arena, try_vec_with_capacity_in};
 use windows_sys::Win32::Foundation::{
   CloseHandle, ERROR_BROKEN_PIPE, ERROR_DIRECTORY, ERROR_HANDLE_EOF,
   ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NO_UNICODE_TRANSLATION,
@@ -101,6 +101,36 @@ type ConnectExFn = unsafe extern "system" fn(
 /// the kernel is still busy with.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
+// Wrapped because cbindgen 0.29 panics on two-parameter `Vec` inside
+// `#[repr(C)]` structs, even private cfg-gated ones.
+struct WsaBufs(Vec<ws::WSABUF, AllocHandle>);
+
+impl WsaBufs {
+  fn new_in(alloc: AllocHandle) -> Self {
+    Self(Vec::new_in(alloc))
+  }
+
+  fn from_iter_in(
+    bufs: impl Iterator<Item = (*mut u8, usize)>,
+    alloc: AllocHandle,
+  ) -> Self {
+    let mut out = Vec::new_in(alloc);
+    out.extend(bufs.map(|(ptr, len)| ws::WSABUF {
+      len: len.min(u32::MAX as usize) as u32,
+      buf: ptr,
+    }));
+    Self(out)
+  }
+
+  fn as_ptr(&self) -> *const ws::WSABUF {
+    self.0.as_ptr()
+  }
+
+  fn len(&self) -> usize {
+    self.0.len()
+  }
+}
+
 /// State for one in-flight overlapped operation.
 ///
 /// `ov` must stay the first field: completion entries hand back a pointer to
@@ -114,7 +144,7 @@ struct Overlapped {
   /// even if the caller drops its last handle to it meanwhile.
   _resource: Resource,
   kind: AsyncKind,
-  bufs: Vec<ws::WSABUF>,
+  bufs: WsaBufs,
   flags: u32,
   addr: Storage,
   addr_len: i32,
@@ -145,22 +175,30 @@ enum AsyncKind {
 }
 
 impl Overlapped {
-  fn new(key: OpKey, resource: &Resource, kind: AsyncKind) -> Box<Self> {
-    Box::new(Self {
-      // SAFETY: `OVERLAPPED` is plain old data; all-zero is its initial state.
-      ov: unsafe { mem::zeroed() },
-      key,
-      socket: socket_of(resource),
-      _resource: resource.clone(),
-      kind,
-      bufs: Vec::new(),
-      flags: 0,
-      // SAFETY: plain old data.
-      addr: unsafe { mem::zeroed() },
-      addr_len: mem::size_of::<Storage>() as i32,
-      recv_flags: None,
-      cancelled: false,
-    })
+  fn new_in(
+    key: OpKey,
+    resource: &Resource,
+    kind: AsyncKind,
+    alloc: AllocHandle,
+  ) -> Box<Self, AllocHandle> {
+    Box::new_in(
+      Self {
+        // SAFETY: `OVERLAPPED` is plain old data; all-zero is its initial state.
+        ov: unsafe { mem::zeroed() },
+        key,
+        socket: socket_of(resource),
+        _resource: resource.clone(),
+        kind,
+        bufs: WsaBufs::new_in(alloc.clone()),
+        flags: 0,
+        // SAFETY: plain old data.
+        addr: unsafe { mem::zeroed() },
+        addr_len: mem::size_of::<Storage>() as i32,
+        recv_flags: None,
+        cancelled: false,
+      },
+      alloc,
+    )
   }
 
   /// Whether the kernel aborted this operation without the backend having
@@ -354,7 +392,7 @@ pub struct Iocp {
   in_flight: HashSet<usize>,
   /// The same pointers by operation, which is how `cancel` names one.
   by_key: PerOp<usize>,
-  entries: Vec<OVERLAPPED_ENTRY>,
+  entries: Vec<OVERLAPPED_ENTRY, AllocHandle>,
   connect_ex: Option<ConnectExFn>,
   pool: Option<BlockingPool>,
   /// Jobs handed to the pool whose results have not been reaped yet.
@@ -367,6 +405,7 @@ pub struct Iocp {
   /// Whether `init` raised the process's timer resolution, which `drop`
   /// then lowers again.
   fine_timer: bool,
+  alloc: AllocHandle,
 }
 
 impl Default for Iocp {
@@ -375,13 +414,14 @@ impl Default for Iocp {
       port: ptr::null_mut(),
       in_flight: HashSet::new(),
       by_key: PerOp::default(),
-      entries: Vec::new(),
+      entries: Vec::new_in(AllocHandle::global()),
       connect_ex: None,
       pool: None,
       blocking_in_flight: 0,
       #[cfg(test)]
       refuse_blocking_posts: Arc::new(AtomicUsize::new(0)),
       fine_timer: false,
+      alloc: AllocHandle::global(),
     }
   }
 }
@@ -479,7 +519,11 @@ impl Iocp {
   ///
   /// An operation the kernel refused comes back as its error, for the
   /// caller to report.
-  fn track(&mut self, state: Box<Overlapped>, started: bool) -> Option<isize> {
+  fn track(
+    &mut self,
+    state: Box<Overlapped, AllocHandle>,
+    started: bool,
+  ) -> Option<isize> {
     if !started {
       // SAFETY: reads the calling thread's last Winsock error.
       let code = unsafe { ws::WSAGetLastError() };
@@ -488,7 +532,8 @@ impl Iocp {
       }
     }
     let key = state.key;
-    let ptr = Box::into_raw(state) as usize;
+    let (raw, _alloc) = Box::into_raw_with_allocator(state);
+    let ptr = raw as usize;
     self.in_flight.insert(ptr);
     self.by_key.insert(key, ptr);
     None
@@ -697,8 +742,8 @@ impl Iocp {
       Some(out) => AsyncKind::RecvFrom { out },
       None => AsyncKind::Transfer,
     };
-    let mut state = Overlapped::new(key, fd, kind);
-    state.bufs = wsa_bufs(bufs);
+    let mut state = Overlapped::new_in(key, fd, kind, self.alloc.clone());
+    state.bufs = WsaBufs::from_iter_in(bufs, self.alloc.clone());
     state.recv_flags = Some(flags);
     let rc = Self::issue_recv(&mut state);
     self.track(state, rc == 0)
@@ -753,8 +798,9 @@ impl Iocp {
     if let Err(code) = self.associate(socket as HANDLE) {
       return Some(code);
     }
-    let mut state = Overlapped::new(key, fd, AsyncKind::Transfer);
-    state.bufs = wsa_bufs(bufs);
+    let mut state =
+      Overlapped::new_in(key, fd, AsyncKind::Transfer, self.alloc.clone());
+    state.bufs = WsaBufs::from_iter_in(bufs, self.alloc.clone());
     if let Some(to) = to {
       let (addr, len) = socket_addr_to_storage(to);
       state.addr = addr;
@@ -819,10 +865,11 @@ impl Iocp {
     if accepted == ws::INVALID_SOCKET {
       return Some(last_wsa_error());
     }
-    let mut state = Overlapped::new(
+    let mut state = Overlapped::new_in(
       key,
       fd,
       AsyncKind::Accept { accepted, out, buf: [0; 2 * ACCEPT_ADDR_LEN] },
+      self.alloc.clone(),
     );
     if let Err(code) = self.associate(listener as HANDLE) {
       // Not started: the caller reports it.
@@ -887,7 +934,8 @@ impl Iocp {
     if let Err(code) = self.associate(socket as HANDLE) {
       return Some(code);
     }
-    let mut state = Overlapped::new(key, fd, AsyncKind::Connect);
+    let mut state =
+      Overlapped::new_in(key, fd, AsyncKind::Connect, self.alloc.clone());
     state.addr = storage;
     state.addr_len = len;
     let state_ptr: *mut Overlapped = &mut *state;
@@ -937,7 +985,7 @@ impl Iocp {
   }
 
   /// Turns a completed overlapped operation into its raw result.
-  fn finish(&mut self, mut state: Box<Overlapped>) -> isize {
+  fn finish(&mut self, mut state: Box<Overlapped, AllocHandle>) -> isize {
     let mut bytes = 0u32;
     let mut flags = 0u32;
     // SAFETY: the operation has completed, so querying its result does not
@@ -1068,7 +1116,9 @@ impl Iocp {
     assert!(removed as usize <= ENTRIES_MAX, "more entries than asked for");
     // SAFETY: the kernel initialized the first `removed` entries.
     unsafe { self.entries.set_len(removed as usize) };
-    for entry in mem::take(&mut self.entries) {
+    let mut entries =
+      mem::replace(&mut self.entries, Vec::new_in(self.alloc.clone()));
+    for entry in &entries {
       if entry.lpCompletionKey == BLOCKING_KEY {
         // SAFETY: workers post `Box<BlockingDone>` pointers under this key.
         let posted =
@@ -1083,12 +1133,14 @@ impl Iocp {
       if !self.in_flight.remove(&(ptr as usize)) {
         continue;
       }
-      // SAFETY: `ptr` came from `Box::into_raw` in `track` and the kernel is
-      // done with it.
-      let state = unsafe { Box::from_raw(ptr) };
+      // SAFETY: `ptr` came from `Box::into_raw_with_allocator` on
+      // `Box<Overlapped, AllocHandle>` in `track` and the kernel is done with
+      // it.
+      let state = unsafe { Box::from_raw_in(ptr, self.alloc.clone()) };
       self.reap_overlapped(state, done.as_deref_mut());
     }
-    self.entries = Vec::with_capacity(ENTRIES_MAX);
+    entries.clear();
+    self.entries = entries;
     Ok(true)
   }
 
@@ -1116,7 +1168,7 @@ impl Iocp {
   #[inline]
   fn reap_overlapped(
     &mut self,
-    mut state: Box<Overlapped>,
+    mut state: Box<Overlapped, AllocHandle>,
     done: Option<&mut Done<'_>>,
   ) {
     let key = state.key;
@@ -1207,11 +1259,22 @@ impl Iocp {
     // the packets queued: the workers have stopped, and each pass dequeues
     // at least one.
     while self.reap(0, None).unwrap_or(false) {}
+    if !self.in_flight.is_empty() {
+      mem::forget(self.alloc.clone());
+    }
   }
 }
 
 impl IoBackend for Iocp {
   fn init(&mut self, cap: usize) -> io::Result<()> {
+    self.init_in(cap, AllocHandle::global())
+  }
+
+  fn init_in(&mut self, cap: usize, alloc: AllocHandle) -> io::Result<()> {
+    let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+    let by_key = PerOp::try_new_in(cap, alloc.clone()).map_err(oom)?;
+    let entries =
+      try_vec_with_capacity_in(ENTRIES_MAX, alloc.clone()).map_err(oom)?;
     ensure_wsa()?;
     // SAFETY: creating a fresh completion port.
     let port = unsafe {
@@ -1237,8 +1300,9 @@ impl IoBackend for Iocp {
       self.fine_timer = true;
     }
     self.in_flight = HashSet::with_capacity(cap);
-    self.by_key = PerOp::new(cap);
-    self.entries = Vec::with_capacity(ENTRIES_MAX);
+    self.by_key = by_key;
+    self.entries = entries;
+    self.alloc = alloc;
     Ok(())
   }
 
@@ -1543,15 +1607,6 @@ fn send_flags(flags: SendFlags) -> u32 {
     }
   }
   bits as u32
-}
-
-fn wsa_bufs(bufs: impl Iterator<Item = (*mut u8, usize)>) -> Vec<ws::WSABUF> {
-  bufs
-    .map(|(ptr, len)| ws::WSABUF {
-      len: len.min(u32::MAX as usize) as u32,
-      buf: ptr,
-    })
-    .collect()
 }
 
 fn recv_bufs(msg: &MsgRecv) -> impl Iterator<Item = (*mut u8, usize)> + '_ {

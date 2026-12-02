@@ -32,7 +32,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::alloc::Arena;
+use crate::alloc::{AllocHandle, Arena};
 
 use crate::api::resource::ResourceClose;
 use crate::backend::op::{MsgBuf, MsgBufMut, Op};
@@ -434,6 +434,13 @@ impl<B: IoBackend> IoBackend for Checked<B> {
   fn init(&mut self, cap: usize) -> io::Result<()> {
     assert!(self.cap.is_none(), "contract: `init` called twice");
     self.inner.init(cap)?;
+    self.cap = Some(cap);
+    Ok(())
+  }
+
+  fn init_in(&mut self, cap: usize, alloc: AllocHandle) -> io::Result<()> {
+    assert!(self.cap.is_none(), "contract: `init_in` called twice");
+    self.inner.init_in(cap, alloc)?;
     self.cap = Some(cap);
     Ok(())
   }

@@ -4,15 +4,19 @@ use std::{
   ffi::{CString, OsStr, OsString},
   io,
   path::{Path, PathBuf},
+  ptr::NonNull,
 };
 
+use crate::BufResult;
+use crate::alloc::AllocHandle;
 use crate::api::{
   FileMode, FileTimeUpdate, FileType, OpenFlags, ReadDirBuf, UnlinkKind,
   io::Io,
   ops,
   resource::{FromResource, Resource},
 };
-use crate::model::{Cx, OpModel, Step};
+use crate::backend::op::Op;
+use crate::model::{Cx, OpModel, Step, Ticket};
 use crate::ready;
 use crate::{Initialized, IoBufMutVec, IoSlicesMut};
 
@@ -421,15 +425,20 @@ struct RemoveDirFrame {
   name: CString,
   fd: Resource,
   buf: Option<ReadDirBuf>,
-  entries: Vec<PendingDirEntry>,
+  entries: Vec<PendingDirEntry, AllocHandle>,
   /// Subdirectories found so far, removed one after another once the
   /// entries read with them are gone.
-  dirs: Vec<CString>,
+  dirs: Vec<CString, AllocHandle>,
   eof: bool,
 }
 
 impl RemoveDirFrame {
-  fn new(parent: Resource, name: CString, fd: Resource) -> Self {
+  fn new_in(
+    parent: Resource,
+    name: CString,
+    fd: Resource,
+    alloc: AllocHandle,
+  ) -> Self {
     Self {
       parent,
       name,
@@ -438,8 +447,8 @@ impl RemoveDirFrame {
         DEFAULT_REMOVE_DIR_ALL_SCRATCH_BYTES,
         DEFAULT_REMOVE_DIR_ALL_ENTRIES_CAP,
       )),
-      entries: Vec::new(),
-      dirs: Vec::new(),
+      entries: Vec::new_in(alloc.clone()),
+      dirs: Vec::new_in(alloc),
       eof: false,
     }
   }
@@ -472,7 +481,7 @@ const REMOVE_DIR_ALL_CONCURRENCY: usize = 16;
 /// one after another, so the number of open directories stays the depth of
 /// the tree.
 pub struct RemoveDirAll {
-  stack: Vec<RemoveDirFrame>,
+  stack: Option<Vec<RemoveDirFrame, AllocHandle>>,
   state: RemoveDirAllState,
 }
 
@@ -487,7 +496,7 @@ enum RemoveDirAllState {
   },
   /// Removing the entries read so far that are not directories.
   Clearing {
-    in_flight: Vec<Clearing>,
+    in_flight: Vec<Clearing, AllocHandle>,
   },
   /// Removing a directory that has been emptied.
   Removing {
@@ -514,18 +523,28 @@ impl RemoveDirAllState {
 impl RemoveDirAll {
   fn new(path: CString) -> Self {
     Self {
-      stack: Vec::new(),
+      stack: None,
       state: RemoveDirAllState::opening(Resource::cwd(), path),
     }
   }
 
+  fn stack_mut(
+    &mut self,
+    alloc: AllocHandle,
+  ) -> &mut Vec<RemoveDirFrame, AllocHandle> {
+    self.stack.get_or_insert_with(|| Vec::new_in(alloc))
+  }
+
   /// The next step for the directory on top of the stack, or `None` when
   /// every directory has been removed.
-  fn next_state(&mut self) -> Option<RemoveDirAllState> {
-    let frame = self.stack.last_mut()?;
+  fn next_state(&mut self, alloc: AllocHandle) -> Option<RemoveDirAllState> {
+    let stack = self.stack.as_mut()?;
+    let frame = stack.last_mut()?;
 
     if !frame.entries.is_empty() {
-      return Some(RemoveDirAllState::Clearing { in_flight: Vec::new() });
+      return Some(RemoveDirAllState::Clearing {
+        in_flight: Vec::new_in(alloc),
+      });
     }
     if let Some(name) = frame.dirs.pop() {
       return Some(RemoveDirAllState::opening(frame.fd.clone(), name));
@@ -534,7 +553,7 @@ impl RemoveDirAll {
       return Some(RemoveDirAllState::Reading { read: frame.next_read() });
     }
 
-    let frame = self.stack.pop()?;
+    let frame = stack.pop()?;
     Some(RemoveDirAllState::Removing {
       unlink: ops::UnlinkAt::new(
         frame.parent,
@@ -548,7 +567,10 @@ impl RemoveDirAll {
 impl RemoveDirFrame {
   /// Starts removing entries until `in_flight` is full or none are left.
   /// Directories are set aside.
-  fn start_clearing(&mut self, in_flight: &mut Vec<Clearing>) -> bool {
+  fn start_clearing(
+    &mut self,
+    in_flight: &mut Vec<Clearing, AllocHandle>,
+  ) -> bool {
     let mut started = false;
     while in_flight.len() < REMOVE_DIR_ALL_CONCURRENCY
       && let Some(entry) = self.entries.pop()
@@ -583,7 +605,7 @@ impl RemoveDirFrame {
   /// or the first error.
   fn poll_clearing(
     &mut self,
-    in_flight: &mut Vec<Clearing>,
+    in_flight: &mut Vec<Clearing, AllocHandle>,
     cx: &mut Cx<'_>,
   ) -> io::Result<bool> {
     let mut progressed = false;
@@ -634,9 +656,15 @@ impl OpModel for RemoveDirAll {
             Ok(fd) => fd,
             Err(err) => return Step::Done(Err(err)),
           };
-          let mut frame = RemoveDirFrame::new(parent.clone(), name.clone(), fd);
+          let alloc = cx.lio().alloc_handle();
+          let mut frame = RemoveDirFrame::new_in(
+            parent.clone(),
+            name.clone(),
+            fd,
+            alloc.clone(),
+          );
           let read = frame.next_read();
-          self.stack.push(frame);
+          self.stack_mut(alloc).push(frame);
           Some(RemoveDirAllState::Reading { read })
         }
         RemoveDirAllState::Reading { read } => {
@@ -649,15 +677,17 @@ impl OpModel for RemoveDirAll {
               "lio::fs::remove_dir_all made no progress: low-level readdir returned zero entries before EOF; internal buffer is too small"
             );
           }
-          let Some(frame) = self.stack.last_mut() else {
+          let Some(frame) = self.stack.as_mut().and_then(|s| s.last_mut())
+          else {
             unreachable!("remove_dir_all missing frame for directory read");
           };
           frame.eof = buf.result.eof;
           frame.push_entries(buf);
-          self.next_state()
+          self.next_state(cx.lio().alloc_handle())
         }
         RemoveDirAllState::Clearing { in_flight } => {
-          let Some(frame) = self.stack.last_mut() else {
+          let Some(frame) = self.stack.as_mut().and_then(|s| s.last_mut())
+          else {
             unreachable!("remove_dir_all missing frame for its entries");
           };
           // Bounded by the frame's entries: a pass that neither starts nor
@@ -676,13 +706,13 @@ impl OpModel for RemoveDirAll {
               return Step::Pending;
             }
           }
-          self.next_state()
+          self.next_state(cx.lio().alloc_handle())
         }
         RemoveDirAllState::Removing { unlink } => {
           if let Err(err) = ready!(unlink.poll(cx)) {
             return Step::Done(Err(err));
           }
-          self.next_state()
+          self.next_state(cx.lio().alloc_handle())
         }
       };
       match next {
@@ -702,23 +732,53 @@ pub struct ReadLink {
 enum ReadLinkState {
   /// The path could not be represented; completes with `InvalidInput`.
   InvalidPath(ops::Nop),
-  Reading(ops::ReadlinkAt<Vec<u8>>),
+  Pending(usize),
+  Reading(Ticket<BufResult<usize, Vec<u8, AllocHandle>>>),
 }
 
 impl ReadLink {
   fn new(path: CString) -> Self {
-    let state = ReadLinkState::reading(&path, DEFAULT_READ_LINK_BYTES);
-    Self { path, state }
+    Self { path, state: ReadLinkState::Pending(DEFAULT_READ_LINK_BYTES) }
   }
-}
 
-impl ReadLinkState {
-  fn reading(path: &CString, len: usize) -> Self {
-    Self::Reading(ops::ReadlinkAt::new(
-      Resource::cwd(),
-      path.clone(),
-      vec![0u8; len],
-    ))
+  fn submit_read(
+    path: &CString,
+    len: usize,
+    cx: &mut Cx<'_>,
+  ) -> Ticket<BufResult<usize, Vec<u8, AllocHandle>>> {
+    let buf = Vec::with_capacity_in(len, cx.lio().alloc_handle());
+    cx.submit(
+      (Some(path.clone()), Some(buf)),
+      |(path, buf)| {
+        let Some(buf) = buf.as_mut() else {
+          unreachable!("read_link buffer missing");
+        };
+        let Some(path) = path.take() else {
+          unreachable!("read_link path missing");
+        };
+        let Some(ptr) = NonNull::new(buf.as_mut_ptr()) else {
+          unreachable!("read_link buffer pointer is non-null");
+        };
+        action_io!(Op::ReadlinkAt {
+          dir_fd: Resource::cwd(),
+          path,
+          buf: ptr,
+          buf_len: buf.capacity(),
+        })
+      },
+      |(_, buf), done| {
+        let Some(mut buf) = buf.take() else {
+          unreachable!("read_link buffer missing");
+        };
+        let cap = buf.capacity();
+        let result = done.count().inspect(|&len| {
+          let len = len.min(cap);
+          // SAFETY: the backend wrote `len <= cap` bytes into `buf`.
+          unsafe { buf.set_len(len) };
+        });
+        (result, buf)
+      },
+    )
   }
 }
 
@@ -732,6 +792,10 @@ impl OpModel for ReadLink {
           let _ = ready!(nop.poll(cx));
           return Step::Done(Err(ops::nul_path_error()));
         }
+        ReadLinkState::Pending(len) => {
+          let ticket = Self::submit_read(&self.path, *len, cx);
+          self.state = ReadLinkState::Reading(ticket);
+        }
         ReadLinkState::Reading(read) => match ready!(read.poll(cx)) {
           // The target may have been cut off: try again with more room.
           (Ok(n), buf) if n == buf.capacity() => {
@@ -739,7 +803,7 @@ impl OpModel for ReadLink {
             // Each pass doubles the room, so the target's length bounds the
             // passes; a length that stopped growing would spin forever.
             assert!(next_len > buf.capacity(), "read_link buffer cannot grow");
-            self.state = ReadLinkState::reading(&self.path, next_len);
+            self.state = ReadLinkState::Pending(next_len);
           }
           (Ok(_), buf) => {
             return Step::Done(Ok(PathBuf::from(ops::os_string_from_bytes(

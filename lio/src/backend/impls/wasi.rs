@@ -41,7 +41,7 @@ use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
 use std::time::Duration;
 
-use crate::alloc::Arena;
+use crate::alloc::{AllocDeque, AllocHandle, Arena, try_vec_with_capacity_in};
 use lio_wasi::clock::WaitFor;
 use lio_wasi::fs::{
   self, Descriptor, DescriptorFlags, DescriptorStat, DescriptorType,
@@ -567,7 +567,7 @@ enum Call {
     len: usize,
     /// The datagram, when the operation's buffers had to be joined. `call`
     /// points into it.
-    _joined: Vec<u8>,
+    _joined: Vec<u8, AllocHandle>,
   },
   ReceiveFrom(sockets::ReceiveFrom<'static>),
 }
@@ -959,10 +959,15 @@ enum Way {
 type LaneKey = (RawResource, Way);
 
 /// A stream that carries one operation at a time. The rest wait their turn.
-#[derive(Default)]
 struct Lane {
   busy: bool,
-  waiting: VecDeque<u64>,
+  waiting: AllocDeque<u64>,
+}
+
+impl Lane {
+  fn new_in(alloc: AllocHandle) -> Self {
+    Self { busy: false, waiting: AllocDeque::new_in(alloc) }
+  }
 }
 
 /// An operation the host has not finished.
@@ -1062,16 +1067,16 @@ struct Steps {
   /// What each operation's step in flight runs on.
   waiting: HashMap<u64, Waiting>,
   /// Steps that ended as they started, or by a cancel or a close.
-  ended: VecDeque<(u64, Outcome)>,
+  ended: AllocDeque<(u64, Outcome)>,
 }
 
 impl Steps {
-  fn new() -> Self {
+  fn new_in(alloc: AllocHandle) -> Self {
     Self {
       set: WaitableSet::new(),
       owner: HashMap::new(),
       waiting: HashMap::new(),
-      ended: VecDeque::new(),
+      ended: AllocDeque::new_in(alloc),
     }
   }
 
@@ -1326,37 +1331,40 @@ pub struct Wasi {
   steps: Steps,
   /// Boxed so that an operation's storage does not move while the host
   /// writes into it.
-  ops: HashMap<u64, Box<Pending>>,
+  ops: HashMap<u64, Box<Pending, AllocHandle>>,
   /// Results on their way to the table: `report` hands them over before
   /// the call that produced them returns. Each was pushed by `finish`, or
   /// for an operation that never started, so nothing uses its operation's
   /// addresses any more.
-  ready: Vec<(OpKey, isize)>,
+  ready: Vec<(OpKey, isize), AllocHandle>,
   lanes: HashMap<LaneKey, Lane>,
   /// Standard input, output and error, by resource id, opened on first
   /// use.
   standard: [Option<Stream>; 3],
   /// The futures that report how the standard streams ended. They are
   /// never read, but have to stay open as long as the streams do.
-  _standard_status: Vec<Box<dyn Any>>,
+  _standard_status: Vec<Box<dyn Any, AllocHandle>, AllocHandle>,
   timer: WaitFor,
   timer_pending: bool,
+  alloc: AllocHandle,
 }
 
 impl Wasi {
   pub fn new() -> Self {
     let id = NEXT_BACKEND.with(|next| next.replace(next.get() + 1));
     LIVE.with(|live| live.borrow_mut().push(id));
+    let alloc = AllocHandle::global();
     Self {
       id,
-      steps: Steps::new(),
+      steps: Steps::new_in(alloc.clone()),
       ops: HashMap::new(),
-      ready: Vec::new(),
+      ready: Vec::new_in(alloc.clone()),
       lanes: HashMap::new(),
       standard: [None; 3],
-      _standard_status: Vec::new(),
+      _standard_status: Vec::new_in(alloc.clone()),
       timer: WaitFor::new(Duration::ZERO),
       timer_pending: false,
+      alloc,
     }
   }
 
@@ -1425,9 +1433,11 @@ impl Wasi {
 
   /// Starts an operation. It finishes at once, joins `ops`, or waits there
   /// for its lane.
-  fn admit(&mut self, id: u64, mut pending: Box<Pending>) {
+  fn admit(&mut self, id: u64, mut pending: Box<Pending, AllocHandle>) {
     if let Some(key) = Self::lane_of(&pending.op) {
-      let lane = self.lanes.entry(key).or_default();
+      let alloc = &self.alloc;
+      let lane =
+        self.lanes.entry(key).or_insert_with(|| Lane::new_in(alloc.clone()));
       if lane.busy {
         lane.waiting.push_back(id);
         self.ops.insert(id, pending);
@@ -1446,7 +1456,7 @@ impl Wasi {
 
   /// Hands the table every result that is ready.
   fn report(&mut self, done: &mut Done<'_>) {
-    for (key, result) in self.ready.drain(..) {
+    for &(key, result) in &self.ready {
       // SAFETY: what is in `ready` is finished with (see the field): the
       // host no longer uses the operation's memory, and the result is the
       // host's. Only an operation that was stopped has `CANCELLED`, which
@@ -1459,11 +1469,12 @@ impl Wasi {
         }
       }
     }
+    self.ready.clear();
   }
 
   /// Finishes an operation, frees what it held, and lets the next one onto
   /// its lane.
-  fn finish(&mut self, pending: Box<Pending>, result: isize) {
+  fn finish(&mut self, pending: Box<Pending, AllocHandle>, result: isize) {
     let Pending { op, key, lane, stage } = *pending;
     // The host has finished every step of the operation, or confirmed that
     // it stopped the one in flight, so it no longer uses the operation's
@@ -1517,7 +1528,7 @@ impl Wasi {
         if with_table(|table| table.kind(raw)) != Some(Kind::Udp) {
           return self.begin_transfer(id, pending);
         }
-        send_to_call(op, raw)?
+        send_to_call(op, raw, self.alloc.clone())?
       }
       Op::Socket { domain, ty, proto } => {
         return Err(self.socket(*domain, *ty, *proto));
@@ -1873,15 +1884,24 @@ impl Wasi {
     if let Some(stream) = slot {
       return Ok(*stream);
     }
-    let (stream, status): (Stream, Box<dyn Any>) = if raw == 0 {
+    let (stream, status): (Stream, Box<dyn Any, AllocHandle>) = if raw == 0 {
       let (reader, status) = wasip3::cli::stdin::read_via_stream();
-      (Stream::Read(self.steps.set.add_reader(reader)), Box::new(status))
+      (
+        Stream::Read(self.steps.set.add_reader(reader)),
+        Box::new_in(status, self.alloc.clone()),
+      )
     } else {
       let (writer, reader) = wasip3::wit_stream::new::<u8>();
-      let status: Box<dyn Any> = if raw == 1 {
-        Box::new(wasip3::cli::stdout::write_via_stream(reader))
+      let status: Box<dyn Any, AllocHandle> = if raw == 1 {
+        Box::new_in(
+          wasip3::cli::stdout::write_via_stream(reader),
+          self.alloc.clone(),
+        )
       } else {
-        Box::new(wasip3::cli::stderr::write_via_stream(reader))
+        Box::new_in(
+          wasip3::cli::stderr::write_via_stream(reader),
+          self.alloc.clone(),
+        )
       };
       (Stream::Write(self.steps.set.add_writer(writer)), status)
     };
@@ -2437,7 +2457,7 @@ impl Wasi {
     // Operations waiting for a lane never started. Dropping them first
     // keeps a finishing operation from starting one.
     for lane in self.lanes.values_mut() {
-      for id in lane.waiting.drain(..) {
+      while let Some(id) = lane.waiting.pop_front() {
         self.ops.remove(&id);
       }
     }
@@ -2446,7 +2466,8 @@ impl Wasi {
     // which the host then holds. So cancel and pump until no operation is
     // left: each pass ends a step, and an operation has finitely many.
     while !self.ops.is_empty() {
-      let ids: Vec<u64> = self.ops.keys().copied().collect();
+      let mut ids = Vec::new_in(self.alloc.clone());
+      ids.extend(self.ops.keys().copied());
       for id in ids {
         self.steps.cancel(id);
       }
@@ -2719,11 +2740,15 @@ fn receive_from_call(raw: RawResource) -> Result<Call, isize> {
 
 /// Builds the call that sends a `Send`'s buffers as one datagram on the
 /// UDP socket `raw`.
-fn send_to_call(op: &'static Op, raw: RawResource) -> Result<Call, isize> {
+fn send_to_call(
+  op: &'static Op,
+  raw: RawResource,
+  alloc: AllocHandle,
+) -> Result<Call, isize> {
   let Op::Send { msg, .. } = op else {
     unreachable!("a send call belongs to a send operation")
   };
-  let (data, joined) = send_to_datagram(op, msg.buf_count.get());
+  let (data, joined) = send_to_datagram(op, msg.buf_count.get(), alloc);
   let remote = msg.to.map(to_wasi);
   let call = with_table(|table| {
     let socket = table.udp(raw).map_err(fail)?;
@@ -2737,16 +2762,23 @@ fn send_to_call(op: &'static Op, raw: RawResource) -> Result<Call, isize> {
 /// The datagram a send with `count` buffers carries. A datagram is one
 /// buffer, so several are joined into the returned `Vec`, which the slice
 /// then points into and which has to be kept with the call.
-fn send_to_datagram(op: &'static Op, count: usize) -> (&'static [u8], Vec<u8>) {
+fn send_to_datagram(
+  op: &'static Op,
+  count: usize,
+  alloc: AllocHandle,
+) -> (&'static [u8], Vec<u8, AllocHandle>) {
   if count == 1 {
     let Some((ptr, len)) = buffer(op, 0) else {
       unreachable!("a send has at least one buffer")
     };
     // SAFETY: the driver keeps the buffer valid and unchanged until this
     // operation is reported, which is after the call is dropped.
-    return (unsafe { std::slice::from_raw_parts(ptr, len) }, Vec::new());
+    return (
+      unsafe { std::slice::from_raw_parts(ptr, len) },
+      Vec::new_in(alloc),
+    );
   }
-  let mut joined = Vec::new();
+  let mut joined = Vec::new_in(alloc);
   for index in 0..count {
     let Some((ptr, len)) = buffer(op, index) else {
       unreachable!("a send has a buffer below its count")
@@ -2845,8 +2877,17 @@ fn open_flags(
 
 impl IoBackend for Wasi {
   fn init(&mut self, cap: usize) -> io::Result<()> {
+    self.init_in(cap, AllocHandle::global())
+  }
+
+  fn init_in(&mut self, cap: usize, alloc: AllocHandle) -> io::Result<()> {
+    let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+    let ready = try_vec_with_capacity_in(cap, alloc.clone()).map_err(oom)?;
     self.ops.reserve(cap);
-    self.ready.reserve(cap);
+    self.steps.ended = AllocDeque::new_in(alloc.clone());
+    self.ready = ready;
+    self._standard_status = Vec::new_in(alloc.clone());
+    self.alloc = alloc;
     Ok(())
   }
 
@@ -2864,8 +2905,10 @@ impl IoBackend for Wasi {
     let (started, key, op) = queued.begin();
     // Kept until the host has finished every step.
     let op = std::mem::replace(op, Op::Nop);
-    let pending =
-      Box::new(Pending { op, key, lane: None, stage: Stage::Queued });
+    let pending = Box::new_in(
+      Pending { op, key, lane: None, stage: Stage::Queued },
+      self.alloc.clone(),
+    );
     self.admit(key.as_u64(), pending);
     self.report(done);
     started
