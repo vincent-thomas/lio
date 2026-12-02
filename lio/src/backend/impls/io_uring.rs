@@ -42,10 +42,29 @@ const STATX_BASIC_STATS: u32 = 0x0000_07ff;
 /// operations, and no operation's key is this value: its slot would be
 /// `u32::MAX - 1`.
 const CANCEL_USER_DATA: u64 = u64::MAX - 1;
-/// High-32-bit tag for fire-and-forget direct slot closes (e.g. on
-/// `DirectResource` drop). The low 32 bits store the fixed slot index.
-const DIRECT_CLOSE_TAG: u64 = 0xFFFF_FFFE_0000_0000;
-const DIRECT_CLOSE_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+const DIRECT_CLOSE_SLOT_SENTINEL: u32 = u32::MAX - 2;
+const _: () = assert!((CANCEL_USER_DATA as u32) != DIRECT_CLOSE_SLOT_SENTINEL);
+
+#[inline]
+const fn direct_close_user_data(slot: u32) -> u64 {
+  ((slot as u64) << 32) | (DIRECT_CLOSE_SLOT_SENTINEL as u64)
+}
+
+#[inline]
+const fn decode_direct_close_user_data(user_data: u64) -> Option<u32> {
+  if (user_data as u32) == DIRECT_CLOSE_SLOT_SENTINEL {
+    Some((user_data >> 32) as u32)
+  } else {
+    None
+  }
+}
+
+#[inline]
+fn assert_op_user_data(key: OpKey) {
+  let raw = key.as_u64();
+  assert_ne!(raw, CANCEL_USER_DATA);
+  assert!(decode_direct_close_user_data(raw).is_none());
+}
 /// How long dropping the backend waits for cancelled operations to finish.
 /// Requests parked on readiness (accept, socket reads) are cancelled at
 /// once; this only bounds I/O a kernel worker is still busy with.
@@ -71,7 +90,12 @@ enum PendingKeep {
   /// An explicit `CloseDirect` request (never cancelled so slots do not leak).
   CloseDirect,
   /// Keeps a file or socket descriptor open until the kernel reports completion.
-  Resource { _resource: crate::api::resource::Resource },
+  Resource {
+    _resource: crate::api::resource::Resource,
+  },
+  AcceptMulti {
+    _resource: crate::api::resource::Resource,
+  },
   /// Keeps the directory descriptor and path buffer alive for `OpenAt`.
   OpenAt {
     _dir_fd: crate::api::resource::Resource,
@@ -79,7 +103,10 @@ enum PendingKeep {
     direct: bool,
   },
   /// Keeps directory descriptor and path buffer alive for `UnlinkAt`/`MkdirAt`.
-  Path { _dir_fd: crate::api::resource::Resource, _path: std::ffi::CString },
+  Path {
+    _dir_fd: crate::api::resource::Resource,
+    _path: std::ffi::CString,
+  },
   /// Keeps descriptors and path buffers alive for `RenameAt`.
   Rename {
     _old_dir: crate::api::resource::Resource,
@@ -88,7 +115,9 @@ enum PendingKeep {
     _new_path: std::ffi::CString,
   },
   /// Keeps target resources alive for ring-submitted `Statx`.
-  Stat { _target: StatTarget },
+  Stat {
+    _target: StatTarget,
+  },
 }
 
 impl PendingKeep {
@@ -99,13 +128,13 @@ impl PendingKeep {
       | Op::Recv { fd, .. }
       | Op::Send { fd, .. }
       | Op::Accept { fd, .. }
-      | Op::AcceptMulti { fd, .. }
       | Op::Connect { fd, .. }
       | Op::Bind { fd, .. }
       | Op::Listen { fd, .. }
       | Op::Shutdown { fd, .. }
       | Op::Fsync { fd, .. }
       | Op::Ftruncate { fd, .. } => Self::Resource { _resource: fd },
+      Op::AcceptMulti { fd, .. } => Self::AcceptMulti { _resource: fd },
       Op::OpenAt { dir_fd, path, .. } => {
         Self::OpenAt { _dir_fd: dir_fd, _path: path, direct }
       }
@@ -591,7 +620,9 @@ struct FixedFiles {
   enabled: bool,
   alloc_range_enabled: bool,
   alloc_count: u32,
+  total: u32,
   free_slots: Vec<u32>,
+  pending_closes: Vec<u32>,
 }
 
 impl FixedFiles {
@@ -599,7 +630,9 @@ impl FixedFiles {
     self.enabled = false;
     self.alloc_range_enabled = false;
     self.alloc_count = 0;
+    self.total = 0;
     self.free_slots.clear();
+    self.pending_closes.clear();
 
     let half = cap.clamp(256, 16_384);
     let total = half * 2;
@@ -607,7 +640,9 @@ impl FixedFiles {
     if ring.register_files(&empty).is_ok() {
       self.enabled = true;
       self.alloc_count = half as u32;
-      self.free_slots = (self.alloc_count..total as u32).rev().collect();
+      self.total = total as u32;
+      self.free_slots = (self.alloc_count..self.total).rev().collect();
+      self.pending_closes = Vec::with_capacity(total);
       self.alloc_range_enabled =
         ring.register_file_alloc_range(0, self.alloc_count).is_ok();
     }
@@ -620,8 +655,52 @@ impl FixedFiles {
 
   #[inline]
   fn release(&mut self, slot: u32) {
-    if self.enabled && slot >= self.alloc_count {
-      self.free_slots.push(slot);
+    if self.enabled {
+      assert!(slot < self.total);
+      if slot >= self.alloc_count {
+        self.free_slots.push(slot);
+      }
+    }
+  }
+
+  fn push_close(
+    &self,
+    ring: &mut LioUring,
+    needs_submit: &mut bool,
+    slot: u32,
+  ) -> bool {
+    assert!(self.enabled);
+    assert!(slot < self.total);
+    if ring.sq_space_left() == 0 {
+      if ring.submit().is_err() {
+        return false;
+      }
+      *needs_submit = false;
+    }
+    let entry = Close::new(0).file_index(Some(slot)).build();
+    let user_data = direct_close_user_data(slot);
+    // SAFETY: a direct close references no user memory.
+    if unsafe { ring.push(entry, user_data) }.is_ok() {
+      *needs_submit = true;
+      true
+    } else {
+      false
+    }
+  }
+
+  fn flush_closes(&mut self, ring: &mut LioUring, needs_submit: &mut bool) {
+    if !self.enabled || self.pending_closes.is_empty() {
+      return;
+    }
+    let limit = self.pending_closes.len();
+    for _ in 0..limit {
+      let Some(slot) = self.pending_closes.pop() else {
+        break;
+      };
+      if !self.push_close(ring, needs_submit, slot) {
+        self.pending_closes.push(slot);
+        break;
+      }
     }
   }
 
@@ -634,14 +713,13 @@ impl FixedFiles {
     if !self.enabled {
       return;
     }
-    if ring.sq_space_left() == 0 && ring.submit().is_err() {
-      return;
-    }
-    let entry = Close::new(0).file_index(Some(slot)).build();
-    let user_data = DIRECT_CLOSE_TAG | u64::from(slot);
-    // SAFETY: a direct close references no user memory.
-    if unsafe { ring.push(entry, user_data) }.is_ok() {
-      *needs_submit = true;
+    assert!(slot < self.total);
+    self.flush_closes(ring, needs_submit);
+    if !self.pending_closes.is_empty()
+      || !self.push_close(ring, needs_submit, slot)
+    {
+      assert!(self.pending_closes.len() < self.total as usize);
+      self.pending_closes.push(slot);
     }
   }
 }
@@ -999,8 +1077,8 @@ impl IoUring {
       // The cancelled operation reports through its own completion.
       return;
     }
-    if (user_data & DIRECT_CLOSE_MASK) == DIRECT_CLOSE_TAG {
-      fixed.release(user_data as u32);
+    if let Some(slot) = decode_direct_close_user_data(user_data) {
+      fixed.release(slot);
       return;
     }
     let key = OpKey::from_u64(user_data);
@@ -1036,7 +1114,10 @@ impl IoUring {
         && result == -libc::ETIME
       {
         done.complete(key, 0)
-      } else if result == -libc::ECANCELED {
+      } else if result == -libc::ECANCELED
+        || (matches!(pending.keep, PendingKeep::AcceptMulti { .. })
+          && result == -libc::ENOBUFS)
+      {
         done.cancelled(key, result as isize)
       } else {
         done.complete(key, result as isize)
@@ -1330,6 +1411,15 @@ impl IoUring {
   }
 
   fn sqe_flags_for(op: &Op, hints: SubmitHints) -> SqeFlags {
+    if matches!(
+      op,
+      Op::OpenAt { .. }
+        | Op::UnlinkAt { .. }
+        | Op::MkdirAt { .. }
+        | Op::RenameAt { .. }
+    ) {
+      assert!(hints.fixed_fd.is_none());
+    }
     let mut flags = SqeFlags::NONE;
     if hints.fixed_fd.is_some()
       && !matches!(
@@ -1354,6 +1444,7 @@ impl IoUring {
   }
 
   fn create_path_entry(op: &Op, hints: SubmitHints) -> Entry {
+    assert!(hints.fixed_fd.is_none());
     match op {
       Op::OpenAt { dir_fd, path, flags, mode } => {
         // Invalid flags were rejected by `validate_op`. Direct fixed files
@@ -1361,7 +1452,7 @@ impl IoUring {
         // with `EINVAL` when `file_index` is set.
         let mut raw_flags =
           crate::backend::native::open_flags(*flags).unwrap_or(0);
-        let mut open = OpenAt::new(Self::sqe_fd(dir_fd, hints), path.as_ptr());
+        let mut open = OpenAt::new(dir_fd.as_raw_fd(), path.as_ptr());
         if let Some(slot) = hints.target_slot {
           raw_flags &= !libc::O_CLOEXEC;
           open = open.file_index(Some(slot));
@@ -1376,12 +1467,10 @@ impl IoUring {
           UnlinkKind::File => 0,
           UnlinkKind::Directory => libc::AT_REMOVEDIR,
         };
-        UnlinkAt::new(Self::sqe_fd(dir_fd, hints), path.as_ptr())
-          .flags(flags)
-          .build()
+        UnlinkAt::new(dir_fd.as_raw_fd(), path.as_ptr()).flags(flags).build()
       }
       Op::MkdirAt { dir_fd, path, mode } => {
-        MkDirAt::new(Self::sqe_fd(dir_fd, hints), path.as_ptr())
+        MkDirAt::new(dir_fd.as_raw_fd(), path.as_ptr())
           .mode(crate::backend::native::file_mode(*mode))
           .build()
       }
@@ -1964,6 +2053,43 @@ impl IoUring {
     };
     (sent >= 0).then_some(sent)
   }
+  fn flush_pending_closes(&mut self) {
+    let Self { ring, fixed, needs_submit, .. } = self;
+    if let Some(ring) = ring.as_mut() {
+      fixed.flush_closes(ring, needs_submit);
+    }
+  }
+
+  fn wait_indefinite(&mut self, done: &mut Done<'_>) -> io::Result<()> {
+    loop {
+      self.flush_pending_closes();
+      if self.needs_submit {
+        loop {
+          match self.ring().submit_and_wait(1) {
+            Ok(_) => break,
+            Err(err) if err.raw() == libc::EINTR => continue,
+            Err(err) => return Err(err.into()),
+          }
+        }
+        self.needs_submit = false;
+        self.flush_pending_closes();
+      }
+      if self.drain_ring(done)? == 0 {
+        let completion = self.ring().wait()?;
+        self.reap(
+          completion.user_data(),
+          completion.result(),
+          completion.has_more(),
+          Some(&mut *done),
+        );
+        self.drain_ring(done)?;
+      }
+      if done.waiting() > 0 || self.pending.is_empty() {
+        break;
+      }
+    }
+    Ok(())
+  }
 }
 
 impl IoBackend for IoUring {
@@ -2118,6 +2244,7 @@ impl IoBackend for IoUring {
     }
 
     lowered.prepare();
+    assert_op_user_data(key);
     let flags = Self::sqe_flags_for(op, hints);
     let ring = self.ring();
     // SAFETY: the entry points into the operation's memory and into its
@@ -2167,6 +2294,7 @@ impl IoBackend for IoUring {
     timeout: Option<Duration>,
     done: &mut Done<'_>,
   ) -> io::Result<()> {
+    self.flush_pending_closes();
     // What was performed at `start` is ready already: the ring is not
     // looked at until the driver has taken that.
     if done.waiting() > 0 {
@@ -2174,37 +2302,12 @@ impl IoBackend for IoUring {
     }
 
     match timeout {
-      None => loop {
-        if self.needs_submit {
-          loop {
-            match self.ring().submit_and_wait(1) {
-              Ok(_) => break,
-              Err(err) if err.raw() == libc::EINTR => continue,
-              Err(err) => return Err(err.into()),
-            }
-          }
-          self.needs_submit = false;
-        }
-        if self.drain_ring(done)? == 0 {
-          let completion = self.ring().wait()?;
-          self.reap(
-            completion.user_data(),
-            completion.result(),
-            completion.has_more(),
-            Some(&mut *done),
-          );
-          self.drain_ring(done)?;
-        }
-        // Internal completions (cancels, background direct closes) do not
-        // report to `done`; keep waiting if user operations remain in flight.
-        if done.waiting() > 0 || self.pending.is_empty() {
-          break;
-        }
-      },
+      None => self.wait_indefinite(done)?,
       Some(d) if d.is_zero() => {
         if self.needs_submit {
           self.ring().submit()?;
           self.needs_submit = false;
+          self.flush_pending_closes();
         }
         self.drain_ring(done)?;
       }
@@ -2213,6 +2316,7 @@ impl IoBackend for IoUring {
         // would be two. Without anything to submit it is a timed wait.
         let first = self.ring().submit_and_wait_timeout(d)?;
         self.needs_submit = false;
+        self.flush_pending_closes();
         if let Some(completion) = first {
           self.reap(
             completion.user_data(),
@@ -2284,6 +2388,7 @@ impl IoBackend for IoUring {
   }
 
   fn reserve_chain(&mut self, len: usize) -> bool {
+    self.flush_pending_closes();
     let Some(ring) = self.ring.as_mut() else {
       return false;
     };

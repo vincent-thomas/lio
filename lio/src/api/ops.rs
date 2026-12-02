@@ -1340,16 +1340,18 @@ impl Cx<'_> {
   }
 }
 
-/// Shared queue between a multishot accept submission and its [`AcceptMultiDirect`]
-/// stream.
 struct AcceptMultiQueue {
-  ready: VecDeque<io::Result<DirectResource>>,
+  ready: VecDeque<DirectResource>,
 }
 
 enum AcceptMultiMode {
   Idle,
-  Multi { queue: Rc<RefCell<AcceptMultiQueue>>, ticket: Option<Ticket<()>> },
+  Multi {
+    queue: Rc<RefCell<AcceptMultiQueue>>,
+    ticket: Option<Ticket<Option<io::Error>>>,
+  },
   Fallback(AcceptDirect),
+  Ended,
 }
 
 /// Continuously accepts incoming connections into ring-local
@@ -1375,7 +1377,7 @@ impl AcceptMultiDirect {
     listener: &Descriptor,
     queue: &Rc<RefCell<AcceptMultiQueue>>,
     cx: &mut Cx<'_>,
-  ) -> Ticket<()> {
+  ) -> Ticket<Option<io::Error>> {
     let weak_lio = cx.lio().downgrade();
     cx.submit(
       (listener.clone(), Rc::clone(queue), weak_lio),
@@ -1390,28 +1392,84 @@ impl AcceptMultiDirect {
       },
       |(_, queue, lio), done| {
         let more = done.flags().contains(CompletionFlags::MORE);
-        // If the stream was dropped while in flight, immediately close any
-        // raced accepted slot so it is never leaked.
         if Rc::strong_count(queue) == 1 {
           if done.result() >= 0
             && let Some(lio) = lio.upgrade()
           {
             lio.close_fixed_slot(done.result() as u32);
           }
-          return;
+          return None;
         }
         if done.result() >= 0 {
           let res =
             DirectResource::from_fixed_slot(done.result() as u32, lio.clone());
-          queue.borrow_mut().ready.push_back(Ok(res));
+          queue.borrow_mut().ready.push_back(res);
+          None
         } else if !more {
-          // A terminal `-ECANCELED` or `-ENOBUFS` simply triggers re-arm unless
-          // it is a real socket error; surface real errors to the caller.
-          let err = done.os_error();
-          queue.borrow_mut().ready.push_back(Err(err));
+          Some(done.os_error())
+        } else {
+          None
         }
       },
     )
+  }
+
+  fn poll_multi(
+    &mut self,
+    cx: &mut Cx<'_>,
+  ) -> Next<io::Result<DirectResource>> {
+    let AcceptMultiMode::Multi { queue, ticket } = &mut self.mode else {
+      unreachable!("poll_multi requires Multi mode");
+    };
+
+    if let Some(conn) = queue.borrow_mut().ready.pop_front() {
+      return Next::Item(Ok(conn));
+    }
+
+    if let Some(t) = ticket.as_mut() {
+      match t.poll_with_cancelled(cx) {
+        crate::model::Step::Pending => {
+          return match queue.borrow_mut().ready.pop_front() {
+            Some(conn) => Next::Item(Ok(conn)),
+            None => Next::Pending,
+          };
+        }
+        crate::model::Step::Done((terminal_err, cancelled)) => {
+          *ticket = None;
+          if let Some(conn) = queue.borrow_mut().ready.pop_front() {
+            assert!(terminal_err.is_none());
+            return Next::Item(Ok(conn));
+          }
+          if !cancelled && let Some(err) = terminal_err {
+            self.mode = AcceptMultiMode::Ended;
+            return Next::Item(Err(err));
+          }
+        }
+      }
+    }
+
+    let mut new_ticket = Self::arm_multi(&self.listener, queue, cx);
+    match new_ticket.poll_with_cancelled(cx) {
+      crate::model::Step::Pending => {
+        *ticket = Some(new_ticket);
+        match queue.borrow_mut().ready.pop_front() {
+          Some(conn) => Next::Item(Ok(conn)),
+          None => Next::Pending,
+        }
+      }
+      crate::model::Step::Done((terminal_err, cancelled)) => {
+        if let Some(conn) = queue.borrow_mut().ready.pop_front() {
+          assert!(terminal_err.is_none());
+          return Next::Item(Ok(conn));
+        }
+        if !cancelled && let Some(err) = terminal_err {
+          self.mode = AcceptMultiMode::Ended;
+          return Next::Item(Err(err));
+        }
+        self.mode = AcceptMultiMode::Ended;
+        Next::End
+      }
+    }
   }
 }
 
@@ -1433,42 +1491,17 @@ impl OpStream for AcceptMultiDirect {
 
     match &mut self.mode {
       AcceptMultiMode::Idle => unreachable!("mode initialized above"),
+      AcceptMultiMode::Ended => Next::End,
       AcceptMultiMode::Fallback(accept) => {
         let res = ready!(accept.poll(cx)).map(|(conn, _addr)| conn);
-        *accept = AcceptDirect::new(self.listener.clone());
+        if res.is_ok() {
+          *accept = AcceptDirect::new(self.listener.clone());
+        } else {
+          self.mode = AcceptMultiMode::Ended;
+        }
         Next::Item(res)
       }
-      AcceptMultiMode::Multi { queue, ticket } => {
-        if let Some(item) = queue.borrow_mut().ready.pop_front() {
-          return Next::Item(item);
-        }
-        if let Some(t) = ticket.as_mut() {
-          if let crate::model::Step::Done(()) = t.poll(cx) {
-            *ticket = None;
-            if let Some(item) = queue.borrow_mut().ready.pop_front() {
-              return Next::Item(item);
-            }
-          } else {
-            return match queue.borrow_mut().ready.pop_front() {
-              Some(item) => Next::Item(item),
-              None => Next::Pending,
-            };
-          }
-        }
-        // Re-arm after a terminal CQE.
-        let mut new_ticket = Self::arm_multi(&self.listener, queue, cx);
-        if let crate::model::Step::Done(()) = new_ticket.poll(cx) {
-          if let Some(item) = queue.borrow_mut().ready.pop_front() {
-            return Next::Item(item);
-          }
-          return Next::Pending;
-        }
-        *ticket = Some(new_ticket);
-        match queue.borrow_mut().ready.pop_front() {
-          Some(item) => Next::Item(item),
-          None => Next::Pending,
-        }
-      }
+      AcceptMultiMode::Multi { .. } => self.poll_multi(cx),
     }
   }
 }
@@ -2013,5 +2046,195 @@ mod tests {
     assert_eq!(ticks.borrow().len(), 5, "a cancelled interval stops");
     assert!(ticks.borrow().iter().all(|tick| tick.is_ok()));
     assert!(!lio.is_full());
+  }
+
+  #[derive(Default)]
+  struct MockAcceptState {
+    multishot: bool,
+    started: usize,
+    in_flight: Vec<crate::backend::OpKey>,
+    events: VecDeque<(isize, bool, bool)>,
+    closed_slots: Vec<u32>,
+  }
+
+  #[derive(Clone)]
+  struct MockAcceptBackend(Rc<RefCell<MockAcceptState>>);
+
+  impl MockAcceptBackend {
+    fn new(multishot: bool) -> Self {
+      Self(Rc::new(RefCell::new(MockAcceptState {
+        multishot,
+        ..Default::default()
+      })))
+    }
+
+    fn push_event(&self, result: isize, more: bool, cancelled: bool) {
+      self.0.borrow_mut().events.push_back((result, more, cancelled));
+    }
+
+    fn started(&self) -> usize {
+      self.0.borrow().started
+    }
+  }
+
+  impl crate::backend::IoBackend for MockAcceptBackend {
+    fn init(&mut self, _cap: usize) -> io::Result<()> {
+      Ok(())
+    }
+
+    fn resource_close(&self) -> crate::api::resource::ResourceClose {
+      crate::api::resource::ResourceClose::noop()
+    }
+
+    fn start(
+      &mut self,
+      queued: crate::backend::Queued<'_>,
+      _step_bump: &mut bumpalo::Bump,
+      _done: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      let (started, key, _) = queued.begin();
+      let mut state = self.0.borrow_mut();
+      state.started += 1;
+      state.in_flight.push(key);
+      started
+    }
+
+    fn cancel(
+      &mut self,
+      key: crate::backend::OpKey,
+      done: &mut crate::backend::Done<'_>,
+    ) {
+      let mut state = self.0.borrow_mut();
+      if let Some(pos) = state.in_flight.iter().position(|&k| k == key) {
+        state.in_flight.remove(pos);
+        // SAFETY: mock backend owns no user memory.
+        unsafe { done.cancelled(key, -125) };
+      }
+    }
+
+    fn wait(
+      &mut self,
+      _timeout: Option<Duration>,
+      done: &mut crate::backend::Done<'_>,
+    ) -> io::Result<()> {
+      let mut state = self.0.borrow_mut();
+      while let Some((result, more, cancelled)) = state.events.pop_front() {
+        let Some(&key) = state.in_flight.first() else {
+          state.events.push_front((result, more, cancelled));
+          break;
+        };
+        if more {
+          // SAFETY: mock backend owns no user memory.
+          unsafe { done.more(key, result) };
+        } else {
+          state.in_flight.remove(0);
+          // SAFETY: mock backend owns no user memory.
+          unsafe {
+            if cancelled {
+              done.cancelled(key, result);
+            } else {
+              done.complete(key, result);
+            }
+          }
+        }
+      }
+      Ok(())
+    }
+
+    fn supports_multishot_accept(&self) -> bool {
+      self.0.borrow().multishot
+    }
+
+    fn close_fixed_slot(&mut self, slot: u32) {
+      self.0.borrow_mut().closed_slots.push(slot);
+    }
+  }
+
+  #[test]
+  fn accept_multi_direct_rearms_silently_on_cancelled_terminal_cqe() {
+    let backend = MockAcceptBackend::new(true);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+
+    let stream = AcceptMultiDirect::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+    );
+    let task = model::spawn_stream(&lio, stream, move |item| {
+      sink.borrow_mut().push(item);
+    });
+    assert_eq!(backend.started(), 1);
+
+    backend.push_event(10, true, false);
+    backend.push_event(-125, false, true);
+    lio.try_run().unwrap();
+
+    assert_eq!(backend.started(), 2);
+    assert_eq!(seen.borrow().len(), 1);
+    assert!(seen.borrow()[0].is_ok());
+
+    backend.push_event(11, false, false);
+    lio.try_run().unwrap();
+
+    assert_eq!(backend.started(), 3);
+    assert_eq!(seen.borrow().len(), 2);
+    assert!(seen.borrow()[1].is_ok());
+
+    task.cancel();
+    lio.try_run().unwrap();
+  }
+
+  #[test]
+  fn accept_multi_direct_ends_stream_on_real_terminal_error() {
+    let backend = MockAcceptBackend::new(true);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+
+    let stream = AcceptMultiDirect::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+    );
+    let _task = model::spawn_stream(&lio, stream, move |item| {
+      sink.borrow_mut().push(item);
+    });
+    assert_eq!(backend.started(), 1);
+
+    backend.push_event(10, true, false);
+    backend.push_event(EIO, false, false);
+    lio.try_run().unwrap();
+
+    assert_eq!(backend.started(), 1);
+    let results = seen.borrow();
+    assert_eq!(results.len(), 2);
+    assert!(results[0].is_ok());
+    assert_eq!(results[1].as_ref().unwrap_err().raw_os_error(), Some(5));
+    drop(results);
+
+    lio.try_run().unwrap();
+    assert_eq!(backend.started(), 1);
+  }
+
+  #[test]
+  fn accept_multi_direct_fallback_ends_stream_on_error() {
+    let backend = MockAcceptBackend::new(false);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+
+    let stream = AcceptMultiDirect::new(
+      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+    );
+    let _task = model::spawn_stream(&lio, stream, move |item| {
+      sink.borrow_mut().push(item);
+    });
+    assert_eq!(backend.started(), 1);
+
+    backend.push_event(EIO, false, false);
+    lio.try_run().unwrap();
+
+    assert_eq!(backend.started(), 1);
+    let results = seen.borrow();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].as_ref().unwrap_err().raw_os_error(), Some(5));
   }
 }
