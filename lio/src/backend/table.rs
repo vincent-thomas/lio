@@ -508,6 +508,10 @@ pub enum ChainOpKind {
   FsPath,
   /// Metadata query (`fstat`, `statat`).
   Stat,
+  /// Socket bind (`IORING_OP_BIND`, Linux 6.11+).
+  Bind,
+  /// Socket listen (`IORING_OP_LISTEN`, Linux 6.11+).
+  Listen,
 }
 
 /// Optional backend-level submission hints for direct descriptors and operation
