@@ -1,4 +1,5 @@
 use super::super::{Interest, ReadinessPoll};
+use crate::alloc::AllocHandle;
 use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
@@ -48,6 +49,10 @@ impl OsPoller {
       unsafe { OwnedFd::from_raw_fd(fd) }
     };
     Ok(Self { epoll_fd, _not_send: PhantomData })
+  }
+
+  pub fn new_in(_alloc: AllocHandle) -> io::Result<Self> {
+    Self::new()
   }
 }
 

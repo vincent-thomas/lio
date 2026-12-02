@@ -23,15 +23,16 @@
 //! ```
 
 use std::io;
-use std::mem::MaybeUninit;
 
+use crate::BufResult;
+use crate::alloc::AllocHandle;
 use crate::api::{
   io::Io,
-  ops,
   resource::{AsResource, Resource},
 };
-use crate::model::{Cx, OpModel, Step};
-use crate::{IoBuf, IoBufMut};
+use crate::backend::op::{Op, RawBuf, RawBufMut, ReadFlags, WriteFlags};
+use crate::model::{Cx, OpModel, Step, Ticket};
+use crate::registration::Regions;
 
 /// Default buffer size for I/O operations (64 KB).
 const DEFAULT_BUF_SIZE: usize = 64 * 1024;
@@ -104,12 +105,12 @@ pub struct Copy {
   limit: u64,
   /// The reader reported its end.
   eof: bool,
-  reading: Option<ops::Read<CappedBuf>>,
-  writing: Option<ops::Write<Vec<u8>>>,
+  reading: Option<Ticket<BufResult<usize, Vec<u8, AllocHandle>>>>,
+  writing: Option<Ticket<BufResult<usize, Vec<u8, AllocHandle>>>>,
   /// A chunk read while the one before it was still being written.
-  ready: Option<Vec<u8>>,
+  ready: Option<Vec<u8, AllocHandle>>,
   /// An empty buffer for the next read.
-  spare: Option<Vec<u8>>,
+  spare: Option<Vec<u8, AllocHandle>>,
 }
 
 impl Copy {
@@ -131,25 +132,81 @@ impl Copy {
     io::Error::new(io::ErrorKind::WriteZero, "write returned 0")
   }
 
-  /// A read of the next chunk, no longer than what is left of the limit.
-  fn next_read(&mut self) -> ops::Read<CappedBuf> {
+  fn start_read(
+    &mut self,
+    cx: &mut Cx<'_>,
+  ) -> Ticket<BufResult<usize, Vec<u8, AllocHandle>>> {
     let len = (self.limit - self.read).min(DEFAULT_BUF_SIZE as u64) as usize;
     let buf = match self.spare.take() {
       Some(buf) => buf,
-      None => Vec::with_capacity(len),
+      None => Vec::with_capacity_in(len, cx.lio().alloc_handle()),
     };
-    ops::Read::new(
-      crate::api::resource::Descriptor::Os(self.reader.clone()),
-      CappedBuf::new(buf, len),
-      None,
+    let cap = len.min(buf.capacity());
+    cx.submit_lending(
+      (self.reader.clone(), Some(buf), cap),
+      |(file, buf, cap), regions: &mut Regions<RawBufMut<'static>>| {
+        let Some(buf) = buf.as_mut() else {
+          unreachable!("copy read buffer missing");
+        };
+        // SAFETY: `buf` stays pinned in the registration until completion and
+        // `cap <= buf.capacity()`.
+        let raw = unsafe { RawBufMut::from_raw_parts(buf.as_mut_ptr(), *cap) };
+        regions.lend(std::iter::once(raw));
+        // SAFETY: `action_lent!` prevents dropping the alias while `file` lives.
+        let fd = unsafe { file.alias() };
+        action_lent!(Op::Read {
+          fd,
+          iovecs: regions.as_ptr().cast(),
+          iov_count: regions.count(),
+          offset: None,
+          flags: ReadFlags::empty(),
+        })
+      },
+      |(_, buf, cap), _, done| {
+        let Some(mut buf) = buf.take() else {
+          unreachable!("copy read buffer missing");
+        };
+        let result = done.count().inspect(|&written| {
+          assert!(written <= *cap, "copy read exceeded capped buffer");
+          // SAFETY: the backend initialized `written <= *cap <= buf.capacity()` bytes.
+          unsafe { buf.set_len(written) };
+        });
+        (result, buf)
+      },
     )
   }
 
-  fn write(&self, chunk: Vec<u8>) -> ops::Write<Vec<u8>> {
-    ops::Write::new(
-      crate::api::resource::Descriptor::Os(self.writer.clone()),
-      chunk,
-      None,
+  fn start_write(
+    &self,
+    chunk: Vec<u8, AllocHandle>,
+    cx: &mut Cx<'_>,
+  ) -> Ticket<BufResult<usize, Vec<u8, AllocHandle>>> {
+    cx.submit_lending(
+      (self.writer.clone(), Some(chunk)),
+      |(file, buf), regions: &mut Regions<RawBuf<'static>>| {
+        let Some(buf) = buf.as_ref() else {
+          unreachable!("copy write buffer missing");
+        };
+        // SAFETY: `buf` stays pinned in the registration until completion.
+        let raw =
+          unsafe { RawBuf::from_raw_parts(buf.as_ptr().cast_mut(), buf.len()) };
+        regions.lend(std::iter::once(raw));
+        // SAFETY: `action_lent!` prevents dropping the alias while `file` lives.
+        let fd = unsafe { file.alias() };
+        action_lent!(Op::Write {
+          fd,
+          iovecs: regions.as_ptr().cast(),
+          iov_count: regions.count(),
+          offset: None,
+          flags: WriteFlags::empty(),
+        })
+      },
+      |(_, buf), _, done| {
+        let Some(buf) = buf.take() else {
+          unreachable!("copy write buffer missing");
+        };
+        (done.count(), buf)
+      },
     )
   }
 }
@@ -177,7 +234,7 @@ impl OpModel for Copy {
             let remaining = chunk.len() - written;
             chunk.copy_within(written.., 0);
             chunk.truncate(remaining);
-            self.writing = Some(self.write(chunk));
+            self.writing = Some(self.start_write(chunk, cx));
           }
           (Ok(_), mut chunk) => {
             chunk.clear();
@@ -196,11 +253,11 @@ impl OpModel for Copy {
         match done {
           (Ok(0), buf) => {
             self.eof = true;
-            self.spare = Some(buf.into_inner());
+            self.spare = Some(buf);
           }
           (Ok(n), buf) => {
             self.read += n as u64;
-            self.ready = Some(buf.into_inner());
+            self.ready = Some(buf);
           }
           (Err(err), _buf) => return Step::Done(Err(err)),
         }
@@ -209,13 +266,13 @@ impl OpModel for Copy {
       if self.writing.is_none()
         && let Some(chunk) = self.ready.take()
       {
-        self.writing = Some(self.write(chunk));
+        self.writing = Some(self.start_write(chunk, cx));
         progressed = true;
       }
 
       let more = !self.eof && self.read < self.limit;
       if more && self.reading.is_none() && self.ready.is_none() {
-        self.reading = Some(self.next_read());
+        self.reading = Some(self.start_read(cx));
         progressed = true;
       }
 
@@ -226,50 +283,5 @@ impl OpModel for Copy {
         return Step::Pending;
       }
     }
-  }
-}
-
-/// A read buffer whose writable region is capped below the `Vec`'s capacity.
-///
-/// A `Vec<u8>` lends reads its whole capacity, so reusing one allocation for
-/// a shorter read would let the read overrun the remaining limit.
-struct CappedBuf {
-  buf: Vec<u8>,
-  cap: usize,
-}
-
-impl CappedBuf {
-  fn new(buf: Vec<u8>, cap: usize) -> Self {
-    let cap = cap.min(buf.capacity());
-    Self { buf, cap }
-  }
-
-  fn into_inner(self) -> Vec<u8> {
-    self.buf
-  }
-}
-
-// SAFETY: `CappedBuf` borrows a `Vec<u8>`, which does not move its allocation
-// under a shared borrow.
-unsafe impl IoBuf for CappedBuf {
-  fn as_slice(&self) -> &[u8] {
-    &self.buf
-  }
-}
-
-// SAFETY: the region is the `Vec` allocation, capped. `commit` uses
-// `Initialized` for that allocation.
-unsafe impl IoBufMut for CappedBuf {
-  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-    let cap = self.cap;
-    &mut self.buf.as_uninit_mut()[..cap]
-  }
-
-  fn commit(&mut self, initialized: crate::Initialized<'_>) {
-    assert!(
-      initialized.len() <= self.cap,
-      "commit length exceeds the capped buffer"
-    );
-    initialized.apply_to_vec(&mut self.buf);
   }
 }
