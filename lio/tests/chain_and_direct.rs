@@ -785,6 +785,105 @@ fn accept_multi_direct_handles_multiple_connections() {
 }
 
 #[test]
+fn accept_multi_handles_multiple_connections() {
+  let lio = Lio::new(128).unwrap();
+  let (listener, addr) = bind_loopback_listener(&lio);
+
+  let accepted: Rc<RefCell<Vec<Resource>>> = Rc::new(RefCell::new(Vec::new()));
+  let sink = Rc::clone(&accepted);
+  let stream_task =
+    api::accept_multi(&listener).with_lio(&lio).for_each(move |res| {
+      sink.borrow_mut().push(res.unwrap());
+    });
+
+  const N: usize = 16;
+  let mut clients = Vec::with_capacity(N);
+  for i in 0..N {
+    let client = run_model(
+      &lio,
+      api::socket(SockDomain::IPV4, SockType::STREAM, SockProto::TCP),
+    )
+    .unwrap();
+    run_model(&lio, api::connect(&client, addr)).unwrap();
+    let msg = format!("os-{i:03}").into_bytes();
+    let (sent, _) = run_model(&lio, api::send(&client, msg, None));
+    assert_eq!(sent.unwrap(), 6);
+    clients.push(client);
+  }
+
+  while accepted.borrow().len() < N {
+    lio.run_timeout(Duration::from_millis(50)).unwrap();
+  }
+
+  let server_conns: Vec<Resource> = std::mem::take(&mut *accepted.borrow_mut());
+  assert_eq!(server_conns.len(), N);
+
+  let mut received = Vec::with_capacity(N);
+  for conn in server_conns {
+    let (n, buf) =
+      run_model(&lio, api::recv(&conn, Vec::<u8>::with_capacity(16), None));
+    assert_eq!(n.unwrap(), 6);
+    received.push(String::from_utf8(buf).unwrap());
+  }
+  received.sort();
+  let expected: Vec<String> = (0..N).map(|i| format!("os-{i:03}")).collect();
+  assert_eq!(received, expected);
+
+  drop(clients);
+  stream_task.cancel();
+  lio.run_timeout(Duration::from_millis(20)).unwrap();
+}
+
+#[cfg(feature = "high")]
+#[test]
+fn tcp_listener_incoming_handles_multiple_connections() {
+  use lio::net::{TcpListener, TcpStream};
+
+  let lio = Lio::new(128).unwrap();
+  let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+  let listener = run_model(&lio, TcpListener::bind(bind_addr)).unwrap();
+  let addr = listener.local_addr().unwrap();
+
+  let accepted: Rc<RefCell<Vec<TcpStream>>> = Rc::new(RefCell::new(Vec::new()));
+  let sink = Rc::clone(&accepted);
+  let stream_task = listener.incoming().with_lio(&lio).for_each(move |res| {
+    sink.borrow_mut().push(res.unwrap());
+  });
+
+  const N: usize = 8;
+  let mut clients = Vec::with_capacity(N);
+  for i in 0..N {
+    let client = run_model(&lio, TcpStream::connect(addr)).unwrap();
+    let (sent, _) =
+      run_model(&lio, client.send(format!("hi-{i:02}").into_bytes()));
+    assert_eq!(sent.unwrap(), 5);
+    clients.push(client);
+  }
+
+  while accepted.borrow().len() < N {
+    lio.run_timeout(Duration::from_millis(50)).unwrap();
+  }
+
+  let server_conns: Vec<TcpStream> =
+    std::mem::take(&mut *accepted.borrow_mut());
+  assert_eq!(server_conns.len(), N);
+
+  let mut received = Vec::with_capacity(N);
+  for conn in server_conns {
+    let (n, buf) = run_model(&lio, conn.recv(Vec::<u8>::with_capacity(16)));
+    assert_eq!(n.unwrap(), 5);
+    received.push(String::from_utf8(buf).unwrap());
+  }
+  received.sort();
+  let expected: Vec<String> = (0..N).map(|i| format!("hi-{i:02}")).collect();
+  assert_eq!(received, expected);
+
+  drop(clients);
+  stream_task.cancel();
+  lio.run_timeout(Duration::from_millis(20)).unwrap();
+}
+
+#[test]
 fn chain_low_capacity_falls_back_cleanly() {
   // Only 1 slot in the driver: a 4-step chain cannot occupy 4 slots at once,
   // so it must transparently fall back to sequential execution without deadlock.

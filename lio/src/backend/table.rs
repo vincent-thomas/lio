@@ -688,9 +688,10 @@ pub trait IoBackend {
     self.supports_chains()
   }
 
-  /// Whether this backend supports native multishot direct accept.
+  /// Whether this backend supports native multishot accept for OS
+  /// (`direct == false`) or ring-local direct (`direct == true`) descriptors.
   #[inline]
-  fn supports_multishot_accept(&self) -> bool {
+  fn supports_multishot_accept(&self, _direct: bool) -> bool {
     false
   }
 
@@ -795,8 +796,8 @@ impl<B: IoBackend + ?Sized> IoBackend for Box<B> {
   }
 
   #[inline]
-  fn supports_multishot_accept(&self) -> bool {
-    (**self).supports_multishot_accept()
+  fn supports_multishot_accept(&self, direct: bool) -> bool {
+    (**self).supports_multishot_accept(direct)
   }
 
   #[inline]
@@ -1457,8 +1458,8 @@ mod tests {
     fn supports_chains(&self) -> bool {
       self.chains
     }
-    fn supports_multishot_accept(&self) -> bool {
-      self.multishot
+    fn supports_multishot_accept(&self, direct: bool) -> bool {
+      if direct { self.multishot && self.direct } else { self.multishot }
     }
     fn alloc_fixed_slot(&mut self) -> Option<u32> {
       self.slot
@@ -1485,7 +1486,8 @@ mod tests {
       true,
       false
     ));
-    assert!(!default_backend.supports_multishot_accept());
+    assert!(!default_backend.supports_multishot_accept(false));
+    assert!(!default_backend.supports_multishot_accept(true));
     assert_eq!(default_backend.alloc_fixed_slot(), None);
     assert!(default_backend.reserve_chain(4));
 
@@ -1502,7 +1504,8 @@ mod tests {
     assert!(boxed_on.supports_direct_fds());
     assert!(boxed_on.supports_chains());
     assert!(boxed_on.can_link_op(ChainOpKind::Io, LinkFlag::Soft, true, false));
-    assert!(boxed_on.supports_multishot_accept());
+    assert!(boxed_on.supports_multishot_accept(false));
+    assert!(boxed_on.supports_multishot_accept(true));
     assert_eq!(boxed_on.alloc_fixed_slot(), Some(7));
     assert!(boxed_on.reserve_chain(3));
     boxed_on.release_fixed_slot(7);
@@ -1526,9 +1529,21 @@ mod tests {
       true,
       false
     ));
-    assert!(!boxed_off.supports_multishot_accept());
+    assert!(!boxed_off.supports_multishot_accept(false));
+    assert!(!boxed_off.supports_multishot_accept(true));
     assert_eq!(boxed_off.alloc_fixed_slot(), None);
     assert!(!boxed_off.reserve_chain(3));
+
+    let boxed_os_only: Box<dyn IoBackend> = Box::new(Caps {
+      direct: false,
+      chains: false,
+      multishot: true,
+      slot: None,
+      reserve: false,
+      log: std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new()))),
+    });
+    assert!(boxed_os_only.supports_multishot_accept(false));
+    assert!(!boxed_os_only.supports_multishot_accept(true));
   }
 
   #[test]

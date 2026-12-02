@@ -733,6 +733,7 @@ pub struct IoUring {
   single_rw: bool,
   ftruncate_supported: bool,
   send_waitall_supported: bool,
+  multishot_accept: bool,
   deferred_completions: bool,
   /// Ring-local fixed-file slot allocator and kernel alloc range.
   fixed: FixedFiles,
@@ -2266,6 +2267,8 @@ impl IoBackend for IoUring {
     // MSG_WAITALL short-send link failure landed in Linux 5.18; IORING_OP_SOCKET
     // landed in 5.19 and serves as a probeable floor.
     self.send_waitall_supported = ring.supports_opcodes(&[Socket::CODE]);
+    self.multishot_accept =
+      ring.supports_opcodes(&[AcceptMulti::CODE, Socket::CODE]);
     self.fixed.init(&mut ring, cap);
     self.ring = Some(ring);
     self.needs_submit = false;
@@ -2442,8 +2445,14 @@ impl IoBackend for IoUring {
     }
   }
 
-  fn supports_multishot_accept(&self) -> bool {
-    self.fixed.enabled && self.fixed.alloc_range_enabled
+  fn supports_multishot_accept(&self, direct: bool) -> bool {
+    if direct {
+      self.multishot_accept
+        && self.fixed.enabled
+        && self.fixed.alloc_range_enabled
+    } else {
+      self.multishot_accept
+    }
   }
 
   fn alloc_fixed_slot(&mut self) -> Option<u32> {

@@ -649,30 +649,15 @@ where
   pub async fn next(&mut self) -> Option<T::Item> {
     ItemsNextFuture { stream: self }.await
   }
-}
 
-struct ItemsNextFuture<'a, T: OpStream> {
-  stream: &'a mut Items<T>,
-}
-
-impl<T: OpStream + 'static> Future for ItemsNextFuture<'_, T> {
-  type Output = Option<T::Item>;
-
-  fn poll(
-    mut self: Pin<&mut Self>,
-    cx: &mut Context<'_>,
-  ) -> Poll<Self::Output> {
-    let this = &mut *self;
-    let stream = &mut *this.stream;
-
+  pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<T::Item>> {
     let (task, slot) =
-      match std::mem::replace(&mut stream.state, ItemsState::Done) {
+      match std::mem::replace(&mut self.state, ItemsState::Done) {
         ItemsState::Pending(op) => {
-          let lio = stream.lio.clone();
+          let lio = self.lio.clone();
           if lio.is_full() {
-            // Wait for a slot; the driver wakes us when one frees up.
             lio.wait_for_capacity(cx.waker());
-            stream.state = ItemsState::Pending(op);
+            self.state = ItemsState::Pending(op);
             return Poll::Pending;
           }
           let slot = Rc::new(RefCell::new(StreamSlot {
@@ -695,7 +680,6 @@ impl<T: OpStream + 'static> Future for ItemsNextFuture<'_, T> {
               waker.wake();
             }
           });
-          // The model may have produced items, or finished, already.
           (task, slot)
         }
         ItemsState::Inflight { task, slot } => (task, slot),
@@ -705,7 +689,7 @@ impl<T: OpStream + 'static> Future for ItemsNextFuture<'_, T> {
     let mut wait = slot.borrow_mut();
     if let Some(item) = wait.pop_item() {
       drop(wait);
-      stream.state = ItemsState::Inflight { task, slot };
+      self.state = ItemsState::Inflight { task, slot };
       Poll::Ready(Some(item))
     } else if wait.ended {
       Poll::Ready(None)
@@ -715,9 +699,24 @@ impl<T: OpStream + 'static> Future for ItemsNextFuture<'_, T> {
         _ => wait.slot.waker = Some(cx.waker().clone()),
       }
       drop(wait);
-      stream.state = ItemsState::Inflight { task, slot };
+      self.state = ItemsState::Inflight { task, slot };
       Poll::Pending
     }
+  }
+}
+
+struct ItemsNextFuture<'a, T: OpStream> {
+  stream: &'a mut Items<T>,
+}
+
+impl<T: OpStream + 'static> Future for ItemsNextFuture<'_, T> {
+  type Output = Option<T::Item>;
+
+  fn poll(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+  ) -> Poll<Self::Output> {
+    self.stream.poll_next(cx)
   }
 }
 
@@ -1281,6 +1280,23 @@ mod tests {
     }
     assert!(ended, "the stream did not end: {items:?}");
     assert_eq!(items, [1, 2, 3]);
+  }
+
+  #[test]
+  fn items_poll_next_yields_items_and_end() {
+    let lio = Lio::new_with_backend(ScriptedBackend::auto(0), 1).unwrap();
+    let mut stream = IoStream::from_op(Counter::new()).with_lio(&lio).start();
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(stream.poll_next(&mut cx), Poll::Pending);
+    for _ in 0..3 {
+      lio.try_run().unwrap();
+    }
+    assert_eq!(stream.poll_next(&mut cx), Poll::Ready(Some(1)));
+    assert_eq!(stream.poll_next(&mut cx), Poll::Ready(Some(2)));
+    assert_eq!(stream.poll_next(&mut cx), Poll::Ready(Some(3)));
+    assert_eq!(stream.poll_next(&mut cx), Poll::Ready(None));
+    assert_eq!(stream.poll_next(&mut cx), Poll::Ready(None));
   }
 
   #[test]
