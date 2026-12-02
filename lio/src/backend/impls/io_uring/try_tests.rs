@@ -267,3 +267,40 @@ fn reap_in_disambiguates_high_generation_op_keys_from_direct_closes() {
   );
   assert_eq!(fixed.free_slots, vec![300]);
 }
+
+#[test]
+fn direct_open_async_gate_backs_off_when_opens_remain_pending_and_resets() {
+  let mut tries = Tries::default();
+  let open_op = open();
+  let direct_hints =
+    SubmitHints { target_slot: Some(0), ..SubmitHints::default() };
+
+  assert_eq!(
+    tries.open_async_flag(&open_op, SubmitHints::default()),
+    (true, false)
+  );
+  assert_eq!(
+    tries.open_async_flag(&read(Some(0)), direct_hints),
+    (false, false)
+  );
+
+  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
+  tries.start_sync_direct_open();
+  tries.finish_sync_direct_open();
+  tries.record_direct_open_batch();
+  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
+
+  tries.start_sync_direct_open();
+  tries.record_direct_open_batch();
+  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (true, false));
+  tries.finish_sync_direct_open();
+  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (true, false));
+
+  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
+  tries.start_sync_direct_open();
+  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (true, false));
+  tries.finish_sync_direct_open();
+  tries.record_direct_open_batch();
+  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
+  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
+}
