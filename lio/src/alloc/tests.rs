@@ -701,6 +701,7 @@ impl IoBackend for NeverReports {
   fn resource_close(&self) -> crate::api::resource::ResourceClose {
     crate::api::resource::ResourceClose::noop()
   }
+
   fn start(
     &mut self,
     op: Queued<'_>,
@@ -1047,4 +1048,372 @@ fn tracked_init_oom_leaves_table_consistent() {
       }
     }
   }
+}
+
+#[test]
+fn alloc_deque_front_and_pop_back() {
+  let (alloc, stats) = TrackingAlloc::new();
+  let handle = AllocHandle::new(alloc).unwrap();
+
+  let mut dq = AllocDeque::new_in(handle.clone());
+  assert_eq!(dq.front(), None);
+  assert_eq!(dq.pop_back(), None);
+  dq.push_back(1u32);
+  dq.push_back(2);
+  dq.push_back(3);
+  assert_eq!(dq.front(), Some(&1));
+  assert_eq!(dq.pop_back(), Some(3));
+  assert_eq!(dq.front(), Some(&1));
+  assert_eq!(dq.pop_back(), Some(2));
+  assert_eq!(dq.pop_back(), Some(1));
+  assert_eq!(dq.front(), None);
+  assert_eq!(dq.pop_back(), None);
+  drop(dq);
+
+  let mut wrapped =
+    AllocDeque::try_with_capacity_in(4, handle.clone()).unwrap();
+  for v in 0..3u32 {
+    wrapped.push_back(v);
+  }
+  assert_eq!(wrapped.pop_front(), Some(0));
+  assert_eq!(wrapped.pop_front(), Some(1));
+  for v in 10..13u32 {
+    wrapped.push_back(v);
+  }
+  assert_eq!(wrapped.front(), Some(&2));
+  assert_eq!(wrapped.pop_back(), Some(12));
+  assert_eq!(wrapped.pop_back(), Some(11));
+  assert_eq!(wrapped.pop_back(), Some(10));
+  assert_eq!(wrapped.front(), Some(&2));
+  assert_eq!(wrapped.pop_back(), Some(2));
+  assert_eq!(wrapped.front(), None);
+  assert_eq!(wrapped.pop_back(), None);
+  drop(wrapped);
+
+  let mut zst = AllocDeque::new_in(handle.clone());
+  assert_eq!(zst.front(), None);
+  assert_eq!(zst.pop_back(), None);
+  zst.push_back(());
+  zst.push_back(());
+  assert_eq!(zst.front(), Some(&()));
+  assert_eq!(zst.pop_back(), Some(()));
+  assert_eq!(zst.pop_back(), Some(()));
+  assert_eq!(zst.pop_back(), None);
+  drop((zst, handle));
+
+  assert_eq!(stats.borrow().live_bytes, 0);
+  assert!(stats.borrow().live.is_empty());
+}
+
+#[test]
+fn per_op_in_custom_allocator_and_oom() {
+  let (alloc, stats) = TrackingAlloc::new();
+  let handle = AllocHandle::new(alloc).unwrap();
+
+  let before = stats.borrow().total_allocs;
+  let mut table = crate::backend::PerOp::try_new_in(8, handle.clone()).unwrap();
+  assert!(stats.borrow().total_allocs > before);
+  assert!(table.is_empty());
+  let key = OpKey::from_u64(3);
+  assert!(table.insert(key, 99u32).is_none());
+  assert_eq!(table.get(key), Some(&99));
+  assert_eq!(table.take(key), Some(99));
+  assert!(table.is_empty());
+  drop(table);
+
+  let before_new = stats.borrow().total_allocs;
+  let table = crate::backend::PerOp::<u32>::new_in(4, handle.clone());
+  assert!(stats.borrow().total_allocs > before_new);
+  drop((table, handle));
+  assert_eq!(stats.borrow().live_bytes, 0);
+  assert!(stats.borrow().live.is_empty());
+
+  let (oom_alloc, oom_stats) = TrackingAlloc::failing_after(1);
+  let oom_handle = AllocHandle::new(oom_alloc).unwrap();
+  assert!(
+    crate::backend::PerOp::<u32>::try_new_in(4, oom_handle.clone()).is_err()
+  );
+  drop(oom_handle);
+  assert_eq!(oom_stats.borrow().live_bytes, 0);
+}
+
+struct InitRecorder {
+  used_init_in: Rc<Cell<bool>>,
+  buf: Vec<u8, AllocHandle>,
+}
+
+impl InitRecorder {
+  fn new(used_init_in: Rc<Cell<bool>>) -> Self {
+    Self { used_init_in, buf: Vec::new_in(AllocHandle::global()) }
+  }
+}
+
+impl IoBackend for InitRecorder {
+  fn init(&mut self, _cap: usize) -> io::Result<()> {
+    Ok(())
+  }
+
+  fn init_in(&mut self, cap: usize, alloc: AllocHandle) -> io::Result<()> {
+    self.used_init_in.set(true);
+    self.buf = try_vec_with_capacity_in(cap.max(1), alloc)
+      .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    Ok(())
+  }
+
+  fn resource_close(&self) -> crate::api::resource::ResourceClose {
+    crate::api::resource::ResourceClose::noop()
+  }
+
+  fn start(
+    &mut self,
+    queued: Queued<'_>,
+    _step_arena: &mut Arena,
+    done: &mut Done<'_>,
+  ) -> Started {
+    let (started, key, _) = queued.begin();
+    // SAFETY: this mock never retains any pointer.
+    unsafe { done.complete(key, 0) };
+    started
+  }
+
+  fn cancel(&mut self, _key: OpKey, _done: &mut Done<'_>) {}
+
+  fn wait(
+    &mut self,
+    _timeout: Option<Duration>,
+    _done: &mut Done<'_>,
+  ) -> io::Result<()> {
+    Ok(())
+  }
+}
+
+#[test]
+fn io_backend_init_in_forwards_through_tracked_box_and_checked() {
+  let (alloc, stats) = TrackingAlloc::new();
+  let handle = AllocHandle::new(alloc).unwrap();
+
+  let flag1 = Rc::new(Cell::new(false));
+  let mut tracked = crate::backend::Tracked::new_in(
+    InitRecorder::new(Rc::clone(&flag1)),
+    handle.clone(),
+  );
+  let before1 = stats.borrow().total_allocs;
+  tracked.init(4).unwrap();
+  assert!(flag1.get());
+  assert!(stats.borrow().total_allocs > before1);
+  drop(tracked);
+
+  let flag2 = Rc::new(Cell::new(false));
+  let mut boxed: Box<dyn IoBackend, AllocHandle> =
+    Box::new_in(InitRecorder::new(Rc::clone(&flag2)), handle.clone());
+  let before2 = stats.borrow().total_allocs;
+  boxed.init_in(4, handle.clone()).unwrap();
+  assert!(flag2.get());
+  assert!(stats.borrow().total_allocs > before2);
+  drop(boxed);
+
+  let flag3 = Rc::new(Cell::new(false));
+  let mut checked =
+    crate::backend::testing::Checked::new(InitRecorder::new(Rc::clone(&flag3)));
+  let before3 = stats.borrow().total_allocs;
+  checked.init_in(4, handle.clone()).unwrap();
+  assert!(flag3.get());
+  assert!(stats.borrow().total_allocs > before3);
+  drop((checked, handle));
+
+  assert_eq!(stats.borrow().live_bytes, 0);
+  assert!(stats.borrow().live.is_empty());
+}
+
+#[test]
+fn stream_items_next_uses_custom_allocator() {
+  struct TwoTicks {
+    left: u8,
+    nop: crate::api::io::Io<crate::api::ops::Nop>,
+  }
+
+  impl crate::model::OpStream for TwoTicks {
+    type Item = u8;
+
+    fn poll_next(
+      &mut self,
+      cx: &mut crate::model::Cx<'_>,
+    ) -> crate::model::Next<Self::Item> {
+      if self.left == 0 {
+        return crate::model::Next::End;
+      }
+      match crate::model::OpModel::poll(&mut self.nop, cx) {
+        crate::model::Step::Pending => crate::model::Next::Pending,
+        crate::model::Step::Done(_) => {
+          let item = self.left;
+          self.left -= 1;
+          if self.left > 0 {
+            self.nop = api::nop();
+          }
+          crate::model::Next::Item(item)
+        }
+      }
+    }
+  }
+
+  let (alloc, stats) = TrackingAlloc::new();
+  let lio =
+    Lio::new_with_allocator(ScriptedBackend::auto(0), 4, alloc).unwrap();
+  let before = stats.borrow().total_allocs;
+  let mut stream =
+    crate::api::io::IoStream::from_op(TwoTicks { left: 2, nop: api::nop() })
+      .with_lio(&lio)
+      .start();
+  let mut wcx = Context::from_waker(Waker::noop());
+  assert!(std::pin::pin!(stream.next()).poll(&mut wcx).is_pending());
+  assert!(stats.borrow().total_allocs > before);
+  lio.try_run().unwrap();
+  lio.try_run().unwrap();
+  assert_eq!(
+    std::pin::pin!(stream.next()).poll(&mut wcx),
+    Poll::Ready(Some(2))
+  );
+  assert_eq!(
+    std::pin::pin!(stream.next()).poll(&mut wcx),
+    Poll::Ready(Some(1))
+  );
+  assert_eq!(std::pin::pin!(stream.next()).poll(&mut wcx), Poll::Ready(None));
+  drop((stream, lio));
+
+  assert_eq!(stats.borrow().live_bytes, 0);
+  assert!(stats.borrow().live.is_empty());
+}
+
+#[test]
+fn io_copy_uses_custom_allocator() {
+  let (alloc, stats) = TrackingAlloc::new();
+  let backend = ScriptedBackend::new();
+  let lio = Lio::new_with_allocator(backend.clone(), 4, alloc).unwrap();
+  let src = crate::api::resource::Resource::cwd();
+  let dst = crate::api::resource::Resource::cwd();
+
+  let before = stats.borrow().total_allocs;
+  let mut fut = std::pin::pin!(
+    crate::io::copy_n(&src, &dst, 16).with_lio(&lio).into_future()
+  );
+  let mut wcx = Context::from_waker(Waker::noop());
+  assert!(fut.as_mut().poll(&mut wcx).is_pending());
+  assert!(stats.borrow().total_allocs > before);
+  backend.complete_all(16);
+  lio.try_run().unwrap();
+  assert!(fut.as_mut().poll(&mut wcx).is_pending());
+  backend.complete_all(16);
+  lio.try_run().unwrap();
+  let Poll::Ready(res) = fut.as_mut().poll(&mut wcx) else {
+    panic!("copy_n should complete");
+  };
+  assert_eq!(res.unwrap(), 16);
+  drop(lio);
+
+  assert_eq!(stats.borrow().live_bytes, 0);
+  assert!(stats.borrow().live.is_empty());
+}
+
+#[cfg(feature = "high")]
+#[test]
+fn fs_read_link_and_remove_dir_all_use_custom_allocator() {
+  let (alloc, stats) = TrackingAlloc::new();
+  let backend = ScriptedBackend::new();
+  let lio = Lio::new_with_allocator(backend.clone(), 4, alloc).unwrap();
+  let mut wcx = Context::from_waker(Waker::noop());
+
+  let before_link = stats.borrow().total_allocs;
+  let mut link_fut = std::pin::pin!(
+    crate::fs::read_link("missing").with_lio(&lio).into_future()
+  );
+  assert!(link_fut.as_mut().poll(&mut wcx).is_pending());
+  assert!(stats.borrow().total_allocs > before_link);
+  backend.complete_all(-2);
+  lio.try_run().unwrap();
+  let Poll::Ready(res) = link_fut.as_mut().poll(&mut wcx) else {
+    panic!("read_link should complete");
+  };
+  assert!(res.is_err());
+
+  let before_rm = stats.borrow().total_allocs;
+  let path = std::ffi::CString::new("missing").unwrap();
+  let mut rm_fut = std::pin::pin!(
+    crate::fs::remove_dir_all(path).with_lio(&lio).into_future()
+  );
+  assert!(rm_fut.as_mut().poll(&mut wcx).is_pending());
+  backend.complete_all(999);
+  lio.try_run().unwrap();
+  assert!(rm_fut.as_mut().poll(&mut wcx).is_pending());
+  assert!(stats.borrow().total_allocs > before_rm);
+  backend.complete_all(-2);
+  lio.try_run().unwrap();
+  let Poll::Ready(res) = rm_fut.as_mut().poll(&mut wcx) else {
+    panic!("remove_dir_all should complete");
+  };
+  assert!(res.is_err());
+
+  drop(lio);
+  assert_eq!(stats.borrow().live_bytes, 0);
+  assert!(stats.borrow().live.is_empty());
+}
+
+#[cfg(all(feature = "backend_impls", not(miri)))]
+#[test]
+fn default_backend_uses_custom_allocator() {
+  let (alloc, stats) = TrackingAlloc::new();
+  let lio = Lio::with_allocator(16, alloc).unwrap();
+  assert!(stats.borrow().total_allocs > 0);
+
+  let mut fut = std::pin::pin!(api::nop().with_lio(&lio).into_future());
+  let mut wcx = Context::from_waker(Waker::noop());
+  let res = match fut.as_mut().poll(&mut wcx) {
+    Poll::Ready(res) => res,
+    Poll::Pending => {
+      lio.try_run().unwrap();
+      let Poll::Ready(res) = fut.as_mut().poll(&mut wcx) else {
+        panic!("nop should complete");
+      };
+      res
+    }
+  };
+  assert!(res.is_ok());
+
+  drop(lio);
+  assert_eq!(stats.borrow().live_bytes, 0);
+  assert!(stats.borrow().live.is_empty());
+}
+
+#[cfg(all(unix, feature = "backend_impls", not(miri)))]
+#[test]
+fn poller_pipe_io_routes_backend_allocations_through_custom_allocator() {
+  use std::io::Write;
+  use std::os::fd::OwnedFd;
+
+  let (alloc, stats) = TrackingAlloc::new();
+  let lio =
+    Lio::new_with_allocator(crate::backend::impls::Poller::new(), 16, alloc)
+      .unwrap();
+
+  let (rx, mut tx) = io::pipe().unwrap();
+  let reader = crate::api::resource::Resource::from(OwnedFd::from(rx));
+
+  let before_io = stats.borrow().total_allocs;
+  let mut read_fut = std::pin::pin!(
+    api::read(&reader, vec![0u8; 4]).with_lio(&lio).into_future()
+  );
+  let mut wcx = Context::from_waker(Waker::noop());
+  assert!(read_fut.as_mut().poll(&mut wcx).is_pending());
+  assert!(stats.borrow().total_allocs > before_io);
+
+  tx.write_all(b"ping").unwrap();
+  lio.run_timeout(Duration::from_secs(1)).unwrap();
+  let Poll::Ready((res, buf)) = read_fut.as_mut().poll(&mut wcx) else {
+    panic!("pipe read should complete");
+  };
+  assert_eq!(res.unwrap(), 4);
+  assert_eq!(&buf[..4], b"ping");
+
+  drop((reader, tx, lio));
+  assert_eq!(stats.borrow().live_bytes, 0);
+  assert!(stats.borrow().live.is_empty());
 }

@@ -23,13 +23,13 @@ use os::kqueue as sys;
 pub(crate) mod tests;
 
 use std::{
-  collections::{VecDeque, hash_map::Entry},
+  collections::hash_map::Entry,
   io,
   os::fd::{AsRawFd, RawFd},
   time::Duration,
 };
 
-use crate::alloc::Arena;
+use crate::alloc::{AllocDeque, AllocHandle, Arena, try_vec_with_capacity_in};
 
 use crate::api::resource::{Resource, WeakResource};
 use crate::backend::op::ByteSpan;
@@ -136,19 +136,23 @@ type LoweredMsg = (
 
 /// A collection of events returned from polling
 pub(crate) struct Events {
-  events: Vec<<sys::OsPoller as ReadinessPoll>::NativeEvent>,
+  events: Vec<<sys::OsPoller as ReadinessPoll>::NativeEvent, AllocHandle>,
 }
 
 impl Default for Events {
   fn default() -> Self {
-    Self::with_capacity(512)
+    Self { events: Vec::new_in(AllocHandle::global()) }
   }
 }
 
 impl Events {
-  /// Create a new empty events collection with specified capacity
-  pub(crate) fn with_capacity(capacity: usize) -> Self {
-    Self { events: Vec::with_capacity(capacity) }
+  fn try_with_capacity_in(
+    capacity: usize,
+    alloc: AllocHandle,
+  ) -> io::Result<Self> {
+    let events = try_vec_with_capacity_in(capacity, alloc)
+      .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    Ok(Self { events })
   }
 
   /// Returns the vec of maybe-initialised values. Meant for OS to fill and
@@ -252,13 +256,13 @@ struct Registration {
   read_misses: u8,
   /// Non-blocking ready polls left to skip before setting `speculate` again.
   read_skip: u8,
-  readers: VecDeque<OpKey>,
-  writers: VecDeque<OpKey>,
+  readers: AllocDeque<OpKey>,
+  writers: AllocDeque<OpKey>,
 }
 
 impl Registration {
   /// A registration of `resource`, which the OS watches for nothing yet.
-  fn new(resource: &Resource, key: u64) -> Self {
+  fn new_in(resource: &Resource, key: u64, alloc: AllocHandle) -> Self {
     Self {
       owner: resource.downgrade(),
       key,
@@ -267,8 +271,8 @@ impl Registration {
       speculate: Interest::NONE,
       read_misses: 0,
       read_skip: 0,
-      readers: VecDeque::new(),
-      writers: VecDeque::new(),
+      readers: AllocDeque::new_in(alloc.clone()),
+      writers: AllocDeque::new_in(alloc),
     }
   }
 
@@ -281,7 +285,7 @@ impl Registration {
   }
 
   /// The operations waiting for what `interest` names.
-  fn queue(&mut self, interest: Interest) -> &mut VecDeque<OpKey> {
+  fn queue(&mut self, interest: Interest) -> &mut AllocDeque<OpKey> {
     if interest.is_writable() { &mut self.writers } else { &mut self.readers }
   }
 }
@@ -326,6 +330,7 @@ pub struct Poller {
   /// How long a wait that may sleep first looks for events without
   /// sleeping. See [`look_then_sleep`].
   spin: Duration,
+  alloc: AllocHandle,
 }
 
 /// The longest a wait looks for events before it sleeps: about the time a
@@ -604,8 +609,11 @@ impl Poller {
         // The number has no registration, or one for a resource that has
         // been closed: what the OS watched for it is gone.
         self.generation = self.generation.wrapping_add(1);
-        let fresh =
-          Registration::new(resource, registration_key(fd, self.generation));
+        let fresh = Registration::new_in(
+          resource,
+          registration_key(fd, self.generation),
+          self.alloc.clone(),
+        );
         match entry {
           Entry::Occupied(mut entry) => {
             sys.forget(fd);
@@ -705,20 +713,22 @@ impl Poller {
   /// poller that registers at once. Such a descriptor never makes an
   /// operation wait. One that would is reported with `errno`.
   fn wait_refused(&mut self, fd: RawFd, errno: i32, done: &mut Done<'_>) {
-    let Some(registration) = self.registrations.remove(&fd) else {
+    let Some(mut registration) = self.registrations.remove(&fd) else {
       unreachable!("the event's registration was found just now");
     };
     let Some(sys) = self.sys.as_ref() else {
       unreachable!("a wait has checked the poller was initialized");
     };
     let _ = sys.delete(fd);
-    for key in registration.readers.into_iter().chain(registration.writers) {
-      if let Some(op) = self.parked.take(key) {
-        let mut result = Self::exec_op(&op);
-        if Self::would_block(result) {
-          result = -(errno as isize);
+    for queue in [&mut registration.readers, &mut registration.writers] {
+      while let Some(key) = queue.pop_front() {
+        if let Some(op) = self.parked.take(key) {
+          let mut result = Self::exec_op(&op);
+          if Self::would_block(result) {
+            result = -(errno as isize);
+          }
+          report(done, key, result);
         }
-        report(done, key, result);
       }
     }
   }
@@ -1915,10 +1925,19 @@ impl Poller {
 
 impl IoBackend for Poller {
   fn init(&mut self, cap: usize) -> io::Result<()> {
-    self.sys = Some(sys::OsPoller::new()?);
-    self.events = Events::with_capacity(cap.min(4096));
-    self.parked = PerOp::new(cap);
+    self.init_in(cap, AllocHandle::global())
+  }
+
+  fn init_in(&mut self, cap: usize, alloc: AllocHandle) -> io::Result<()> {
+    let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+    let sys = sys::OsPoller::new_in(alloc.clone())?;
+    let events = Events::try_with_capacity_in(cap.min(4096), alloc.clone())?;
+    let parked = PerOp::try_new_in(cap, alloc.clone()).map_err(oom)?;
+    self.sys = Some(sys);
+    self.events = events;
+    self.parked = parked;
     self.registrations.clear();
+    self.alloc = alloc;
     Ok(())
   }
 

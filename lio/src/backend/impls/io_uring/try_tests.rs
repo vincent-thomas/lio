@@ -240,8 +240,7 @@ fn reap_in_disambiguates_high_generation_op_keys_from_direct_closes() {
     alloc_range_enabled: true,
     alloc_count: 256,
     total: 512,
-    free_slots: Vec::new(),
-    pending_closes: Vec::new(),
+    ..FixedFiles::default()
   };
 
   IoUring::reap_in(

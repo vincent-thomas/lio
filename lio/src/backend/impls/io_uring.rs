@@ -8,7 +8,9 @@ use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use crate::alloc::Arena;
+use crate::alloc::{
+  AllocHandle, Arena, try_vec_resize_with, try_vec_with_capacity_in,
+};
 use lio_uring::{
   Entry, Errno, KernelTimespec, LioUring, SqeFlags,
   operation::{
@@ -616,34 +618,58 @@ impl LoweredState {
 /// `io_file_bitmap_set` `alloc_hint = slot + 1` update (on explicit installs
 /// in `[alloc_count .. total)`) from colliding with caller-managed slots:
 /// `alloc_hint >= file_alloc_end` wraps cleanly back to `0`.
-#[derive(Default)]
 struct FixedFiles {
   enabled: bool,
   alloc_range_enabled: bool,
   alloc_count: u32,
   total: u32,
-  free_slots: Vec<u32>,
-  pending_closes: Vec<u32>,
+  free_slots: Vec<u32, AllocHandle>,
+  pending_closes: Vec<u32, AllocHandle>,
+}
+
+impl Default for FixedFiles {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      alloc_range_enabled: false,
+      alloc_count: 0,
+      total: 0,
+      free_slots: Vec::new_in(AllocHandle::global()),
+      pending_closes: Vec::new_in(AllocHandle::global()),
+    }
+  }
 }
 
 impl FixedFiles {
-  fn init(&mut self, ring: &mut LioUring, cap: usize) {
+  fn init(&mut self, ring: &mut LioUring, cap: usize, alloc: &AllocHandle) {
     self.enabled = false;
     self.alloc_range_enabled = false;
     self.alloc_count = 0;
     self.total = 0;
-    self.free_slots.clear();
-    self.pending_closes.clear();
+    self.free_slots = Vec::new_in(alloc.clone());
+    self.pending_closes = Vec::new_in(alloc.clone());
 
     let half = cap.clamp(256, 16_384);
     let total = half * 2;
-    let empty = vec![-1i32; total];
+    let mut empty = Vec::new_in(alloc.clone());
+    if try_vec_resize_with(&mut empty, total, || Ok(-1i32)).is_err() {
+      return;
+    }
+    let Ok(mut free_slots) = try_vec_with_capacity_in(half, alloc.clone())
+    else {
+      return;
+    };
+    let Ok(pending_closes) = try_vec_with_capacity_in(total, alloc.clone())
+    else {
+      return;
+    };
     if ring.register_files(&empty).is_ok() {
       self.enabled = true;
       self.alloc_count = half as u32;
       self.total = total as u32;
-      self.free_slots = (self.alloc_count..self.total).rev().collect();
-      self.pending_closes = Vec::with_capacity(total);
+      free_slots.extend((self.alloc_count..self.total).rev());
+      self.free_slots = free_slots;
+      self.pending_closes = pending_closes;
       self.alloc_range_enabled =
         ring.register_file_alloc_range(0, self.alloc_count).is_ok();
     }
@@ -739,6 +765,7 @@ pub struct IoUring {
   pending: PerOp<PendingOp>,
   /// Which operations are worth trying on this thread: see `try_here`.
   tries: Tries,
+  alloc: AllocHandle,
 }
 
 /// The longest run of operations of one kind that `TryGate` sends straight
@@ -897,12 +924,21 @@ impl Tries {
 /// from outside lio) may find a bit left from a file that was closed without
 /// being read: its first positional read then goes to the ring untried,
 /// which is slower but no less correct.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ColdFiles {
-  words: Vec<u64>,
+  words: Vec<u64, AllocHandle>,
+}
+
+impl Default for ColdFiles {
+  fn default() -> Self {
+    Self { words: Vec::new_in(AllocHandle::global()) }
+  }
 }
 
 impl ColdFiles {
+  fn reset_in(&mut self, alloc: AllocHandle) {
+    self.words = Vec::new_in(alloc);
+  }
   /// Where `fd`'s bit is: a word and the bit in it. `None` for a value that
   /// is no descriptor.
   fn place(fd: impl TryInto<usize>) -> Option<(usize, u64)> {
@@ -1024,7 +1060,8 @@ impl IoUring {
     if self.ring.is_none() || self.pending.is_empty() {
       return;
     }
-    let keys: Vec<OpKey> = self.pending.keys().collect();
+    let mut keys = Vec::new_in(self.alloc.clone());
+    keys.extend(self.pending.keys());
     for key in keys {
       let ring = self.ring();
       if ring.sq_space_left() == 0 && ring.submit().is_err() {
@@ -2236,6 +2273,12 @@ impl IoBackend for IoUring {
   }
 
   fn init(&mut self, cap: usize) -> io::Result<()> {
+    self.init_in(cap, AllocHandle::global())
+  }
+
+  fn init_in(&mut self, cap: usize, alloc: AllocHandle) -> io::Result<()> {
+    let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+    let pending = PerOp::try_new_in(cap, alloc.clone()).map_err(oom)?;
     let base =
       lio_uring::Params { sq_entries: cap as u32, ..Default::default() };
     let params = if self.deferred_completions {
@@ -2248,10 +2291,12 @@ impl IoBackend for IoUring {
     self.single_socket = ring.supports_opcodes(&[Send::CODE, Recv::CODE]);
     self.single_rw = ring.supports_opcodes(&[Read::CODE, Write::CODE]);
     self.ftruncate_supported = ring.supports_opcodes(&[Ftruncate::CODE]);
-    self.fixed.init(&mut ring, cap);
+    self.fixed.init(&mut ring, cap, &alloc);
+    self.tries.cold.reset_in(alloc.clone());
     self.ring = Some(ring);
     self.needs_submit = false;
-    self.pending = PerOp::new(cap);
+    self.pending = pending;
+    self.alloc = alloc;
     Ok(())
   }
 

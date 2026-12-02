@@ -514,6 +514,16 @@ impl<T> AllocDeque<T> {
   }
 
   #[inline]
+  #[allow(dead_code)]
+  pub(crate) fn front(&self) -> Option<&T> {
+    if self.len == 0 {
+      return None;
+    }
+    // SAFETY: `self.head` holds the initialized front element when `len > 0`.
+    Some(unsafe { &*self.ptr.as_ptr().add(self.head) })
+  }
+
+  #[inline]
   pub(crate) fn pop_front(&mut self) -> Option<T> {
     if self.len == 0 {
       return None;
@@ -524,6 +534,18 @@ impl<T> AllocDeque<T> {
     }
     self.len -= 1;
     // SAFETY: `idx` held the initialized front element.
+    Some(unsafe { self.ptr.as_ptr().add(idx).read() })
+  }
+
+  #[inline]
+  #[allow(dead_code)]
+  pub(crate) fn pop_back(&mut self) -> Option<T> {
+    if self.len == 0 {
+      return None;
+    }
+    self.len -= 1;
+    let idx = self.physical(self.len);
+    // SAFETY: `idx` held the initialized back element.
     Some(unsafe { self.ptr.as_ptr().add(idx).read() })
   }
 
