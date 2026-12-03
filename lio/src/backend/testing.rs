@@ -35,11 +35,11 @@ use std::time::Duration;
 use crate::alloc::{AllocHandle, Arena};
 
 use crate::api::resource::ResourceClose;
-use crate::backend::op::{FixedSlot, MsgBuf, MsgBufMut, Op, OpFd};
+use crate::backend::op::{FixedSlot, MsgBuf, MsgBufMut, Op, OpFd, RecvFlags};
 use crate::backend::{
-  Attempted, ChainBackend, ChainEdge, ChainStepDesc, DirectFdBackend, Done,
-  IoBackend, LinkFlag, MultishotBackend, Offered, OpKey, PendingOp, Queued,
-  Started,
+  Attempted, BufRingBackend, ChainBackend, ChainEdge, ChainStepDesc,
+  DirectFdBackend, Done, IoBackend, LinkFlag, MultishotBackend, Offered, OpKey,
+  PendingOp, ProvidedBuf, Queued, Started,
 };
 
 /// The byte [`ScriptedBackend`] writes into the buffers it fills.
@@ -744,6 +744,10 @@ impl<B: IoBackend> IoBackend for Checked<B> {
   fn multishot(&mut self) -> Option<&mut dyn MultishotBackend> {
     self.inner.multishot().is_some().then_some(self)
   }
+
+  fn buf_rings(&mut self) -> Option<&mut dyn BufRingBackend> {
+    self.inner.buf_rings().is_some().then_some(self)
+  }
 }
 
 impl<B: IoBackend> DirectFdBackend for Checked<B> {
@@ -891,6 +895,54 @@ impl<B: IoBackend> MultishotBackend for Checked<B> {
         unreachable!("multishot checked before returning Checked");
       };
       multi.start_accept_multi(pending, fd, direct, done)
+    })
+  }
+}
+
+impl<B: IoBackend> BufRingBackend for Checked<B> {
+  fn default_buf_group(&mut self) -> u16 {
+    self.cap("default_buf_group");
+    let Some(rings) = self.inner.buf_rings() else {
+      unreachable!("buf_rings checked before returning Checked");
+    };
+    rings.default_buf_group()
+  }
+
+  fn take_buf(
+    &mut self,
+    buf_group: u16,
+    buf_id: u16,
+    len: usize,
+  ) -> Option<ProvidedBuf> {
+    self.cap("take_buf");
+    let Some(rings) = self.inner.buf_rings() else {
+      unreachable!("buf_rings checked before returning Checked");
+    };
+    rings.take_buf(buf_group, buf_id, len)
+  }
+
+  fn return_buf(&mut self, buf_group: u16, buf_id: u16) {
+    self.cap("return_buf");
+    let Some(rings) = self.inner.buf_rings() else {
+      unreachable!("buf_rings checked before returning Checked");
+    };
+    rings.return_buf(buf_group, buf_id);
+  }
+
+  fn start_recv_multi(
+    &mut self,
+    pending: PendingOp,
+    fd: OpFd,
+    buf_group: u16,
+    flags: RecvFlags,
+    done: &mut Done<'_>,
+  ) -> Started {
+    let id = pending.id();
+    self.start_tracked("start_recv_multi", id, done, |inner, done| {
+      let Some(rings) = inner.buf_rings() else {
+        unreachable!("buf_rings checked before returning Checked");
+      };
+      rings.start_recv_multi(pending, fd, buf_group, flags, done)
     })
   }
 }

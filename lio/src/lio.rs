@@ -155,6 +155,7 @@ struct LioInner {
   /// How many models are being polled, one inside another.
   polling: u32,
   chain_pool: crate::model::ChainPool,
+  recv_buf_pool: crate::buf::RecvBufPool,
 }
 
 /// Starts what was waiting for a slot. Runs with the driver borrowed.
@@ -288,6 +289,13 @@ impl<F: FnMut()> SubmitTarget for DriverSubmit<'_, F> {
       MultishotOp::Accept { fd, direct } => {
         self.io.push_accept_multi(self.id, fd, direct, self.keep.clone())
       }
+      MultishotOp::Recv { fd, buf_group, flags } => self.io.push_recv_multi(
+        self.id,
+        fd,
+        buf_group,
+        flags,
+        self.keep.clone(),
+      ),
     }
   }
 }
@@ -567,6 +575,7 @@ impl Drop for LioInner {
 #[derive(Clone)]
 pub struct Lio {
   inner: AllocRc<RefCell<LioInner>>,
+  deferred_buf_returns: AllocRc<RefCell<Vec<(u16, u16), AllocHandle>>>,
 }
 
 /// A handle that does not keep the driver alive.
@@ -576,12 +585,13 @@ pub struct Lio {
 #[derive(Clone)]
 pub(crate) struct WeakLio {
   inner: AllocWeak<RefCell<LioInner>>,
+  deferred_buf_returns: AllocWeak<RefCell<Vec<(u16, u16), AllocHandle>>>,
 }
 
 impl WeakLio {
   /// A handle to no driver.
   pub(crate) fn none() -> Self {
-    Self { inner: AllocWeak::new() }
+    Self { inner: AllocWeak::new(), deferred_buf_returns: AllocWeak::new() }
   }
 
   /// Whether this is a handle to `lio`.
@@ -590,7 +600,10 @@ impl WeakLio {
   }
 
   pub(crate) fn upgrade(&self) -> Option<Lio> {
-    self.inner.upgrade().map(|inner| Lio { inner })
+    Some(Lio {
+      inner: self.inner.upgrade()?,
+      deferred_buf_returns: self.deferred_buf_returns.upgrade()?,
+    })
   }
 
   #[inline]
@@ -601,7 +614,10 @@ impl WeakLio {
 
 impl Lio {
   pub(crate) fn downgrade(&self) -> WeakLio {
-    WeakLio { inner: AllocRc::downgrade(&self.inner) }
+    WeakLio {
+      inner: AllocRc::downgrade(&self.inner),
+      deferred_buf_returns: AllocRc::downgrade(&self.deferred_buf_returns),
+    }
   }
 
   #[inline]
@@ -646,6 +662,68 @@ impl Lio {
       .backend_mut()
       .multishot()
       .is_some_and(|ms| ms.supports_accept(direct))
+  }
+
+  #[inline]
+  pub(crate) fn supports_multishot_recv(&self) -> Option<u16> {
+    self
+      .inner
+      .borrow_mut()
+      .io
+      .backend_mut()
+      .buf_rings()
+      .map(|rings| rings.default_buf_group())
+  }
+
+  #[inline]
+  pub(crate) fn take_provided_buf(
+    &self,
+    buf_group: u16,
+    buf_id: u16,
+    len: usize,
+  ) -> Option<crate::backend::ProvidedBuf> {
+    let mut inner = self.inner.borrow_mut();
+    self.flush_deferred_buf_returns(&mut inner);
+    inner
+      .io
+      .backend_mut()
+      .buf_rings()
+      .and_then(|rings| rings.take_buf(buf_group, buf_id, len))
+  }
+
+  #[inline]
+  fn flush_deferred_buf_returns(&self, inner: &mut LioInner) {
+    let mut deferred = self.deferred_buf_returns.borrow_mut();
+    if let Some(rings) = inner.io.backend_mut().buf_rings() {
+      for &(buf_group, buf_id) in deferred.iter() {
+        rings.return_buf(buf_group, buf_id);
+      }
+    }
+    deferred.clear();
+  }
+
+  #[inline]
+  pub(crate) fn return_provided_buf(&self, buf_group: u16, buf_id: u16) {
+    if let Ok(mut inner) = self.inner.try_borrow_mut() {
+      self.flush_deferred_buf_returns(&mut inner);
+      if let Some(rings) = inner.io.backend_mut().buf_rings() {
+        rings.return_buf(buf_group, buf_id);
+      }
+    } else {
+      self.deferred_buf_returns.borrow_mut().push((buf_group, buf_id));
+    }
+  }
+
+  #[inline]
+  pub(crate) fn take_recv_buf(&self) -> Vec<u8> {
+    self.inner.borrow_mut().recv_buf_pool.take()
+  }
+
+  #[inline]
+  pub(crate) fn recycle_recv_buf(&self, buf: Vec<u8>) {
+    if let Ok(mut inner) = self.inner.try_borrow_mut() {
+      inner.recv_buf_pool.recycle(buf);
+    }
   }
 
   #[inline]
@@ -859,9 +937,18 @@ impl Lio {
       started_left: 0,
       polling: 0,
       chain_pool: crate::model::ChainPool::with_capacity_in(cap, alloc.clone()),
+      recv_buf_pool: crate::buf::RecvBufPool::with_capacity_in(
+        cap,
+        alloc.clone(),
+      ),
     };
+    let deferred_buf_returns = AllocRc::try_new_in(
+      RefCell::new(Vec::new_in(alloc.clone())),
+      alloc.clone(),
+    )
+    .map_err(oom)?;
     let inner = AllocRc::try_new_in(RefCell::new(inner), alloc).map_err(oom)?;
-    Ok(Self { inner })
+    Ok(Self { inner, deferred_buf_returns })
   }
 
   /// Runs `model`, passing every item it produces to `sink` until the model
@@ -1431,8 +1518,9 @@ impl Lio {
     };
     inner.started_left -= 1;
     let cancelled = done.is_cancelled();
-    let completion =
-      Completion::new(done.result()).with_resource_close(inner.resource_close);
+    let completion = Completion::new(done.result())
+      .with_buf_id(done.buf_id())
+      .with_resource_close(inner.resource_close);
     // The table's share of the operation's memory goes with its report.
     drop(done);
     let begun = inner.store.get_mut(id).and_then(|reg| reg.begin_completion());
@@ -1880,7 +1968,8 @@ impl Lio {
   }
 
   fn run_inner(&self, timeout: Option<Duration>) -> io::Result<usize> {
-    let inner = self.inner.borrow_mut();
+    let mut inner = self.inner.borrow_mut();
+    self.flush_deferred_buf_returns(&mut inner);
     // Nothing in flight, nothing queued, no timer: a turn would bring
     // nothing. Only a run that was asked to wait a while still does.
     if timeout.is_none_or(|timeout| timeout.is_zero()) && Self::is_idle(&inner)
@@ -2094,6 +2183,7 @@ impl Lio {
           CompletionFlags::empty()
         };
         let completion = Completion::with_flags(c.result(), flags)
+          .with_buf_id(c.buf_id())
           .with_resource_close(resource_close);
         (c.registration_id(), completion, false, c.has_more(), c.is_cancelled())
       } else if let Some(id) = inner.ready_timers.pop_front() {
@@ -4031,6 +4121,7 @@ mod tests {
     reserve: bool,
     released: Vec<crate::backend::op::FixedSlot>,
     closed: Vec<crate::backend::op::FixedSlot>,
+    returned_bufs: Vec<(u16, u16)>,
     cancelled: Vec<crate::backend::OpKey>,
     in_flight: Vec<crate::backend::OpKey>,
     script: Vec<(crate::backend::OpKey, isize, bool)>,
@@ -4095,6 +4186,10 @@ mod tests {
     fn multishot(
       &mut self,
     ) -> Option<&mut dyn crate::backend::MultishotBackend> {
+      let enabled = self.0.borrow().multishot;
+      enabled.then_some(self)
+    }
+    fn buf_rings(&mut self) -> Option<&mut dyn crate::backend::BufRingBackend> {
       let enabled = self.0.borrow().multishot;
       enabled.then_some(self)
     }
@@ -4191,6 +4286,82 @@ mod tests {
     }
   }
 
+  impl crate::backend::BufRingBackend for MultiBackend {
+    fn default_buf_group(&mut self) -> u16 {
+      0
+    }
+    fn take_buf(
+      &mut self,
+      buf_group: u16,
+      buf_id: u16,
+      len: usize,
+    ) -> Option<crate::backend::ProvidedBuf> {
+      if !self.0.borrow().multishot {
+        return None;
+      }
+      let slab = crate::backend::ProvidedSlab::new_zeroed(len.max(1));
+      // SAFETY: freshly allocated zeroed slab owned exclusively by `ProvidedBuf`.
+      Some(unsafe {
+        crate::backend::ProvidedBuf::new(slab, 0, len, buf_group, buf_id)
+      })
+    }
+    fn return_buf(&mut self, buf_group: u16, buf_id: u16) {
+      self.0.borrow_mut().returned_bufs.push((buf_group, buf_id));
+    }
+    fn start_recv_multi(
+      &mut self,
+      pending: crate::backend::PendingOp,
+      _: crate::backend::op::OpFd,
+      _: u16,
+      _: crate::backend::op::RecvFlags,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      let (started, key) = pending.begin();
+      self.0.borrow_mut().in_flight.push(key);
+      started
+    }
+  }
+
+  #[test]
+  fn lio_forwards_buf_ring_and_flushes_deferred_returns() {
+    let state = Rc::new(RefCell::new(MultiState {
+      direct: false,
+      chains: false,
+      multishot: true,
+      slot: None,
+      reserve: false,
+      released: Vec::new(),
+      closed: Vec::new(),
+      returned_bufs: Vec::new(),
+      cancelled: Vec::new(),
+      in_flight: Vec::new(),
+      script: Vec::new(),
+    }));
+    let lio = Lio::new_with_backend(MultiBackend(state.clone()), 2).unwrap();
+    assert_eq!(lio.supports_multishot_recv(), Some(0));
+    let taken = lio.take_provided_buf(0, 5, 3).unwrap();
+    assert_eq!(taken.buf_id(), 5);
+    lio.return_provided_buf(0, 5);
+    {
+      let _borrowed = lio.inner.borrow_mut();
+      lio.return_provided_buf(0, 11);
+    }
+    lio.try_run().unwrap();
+    {
+      let _borrowed = lio.inner.borrow_mut();
+      lio.return_provided_buf(0, 12);
+    }
+    lio.return_provided_buf(0, 13);
+    assert_eq!(
+      state.borrow().returned_bufs,
+      vec![(0, 5), (0, 11), (0, 12), (0, 13)]
+    );
+
+    state.borrow_mut().multishot = false;
+    assert_eq!(lio.supports_multishot_recv(), None);
+    assert!(lio.take_provided_buf(0, 0, 3).is_none());
+  }
+
   #[test]
   fn lio_forwards_backend_capabilities_and_checks_free_slots() {
     // SAFETY: synthetic fixed slots for testing forwarding.
@@ -4205,6 +4376,7 @@ mod tests {
       reserve: true,
       released: Vec::new(),
       closed: Vec::new(),
+      returned_bufs: Vec::new(),
       cancelled: Vec::new(),
       in_flight: Vec::new(),
       script: Vec::new(),
@@ -4279,6 +4451,7 @@ mod tests {
       reserve: true,
       released: Vec::new(),
       closed: Vec::new(),
+      returned_bufs: Vec::new(),
       cancelled: Vec::new(),
       in_flight: Vec::new(),
       script: Vec::new(),
@@ -4345,6 +4518,7 @@ mod tests {
       reserve: true,
       released: Vec::new(),
       closed: Vec::new(),
+      returned_bufs: Vec::new(),
       cancelled: Vec::new(),
       in_flight: Vec::new(),
       script: Vec::new(),

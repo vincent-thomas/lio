@@ -19,9 +19,14 @@
 //!
 //! - [`IOV_COUNT_MAX`]: Maximum number of buffers for vectored I/O (16).
 
+use crate::alloc::AllocHandle;
+use crate::backend::ProvidedBuf;
+use crate::driver::WeakLio;
 use std::alloc::Allocator;
+use std::fmt;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use std::ops::Deref;
 
 /// Proof that the first [`len`](Self::len) bytes of one buffer region were
 /// initialized.
@@ -493,6 +498,119 @@ unsafe impl<B: IoBufMut> IoBufMutVec for Vec<B> {
 
   fn commit(&mut self, index: usize, initialized: Initialized<'_>) {
     IoBufMut::commit(&mut self[index], initialized);
+  }
+}
+
+pub(crate) const RECV_BUF_SIZE: usize = 4096;
+const RECV_BUF_POOL_MAX: usize = 256;
+
+pub(crate) struct RecvBufPool {
+  bufs: Vec<Vec<u8>, AllocHandle>,
+  limit: usize,
+}
+
+impl RecvBufPool {
+  pub(crate) fn with_capacity_in(cap: usize, alloc: AllocHandle) -> Self {
+    Self { bufs: Vec::new_in(alloc), limit: cap.min(RECV_BUF_POOL_MAX) }
+  }
+
+  pub(crate) fn take(&mut self) -> Vec<u8> {
+    self.bufs.pop().unwrap_or_else(|| Vec::with_capacity(RECV_BUF_SIZE))
+  }
+
+  pub(crate) fn recycle(&mut self, mut buf: Vec<u8>) {
+    if self.bufs.len() < self.limit && buf.capacity() >= RECV_BUF_SIZE {
+      buf.clear();
+      self.bufs.push(buf);
+    }
+  }
+}
+
+enum RecvBufInner {
+  Provided { buf: ProvidedBuf, lio: WeakLio },
+  Pooled { buf: Vec<u8>, lio: WeakLio },
+}
+
+/// Received bytes owned by a single-threaded [`Lio`](crate::Lio) driver,
+/// returned to its buffer ring or pool on drop.
+pub struct RecvBuf {
+  inner: RecvBufInner,
+}
+
+impl RecvBuf {
+  pub(crate) fn from_provided(buf: ProvidedBuf, lio: WeakLio) -> Self {
+    Self { inner: RecvBufInner::Provided { buf, lio } }
+  }
+
+  pub(crate) fn from_pooled(buf: Vec<u8>, lio: WeakLio) -> Self {
+    Self { inner: RecvBufInner::Pooled { buf, lio } }
+  }
+
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.as_slice().len()
+  }
+
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.as_slice().is_empty()
+  }
+
+  #[inline]
+  pub fn as_slice(&self) -> &[u8] {
+    match &self.inner {
+      RecvBufInner::Provided { buf, .. } => buf.as_slice(),
+      RecvBufInner::Pooled { buf, .. } => buf.as_slice(),
+    }
+  }
+
+  pub fn into_vec(mut self) -> Vec<u8> {
+    match &mut self.inner {
+      RecvBufInner::Provided { buf, .. } => buf.as_slice().to_vec(),
+      RecvBufInner::Pooled { buf, .. } => std::mem::take(buf),
+    }
+  }
+}
+
+impl Deref for RecvBuf {
+  type Target = [u8];
+
+  #[inline]
+  fn deref(&self) -> &[u8] {
+    self.as_slice()
+  }
+}
+
+impl AsRef<[u8]> for RecvBuf {
+  #[inline]
+  fn as_ref(&self) -> &[u8] {
+    self.as_slice()
+  }
+}
+
+impl fmt::Debug for RecvBuf {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("RecvBuf").field("bytes", &self.as_slice()).finish()
+  }
+}
+
+impl Drop for RecvBuf {
+  fn drop(&mut self) {
+    match &mut self.inner {
+      RecvBufInner::Provided { buf, lio } => {
+        if let Some(lio) = lio.upgrade() {
+          lio.return_provided_buf(buf.buf_group(), buf.buf_id());
+        }
+      }
+      RecvBufInner::Pooled { buf, lio } => {
+        let taken = std::mem::take(buf);
+        if taken.capacity() > 0
+          && let Some(lio) = lio.upgrade()
+        {
+          lio.recycle_recv_buf(taken);
+        }
+      }
+    }
   }
 }
 

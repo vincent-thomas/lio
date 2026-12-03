@@ -7,6 +7,8 @@
 //! which is the table as a backend sees it.
 
 use std::alloc::{AllocError, Allocator};
+use std::cell::UnsafeCell;
+use std::fmt;
 use std::io;
 use std::time::Duration;
 
@@ -14,7 +16,99 @@ use crate::alloc::{
   AllocHandle, AllocRc, Arena, try_vec_resize_with, try_vec_with_capacity_in,
 };
 use crate::api::resource::ResourceClose;
-use crate::backend::op::{BorrowedOp, FixedSlot, Op, OpFd, OpTag};
+use crate::backend::op::{BorrowedOp, FixedSlot, Op, OpFd, OpTag, RecvFlags};
+
+#[derive(Clone)]
+pub struct ProvidedSlab {
+  buf: AllocRc<Box<[UnsafeCell<u8>], AllocHandle>>,
+}
+
+impl fmt::Debug for ProvidedSlab {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ProvidedSlab").field("byte_len", &self.buf.len()).finish()
+  }
+}
+
+impl ProvidedSlab {
+  pub fn new_zeroed(len: usize) -> Self {
+    Self::new_zeroed_in(len, AllocHandle::global())
+  }
+
+  pub(crate) fn new_zeroed_in(len: usize, alloc: AllocHandle) -> Self {
+    assert!(len > 0, "provided buffer slab must be non-empty");
+    let mut vec = Vec::with_capacity_in(len, alloc.clone());
+    vec.resize_with(len, || UnsafeCell::new(0));
+    Self { buf: AllocRc::new_in(vec.into_boxed_slice(), alloc) }
+  }
+
+  #[inline]
+  pub fn as_ptr(&self) -> *mut u8 {
+    UnsafeCell::raw_get(self.buf.as_ptr())
+  }
+
+  #[inline]
+  pub fn byte_len(&self) -> usize {
+    self.buf.len()
+  }
+}
+
+#[derive(Debug)]
+pub struct ProvidedBuf {
+  slab: ProvidedSlab,
+  offset: usize,
+  len: usize,
+  buf_group: u16,
+  buf_id: u16,
+}
+
+impl ProvidedBuf {
+  /// # Safety
+  /// The caller must guarantee that `offset..offset + len` in `slab` is
+  /// initialized and will not be mutated while this `ProvidedBuf` is alive.
+  pub unsafe fn new(
+    slab: ProvidedSlab,
+    offset: usize,
+    len: usize,
+    buf_group: u16,
+    buf_id: u16,
+  ) -> Self {
+    let Some(end) = offset.checked_add(len) else {
+      panic!("provided buffer range overflow");
+    };
+    assert!(end <= slab.byte_len(), "provided buffer slice out of bounds");
+    Self { slab, offset, len, buf_group, buf_id }
+  }
+
+  #[inline]
+  pub fn as_slice(&self) -> &[u8] {
+    // SAFETY: bounds were asserted in `new`, the slab stays alive via
+    // `ProvidedSlab`, and the creator guaranteed exclusive read access to
+    // `offset..offset + len`.
+    unsafe {
+      std::slice::from_raw_parts(self.slab.as_ptr().add(self.offset), self.len)
+    }
+  }
+
+  #[inline]
+  pub fn buf_group(&self) -> u16 {
+    self.buf_group
+  }
+
+  #[inline]
+  pub fn buf_id(&self) -> u16 {
+    self.buf_id
+  }
+
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.len
+  }
+
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+}
 
 /// One finished operation: what [`Tracked::wait`] reports.
 ///
@@ -28,6 +122,7 @@ pub struct OpCompleted {
   result: isize,
   cancelled: bool,
   more: bool,
+  buf_id: Option<u16>,
   _keep: Keep,
 }
 
@@ -57,6 +152,11 @@ impl OpCompleted {
   #[inline]
   pub fn has_more(&self) -> bool {
     self.more
+  }
+
+  #[inline]
+  pub fn buf_id(&self) -> Option<u16> {
+    self.buf_id
   }
 }
 
@@ -296,7 +396,13 @@ pub struct Done<'a> {
 
 impl Done<'_> {
   #[inline]
-  fn report(&mut self, key: OpKey, result: isize, cancelled: bool) {
+  fn report(
+    &mut self,
+    key: OpKey,
+    result: isize,
+    cancelled: bool,
+    buf_id: Option<u16>,
+  ) {
     let Some(entry) = self.entries.get_mut(key.slot()) else {
       return;
     };
@@ -314,6 +420,28 @@ impl Done<'_> {
       result,
       cancelled,
       more: false,
+      buf_id,
+      _keep: keep,
+    });
+  }
+
+  #[inline]
+  fn report_more(&mut self, key: OpKey, result: isize, buf_id: Option<u16>) {
+    let Some(entry) = self.entries.get_mut(key.slot()) else {
+      return;
+    };
+    if entry.generation != key.generation() {
+      return;
+    }
+    let Some(keep) = entry.keep.as_ref().cloned() else {
+      return;
+    };
+    self.ready.push(OpCompleted {
+      registration_id: entry.id,
+      result,
+      cancelled: false,
+      more: true,
+      buf_id,
       _keep: keep,
     });
   }
@@ -330,22 +458,18 @@ impl Done<'_> {
   /// final report.
   #[inline]
   pub unsafe fn more(&mut self, key: OpKey, result: isize) {
-    let Some(entry) = self.entries.get_mut(key.slot()) else {
-      return;
-    };
-    if entry.generation != key.generation() {
-      return;
-    }
-    let Some(keep) = entry.keep.as_ref().cloned() else {
-      return;
-    };
-    self.ready.push(OpCompleted {
-      registration_id: entry.id,
-      result,
-      cancelled: false,
-      more: true,
-      _keep: keep,
-    });
+    self.report_more(key, result, None);
+  }
+
+  /// Like [`more`](Self::more), attaching a kernel-selected provided buffer id.
+  ///
+  /// # Safety
+  ///
+  /// Same as [`more`](Self::more), and `buf_id` must identify a buffer consumed
+  /// from the operation's buffer group for this completion.
+  #[inline]
+  pub unsafe fn more_buf(&mut self, key: OpKey, result: isize, buf_id: u16) {
+    self.report_more(key, result, Some(buf_id));
   }
 
   /// Reports the operation with `result`: non-negative for success, a
@@ -362,7 +486,24 @@ impl Done<'_> {
   ///   owns, which [`IoBackend::resource_close`] closes.
   #[inline]
   pub unsafe fn complete(&mut self, key: OpKey, result: isize) {
-    self.report(key, result, false);
+    self.report(key, result, false, None);
+  }
+
+  /// Like [`complete`](Self::complete), attaching a kernel-selected provided
+  /// buffer id.
+  ///
+  /// # Safety
+  ///
+  /// Same as [`complete`](Self::complete), and `buf_id` must identify a buffer
+  /// consumed from the operation's buffer group for this completion.
+  #[inline]
+  pub unsafe fn complete_buf(
+    &mut self,
+    key: OpKey,
+    result: isize,
+    buf_id: u16,
+  ) {
+    self.report(key, result, false, Some(buf_id));
   }
 
   /// Reports the operation as stopped by [`IoBackend::cancel`] before it
@@ -375,7 +516,7 @@ impl Done<'_> {
   #[inline]
   pub unsafe fn cancelled(&mut self, key: OpKey, result: isize) {
     assert!(result < 0, "IoBackend: a stopped operation reports an error");
-    self.report(key, result, true);
+    self.report(key, result, true, None);
   }
 
   /// How many reports wait for the driver to collect them. A backend that
@@ -627,6 +768,28 @@ pub trait MultishotBackend {
   ) -> Started;
 }
 
+pub trait BufRingBackend {
+  fn default_buf_group(&mut self) -> u16;
+
+  fn take_buf(
+    &mut self,
+    buf_group: u16,
+    buf_id: u16,
+    len: usize,
+  ) -> Option<ProvidedBuf>;
+
+  fn return_buf(&mut self, buf_group: u16, buf_id: u16);
+
+  fn start_recv_multi(
+    &mut self,
+    pending: PendingOp,
+    fd: OpFd,
+    buf_group: u16,
+    flags: RecvFlags,
+    done: &mut Done<'_>,
+  ) -> Started;
+}
+
 /// Unified I/O backend trait: executes the operations the driver submits.
 ///
 /// Designed for single-thread ownership (`&mut self`), dyn-compatible for
@@ -772,6 +935,11 @@ pub trait IoBackend {
   fn multishot(&mut self) -> Option<&mut dyn MultishotBackend> {
     None
   }
+
+  #[inline]
+  fn buf_rings(&mut self) -> Option<&mut dyn BufRingBackend> {
+    None
+  }
 }
 
 impl<B: IoBackend + ?Sized, A: Allocator> IoBackend for Box<B, A> {
@@ -832,6 +1000,11 @@ impl<B: IoBackend + ?Sized, A: Allocator> IoBackend for Box<B, A> {
   #[inline]
   fn multishot(&mut self) -> Option<&mut dyn MultishotBackend> {
     (**self).multishot()
+  }
+
+  #[inline]
+  fn buf_rings(&mut self) -> Option<&mut dyn BufRingBackend> {
+    (**self).buf_rings()
   }
 }
 
@@ -1111,6 +1284,23 @@ impl<B: IoBackend> Tracked<B> {
     });
   }
 
+  #[inline]
+  pub(crate) fn push_recv_multi(
+    &mut self,
+    id: u64,
+    fd: OpFd,
+    buf_group: u16,
+    flags: RecvFlags,
+    keep: Keep,
+  ) {
+    self.start_with(id, keep, |backend, key, id, _arena, done| {
+      let Some(rings) = backend.buf_rings() else {
+        unreachable!("BufRingBackend unavailable for recv_multi");
+      };
+      rings.start_recv_multi(PendingOp { key, id }, fd, buf_group, flags, done)
+    });
+  }
+
   /// Offers the backend an operation before it has a place here. Returns
   /// its result if the backend performed it.
   ///
@@ -1159,7 +1349,7 @@ impl<B: IoBackend> Tracked<B> {
     let mut done = Done { entries: &mut entries[..], ready, live };
     let started = f(backend, key, id, &mut arenas[slot], &mut done);
     if let Outcome::Refused(result) = started.0 {
-      done.report(key, result, false);
+      done.report(key, result, false, None);
       assert!(entries[slot].keep.is_none());
       assert_eq!(ready.last().map(OpCompleted::registration_id), Some(id));
     }
@@ -1298,6 +1488,7 @@ impl<B: IoBackend> Tracked<B> {
       result,
       cancelled: false,
       more: false,
+      buf_id: None,
       _keep: keep,
     });
   }

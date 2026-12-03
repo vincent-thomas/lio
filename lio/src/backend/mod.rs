@@ -167,7 +167,8 @@ mod table;
 
 pub(crate) use table::Keep;
 pub use table::{
-  Attempted, ChainBackend, ChainEdge, ChainStepDesc, DirectFdBackend, Done,
-  IoBackend, LinkFlag, MultishotBackend, Offered, OpCompleted, OpKey,
-  PendingOp, PerOp, Queued, Started, Tracked,
+  Attempted, BufRingBackend, ChainBackend, ChainEdge, ChainStepDesc,
+  DirectFdBackend, Done, IoBackend, LinkFlag, MultishotBackend, Offered,
+  OpCompleted, OpKey, PendingOp, PerOp, ProvidedBuf, ProvidedSlab, Queued,
+  Started, Tracked,
 };
