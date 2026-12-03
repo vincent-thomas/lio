@@ -14,6 +14,9 @@ examine_globs = [
   "lio/src/time/clock.rs",
   "lio/src/api/io.rs",
   "lio/src/api/op.rs",
+  "lio/src/api/resource.rs",
+  "lio/src/chain.rs",
+  "lio/src/model.rs",
 ]
 exclude_re = [
   # TICK_MS is 1, so multiplying and dividing by it are the same.

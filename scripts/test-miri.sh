@@ -35,9 +35,11 @@ export RUSTFLAGS=""
 
 # `cargo test -- --list` prints `path::name: test` or `: ignore`. The match
 # is bash, so it does not depend on GNU sed.
+MIRI_TOOLCHAIN="${MIRI_TOOLCHAIN:-nightly}"
+
 list_tests() {
   local line listing
-  listing="$(cargo +nightly test -p lio "$@" -- --list)"
+  listing="$(cargo "+${MIRI_TOOLCHAIN}" test -p lio "$@" -- --list)"
   while IFS= read -r line; do
     case "$line" in
       *": test" | *": ignore")
@@ -52,7 +54,7 @@ lib_list="$(list_tests --lib)"
 int_list="$(list_tests --test cancellation --test capacity)"
 while IFS= read -r name; do
   [[ -n "$name" ]] || continue
-  if [[ "$name" =~ ^(alloc|slab|backend::store|backend::table|backend::testing|registration|time::clock|driver):: ]]; then
+  if [[ "$name" =~ ^(alloc|slab|backend::store|backend::table|backend::testing|registration|time::clock|driver|chain|model|api::resource):: ]]; then
     selected+=("$name")
   fi
 done <<< "$lib_list"
@@ -97,4 +99,4 @@ fi
 # Filters are substrings and are ORed. `--exact` keeps `test_remove` from
 # also running `test_remove_all`, including across the lib and integration
 # binaries that share this argument list.
-cargo +nightly miri test -p lio --lib --test cancellation --test capacity -- --exact "${selected[@]}"
+cargo "+${MIRI_TOOLCHAIN}" miri test -p lio --lib --test cancellation --test capacity -- --exact "${selected[@]}"
