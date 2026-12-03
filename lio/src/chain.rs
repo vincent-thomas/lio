@@ -29,20 +29,23 @@ use std::ptr::NonNull;
 use std::time::Duration;
 
 use crate::alloc::AllocHandle;
-use crate::api::op::{ChainOp, Completion};
+use crate::api::op::ChainOp;
+use crate::api::ops::{
+  filled, held, lend_msg_recv, lend_msg_send, lend_readable, lend_writable,
+};
 use crate::api::resource::{
   AsDescriptor, Descriptor, DirectResource, Resource,
 };
 use crate::backend::op::{
-  FileMode, FileStat, MsgBuf, MsgBufMut, MsgRecv, MsgSend, Op, OpFd, OpTag,
-  OpenFlags, RawBuf, RawBufMut, ReadFlags, RecvFlags, SendFlags, ShutdownHow,
-  SockDomain, SockProto, SockType, SocketAddrBuf, StatTarget, UnlinkKind,
-  WriteFlags, socket_addr_from_buf, socket_addr_into_buf,
+  FileMode, FileStat, MsgBuf, MsgBufMut, Op, OpFd, OpTag, OpenFlags, RawBuf,
+  RawBufMut, ReadFlags, RecvFlags, SendFlags, ShutdownHow, SockDomain,
+  SockProto, SockType, SocketAddrBuf, StatTarget, UnlinkKind, WriteFlags,
+  socket_addr_from_buf, socket_addr_into_buf,
 };
 use crate::backend::{ChainEdge, ChainStepDesc, LinkFlag};
 use crate::model::{ChainPoll, Cx, Step, Ticket};
 use crate::registration::Regions;
-use crate::{BufResult, Initialized, IoBufMutVec, IoBufVec, IoSlicesMut};
+use crate::{BufResult, IoBufMutVec, IoBufVec};
 
 // ============================================================================
 // Flat tuple accumulation (0..=12 outputs)
@@ -266,6 +269,14 @@ impl FdDispositions {
     self.len += 1;
     idx as u16
   }
+
+  #[inline]
+  fn transition(&mut self, id: u16, expected: Disposition, next: Disposition) {
+    let idx = usize::from(id);
+    assert!(idx < usize::from(self.len));
+    assert!(self.items[idx] == expected);
+    self.items[idx] = next;
+  }
 }
 
 impl std::ops::Index<usize> for FdDispositions {
@@ -275,14 +286,6 @@ impl std::ops::Index<usize> for FdDispositions {
   fn index(&self, index: usize) -> &Self::Output {
     assert!(index < usize::from(self.len));
     &self.items[index]
-  }
-}
-
-impl std::ops::IndexMut<usize> for FdDispositions {
-  #[inline]
-  fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-    assert!(index < usize::from(self.len));
-    &mut self.items[index]
   }
 }
 
@@ -302,6 +305,7 @@ impl ChainSlots {
   fn push(&mut self, direct: DirectResource) {
     let idx = usize::from(self.len);
     assert!(idx < MAX_CHAIN_FDS);
+    assert!(direct.is_direct());
     self.items[idx] = Some(direct);
     self.len += 1;
   }
@@ -328,43 +332,10 @@ fn timed_out_error() -> io::Error {
 }
 
 #[inline]
-fn held<T>(value: Option<T>) -> T {
-  let Some(value) = value else {
-    unreachable!("chain operation memory used twice");
-  };
-  value
-}
-
-#[inline]
-fn lend_writable<B: IoBufMutVec, R>(
-  buf: &mut B,
-  regions: &mut Regions<R>,
-  mut region: impl FnMut(NonNull<u8>, usize) -> R,
-) {
-  let mut writable = IoSlicesMut::new();
-  buf.bufs_mut(&mut writable);
-  regions.lend(writable.into_iter().map(|lent| {
-    let len = lent.len();
-    region(NonNull::from(lent).cast(), len)
-  }));
-}
-
-#[inline]
-fn filled<B: IoBufMutVec, R>(
-  mut buf: B,
-  regions: &Regions<R>,
-  done: &Completion,
-  parts: impl Fn(&R) -> (*mut u8, usize),
-) -> BufResult<usize, B> {
-  let result = done.count().inspect(|&written| {
-    let mut remaining = written;
-    for (i, region) in regions.lent().iter().enumerate() {
-      let (ptr, cap) = parts(region);
-      buf.commit(i, Initialized::new(ptr, cap, remaining.min(cap)));
-      remaining = remaining.saturating_sub(cap);
-    }
-  });
-  (result, buf)
+fn replace_result_err<T>(res: &mut io::Result<T>, err: io::Error) {
+  if res.is_err() {
+    *res = Err(err);
+  }
 }
 
 #[inline]
@@ -524,7 +495,7 @@ pub trait ChainStep: 'static {
   #[doc(hidden)]
   fn breaks_soft_link(out: &Self::Out) -> bool;
   #[doc(hidden)]
-  fn apply_timeout(out: &mut Self::Out);
+  fn replace_err(out: &mut Self::Out, err: io::Error);
   #[doc(hidden)]
   fn is_creator_of(&self, _fd_id: u16) -> bool {
     false
@@ -537,13 +508,6 @@ pub trait ChainStep: 'static {
     link: LinkFlag,
     has_timeout: bool,
   ) -> Option<ChainStepDesc>;
-}
-
-/// Replaces an error with `TimedOut` after the step was cancelled by a timeout.
-fn apply_timeout_result<T>(res: &mut io::Result<T>) {
-  if res.is_err() {
-    *res = Err(timed_out_error());
-  }
 }
 
 // --- ReadStep ---------------------------------------------------------------
@@ -611,8 +575,8 @@ impl<B: IoBufMutVec> ChainStep for ReadStep<B> {
     out.0.is_err()
   }
 
-  fn apply_timeout(out: &mut Self::Out) {
-    apply_timeout_result(&mut out.0);
+  fn replace_err(out: &mut Self::Out, err: io::Error) {
+    replace_result_err(&mut out.0, err);
   }
 
   fn step_desc(
@@ -656,14 +620,10 @@ impl<B: IoBufVec + 'static> ChainStep for WriteStep<B> {
     cx.submit_chain_lending(
       (desc, Some(self.buf), self.offset, link),
       |(desc, buf, offset, link), regions: &mut Regions<RawBuf<'static>>| {
-        let b = held(buf.as_ref());
-        regions.lend((0..b.buf_count()).map(|i| {
-          let bytes = b.buf(i);
+        lend_readable(held(buf.as_ref()), regions, |ptr, len| {
           // SAFETY: buffer lives in the pinned lending payload until completion.
-          unsafe {
-            RawBuf::from_raw_parts(bytes.as_ptr().cast_mut(), bytes.len())
-          }
-        }));
+          unsafe { RawBuf::from_raw_parts(ptr.cast_mut(), len) }
+        });
         // SAFETY: `desc` was validated for this driver and stays pinned until
         // completion; `borrowed_lent!` prevents dropping OS aliases.
         let fd = unsafe { desc.alias_op_fd() };
@@ -701,8 +661,8 @@ impl<B: IoBufVec + 'static> ChainStep for WriteStep<B> {
     is_short_or_err(out)
   }
 
-  fn apply_timeout(out: &mut Self::Out) {
-    apply_timeout_result(&mut out.0);
+  fn replace_err(out: &mut Self::Out, err: io::Error) {
+    replace_result_err(&mut out.0, err);
   }
 
   fn step_desc(
@@ -746,15 +706,7 @@ impl<B: IoBufMutVec> ChainStep for RecvStep<B> {
     cx.submit_chain_lending(
       (desc, Some(self.buf), self.flags, link),
       |(desc, buf, flags, link), regions: &mut Regions<MsgBufMut>| {
-        lend_writable(held(buf.as_mut()), regions, |ptr, len| {
-          // SAFETY: buffer lives in the pinned lending payload until completion.
-          unsafe { MsgBufMut::from_raw_parts(ptr, len) }
-        });
-        let lent = regions.lent_or(|| {
-          // SAFETY: zero-length region is never accessed.
-          unsafe { MsgBufMut::from_raw_parts(NonNull::dangling(), 0) }
-        });
-        let msg = MsgRecv::new(lent);
+        let msg = lend_msg_recv(held(buf.as_mut()), regions, None);
         // SAFETY: `desc` was validated for this driver and stays pinned until
         // completion; `borrowed_lent!` prevents dropping OS aliases.
         let fd = unsafe { desc.alias_op_fd() };
@@ -788,8 +740,8 @@ impl<B: IoBufMutVec> ChainStep for RecvStep<B> {
     out.0.is_err()
   }
 
-  fn apply_timeout(out: &mut Self::Out) {
-    apply_timeout_result(&mut out.0);
+  fn replace_err(out: &mut Self::Out, err: io::Error) {
+    replace_result_err(&mut out.0, err);
   }
 
   fn step_desc(
@@ -833,13 +785,7 @@ impl<B: IoBufVec + 'static> ChainStep for SendStep<B> {
     cx.submit_chain_lending(
       (desc, Some(self.buf), self.flags, link),
       |(desc, buf, flags, link), regions: &mut Regions<MsgBuf>| {
-        let b = held(buf.as_ref());
-        regions.lend((0..b.buf_count()).map(|i| MsgBuf::from_slice(b.buf(i))));
-        let lent = regions.lent_or(|| {
-          // SAFETY: zero-length region is never accessed.
-          unsafe { MsgBuf::from_raw_parts(NonNull::dangling(), 0) }
-        });
-        let msg = MsgSend::new(lent, None);
+        let msg = lend_msg_send(held(buf.as_ref()), regions, None);
         // SAFETY: `desc` was validated for this driver and stays pinned until
         // completion; `borrowed_lent!` prevents dropping OS aliases.
         let fd = unsafe { desc.alias_op_fd() };
@@ -871,8 +817,8 @@ impl<B: IoBufVec + 'static> ChainStep for SendStep<B> {
     is_short_or_err(out)
   }
 
-  fn apply_timeout(out: &mut Self::Out) {
-    apply_timeout_result(&mut out.0);
+  fn replace_err(out: &mut Self::Out, err: io::Error) {
+    replace_result_err(&mut out.0, err);
   }
 
   fn step_desc(
@@ -1062,8 +1008,8 @@ impl ChainStep for StatusOp {
     out.is_err()
   }
 
-  fn apply_timeout(out: &mut Self::Out) {
-    apply_timeout_result(out);
+  fn replace_err(out: &mut Self::Out, err: io::Error) {
+    replace_result_err(out, err);
   }
 
   fn step_desc(
@@ -1178,8 +1124,8 @@ impl ChainStep for StatStep {
     out.is_err()
   }
 
-  fn apply_timeout(out: &mut Self::Out) {
-    apply_timeout_result(out);
+  fn replace_err(out: &mut Self::Out, err: io::Error) {
+    replace_result_err(out, err);
   }
 
   fn step_desc(
@@ -1269,8 +1215,8 @@ impl ChainStep for OpenAtStep {
     out.is_err()
   }
 
-  fn apply_timeout(out: &mut Self::Out) {
-    apply_timeout_result(out);
+  fn replace_err(out: &mut Self::Out, err: io::Error) {
+    replace_result_err(out, err);
   }
 
   fn is_creator_of(&self, fd_id: u16) -> bool {
@@ -1348,8 +1294,8 @@ impl ChainStep for AcceptStep {
     out.is_err()
   }
 
-  fn apply_timeout(out: &mut Self::Out) {
-    apply_timeout_result(out);
+  fn replace_err(out: &mut Self::Out, err: io::Error) {
+    replace_result_err(out, err);
   }
 
   fn is_creator_of(&self, fd_id: u16) -> bool {
@@ -1426,8 +1372,8 @@ impl ChainStep for SocketStep {
     out.is_err()
   }
 
-  fn apply_timeout(out: &mut Self::Out) {
-    apply_timeout_result(out);
+  fn replace_err(out: &mut Self::Out, err: io::Error) {
+    replace_result_err(out, err);
   }
 
   fn is_creator_of(&self, fd_id: u16) -> bool {
@@ -1628,13 +1574,13 @@ where
     {
       return Step::Pending;
     }
+    assert!(self.timeout_ticket.is_none());
     let prev = held(self.prev_out.take());
     let mut out = held(self.step_out.take());
-    if let Some(t_res) = self.timeout_out.take()
-      && t_res.is_ok()
-      && self.step_cancelled
-    {
-      S::apply_timeout(&mut out);
+    let timed_out = self.timeout_out.take().is_some_and(|t_res| t_res.is_ok());
+    if self.step_cancelled {
+      let err = if timed_out { timed_out_error() } else { cancelled_error() };
+      S::replace_err(&mut out, err);
     }
     Step::Done(prev.append(out))
   }
@@ -1675,7 +1621,7 @@ where
         Step::Pending => return Step::Pending,
       }
     }
-    loop {
+    for _ in 0..2 {
       match &mut self.phase {
         StepSeqPhase::Idle(step) => {
           let step = held(step.take());
@@ -1707,8 +1653,10 @@ where
           if let Step::Done((mut out, cancelled)) =
             ticket.poll_with_cancelled(cx)
           {
-            if *timed_out && cancelled {
-              S::apply_timeout(&mut out);
+            if cancelled {
+              let err =
+                if *timed_out { timed_out_error() } else { cancelled_error() };
+              S::replace_err(&mut out, err);
             }
             if S::breaks_soft_link(&out)
               && self.has_next
@@ -1732,6 +1680,7 @@ where
         StepSeqPhase::Done => panic!("chain seq polled after completion"),
       }
     }
+    unreachable!("StepSeq::poll_seq runs at most Idle -> Running")
   }
 }
 
@@ -1841,6 +1790,7 @@ pub trait CreateStep: ChainStep {
   fn finish_create_seq(
     fd_id: u16,
     out: Self::SeqTicketOut,
+    cancelled: bool,
     timed_out: bool,
     seq: &mut SeqCtx,
   ) -> Self::Out;
@@ -1864,11 +1814,14 @@ impl CreateStep for OpenAtStep {
   fn finish_create_seq(
     fd_id: u16,
     mut out: Self::SeqTicketOut,
+    cancelled: bool,
     timed_out: bool,
     seq: &mut SeqCtx,
   ) -> Self::Out {
-    if timed_out {
-      apply_timeout_result(&mut out);
+    assert!(matches!(seq.fds[fd_id as usize], SeqFd::Unopened));
+    if cancelled {
+      let err = if timed_out { timed_out_error() } else { cancelled_error() };
+      replace_result_err(&mut out, err);
     }
     match out {
       Ok(res) => {
@@ -1905,11 +1858,14 @@ impl CreateStep for AcceptStep {
   fn finish_create_seq(
     fd_id: u16,
     mut out: Self::SeqTicketOut,
+    cancelled: bool,
     timed_out: bool,
     seq: &mut SeqCtx,
   ) -> Self::Out {
-    if timed_out {
-      apply_timeout_result(&mut out);
+    assert!(matches!(seq.fds[fd_id as usize], SeqFd::Unopened));
+    if cancelled {
+      let err = if timed_out { timed_out_error() } else { cancelled_error() };
+      replace_result_err(&mut out, err);
     }
     match out {
       Ok((res, addr)) => {
@@ -1942,11 +1898,14 @@ impl CreateStep for SocketStep {
   fn finish_create_seq(
     fd_id: u16,
     mut out: Self::SeqTicketOut,
+    cancelled: bool,
     timed_out: bool,
     seq: &mut SeqCtx,
   ) -> Self::Out {
-    if timed_out {
-      apply_timeout_result(&mut out);
+    assert!(matches!(seq.fds[fd_id as usize], SeqFd::Unopened));
+    if cancelled {
+      let err = if timed_out { timed_out_error() } else { cancelled_error() };
+      replace_result_err(&mut out, err);
     }
     match out {
       Ok(res) => {
@@ -2005,7 +1964,7 @@ where
         Step::Pending => return Step::Pending,
       }
     }
-    loop {
+    for _ in 0..2 {
       match &mut self.phase {
         CreateSeqPhase::Idle(step) => {
           let step = held(step.take());
@@ -2042,7 +2001,7 @@ where
         CreateSeqPhase::Running { fd_id, ticket, sleep, timed_out } => {
           if let Step::Done((raw, cancelled)) = ticket.poll_with_cancelled(cx) {
             let out =
-              S::finish_create_seq(*fd_id, raw, *timed_out && cancelled, seq);
+              S::finish_create_seq(*fd_id, raw, cancelled, *timed_out, seq);
             if S::breaks_soft_link(&out)
               && self.has_next
               && matches!(self.link, crate::backend::LinkFlag::Soft)
@@ -2065,6 +2024,7 @@ where
         CreateSeqPhase::Done => panic!("chain seq polled after completion"),
       }
     }
+    unreachable!("CreateSeq::poll_seq runs at most Idle -> Running")
   }
 }
 
@@ -2920,7 +2880,7 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
     let mut after = body(ChainFd { id: fd_id }, inner);
     let auto_close = after.fds[fd_id as usize] == Disposition::Open;
     if auto_close {
-      after.fds[fd_id as usize] = Disposition::Closed;
+      after.fds.transition(fd_id, Disposition::Open, Disposition::Closed);
       if !after.node.tail_is_creator(fd_id) {
         after.node.set_tail_link(crate::backend::LinkFlag::Hard);
       }
@@ -2970,7 +2930,7 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
     let mut after = body(ChainFd { id: fd_id }, inner);
     let auto_close = after.fds[fd_id as usize] == Disposition::Open;
     if auto_close {
-      after.fds[fd_id as usize] = Disposition::Closed;
+      after.fds.transition(fd_id, Disposition::Open, Disposition::Closed);
       if !after.node.tail_is_creator(fd_id) {
         after.node.set_tail_link(crate::backend::LinkFlag::Hard);
       }
@@ -3022,7 +2982,7 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
     let mut after = body(ChainFd { id: fd_id }, inner);
     let auto_close = after.fds[fd_id as usize] == Disposition::Open;
     if auto_close {
-      after.fds[fd_id as usize] = Disposition::Closed;
+      after.fds.transition(fd_id, Disposition::Open, Disposition::Closed);
       if !after.node.tail_is_creator(fd_id) {
         after.node.set_tail_link(crate::backend::LinkFlag::Hard);
       }
@@ -3050,7 +3010,7 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
     let target = fd.into_close_target();
     match &target {
       CloseTarget::Chain(id) => {
-        self.fds[*id as usize] = Disposition::Closed;
+        self.fds.transition(*id, Disposition::Open, Disposition::Closed);
         if !self.node.tail_is_creator(*id) {
           self.node.set_tail_link(crate::backend::LinkFlag::Hard);
         }
@@ -3076,7 +3036,7 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
     N::Out: TupleAppend<io::Result<DirectResource>>,
     <N::Out as TupleAppend<io::Result<DirectResource>>>::Output: 'static,
   {
-    self.fds[fd.id as usize] = Disposition::Kept;
+    self.fds.transition(fd.id, Disposition::Open, Disposition::Kept);
     Chain {
       cx: self.cx,
       node: KeepNode { prev: self.node, fd_id: fd.id },
@@ -3595,5 +3555,89 @@ mod tests {
     }
     lio.try_run().unwrap();
     assert!(out.borrow().is_some());
+  }
+
+  #[test]
+  fn linked_and_seq_report_identical_cancelled_error_kind_on_soft_link_failure()
+  {
+    let linked_backend = ScriptedBackend::new().with_chains();
+    let linked_lio =
+      Lio::new_with_backend(Checked::new(linked_backend.clone()), 8).unwrap();
+    let sock = Resource::stdin();
+    let linked_out = spawn_chain(&linked_lio, move |cx| {
+      cx.chain()
+        .send(&sock, b"hello".to_vec(), None)
+        .recv(&sock, Vec::<u8>::with_capacity(8), None)
+        .submit()
+    });
+    linked_lio.try_run().unwrap();
+    let ids = linked_backend.in_flight();
+    assert_eq!(ids.len(), 2);
+    linked_backend.complete(ids[0], -(libc::EPIPE as isize));
+    linked_backend.complete_cancelled(ids[1]);
+    linked_lio.try_run().unwrap();
+    let ((l_send, _), (l_recv, _)) = linked_out.borrow_mut().take().unwrap();
+
+    let (seq_backend, seq_lio) = scripted();
+    let sock = Resource::stdin();
+    let seq_out = spawn_chain(&seq_lio, move |cx| {
+      cx.chain()
+        .send(&sock, b"hello".to_vec(), None)
+        .recv(&sock, Vec::<u8>::with_capacity(8), None)
+        .submit()
+    });
+    complete_next(&seq_backend, &seq_lio, -(libc::EPIPE as isize));
+    let ((s_send, _), (s_recv, _)) = seq_out.borrow_mut().take().unwrap();
+
+    assert_eq!(l_send.unwrap_err().kind(), s_send.unwrap_err().kind());
+    assert_eq!(l_recv.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(s_recv.unwrap_err().kind(), io::ErrorKind::Interrupted);
+  }
+
+  #[test]
+  fn linked_and_seq_report_identical_timeout_and_downstream_cancelled_kinds() {
+    use std::time::Duration;
+
+    let linked_backend = ScriptedBackend::new().with_chains();
+    let linked_lio =
+      Lio::new_with_backend(Checked::new(linked_backend.clone()), 8).unwrap();
+    let sock = Resource::stdin();
+    let linked_out = spawn_chain(&linked_lio, move |cx| {
+      cx.chain()
+        .recv(&sock, Vec::<u8>::with_capacity(8), None)
+        .timeout(Duration::from_millis(10))
+        .write(&sock, b"after".to_vec())
+        .submit()
+    });
+    linked_lio.try_run().unwrap();
+    let ids = linked_backend.in_flight();
+    assert_eq!(ids.len(), 3);
+    linked_backend.complete_cancelled(ids[0]);
+    linked_backend.complete(ids[1], 0);
+    linked_backend.complete_cancelled(ids[2]);
+    linked_lio.try_run().unwrap();
+    let ((l_recv, _), (l_write, _)) = linked_out.borrow_mut().take().unwrap();
+
+    let (_seq_backend, seq_lio) = scripted();
+    seq_lio.pause_time();
+    let sock = Resource::stdin();
+    let seq_out = spawn_chain(&seq_lio, move |cx| {
+      cx.chain()
+        .recv(&sock, Vec::<u8>::with_capacity(8), None)
+        .timeout(Duration::from_millis(10))
+        .write(&sock, b"after".to_vec())
+        .submit()
+    });
+    seq_lio.try_run().unwrap();
+    seq_lio.advance_time_by_ticks(20);
+    seq_lio.try_run().unwrap();
+    seq_lio.run_timeout(Duration::from_millis(1)).unwrap();
+    seq_lio.try_run().unwrap();
+    let ((s_recv, _), (s_write, _)) = seq_out.borrow_mut().take().unwrap();
+
+    assert_eq!(l_recv.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(s_recv.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(l_write.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(s_write.unwrap_err().kind(), io::ErrorKind::Interrupted);
   }
 }

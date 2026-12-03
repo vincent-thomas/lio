@@ -69,8 +69,8 @@ pub(crate) fn os_string_from_bytes(bytes: &[u8]) -> OsString {
   }
 }
 
-/// What an operation's memory holds until the driver uses it, once.
-fn held<T>(value: Option<T>) -> T {
+#[inline]
+pub(crate) fn held<T>(value: Option<T>) -> T {
   let Some(value) = value else {
     unreachable!("an operation's memory was used twice");
   };
@@ -145,9 +145,8 @@ impl Cx<'_> {
   }
 }
 
-/// Lends the writable regions of `buf` to the backend, as its `R`.
 #[inline]
-fn lend_writable<B: IoBufMutVec, R>(
+pub(crate) fn lend_writable<B: IoBufMutVec, R>(
   buf: &mut B,
   regions: &mut Regions<R>,
   mut region: impl FnMut(NonNull<u8>, usize) -> R,
@@ -160,10 +159,54 @@ fn lend_writable<B: IoBufMutVec, R>(
   }));
 }
 
-/// Gives `buf` back with the bytes the backend wrote marked initialized.
-/// `parts` is a lent region's pointer and length.
 #[inline]
-fn filled<B: IoBufMutVec, R>(
+pub(crate) fn lend_readable<B: IoBufVec, R>(
+  buf: &B,
+  regions: &mut Regions<R>,
+  mut region: impl FnMut(*const u8, usize) -> R,
+) {
+  regions.lend((0..buf.buf_count()).map(|i| {
+    let bytes = buf.buf(i);
+    region(bytes.as_ptr(), bytes.len())
+  }));
+}
+
+#[inline]
+pub(crate) fn lend_msg_recv<B: IoBufMutVec>(
+  buf: &mut B,
+  regions: &mut Regions<MsgBufMut>,
+  from: Option<&mut SocketAddrBuf>,
+) -> MsgRecv {
+  lend_writable(buf, regions, |ptr, len| {
+    // SAFETY: the region belongs to the pinned lending payload until completion.
+    unsafe { MsgBufMut::from_raw_parts(ptr, len) }
+  });
+  let lent = regions.lent_or(|| {
+    // SAFETY: a zero-length region is never read or written.
+    unsafe { MsgBufMut::from_raw_parts(NonNull::dangling(), 0) }
+  });
+  match from {
+    Some(from) => MsgRecv::with_from(lent, NonNull::from(from)),
+    None => MsgRecv::new(lent),
+  }
+}
+
+#[inline]
+pub(crate) fn lend_msg_send<B: IoBufVec>(
+  buf: &B,
+  regions: &mut Regions<MsgBuf>,
+  to: Option<SocketAddr>,
+) -> MsgSend {
+  regions.lend((0..buf.buf_count()).map(|i| MsgBuf::from_slice(buf.buf(i))));
+  let lent = regions.lent_or(|| {
+    // SAFETY: a zero-length region is never read.
+    unsafe { MsgBuf::from_raw_parts(NonNull::dangling(), 0) }
+  });
+  MsgSend::new(lent, to)
+}
+
+#[inline]
+pub(crate) fn filled<B: IoBufMutVec, R>(
   mut buf: B,
   regions: &Regions<R>,
   done: &Completion,
@@ -173,8 +216,6 @@ fn filled<B: IoBufMutVec, R>(
     let mut remaining = written;
     for (i, region) in regions.lent().iter().enumerate() {
       let (ptr, cap) = parts(region);
-      // The backend filled the lent regions in order, so the first
-      // `min(remaining, cap)` bytes of region `i` are initialized.
       buf.commit(i, Initialized::new(ptr, cap, remaining.min(cap)));
       remaining = remaining.saturating_sub(cap);
     }
@@ -489,19 +530,8 @@ impl<B: IoBufMutVec> Receiving<B> {
   }
 
   fn recv<'a>(&'a mut self, regions: &'a mut Regions<MsgBufMut>) -> Action<'a> {
-    lend_writable(held(self.buf.as_mut()), regions, |ptr, len| {
-      // SAFETY: the region is this operation's buffer, which stays valid in
-      // place until the result is read.
-      unsafe { MsgBufMut::from_raw_parts(ptr, len) }
-    });
-    let regions = regions.lent_or(|| {
-      // SAFETY: a zero-length region is never read or written.
-      unsafe { MsgBufMut::from_raw_parts(NonNull::dangling(), 0) }
-    });
-    let msg = match self.from.as_mut() {
-      Some(from) => MsgRecv::with_from(regions, NonNull::from(from)),
-      None => MsgRecv::new(regions),
-    };
+    let msg =
+      lend_msg_recv(held(self.buf.as_mut()), regions, self.from.as_mut());
     // SAFETY: `self.socket` was validated on this driver, stays owned until
     // completion, and `action_lent!` prevents dropping aliases.
     let fd = unsafe { self.socket.alias_op_fd() };
@@ -588,14 +618,7 @@ impl Cx<'_> {
     self.submit_lending(
       (socket, Some(buf), to, flags),
       |(socket, buf, to, flags), regions: &mut Regions<MsgBuf>| {
-        let buf = held(buf.as_ref());
-        regions
-          .lend((0..buf.buf_count()).map(|i| MsgBuf::from_slice(buf.buf(i))));
-        let regions = regions.lent_or(|| {
-          // SAFETY: a zero-length region is never read.
-          unsafe { MsgBuf::from_raw_parts(NonNull::dangling(), 0) }
-        });
-        let msg = MsgSend::new(regions, *to);
+        let msg = lend_msg_send(held(buf.as_ref()), regions, *to);
         // SAFETY: `socket` was validated on this driver, stays owned until
         // completion, and `action_lent!` prevents dropping aliases.
         let fd = unsafe { socket.alias_op_fd() };
@@ -699,15 +722,11 @@ impl Cx<'_> {
     self.submit_lending(
       (file, Some(buf), offset),
       |(file, buf, offset), regions: &mut Regions<RawBuf<'static>>| {
-        let buf = held(buf.as_ref());
-        regions.lend((0..buf.buf_count()).map(|i| {
-          let bytes = buf.buf(i);
+        lend_readable(held(buf.as_ref()), regions, |ptr, len| {
           // SAFETY: the bytes are this operation's buffer, which stays
           // valid in place until the result is read.
-          unsafe {
-            RawBuf::from_raw_parts(bytes.as_ptr().cast_mut(), bytes.len())
-          }
-        }));
+          unsafe { RawBuf::from_raw_parts(ptr.cast_mut(), len) }
+        });
         // SAFETY: `file` was validated on this driver, stays owned until
         // completion, and `action_lent!` prevents dropping aliases.
         let fd = unsafe { file.alias_op_fd() };

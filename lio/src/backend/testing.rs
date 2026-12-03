@@ -181,6 +181,22 @@ impl ScriptedBackend {
     script.ready.push_back((key, result, false));
   }
 
+  pub fn complete_cancelled(&self, id: u64) {
+    let mut script = self.0.borrow_mut();
+    let Some(pos) = script.in_flight.iter().position(|(i, ..)| *i == id) else {
+      panic!(
+        "ScriptedBackend::complete_cancelled: operation {id} is not in flight"
+      );
+    };
+    let (_, key, op) = script.in_flight.remove(pos);
+    if !script.no_poison {
+      // SAFETY: the operation is still in flight, so the driver keeps the
+      // memory it points to valid until it sees this completion.
+      unsafe { touch(&op) };
+    }
+    script.ready.push_back((key, CANCELLED, true));
+  }
+
   /// Finishes every in-flight operation with `result`, in push order.
   pub fn complete_all(&self, result: isize) {
     for id in self.in_flight() {
@@ -1058,6 +1074,29 @@ mod tests {
     backend.complete(1, 1);
     assert_eq!(into, 0);
     assert_eq!(wait(&mut io), vec![1]);
+  }
+
+  #[test]
+  fn complete_cancelled_poisons_unless_told_not_to() {
+    for poison in [true, false] {
+      let backend = ScriptedBackend::new();
+      let backend = if poison {
+        backend
+      } else {
+        // SAFETY: the operation below is cancelled, never completed with bytes.
+        unsafe { backend.without_poison() }
+      };
+      let mut io = Tracked::new(backend.clone());
+      io.init(1).unwrap();
+      let (mut into, mut iovec) = (0u8, crate::backend::op::RawBufMut::empty());
+      push_op(&mut io, 1, read_into(&mut into, &mut iovec));
+      backend.complete_cancelled(1);
+      let mut completed = Vec::new();
+      io.wait(None, &mut completed).unwrap();
+      assert!(completed[0].is_cancelled());
+      assert_eq!(completed[0].result(), CANCELLED);
+      assert_eq!(into, if poison { POISON } else { 0 });
+    }
   }
 
   #[test]
