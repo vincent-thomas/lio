@@ -243,13 +243,19 @@ fn reap_in_disambiguates_high_generation_op_keys_from_direct_closes() {
     ..FixedFiles::default()
   };
 
+  let mut provided = ProvidedBufs::default();
+
   IoUring::reap_in(
     &mut pending,
     &mut tries,
     &mut fixed,
-    op_key.as_u64(),
-    0,
-    false,
+    &mut provided,
+    ReapEvent {
+      user_data: op_key.as_u64(),
+      result: 0,
+      has_more: false,
+      buf_id: None,
+    },
     None,
   );
   assert!(pending.is_empty());
@@ -259,9 +265,13 @@ fn reap_in_disambiguates_high_generation_op_keys_from_direct_closes() {
     &mut pending,
     &mut tries,
     &mut fixed,
-    direct_close_user_data(300),
-    0,
-    false,
+    &mut provided,
+    ReapEvent {
+      user_data: direct_close_user_data(300),
+      result: 0,
+      has_more: false,
+      buf_id: None,
+    },
     None,
   );
   assert_eq!(fixed.free_slots, vec![300]);

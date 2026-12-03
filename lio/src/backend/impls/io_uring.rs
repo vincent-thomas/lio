@@ -2,6 +2,7 @@
 
 //! `lio`-provided [`IoBackend`] impl for `io_uring`.
 
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::io;
 use std::mem;
 use std::os::fd::AsRawFd;
@@ -12,19 +13,20 @@ use crate::alloc::{
   AllocHandle, Arena, try_vec_resize_with, try_vec_with_capacity_in,
 };
 use lio_uring::{
-  Entry, Errno, KernelTimespec, LioUring, SqeFlags,
+  BufRingEntry, Completion as UringCompletion, Entry, Errno, KernelTimespec,
+  LioUring, SqeFlags,
   operation::{
     Accept, AcceptMulti, AsyncCancel, Bind, Close, Connect, Fsync, FsyncFlags,
     Ftruncate, LinkAt, LinkTimeout, Listen, MkDirAt, Nop, OpenAt, Read, Readv,
-    Recv, RecvMsg, RenameAt, Send, SendMsg, Shutdown, Socket, Statx, SymlinkAt,
-    UnlinkAt, Write, Writev,
+    Recv, RecvMsg, RecvMulti, RenameAt, Send, SendMsg, SendZc, Shutdown,
+    Socket, Statx, SymlinkAt, UnlinkAt, Write, Writev,
   },
 };
 
 use crate::backend::{
-  Attempted, ChainBackend, ChainEdge, ChainStepDesc, DirectFdBackend, Done,
-  IoBackend, LinkFlag, MultishotBackend, Offered, OpKey, PendingOp, PerOp,
-  Queued, Started,
+  Attempted, BufRingBackend, ChainBackend, ChainEdge, ChainStepDesc,
+  DirectFdBackend, Done, IoBackend, LinkFlag, MultishotBackend, Offered, OpKey,
+  PendingOp, PerOp, ProvidedBuf, ProvidedSlab, Queued, Started,
   impls::{
     iovec::{NativeIovecs, fill_iovecs},
     unix_ops,
@@ -32,7 +34,7 @@ use crate::backend::{
   },
   op::{
     DirEntryRef, FileStat, FileTime, FixedSlot, LinkKind, Op, OpFd, OpTag,
-    ReadDirResult, StatTarget, UnlinkKind, is_valid_file_offset,
+    ReadDirResult, RecvFlags, StatTarget, UnlinkKind, is_valid_file_offset,
     is_valid_file_time,
   },
 };
@@ -98,6 +100,9 @@ enum PendingKeep {
     _resource: crate::api::resource::Resource,
   },
   AcceptMulti {
+    _resource: Option<crate::api::resource::Resource>,
+  },
+  RecvMulti {
     _resource: Option<crate::api::resource::Resource>,
   },
   /// Keeps the directory descriptor and path buffer alive for `OpenAt`.
@@ -811,6 +816,243 @@ impl IoUringConfig {
   }
 }
 
+const PROVIDED_BUF_GROUP: u16 = 0;
+const PROVIDED_BUF_SIZE: usize = crate::buf::RECV_BUF_SIZE;
+const PROVIDED_BUF_MIN_ENTRIES: usize = 16;
+const PROVIDED_BUF_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct ReapEvent {
+  user_data: u64,
+  result: i32,
+  has_more: bool,
+  buf_id: Option<u16>,
+}
+
+impl From<UringCompletion> for ReapEvent {
+  #[inline]
+  fn from(c: UringCompletion) -> Self {
+    Self {
+      user_data: c.user_data(),
+      result: c.result(),
+      has_more: c.has_more(),
+      buf_id: c.buffer_id(),
+    }
+  }
+}
+
+struct ProvidedBufs {
+  enabled: bool,
+  bgid: u16,
+  entries: u32,
+  buf_size: usize,
+  tail: u16,
+  ring_ptr: *mut BufRingEntry,
+  ring_layout: Option<Layout>,
+  slab: Option<ProvidedSlab>,
+  in_ring: Vec<bool, AllocHandle>,
+  checked_out: Vec<bool, AllocHandle>,
+}
+
+impl Default for ProvidedBufs {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      bgid: PROVIDED_BUF_GROUP,
+      entries: 0,
+      buf_size: 0,
+      tail: 0,
+      ring_ptr: std::ptr::null_mut(),
+      ring_layout: None,
+      slab: None,
+      in_ring: Vec::new_in(AllocHandle::global()),
+      checked_out: Vec::new_in(AllocHandle::global()),
+    }
+  }
+}
+
+impl ProvidedBufs {
+  fn page_size() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let size = usize::try_from(raw).unwrap_or(4096);
+    if size >= 4096 && size.is_power_of_two() { size } else { 4096 }
+  }
+
+  fn populate_ring(
+    ring_ptr: *mut BufRingEntry,
+    slab: &ProvidedSlab,
+    entries: usize,
+  ) -> u16 {
+    let base = slab.as_ptr() as usize as u64;
+    let mask = (entries - 1) as u16;
+    for i in 0..entries {
+      let bid = i as u16;
+      let addr = base + (i * PROVIDED_BUF_SIZE) as u64;
+      let slot = (bid & mask) as usize;
+      // SAFETY: `ring_ptr` has `entries` slots and tail has not been published yet.
+      unsafe {
+        BufRingEntry::write_slot(
+          ring_ptr,
+          slot,
+          addr,
+          PROVIDED_BUF_SIZE as u32,
+          bid,
+        );
+      }
+    }
+    let tail = entries as u16;
+    // SAFETY: `ring_ptr` is initialized and page-aligned.
+    unsafe { BufRingEntry::store_tail(ring_ptr, tail) };
+    tail
+  }
+
+  fn init(&mut self, ring: &mut LioUring, cap: usize, alloc: &AllocHandle) {
+    if self.enabled {
+      self.unregister(ring);
+    }
+    // IORING_RECV_MULTISHOT shares IORING_OP_RECV (5.6) and landed in Linux 6.0
+    // alongside IORING_OP_SEND_ZC; probe both so 5.19 falls back cleanly.
+    if !ring.supports_opcodes(&[RecvMulti::CODE, SendZc::CODE]) {
+      return;
+    }
+    let entries = cap
+      .clamp(PROVIDED_BUF_MIN_ENTRIES, PROVIDED_BUF_MAX_ENTRIES)
+      .next_power_of_two();
+    assert!(entries.is_power_of_two());
+    assert!(entries <= u16::MAX as usize);
+
+    let page_size = Self::page_size();
+    let ring_bytes = (entries * mem::size_of::<BufRingEntry>())
+      .max(page_size)
+      .next_multiple_of(page_size);
+    let Ok(layout) = Layout::from_size_align(ring_bytes, page_size) else {
+      return;
+    };
+    // SAFETY: `ring_bytes >= page_size > 0` and `page_size` is a power of two.
+    let raw = unsafe { alloc_zeroed(layout) };
+    let Some(ring_nonnull) = NonNull::new(raw) else {
+      return;
+    };
+    let ring_ptr = ring_nonnull.as_ptr().cast::<BufRingEntry>();
+    let bgid = PROVIDED_BUF_GROUP;
+    // SAFETY: `ring_ptr` is page-aligned for `entries` entries and kept alive until unregister.
+    if unsafe {
+      ring.register_buf_ring(ring_ptr as usize as u64, entries as u32, bgid)
+    }
+    .is_err()
+    {
+      // SAFETY: `raw` was allocated with `layout` above and registration failed.
+      unsafe { dealloc(raw, layout) };
+      return;
+    }
+
+    let slab =
+      ProvidedSlab::new_zeroed_in(entries * PROVIDED_BUF_SIZE, alloc.clone());
+    let tail = Self::populate_ring(ring_ptr, &slab, entries);
+    let mut in_ring = Vec::with_capacity_in(entries, alloc.clone());
+    in_ring.resize(entries, true);
+    let mut checked_out = Vec::with_capacity_in(entries, alloc.clone());
+    checked_out.resize(entries, false);
+
+    self.enabled = true;
+    self.bgid = bgid;
+    self.entries = entries as u32;
+    self.buf_size = PROVIDED_BUF_SIZE;
+    self.tail = tail;
+    self.ring_ptr = ring_ptr;
+    self.ring_layout = Some(layout);
+    self.slab = Some(slab);
+    self.in_ring = in_ring;
+    self.checked_out = checked_out;
+  }
+
+  fn unregister(&mut self, ring: &mut LioUring) {
+    if !self.enabled {
+      return;
+    }
+    let _ = ring.unregister_buf_ring(self.bgid);
+    self.enabled = false;
+    self.slab = None;
+    self.in_ring.clear();
+    self.checked_out.clear();
+    if let Some(layout) = self.ring_layout.take()
+      && !self.ring_ptr.is_null()
+    {
+      // SAFETY: `ring_ptr` was allocated with `layout` in `init` and unregistered above.
+      unsafe { dealloc(self.ring_ptr.cast(), layout) };
+      self.ring_ptr = std::ptr::null_mut();
+    }
+  }
+
+  #[inline]
+  fn has_group(&self, bgid: u16) -> bool {
+    self.enabled && bgid == self.bgid
+  }
+
+  #[inline]
+  fn mark_consumed(&mut self, buf_id: u16) {
+    if !self.enabled {
+      return;
+    }
+    let idx = usize::from(buf_id);
+    assert!(idx < self.entries as usize);
+    assert!(self.in_ring[idx]);
+    self.in_ring[idx] = false;
+  }
+
+  fn take(
+    &mut self,
+    buf_group: u16,
+    buf_id: u16,
+    len: usize,
+  ) -> Option<ProvidedBuf> {
+    if !self.has_group(buf_group) {
+      return None;
+    }
+    let idx = usize::from(buf_id);
+    assert!(idx < self.entries as usize);
+    assert!(len <= self.buf_size);
+    assert!(!self.in_ring[idx]);
+    assert!(!self.checked_out[idx]);
+    self.checked_out[idx] = true;
+    let slab = self.slab.as_ref()?.clone();
+    let offset = idx * self.buf_size;
+    // SAFETY: `buf_id` was consumed by the kernel, is not in the ring, and is not checked out elsewhere.
+    Some(unsafe { ProvidedBuf::new(slab, offset, len, buf_group, buf_id) })
+  }
+
+  fn return_buf(&mut self, buf_group: u16, buf_id: u16) {
+    if !self.has_group(buf_group) {
+      return;
+    }
+    let idx = usize::from(buf_id);
+    assert!(idx < self.entries as usize);
+    assert!(!self.in_ring[idx]);
+    self.checked_out[idx] = false;
+    self.in_ring[idx] = true;
+    let Some(slab) = self.slab.as_ref() else {
+      return;
+    };
+    let addr = slab.as_ptr() as usize as u64 + (idx * self.buf_size) as u64;
+    let mask = (self.entries - 1) as u16;
+    let slot = (self.tail & mask) as usize;
+    // SAFETY: `slot` is at `self.tail`, which the kernel cannot read until `store_tail` advances it.
+    unsafe {
+      BufRingEntry::write_slot(
+        self.ring_ptr,
+        slot,
+        addr,
+        self.buf_size as u32,
+        buf_id,
+      );
+    }
+    self.tail = self.tail.wrapping_add(1);
+    // SAFETY: `ring_ptr` is initialized and page-aligned while `self.enabled` is true.
+    unsafe { BufRingEntry::store_tail(self.ring_ptr, self.tail) };
+  }
+}
+
 #[derive(Default)]
 pub struct IoUring {
   ring: Option<LioUring>,
@@ -826,6 +1068,7 @@ pub struct IoUring {
   config: IoUringConfig,
   /// Ring-local fixed-file slot allocator and kernel alloc range.
   fixed: FixedFiles,
+  provided_bufs: ProvidedBufs,
   chain_remaining: usize,
   chain_pushed: usize,
   /// The requests the ring has, by the key that is their `user_data`.
@@ -1047,7 +1290,13 @@ impl ColdFiles {
 
 impl Drop for IoUring {
   fn drop(&mut self) {
-    self.drain_in_flight();
+    if self.drain_in_flight() {
+      if let Some(ring) = self.ring.as_mut() {
+        self.provided_bufs.unregister(ring);
+      }
+    } else {
+      mem::forget(self.provided_bufs.slab.take());
+    }
   }
 }
 
@@ -1128,9 +1377,9 @@ impl IoUring {
   ///
   /// The driver has done this already, through `cancel` and `wait`, before
   /// it drops a backend. This is for a backend dropped on its own.
-  fn drain_in_flight(&mut self) {
+  fn drain_in_flight(&mut self) -> bool {
     if self.ring.is_none() || self.pending.is_empty() {
-      return;
+      return true;
     }
     let mut keys = Vec::new_in(self.alloc.clone());
     keys.extend(self.pending.keys());
@@ -1156,24 +1405,14 @@ impl IoUring {
       }
       match self.ring().wait_timeout(remaining.min(Duration::from_millis(100)))
       {
-        Ok(Some(completion)) => self.reap(
-          completion.user_data(),
-          completion.result(),
-          completion.has_more(),
-          None,
-        ),
+        Ok(Some(completion)) => self.reap(completion.into(), None),
         Ok(None) => continue,
         Err(_) => break,
       }
       // Bounded by the requests in flight: each pass takes one completion,
       // and nothing is submitted until it stops.
       while let Ok(Some(completion)) = self.ring().try_wait() {
-        self.reap(
-          completion.user_data(),
-          completion.result(),
-          completion.has_more(),
-          None,
-        );
+        self.reap(completion.into(), None);
       }
     }
 
@@ -1181,26 +1420,21 @@ impl IoUring {
       // Some request outlived the grace period. Keep the state it points
       // into alive rather than free it under the kernel.
       mem::forget(mem::take(&mut self.pending));
+      return false;
     }
+    true
   }
 
   /// Takes one completion of the ring. `done` is `None` when the backend is
   /// being dropped: nobody is left to report to.
   #[inline]
-  fn reap(
-    &mut self,
-    user_data: u64,
-    result: i32,
-    has_more: bool,
-    done: Option<&mut Done<'_>>,
-  ) {
+  fn reap(&mut self, event: ReapEvent, done: Option<&mut Done<'_>>) {
     Self::reap_in(
       &mut self.pending,
       &mut self.tries,
       &mut self.fixed,
-      user_data,
-      result,
-      has_more,
+      &mut self.provided_bufs,
+      event,
       done,
     );
   }
@@ -1211,64 +1445,96 @@ impl IoUring {
     pending: &mut PerOp<InFlightOp>,
     tries: &mut Tries,
     fixed: &mut FixedFiles,
-    user_data: u64,
-    result: i32,
-    has_more: bool,
+    provided_bufs: &mut ProvidedBufs,
+    event: ReapEvent,
     done: Option<&mut Done<'_>>,
   ) {
-    if user_data == CANCEL_USER_DATA {
-      // The cancelled operation reports through its own completion.
+    if event.user_data == CANCEL_USER_DATA {
       return;
     }
-    if let Some(slot) = decode_direct_close_user_data(user_data) {
+    if let Some(slot) = decode_direct_close_user_data(event.user_data) {
       fixed.release(slot);
       return;
     }
-    let key = OpKey::from_u64(user_data);
-    if has_more {
+    let key = OpKey::from_u64(event.user_data);
+    if event.has_more {
       if !pending.contains(key) {
+        if let Some(bid) = event.buf_id {
+          provided_bufs.mark_consumed(bid);
+          provided_bufs.return_buf(provided_bufs.bgid, bid);
+        }
         return;
       }
       if let Some(done) = done {
-        // SAFETY: multishot operation stays in flight; `result` is the
-        // kernel's intermediate completion value.
-        unsafe { done.more(key, result as isize) };
+        if let Some(bid) = event.buf_id {
+          provided_bufs.mark_consumed(bid);
+          // SAFETY: the kernel produced this multishot completion with `bid`.
+          unsafe { done.more_buf(key, event.result as isize, bid) };
+        } else {
+          // SAFETY: the kernel produced this multishot completion.
+          unsafe { done.more(key, event.result as isize) };
+        }
+      } else if let Some(bid) = event.buf_id {
+        provided_bufs.mark_consumed(bid);
+        provided_bufs.return_buf(provided_bufs.bgid, bid);
       }
       return;
     }
     let Some(pending) = pending.take(key) else {
+      if let Some(bid) = event.buf_id {
+        provided_bufs.mark_consumed(bid);
+        provided_bufs.return_buf(provided_bufs.bgid, bid);
+      }
       return;
     };
-    pending.lowered.finalize(result);
+    pending.lowered.finalize(event.result);
     if let PendingKeep::OpenAt { direct, sync_direct, .. } = &pending.keep {
       if !*direct {
-        tries.opened(result as isize, true);
+        tries.opened(event.result as isize, true);
       }
       if *sync_direct {
         tries.finish_sync_direct_open();
       }
     }
-    let Some(done) = done else {
-      return;
-    };
-    // SAFETY: this is the request's own completion, so the kernel is done
-    // with its memory, and the result is the kernel's. The kernel reports
-    // a request it stopped with `ECANCELED`, and nothing else that way.
-    // For `IORING_OP_LINK_TIMEOUT`, `-ETIME` means the timeout expired, which
-    // normalizes to `0` (`Ok(())`) so upper layers never inspect Linux errnos.
-    unsafe {
-      if matches!(pending.keep, PendingKeep::LinkTimeout)
-        && result == -libc::ETIME
-      {
-        done.complete(key, 0)
-      } else if result == -libc::ECANCELED
-        || (matches!(pending.keep, PendingKeep::AcceptMulti { .. })
-          && result == -libc::ENOBUFS)
-      {
-        done.cancelled(key, result as isize)
-      } else {
-        done.complete(key, result as isize)
+    if let Some(done) = done {
+      Self::report_terminal(done, key, &pending.keep, provided_bufs, event);
+    } else if let Some(bid) = event.buf_id {
+      provided_bufs.mark_consumed(bid);
+      provided_bufs.return_buf(provided_bufs.bgid, bid);
+    }
+  }
+
+  fn report_terminal(
+    done: &mut Done<'_>,
+    key: OpKey,
+    keep: &PendingKeep,
+    provided_bufs: &mut ProvidedBufs,
+    event: ReapEvent,
+  ) {
+    if let Some(bid) = event.buf_id {
+      provided_bufs.mark_consumed(bid);
+    }
+    if matches!(keep, PendingKeep::LinkTimeout) && event.result == -libc::ETIME
+    {
+      // SAFETY: the kernel completed the timeout request and no longer accesses its state.
+      unsafe { done.complete(key, 0) }
+    } else if event.result == -libc::ECANCELED
+      || (matches!(
+        keep,
+        PendingKeep::AcceptMulti { .. } | PendingKeep::RecvMulti { .. }
+      ) && event.result == -libc::ENOBUFS)
+    {
+      if let Some(bid) = event.buf_id {
+        provided_bufs.return_buf(provided_bufs.bgid, bid);
       }
+      // SAFETY: the kernel cancelled the request and no longer accesses its memory.
+      unsafe { done.cancelled(key, event.result as isize) }
+    } else if let Some(bid) = event.buf_id {
+      // SAFETY: the kernel completed the request and handed back provided buffer `bid`.
+      unsafe { done.complete_buf(key, event.result as isize, bid) }
+    } else {
+      // SAFETY: the kernel completed the request and no longer accesses its memory.
+      unsafe { done.complete(key, event.result as isize) }
     }
   }
 
@@ -2120,7 +2386,7 @@ impl IoUring {
   fn drain_ring(&mut self, done: &mut Done<'_>) -> io::Result<usize> {
     let mut total = 0;
     loop {
-      let Self { ring, pending, tries, fixed, .. } = self;
+      let Self { ring, pending, tries, fixed, provided_bufs, .. } = self;
       let Some(ring) = ring.as_mut() else {
         unreachable!("IoUring: draining with no ring");
       };
@@ -2129,9 +2395,8 @@ impl IoUring {
           pending,
           tries,
           fixed,
-          completion.user_data(),
-          completion.result(),
-          completion.has_more(),
+          provided_bufs,
+          completion.into(),
           Some(&mut *done),
         );
       });
@@ -2143,12 +2408,7 @@ impl IoUring {
         break;
       };
       total += 1;
-      self.reap(
-        completion.user_data(),
-        completion.result(),
-        completion.has_more(),
-        Some(&mut *done),
-      );
+      self.reap(completion.into(), Some(&mut *done));
     }
     self.tries.record_direct_open_batch();
     Ok(total)
@@ -2283,12 +2543,7 @@ impl IoUring {
       }
       if self.drain_ring(done)? == 0 {
         let completion = self.ring().wait()?;
-        self.reap(
-          completion.user_data(),
-          completion.result(),
-          completion.has_more(),
-          Some(&mut *done),
-        );
+        self.reap(completion.into(), Some(&mut *done));
         self.drain_ring(done)?;
       }
       if done.waiting() > 0 || self.pending.is_empty() {
@@ -2618,6 +2873,7 @@ impl IoBackend for IoUring {
     self.multishot_accept =
       ring.supports_opcodes(&[AcceptMulti::CODE, Socket::CODE]);
     self.fixed.init(&mut ring, cap, self.config.fixed_files_cap, &alloc);
+    self.provided_bufs.init(&mut ring, cap, &alloc);
     self.tries.cold.reset_in(alloc.clone());
     self.ring = Some(ring);
     self.needs_submit = false;
@@ -2680,12 +2936,7 @@ impl IoBackend for IoUring {
         self.needs_submit = false;
         self.flush_pending_closes();
         if let Some(completion) = first {
-          self.reap(
-            completion.user_data(),
-            completion.result(),
-            completion.has_more(),
-            Some(&mut *done),
-          );
+          self.reap(completion.into(), Some(&mut *done));
           self.drain_ring(done)?;
         } else {
           self.tries.record_direct_open_batch();
@@ -2710,6 +2961,10 @@ impl IoBackend for IoUring {
 
   fn multishot(&mut self) -> Option<&mut dyn MultishotBackend> {
     self.ring.is_some().then_some(self)
+  }
+
+  fn buf_rings(&mut self) -> Option<&mut dyn BufRingBackend> {
+    self.provided_bufs.enabled.then_some(self)
   }
 }
 
@@ -2898,6 +3153,57 @@ impl MultishotBackend for IoUring {
       key,
       entry,
       flags,
+      InFlightOp { keep, lowered: LoweredState::Plain },
+      false,
+      done,
+    );
+    started
+  }
+}
+
+impl BufRingBackend for IoUring {
+  fn default_buf_group(&mut self) -> u16 {
+    self.provided_bufs.bgid
+  }
+
+  fn take_buf(
+    &mut self,
+    buf_group: u16,
+    buf_id: u16,
+    len: usize,
+  ) -> Option<ProvidedBuf> {
+    self.provided_bufs.take(buf_group, buf_id, len)
+  }
+
+  fn return_buf(&mut self, buf_group: u16, buf_id: u16) {
+    self.provided_bufs.return_buf(buf_group, buf_id);
+  }
+
+  fn start_recv_multi(
+    &mut self,
+    pending: PendingOp,
+    fd: OpFd,
+    buf_group: u16,
+    flags: RecvFlags,
+    done: &mut Done<'_>,
+  ) -> Started {
+    let uses_direct = fd.as_direct().is_some();
+    if !self.provided_bufs.has_group(buf_group)
+      || (uses_direct && !self.fixed.enabled)
+    {
+      return pending.refuse(-(libc::ENOTSUP as isize));
+    }
+    let (started, key) = pending.begin();
+    let entry = RecvMulti::new(Self::sqe_fd(&fd), buf_group)
+      .flags(crate::backend::native::recv_flags(flags))
+      .build();
+    let sqe_flags =
+      if uses_direct { SqeFlags::FIXED_FILE } else { SqeFlags::NONE };
+    let keep = PendingKeep::RecvMulti { _resource: fd.into_os() };
+    self.push_raw_sqe(
+      key,
+      entry,
+      sqe_flags,
       InFlightOp { keep, lowered: LoweredState::Plain },
       false,
       done,

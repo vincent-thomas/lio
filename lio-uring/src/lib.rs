@@ -952,6 +952,99 @@ impl LioUring {
     }
     Ok(())
   }
+
+  /// # Safety
+  /// `ring_addr` must point to page-aligned memory of at least
+  /// `ring_entries * size_of::<BufRingEntry>()` bytes that stays valid until
+  /// unregistered or this ring is dropped.
+  pub unsafe fn register_buf_ring(
+    &mut self,
+    ring_addr: u64,
+    ring_entries: u32,
+    bgid: u16,
+  ) -> Result<(), Errno> {
+    let mut reg: bindings::io_uring_buf_reg = unsafe { core::mem::zeroed() };
+    reg.ring_addr = ring_addr;
+    reg.ring_entries = ring_entries;
+    reg.bgid = bgid;
+    let ret = unsafe {
+      bindings::io_uring_register_buf_ring(&raw mut self.ring, &raw mut reg, 0)
+    };
+    if ret < 0 {
+      return Err(Errno::new(-ret));
+    }
+    Ok(())
+  }
+
+  pub fn unregister_buf_ring(&mut self, bgid: u16) -> Result<(), Errno> {
+    let ret = unsafe {
+      bindings::io_uring_unregister_buf_ring(
+        &raw mut self.ring,
+        i32::from(bgid),
+      )
+    };
+    if ret < 0 {
+      return Err(Errno::new(-ret));
+    }
+    Ok(())
+  }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BufRingEntry {
+  pub addr: u64,
+  pub len: u32,
+  pub bid: u16,
+  pub resv: u16,
+}
+
+const _: () = assert!(
+  core::mem::size_of::<BufRingEntry>()
+    == core::mem::size_of::<bindings::io_uring_buf>()
+);
+const _: () = assert!(
+  core::mem::align_of::<BufRingEntry>()
+    == core::mem::align_of::<bindings::io_uring_buf>()
+);
+const _: () = assert!(
+  core::mem::size_of::<BufRingEntry>()
+    == core::mem::size_of::<bindings::io_uring_buf_ring>()
+);
+const _: () = assert!(core::mem::offset_of!(BufRingEntry, resv) == 14);
+
+impl BufRingEntry {
+  /// # Safety
+  /// `ring` must point to an allocated buffer ring with at least `index + 1`
+  /// entries, and slot `index` must not currently be read by the kernel.
+  #[inline]
+  pub unsafe fn write_slot(
+    ring: *mut Self,
+    index: usize,
+    addr: u64,
+    len: u32,
+    bid: u16,
+  ) {
+    let slot = unsafe { ring.add(index) };
+    // Entry 0 overlaps the ring header where `resv` holds `tail`, so only
+    // `addr`, `len`, and `bid` are written here.
+    unsafe {
+      (&raw mut (*slot).addr).write(addr);
+      (&raw mut (*slot).len).write(len);
+      (&raw mut (*slot).bid).write(bid);
+    }
+  }
+
+  /// # Safety
+  /// `ring` must point to an initialized, properly aligned buffer ring.
+  #[inline]
+  pub unsafe fn store_tail(ring: *mut Self, tail: u16) {
+    let tail_ptr = unsafe { &raw mut (*ring).resv };
+    unsafe {
+      core::sync::atomic::AtomicU16::from_ptr(tail_ptr)
+        .store(tail, core::sync::atomic::Ordering::Release);
+    }
+  }
 }
 
 /// Time on the monotonic clock, which `wait_timeout` measures its deadline
