@@ -820,6 +820,8 @@ pub struct IoUring {
   ftruncate_supported: bool,
   linkat_supported: bool,
   send_waitall_supported: bool,
+  bind_supported: bool,
+  listen_supported: bool,
   multishot_accept: bool,
   config: IoUringConfig,
   /// Ring-local fixed-file slot allocator and kernel alloc range.
@@ -1980,6 +1982,27 @@ impl IoUring {
 
   /// What this thread can do for the operation itself: `path_here`, then
   /// `try_here`.
+  fn net_here(op: &Op) -> Option<isize> {
+    Some(match op {
+      Op::Socket { domain, ty, proto } => {
+        let (domain, ty, proto) =
+          crate::backend::impls::sockaddr::socket_to_raw(*domain, *ty, *proto)
+            .ok()?;
+        syscall!(raw socket(domain, ty | libc::SOCK_CLOEXEC, proto))
+      }
+      Op::Bind { fd: OpFd::Os(fd), addr } => {
+        let (storage, len) =
+          crate::backend::impls::sockaddr::socket_addr_buf_to_storage(addr)
+            .ok()?;
+        syscall!(raw bind(fd.as_raw_fd(), (&raw const storage).cast(), len))
+      }
+      Op::Listen { fd: OpFd::Os(fd), backlog } => {
+        syscall!(raw listen(fd.as_raw_fd(), *backlog))
+      }
+      _ => return None,
+    })
+  }
+
   fn here(
     tries: &mut Tries,
     op: &Op,
@@ -1993,6 +2016,11 @@ impl IoUring {
       if let Op::OpenAt { .. } = op {
         tries.opened(result, false);
       }
+      return Some(result);
+    }
+    if config.inline_blocking_ops
+      && let Some(result) = Self::net_here(op)
+    {
       return Some(result);
     }
     if config.speculative_nowait {
@@ -2427,6 +2455,8 @@ impl IoUring {
         !step.uses_direct && !(has_next && matches!(step.link, LinkFlag::Soft))
       }
       OpTag::Ftruncate => self.ftruncate_supported,
+      OpTag::Bind => self.bind_supported,
+      OpTag::Listen => self.listen_supported,
       OpTag::ReadDir
       | OpTag::ReadlinkAt
       | OpTag::GetCwd
@@ -2521,6 +2551,11 @@ impl IoBackend for IoUring {
       {
         Self::here(&mut self.tries, op, LoweredState::Path, self.config)
       }
+      Op::Socket { .. } | Op::Bind { .. } | Op::Listen { .. }
+        if self.config.inline_blocking_ops =>
+      {
+        Self::net_here(op)
+      }
       Op::ReadDir { .. } | Op::ReadlinkAt { .. } | Op::GetCwd { .. } => {
         Self::execute_immediate(
           op,
@@ -2578,6 +2613,8 @@ impl IoBackend for IoUring {
     // MSG_WAITALL short-send link failure landed in Linux 5.18; IORING_OP_SOCKET
     // landed in 5.19 and serves as a probeable floor.
     self.send_waitall_supported = ring.supports_opcodes(&[Socket::CODE]);
+    self.bind_supported = ring.supports_opcodes(&[Bind::CODE]);
+    self.listen_supported = ring.supports_opcodes(&[Listen::CODE]);
     self.multishot_accept =
       ring.supports_opcodes(&[AcceptMulti::CODE, Socket::CODE]);
     self.fixed.init(&mut ring, cap, self.config.fixed_files_cap, &alloc);

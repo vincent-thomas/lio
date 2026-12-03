@@ -915,3 +915,110 @@ fn chain_low_capacity_falls_back_cleanly() {
 
   let _ = std::fs::remove_dir_all(&tmp);
 }
+
+fn chain_bind_listen_loopback(lio: &Lio) -> (DirectResource, SocketAddr) {
+  for _ in 0..8 {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let (sock_res, bind_res, listen_res, kept_res) = run_model(
+      lio,
+      OnceModel::new(move |cx| {
+        cx.chain()
+          .socket(
+            SockDomain::IPV4,
+            SockType::STREAM,
+            SockProto::TCP,
+            move |s, c| c.bind(&s, addr).listen(&s, 64).keep(s),
+          )
+          .submit()
+      }),
+    );
+    sock_res.unwrap();
+    if let Err(err) = bind_res {
+      if err.kind() == io::ErrorKind::AddrInUse {
+        continue;
+      }
+      panic!("unexpected bind error: {err}");
+    }
+    listen_res.unwrap();
+    return (kept_res.unwrap(), addr);
+  }
+  panic!("failed to bind a free loopback port after 8 attempts");
+}
+
+#[test]
+fn chain_socket_bind_listen_keep_and_accept() {
+  let lio = Lio::new(64).unwrap();
+  let (listener, addr) = chain_bind_listen_loopback(&lio);
+
+  #[cfg(target_os = "linux")]
+  assert!(listener.is_direct());
+
+  let accepted_out = Rc::new(RefCell::new(None));
+  let a_slot = Rc::clone(&accepted_out);
+  let _accept = api::accept_direct(&listener)
+    .with_lio(&lio)
+    .when_done(move |res| *a_slot.borrow_mut() = Some(res));
+
+  let client_out = Rc::new(RefCell::new(None));
+  let c_slot = Rc::clone(&client_out);
+  let _client = api::run(OnceModel::new(move |cx| {
+    cx.chain()
+      .socket(
+        SockDomain::IPV4,
+        SockType::STREAM,
+        SockProto::TCP,
+        move |s, c| {
+          c.connect(&s, addr).send(&s, b"direct-srv".to_vec(), None).close(s)
+        },
+      )
+      .submit()
+  }))
+  .with_lio(&lio)
+  .when_done(move |res| *c_slot.borrow_mut() = Some(res));
+
+  while accepted_out.borrow().is_none() || client_out.borrow().is_none() {
+    lio.run_timeout(Duration::from_millis(50)).unwrap();
+  }
+
+  let (s_res, c_res, (sent_res, _)) = client_out.borrow_mut().take().unwrap();
+  s_res.unwrap();
+  c_res.unwrap();
+  assert_eq!(sent_res.unwrap(), 10);
+
+  let (conn, _peer) = accepted_out.borrow_mut().take().unwrap().unwrap();
+  let (n, buf) =
+    run_model(&lio, api::recv(&conn, Vec::<u8>::with_capacity(16), None));
+  assert_eq!(n.unwrap(), 10);
+  assert_eq!(&buf, b"direct-srv");
+
+  run_model(&lio, api::close(conn)).unwrap();
+  run_model(&lio, api::close(listener)).unwrap();
+}
+
+#[test]
+fn chain_socket_bind_conflict_cancels_listen_without_leaking_slots() {
+  let lio = Lio::new(64).unwrap();
+  let (_occupied, addr) = bind_loopback_listener(&lio);
+
+  for _ in 0..600 {
+    let (sock_res, bind_res, listen_res) = run_model(
+      &lio,
+      OnceModel::new(move |cx| {
+        cx.chain()
+          .socket(
+            SockDomain::IPV4,
+            SockType::STREAM,
+            SockProto::TCP,
+            move |s, c| c.bind(&s, addr).listen(&s, 64).close(s),
+          )
+          .submit()
+      }),
+    );
+    sock_res.unwrap();
+    assert!(bind_res.is_err());
+    assert!(listen_res.is_err());
+  }
+}
