@@ -311,6 +311,32 @@ enum Now {
   Untried,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollerConfig {
+  pub busy_spin_max: Duration,
+}
+
+impl Default for PollerConfig {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl PollerConfig {
+  pub const fn new() -> Self {
+    Self { busy_spin_max: Duration::ZERO }
+  }
+
+  pub const fn low_latency() -> Self {
+    Self { busy_spin_max: SPIN_MAX }
+  }
+
+  pub const fn busy_spin_max(mut self, duration: Duration) -> Self {
+    self.busy_spin_max = duration;
+    self
+  }
+}
+
 /// Polling-based I/O backend for epoll (Linux) and kqueue (BSD/macOS).
 #[derive(Default)]
 pub struct Poller {
@@ -327,6 +353,7 @@ pub struct Poller {
   /// How many registrations have been made: it tells apart the ones made
   /// for one number.
   generation: u32,
+  config: PollerConfig,
   /// How long a wait that may sleep first looks for events without
   /// sleeping. See [`look_then_sleep`].
   spin: Duration,
@@ -337,23 +364,18 @@ pub struct Poller {
 /// reply takes to come back over loopback, with room to spare.
 const SPIN_MAX: Duration = Duration::from_micros(50);
 
-/// Waits for events into `events`, for at most `timeout`.
-///
-/// Falling asleep and being woken costs more than a reply that is about to
-/// come takes to arrive. So a wait that may sleep first looks without
-/// sleeping, for up to `spin`, and sleeps only if nothing came. `spin`
-/// follows what the waits find: a wait that had events within [`SPIN_MAX`]
-/// has the next one look for half as long again as this one took, and one
-/// that did not has the next sleep at once. An idle descriptor set never
-/// spins, and no wait outlasts its timeout.
 fn look_then_sleep(
   sys: &sys::OsPoller,
   events: &mut Events,
   spin: &mut Duration,
+  spin_max: Duration,
   timeout: Option<Duration>,
 ) -> io::Result<()> {
-  if timeout == Some(Duration::ZERO) {
+  if spin_max.is_zero() || timeout == Some(Duration::ZERO) {
     let count = sys.wait(events.as_buf(), timeout)?;
+    if spin_max.is_zero() {
+      *spin = Duration::ZERO;
+    }
     // SAFETY: `wait()` initialized exactly `count` events in the buffer.
     unsafe { events.set_len(count) };
     return Ok(());
@@ -375,8 +397,8 @@ fn look_then_sleep(
     count = sys.wait(events.as_buf(), left)?;
   }
   let took = started.elapsed();
-  *spin = if count > 0 && took <= SPIN_MAX {
-    (took + took / 2).min(SPIN_MAX)
+  *spin = if count > 0 && took <= spin_max {
+    (took + took / 2).min(spin_max)
   } else {
     Duration::ZERO
   };
@@ -976,7 +998,11 @@ impl Poller {
   }
 
   pub fn new() -> Self {
-    Self::default()
+    Self::with_config(PollerConfig::new())
+  }
+
+  pub fn with_config(config: PollerConfig) -> Self {
+    Self { config, ..Self::default() }
   }
 
   /// Perform vectored read, choosing the appropriate syscall based on offset
@@ -2066,7 +2092,13 @@ impl IoBackend for Poller {
     let Some(sys) = self.sys.as_ref() else {
       panic!("Poller not initialized: the driver calls init first");
     };
-    look_then_sleep(sys, &mut self.events, &mut self.spin, timeout)?;
+    look_then_sleep(
+      sys,
+      &mut self.events,
+      &mut self.spin,
+      self.config.busy_spin_max,
+      timeout,
+    )?;
 
     // The events the wait took bound it: one is handled each pass.
     for _ in 0..self.events.len() {

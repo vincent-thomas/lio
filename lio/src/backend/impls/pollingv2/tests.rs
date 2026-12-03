@@ -379,7 +379,7 @@ mod immediate_sockets {
 /// The OS watches a descriptor from the first operation that waits on it
 /// until it is closed. These check that no operation waits forever for it.
 mod persistent_registrations {
-  use super::super::{Interest, Poller, SPIN_MAX};
+  use super::super::{Interest, Poller, PollerConfig, SPIN_MAX};
   use crate::api::resource::Resource;
   use crate::backend::Tracked;
   use crate::backend::op::{
@@ -683,11 +683,32 @@ mod persistent_registrations {
     assert_eq!(completed, [(2, -(libc::ESPIPE as isize))]);
   }
 
+  fn low_latency_backend() -> Tracked<Poller> {
+    let mut backend =
+      Tracked::new(Poller::with_config(PollerConfig::low_latency()));
+    backend.init(16).unwrap();
+    backend
+  }
+
+  #[test]
+  fn default_poller_never_spins() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let socket = owned(socket);
+    let mut backend = backend();
+    let first = Bytes::new();
+
+    assert_eq!(backend.backend().config.busy_spin_max, Duration::ZERO);
+    recv(&mut backend, 1, &socket, &first);
+    peer.write_all(b"hello").unwrap();
+    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
+    assert_eq!(backend.backend().spin, Duration::ZERO);
+  }
+
   #[test]
   fn a_reply_that_comes_soon_has_the_next_wait_look_first() {
     let (socket, mut peer) = UnixStream::pair().unwrap();
     let socket = owned(socket);
-    let mut backend = backend();
+    let mut backend = low_latency_backend();
     let first = Bytes::new();
 
     assert_eq!(backend.backend().spin, Duration::ZERO, "nothing came yet");
@@ -705,7 +726,7 @@ mod persistent_registrations {
   fn a_wait_that_finds_nothing_has_the_next_sleep_at_once() {
     let (socket, mut peer) = UnixStream::pair().unwrap();
     let socket = owned(socket);
-    let mut backend = backend();
+    let mut backend = low_latency_backend();
     let (first, second) = (Bytes::new(), Bytes::new());
 
     recv(&mut backend, 1, &socket, &first);
@@ -721,7 +742,7 @@ mod persistent_registrations {
   fn a_wait_that_looks_first_keeps_to_its_timeout() {
     let (socket, mut peer) = UnixStream::pair().unwrap();
     let socket = owned(socket);
-    let mut backend = backend();
+    let mut backend = low_latency_backend();
     let (first, second) = (Bytes::new(), Bytes::new());
 
     recv(&mut backend, 1, &socket, &first);
