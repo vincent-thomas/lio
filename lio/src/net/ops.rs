@@ -24,12 +24,12 @@ use std::{io, marker::PhantomData, net::SocketAddr};
 use crate::{
   api::{
     ops,
-    resource::{FromResource, Resource},
+    resource::{Descriptor, FromResource, Resource},
   },
   backend::op::{
     SockDomain, SockProto, SockType, SocketAddrBuf, socket_addr_into_buf,
   },
-  model::{Cx, OpModel, Step},
+  model::{Cx, Next, OpModel, OpStream, Step},
   net::{Socket, TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream},
   ready,
 };
@@ -73,6 +73,28 @@ impl<T: FromResource + 'static> OpModel for Accept<T> {
       ready!(self.inner.poll(cx))
         .map(|(resource, addr)| (T::from_resource(resource), addr)),
     )
+  }
+}
+
+pub struct TcpIncoming {
+  inner: ops::AcceptMulti,
+}
+
+impl TcpIncoming {
+  pub(crate) fn new(res: Resource) -> Self {
+    Self { inner: ops::AcceptMulti::new(Descriptor::Os(res)) }
+  }
+}
+
+impl OpStream for TcpIncoming {
+  type Item = io::Result<TcpStream>;
+
+  fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<Self::Item> {
+    match self.inner.poll_next(cx) {
+      Next::Pending => Next::Pending,
+      Next::Item(res) => Next::Item(res.map(TcpStream::from_resource)),
+      Next::End => Next::End,
+    }
   }
 }
 
