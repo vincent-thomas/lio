@@ -3170,4 +3170,108 @@ mod tests {
     assert_eq!(w1.unwrap(), 6);
     assert_eq!(w2.unwrap(), 2);
   }
+
+  #[test]
+  fn create_keep_and_unclosed_auto_close_work_in_seq_mode() {
+    use std::ffi::CString;
+
+    let (backend, lio) = scripted();
+    let dir = Resource::cwd();
+    let path = CString::new("a.txt").unwrap();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .openat(
+          &dir,
+          path,
+          crate::api::OpenFlags::READ,
+          crate::api::FileMode::empty(),
+          |f, c| c.read(&f, Vec::<u8>::with_capacity(8)).keep(f),
+        )
+        .submit()
+    });
+
+    assert!(matches!(complete_next(&backend, &lio, 11), Op::OpenAt { .. }));
+    assert!(matches!(complete_next(&backend, &lio, 4), Op::Read { .. }));
+    let (open_res, (read_res, rbuf), kept) = out.borrow_mut().take().unwrap();
+    open_res.unwrap();
+    assert_eq!(read_res.unwrap(), 4);
+    assert_eq!(rbuf.len(), 4);
+    let direct = kept.unwrap();
+    assert!(!direct.is_direct());
+    assert!(direct.as_os_resource().is_some());
+
+    let (backend, lio) = scripted();
+    let dir = Resource::cwd();
+    let path = CString::new("b.txt").unwrap();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .openat(
+          &dir,
+          path,
+          crate::api::OpenFlags::READ,
+          crate::api::FileMode::empty(),
+          |f, c| c.read(&f, Vec::<u8>::with_capacity(8)),
+        )
+        .submit()
+    });
+
+    assert!(matches!(complete_next(&backend, &lio, 12), Op::OpenAt { .. }));
+    assert!(matches!(complete_next(&backend, &lio, 2), Op::Read { .. }));
+    let (open_res, (read_res, rbuf)) = out.borrow_mut().take().unwrap();
+    open_res.unwrap();
+    assert_eq!(read_res.unwrap(), 2);
+    assert_eq!(rbuf.len(), 2);
+  }
+
+  #[test]
+  fn step_timeout_cancels_in_flight_op_and_reports_timed_out() {
+    use std::time::Duration;
+
+    let (backend, lio) = scripted();
+    lio.pause_time();
+    let sock = Resource::stdin();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .recv(&sock, Vec::<u8>::with_capacity(8), None)
+        .timeout(Duration::from_millis(10))
+        .write(&sock, b"after".to_vec())
+        .submit()
+    });
+
+    lio.try_run().unwrap();
+    assert_eq!(backend.in_flight().len(), 1);
+    let id = backend.in_flight()[0];
+    lio.advance_time_by_ticks(20);
+    lio.try_run().unwrap();
+    assert!(backend.cancelled().contains(&id));
+    lio.run_timeout(Duration::from_millis(1)).unwrap();
+    lio.try_run().unwrap();
+
+    let ((recv_res, _), (write_res, _)) = out.borrow_mut().take().unwrap();
+    assert_eq!(recv_res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(write_res.unwrap_err().kind(), io::ErrorKind::Interrupted);
+  }
+
+  #[test]
+  fn dropping_pending_chain_task_cancels_in_flight_step() {
+    let (backend, lio) = scripted();
+    let sock = Resource::stdin();
+    let task = api::run(ChainModel::new(move |cx| {
+      cx.chain()
+        .recv(&sock, Vec::<u8>::with_capacity(8), None)
+        .write(&sock, b"x".to_vec())
+        .submit()
+    }))
+    .with_lio(&lio)
+    .when_done(|_| {});
+
+    lio.try_run().unwrap();
+    let id = backend.in_flight()[0];
+    task.cancel();
+    lio.try_run().unwrap();
+    assert!(backend.cancelled().contains(&id));
+    lio.run_timeout(std::time::Duration::from_millis(1)).unwrap();
+    lio.try_run().unwrap();
+    assert!(backend.in_flight().is_empty());
+  }
 }

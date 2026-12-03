@@ -1079,6 +1079,7 @@ mod tests {
   }
 
   #[test]
+  #[cfg_attr(miri, ignore = "needs a real backend")]
   fn dropping_stdout_leaves_the_process_stream_open() {
     drop(Resource::stdout());
     // Duplicating fails with a bad-descriptor error if the stream was
@@ -1125,5 +1126,110 @@ mod tests {
     drop(stdout1);
     // stdout2 should still be valid
     assert_eq!(stdout2.count(), 1);
+  }
+
+  #[test]
+  fn direct_resource_os_fallback_properties() {
+    let direct = DirectResource::from_os(Resource::stdout());
+    assert!(!direct.is_direct());
+    assert_eq!(direct.count(), 1);
+    assert!(!direct.will_close());
+    assert!(direct.as_os_resource().is_some());
+    assert_eq!(direct.fixed_slot(), None);
+    assert!(direct.take_fixed_for_close().is_none());
+  }
+
+  #[derive(Default)]
+  struct SlotLog {
+    released: Vec<u32>,
+    closed: Vec<u32>,
+  }
+
+  struct SlotBackend(std::rc::Rc<std::cell::RefCell<SlotLog>>);
+
+  impl crate::backend::IoBackend for SlotBackend {
+    fn init(&mut self, _: usize) -> io::Result<()> {
+      Ok(())
+    }
+    fn resource_close(&self) -> ResourceClose {
+      ResourceClose::noop()
+    }
+    fn start(
+      &mut self,
+      op: crate::backend::Queued<'_>,
+      _: &mut crate::alloc::Arena,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      op.refuse(-1)
+    }
+    fn cancel(
+      &mut self,
+      _: crate::backend::OpKey,
+      _: &mut crate::backend::Done<'_>,
+    ) {
+    }
+    fn wait(
+      &mut self,
+      _: Option<std::time::Duration>,
+      _: &mut crate::backend::Done<'_>,
+    ) -> io::Result<()> {
+      Ok(())
+    }
+    fn release_fixed_slot(&mut self, slot: u32) {
+      self.0.borrow_mut().released.push(slot);
+    }
+    fn close_fixed_slot(&mut self, slot: u32) {
+      self.0.borrow_mut().closed.push(slot);
+    }
+  }
+
+  #[test]
+  fn direct_resource_fixed_slot_lifecycle() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::Lio;
+    use crate::api::op::Completion;
+
+    let log = Rc::new(RefCell::new(SlotLog::default()));
+    let lio = Lio::new_with_backend(SlotBackend(Rc::clone(&log)), 2).unwrap();
+
+    let opened = DirectResource::from_fixed_slot(3, lio.downgrade());
+    assert!(opened.is_direct());
+    assert_eq!(opened.fixed_slot(), Some(3));
+    assert!(opened.as_os_resource().is_none());
+    assert!(opened.will_close());
+    let clone = opened.clone();
+    assert_eq!(opened.count(), 2);
+    assert!(!opened.will_close());
+    assert!(clone.take_fixed_for_close().is_none());
+    assert_eq!(opened.count(), 1);
+    drop(opened);
+    assert_eq!(log.borrow().closed, vec![3]);
+
+    let pending = DirectResource::pending_chain_slot(4, lio.downgrade());
+    assert!(!pending.will_close());
+    drop(pending);
+    assert_eq!(log.borrow().released, vec![4]);
+
+    let kept_ok = DirectResource::pending_chain_slot(5, lio.downgrade());
+    kept_ok.record_chain_open(&Completion::new(0));
+    let kept_ok = kept_ok.into_kept().unwrap();
+    let (slot, _) = kept_ok.take_fixed_for_close().unwrap();
+    assert_eq!(slot, 5);
+    assert_eq!(log.borrow().closed, vec![3]);
+
+    let kept_err = DirectResource::pending_chain_slot(6, lio.downgrade());
+    kept_err.record_chain_open(&Completion::new(-2));
+    let err = kept_err.into_kept().unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(2));
+    assert_eq!(log.borrow().released, vec![4, 6]);
+
+    let chain_closed = DirectResource::pending_chain_slot(7, lio.downgrade());
+    chain_closed.record_chain_open(&Completion::new(0));
+    chain_closed.finish_chain_close(&Completion::new(0));
+    drop(chain_closed);
+    assert_eq!(log.borrow().released, vec![4, 6, 7]);
+    assert_eq!(log.borrow().closed, vec![3]);
   }
 }

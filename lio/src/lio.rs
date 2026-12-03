@@ -4078,13 +4078,22 @@ mod tests {
     assert_eq!(lio.alloc_fixed_slot(), None);
     assert!(!lio.reserve_chain(3));
 
-    // `has_free_slots` requires BOTH an empty overflow queue AND free store slots.
     assert!(lio.has_free_slots(2));
     assert!(!lio.has_free_slots(3));
     let _a = lio.spawn(Nop::new(), |_| true);
     let _b = lio.spawn(Nop::new(), |_| true);
     let _queued = lio.spawn(Nop::new(), |_| true);
     assert!(!lio.has_free_slots(0));
+    loop {
+      let keys = std::mem::take(&mut state.borrow_mut().in_flight);
+      if keys.is_empty() {
+        break;
+      }
+      for key in keys {
+        state.borrow_mut().script.push((key, 0, false));
+      }
+      lio.try_run().unwrap();
+    }
   }
 
   struct CancelInPlace {
