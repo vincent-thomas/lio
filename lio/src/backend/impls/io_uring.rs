@@ -820,6 +820,7 @@ pub struct IoUring {
   ftruncate_supported: bool,
   linkat_supported: bool,
   send_waitall_supported: bool,
+  multishot_accept: bool,
   config: IoUringConfig,
   /// Ring-local fixed-file slot allocator and kernel alloc range.
   fixed: FixedFiles,
@@ -2577,6 +2578,8 @@ impl IoBackend for IoUring {
     // MSG_WAITALL short-send link failure landed in Linux 5.18; IORING_OP_SOCKET
     // landed in 5.19 and serves as a probeable floor.
     self.send_waitall_supported = ring.supports_opcodes(&[Socket::CODE]);
+    self.multishot_accept =
+      ring.supports_opcodes(&[AcceptMulti::CODE, Socket::CODE]);
     self.fixed.init(&mut ring, cap, self.config.fixed_files_cap, &alloc);
     self.tries.cold.reset_in(alloc.clone());
     self.ring = Some(ring);
@@ -2829,7 +2832,13 @@ impl ChainBackend for IoUring {
 
 impl MultishotBackend for IoUring {
   fn supports_accept(&mut self, direct: bool) -> bool {
-    direct && self.fixed.enabled && self.fixed.alloc_range_enabled
+    if direct {
+      self.multishot_accept
+        && self.fixed.enabled
+        && self.fixed.alloc_range_enabled
+    } else {
+      self.multishot_accept
+    }
   }
 
   fn start_accept_multi(
@@ -2840,9 +2849,7 @@ impl MultishotBackend for IoUring {
     done: &mut Done<'_>,
   ) -> Started {
     let uses_direct = fd.as_direct().is_some();
-    if (direct && !self.supports_accept(true))
-      || (uses_direct && !self.fixed.enabled)
-    {
+    if !self.supports_accept(direct) || (uses_direct && !self.fixed.enabled) {
       return pending.refuse(-(libc::ENOTSUP as isize));
     }
     let (started, key) = pending.begin();

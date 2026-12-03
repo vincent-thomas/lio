@@ -3,12 +3,12 @@ use std::{io, net::SocketAddr};
 use crate::{
   api::{
     ShutdownHow,
-    io::Io,
+    io::{Io, IoStream},
     ops::{self, Recv, Shutdown},
     resource::AsResource,
   },
   buf,
-  net::ops::{TcpAccept, TcpBindListener, TcpStreamConnect},
+  net::ops::{TcpAccept, TcpBindListener, TcpIncoming, TcpStreamConnect},
 };
 
 use super::socket::Socket;
@@ -109,6 +109,11 @@ impl TcpListener {
   /// ```
   pub fn accept(&self) -> Io<TcpAccept> {
     Io::from_op(TcpAccept::new(self.0.as_resource().clone()))
+  }
+
+  /// Streams incoming TCP connections, using multishot accept where supported.
+  pub fn incoming(&self) -> IoStream<TcpIncoming> {
+    IoStream::from_op(TcpIncoming::new(self.0.as_resource().clone()))
   }
 
   /// Returns the local address this listener is bound to.
