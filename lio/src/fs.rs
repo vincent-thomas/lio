@@ -991,6 +991,7 @@ type WriteSyncChainTicket = Ticket<(
 pub struct WriteFile {
   state: WriteFileState,
   sync: bool,
+  total_len: usize,
 }
 
 enum WriteFileState {
@@ -1023,11 +1024,12 @@ impl WriteFileState {
 
 impl WriteFile {
   fn new(path: &Path, contents: Vec<u8>, sync: bool) -> Self {
+    let total_len = contents.len();
     let state = match path_to_cstring(path) {
       Some(path) => WriteFileState::Init { path, contents },
       None => WriteFileState::InvalidPath(ops::Nop::new()),
     };
-    Self { state, sync }
+    Self { state, sync, total_len }
   }
 
   fn start_chain(
@@ -1136,7 +1138,8 @@ impl OpModel for WriteFile {
   type Item = io::Result<()>;
 
   fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    loop {
+    let max_steps = self.total_len.saturating_add(4);
+    for _ in 0..max_steps {
       let step = match &mut self.state {
         WriteFileState::InvalidPath(nop) => {
           let _ = ready!(nop.poll(cx));
@@ -1180,6 +1183,7 @@ impl OpModel for WriteFile {
         WriteStep::Next(next) => self.state = next,
       }
     }
+    unreachable!("WriteFile exceeded state transition bound")
   }
 }
 
