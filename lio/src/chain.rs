@@ -856,6 +856,14 @@ pub enum StatusOp {
     target: TargetRef,
     addr: SocketAddrBuf,
   },
+  Bind {
+    target: TargetRef,
+    addr: SocketAddrBuf,
+  },
+  Listen {
+    target: TargetRef,
+    backlog: i32,
+  },
   Shutdown {
     target: TargetRef,
     how: ShutdownHow,
@@ -878,6 +886,18 @@ pub enum StatusOp {
   },
 }
 
+fn resolve_linked_fd(
+  target: &TargetRef,
+  slots: &ChainSlots,
+  lio: &crate::Lio,
+) -> (Option<Descriptor>, OpFd) {
+  let d = resolve_linked_desc(target, slots);
+  let fd = d
+    .owned_op_fd(lio)
+    .unwrap_or_else(|_| unreachable!("validated before submit_linked"));
+  (Some(d), fd)
+}
+
 impl ChainStep for StatusOp {
   type Out = io::Result<()>;
 
@@ -890,32 +910,28 @@ impl ChainStep for StatusOp {
     let lio = cx.lio();
     let (desc, op) = match self {
       StatusOp::Fsync { target, data_only } => {
-        let d = resolve_linked_desc(&target, slots);
-        let fd = d
-          .owned_op_fd(lio)
-          .unwrap_or_else(|_| unreachable!("validated before submit_linked"));
-        (Some(d), Op::Fsync { fd, data_only })
+        let (d, fd) = resolve_linked_fd(&target, slots, lio);
+        (d, Op::Fsync { fd, data_only })
       }
       StatusOp::Ftruncate { target, len } => {
-        let d = resolve_linked_desc(&target, slots);
-        let fd = d
-          .owned_op_fd(lio)
-          .unwrap_or_else(|_| unreachable!("validated before submit_linked"));
-        (Some(d), Op::Ftruncate { fd, len })
+        let (d, fd) = resolve_linked_fd(&target, slots, lio);
+        (d, Op::Ftruncate { fd, len })
       }
       StatusOp::Connect { target, addr } => {
-        let d = resolve_linked_desc(&target, slots);
-        let fd = d
-          .owned_op_fd(lio)
-          .unwrap_or_else(|_| unreachable!("validated before submit_linked"));
-        (Some(d), Op::Connect { fd, addr })
+        let (d, fd) = resolve_linked_fd(&target, slots, lio);
+        (d, Op::Connect { fd, addr })
+      }
+      StatusOp::Bind { target, addr } => {
+        let (d, fd) = resolve_linked_fd(&target, slots, lio);
+        (d, Op::Bind { fd, addr })
+      }
+      StatusOp::Listen { target, backlog } => {
+        let (d, fd) = resolve_linked_fd(&target, slots, lio);
+        (d, Op::Listen { fd, backlog })
       }
       StatusOp::Shutdown { target, how } => {
-        let d = resolve_linked_desc(&target, slots);
-        let fd = d
-          .owned_op_fd(lio)
-          .unwrap_or_else(|_| unreachable!("validated before submit_linked"));
-        (Some(d), Op::Shutdown { fd, how })
+        let (d, fd) = resolve_linked_fd(&target, slots, lio);
+        (d, Op::Shutdown { fd, how })
       }
       StatusOp::UnlinkAt { dir, path, kind } => {
         (None, Op::UnlinkAt { dir_fd: dir, path, kind })
@@ -968,6 +984,18 @@ impl ChainStep for StatusOp {
           return Err(Err(cancelled_error()));
         };
         Ok(cx.connect(desc, addr))
+      }
+      StatusOp::Bind { target, addr } => {
+        let Some(desc) = resolve_seq(&target, &seq.fds) else {
+          return Err(Err(cancelled_error()));
+        };
+        Ok(cx.bind(desc, addr))
+      }
+      StatusOp::Listen { target, backlog } => {
+        let Some(desc) = resolve_seq(&target, &seq.fds) else {
+          return Err(Err(cancelled_error()));
+        };
+        Ok(cx.listen(desc, backlog))
       }
       StatusOp::Shutdown { target, how } => {
         let Some(desc) = resolve_seq(&target, &seq.fds) else {
@@ -1022,6 +1050,8 @@ impl ChainStep for StatusOp {
       StatusOp::Fsync { target, .. } => (OpTag::Fsync, Some(target)),
       StatusOp::Ftruncate { target, .. } => (OpTag::Ftruncate, Some(target)),
       StatusOp::Connect { target, .. } => (OpTag::Connect, Some(target)),
+      StatusOp::Bind { target, .. } => (OpTag::Bind, Some(target)),
+      StatusOp::Listen { target, .. } => (OpTag::Listen, Some(target)),
       StatusOp::Shutdown { target, .. } => (OpTag::Shutdown, Some(target)),
       StatusOp::UnlinkAt { .. } => (OpTag::UnlinkAt, None),
       StatusOp::MkdirAt { .. } => (OpTag::MkdirAt, None),
@@ -2732,6 +2762,37 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
     })
   }
 
+  /// Binds socket `fd` to `addr`.
+  #[inline]
+  pub fn bind(
+    self,
+    fd: &impl ChainTarget,
+    addr: SocketAddr,
+  ) -> Chain<'b, 'a, StepNode<N, StatusOp>>
+  where
+    N::Out: TupleAppend<io::Result<()>>,
+    <N::Out as TupleAppend<io::Result<()>>>::Output: 'static,
+  {
+    self.push_step(StatusOp::Bind {
+      target: fd.to_chain_target(),
+      addr: socket_addr_into_buf(addr),
+    })
+  }
+
+  /// Marks socket `fd` as listening with `backlog`.
+  #[inline]
+  pub fn listen(
+    self,
+    fd: &impl ChainTarget,
+    backlog: i32,
+  ) -> Chain<'b, 'a, StepNode<N, StatusOp>>
+  where
+    N::Out: TupleAppend<io::Result<()>>,
+    <N::Out as TupleAppend<io::Result<()>>>::Output: 'static,
+  {
+    self.push_step(StatusOp::Listen { target: fd.to_chain_target(), backlog })
+  }
+
   /// Shuts down part or all of socket `fd`.
   #[inline]
   pub fn shutdown(
@@ -3639,5 +3700,71 @@ mod tests {
     assert_eq!(s_recv.unwrap_err().kind(), io::ErrorKind::TimedOut);
     assert_eq!(l_write.unwrap_err().kind(), io::ErrorKind::Interrupted);
     assert_eq!(s_write.unwrap_err().kind(), io::ErrorKind::Interrupted);
+  }
+
+  #[test]
+  fn chain_bind_and_listen_run_linked_and_cancel_on_bind_error() {
+    use crate::backend::op::{OpFd, SockDomain, SockProto, SockType};
+    use std::net::SocketAddr;
+
+    let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let backend = ScriptedBackend::new().with_direct_fds(4).with_chains();
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 16).unwrap();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .socket(
+          SockDomain::IPV4,
+          SockType::STREAM,
+          SockProto::TCP,
+          move |s, c| c.bind(&s, addr).listen(&s, 64).close(s),
+        )
+        .submit()
+    });
+    lio.try_run().unwrap();
+    let ids = backend.in_flight();
+    assert_eq!(ids.len(), 4);
+    assert!(matches!(backend.op(ids[0]), Some(Op::Socket { .. })));
+    assert!(matches!(
+      backend.op(ids[1]),
+      Some(Op::Bind { fd: OpFd::Direct(_), .. })
+    ));
+    assert!(matches!(
+      backend.op(ids[2]),
+      Some(Op::Listen { fd: OpFd::Direct(_), backlog: 64 })
+    ));
+    backend.complete(ids[0], 0);
+    backend.complete(ids[1], 0);
+    backend.complete(ids[2], 0);
+    backend.complete(ids[3], 0);
+    lio.try_run().unwrap();
+    let (s_res, b_res, l_res) = out.borrow_mut().take().unwrap();
+    s_res.unwrap();
+    b_res.unwrap();
+    l_res.unwrap();
+
+    let (seq_backend, seq_lio) = scripted();
+    let seq_out = spawn_chain(&seq_lio, move |cx| {
+      cx.chain()
+        .socket(
+          SockDomain::IPV4,
+          SockType::STREAM,
+          SockProto::TCP,
+          move |s, c| c.bind(&s, addr).listen(&s, 64).close(s),
+        )
+        .submit()
+    });
+    assert!(matches!(
+      complete_next(&seq_backend, &seq_lio, 42),
+      Op::Socket { .. }
+    ));
+    assert!(matches!(
+      complete_next(&seq_backend, &seq_lio, -(libc::EADDRINUSE as isize)),
+      Op::Bind { .. }
+    ));
+    assert_eq!(seq_backend.pushed().len(), 2);
+    let (s_res, b_res, l_res) = seq_out.borrow_mut().take().unwrap();
+    s_res.unwrap();
+    assert_eq!(b_res.unwrap_err().raw_os_error(), Some(libc::EADDRINUSE));
+    assert_eq!(l_res.unwrap_err().kind(), io::ErrorKind::Interrupted);
   }
 }

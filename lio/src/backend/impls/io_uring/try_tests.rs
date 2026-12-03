@@ -309,3 +309,52 @@ fn config_defaults_are_non_blocking_and_throughput_opts_in() {
   assert!(throughput.inline_blocking_ops);
   assert!(throughput.speculative_nowait);
 }
+
+#[test]
+fn attempt_handles_socket_bind_listen_inline_when_configured() {
+  use crate::backend::Tracked;
+  use crate::backend::op::{
+    SockDomain, SockProto, SockType, SocketAddrBuf, socket_addr_into_buf,
+  };
+  use std::net::SocketAddr;
+  use std::os::fd::{FromRawFd, OwnedFd};
+
+  let mut default_backend = Tracked::new(IoUring::new());
+  default_backend.init(8).unwrap();
+  assert_eq!(
+    default_backend.attempt(&Op::Socket {
+      domain: SockDomain::IPV4,
+      ty: SockType::STREAM,
+      proto: SockProto::TCP,
+    }),
+    None
+  );
+
+  let mut backend = Tracked::new(IoUring::with_config(
+    IoUringConfig::new().inline_blocking_ops(true),
+  ));
+  backend.init(8).unwrap();
+
+  let fd = backend
+    .attempt(&Op::Socket {
+      domain: SockDomain::IPV4,
+      ty: SockType::STREAM,
+      proto: SockProto::TCP,
+    })
+    .unwrap();
+  assert!(fd >= 0);
+  // SAFETY: `fd` is a fresh socket returned by `attempt`.
+  let sock = Resource::from(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+
+  let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+  let bind_op =
+    Op::Bind { fd: OpFd::Os(sock.clone()), addr: socket_addr_into_buf(addr) };
+  assert_eq!(backend.attempt(&bind_op), Some(0));
+
+  let listen_op = Op::Listen { fd: OpFd::Os(sock.clone()), backlog: 16 };
+  assert_eq!(backend.attempt(&listen_op), Some(0));
+
+  let bad_bind =
+    Op::Bind { fd: OpFd::Os(sock), addr: SocketAddrBuf::unspecified() };
+  assert_eq!(backend.attempt(&bad_bind), None);
+}
