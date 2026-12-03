@@ -22,16 +22,17 @@ use lio_uring::{
 };
 
 use crate::backend::{
-  Attempted, ChainOpKind, Done, IoBackend, LinkFlag, Offered, OpKey, PerOp,
-  Queued, Started, SubmitHints,
+  Attempted, ChainBackend, ChainEdge, ChainStepDesc, DirectFdBackend, Done,
+  IoBackend, LinkFlag, MultishotBackend, Offered, OpKey, PendingOp, PerOp,
+  Queued, Started,
   impls::{
     iovec::{NativeIovecs, fill_iovecs},
     unix_ops,
     unix_stat::{file_type_from_dirent_dtype, file_type_from_mode},
   },
   op::{
-    DirEntryRef, FileStat, FileTime, Op, ReadDirResult, StatTarget, UnlinkKind,
-    is_valid_file_offset, is_valid_file_time,
+    DirEntryRef, FileStat, FileTime, FixedSlot, Op, OpFd, OpTag, ReadDirResult,
+    StatTarget, UnlinkKind, is_valid_file_offset, is_valid_file_time,
   },
 };
 
@@ -96,7 +97,7 @@ enum PendingKeep {
     _resource: crate::api::resource::Resource,
   },
   AcceptMulti {
-    _resource: crate::api::resource::Resource,
+    _resource: Option<crate::api::resource::Resource>,
   },
   /// Keeps the directory descriptor and path buffer alive for `OpenAt`.
   OpenAt {
@@ -136,8 +137,10 @@ impl PendingKeep {
       | Op::Listen { fd, .. }
       | Op::Shutdown { fd, .. }
       | Op::Fsync { fd, .. }
-      | Op::Ftruncate { fd, .. } => Self::Resource { _resource: fd },
-      Op::AcceptMulti { fd, .. } => Self::AcceptMulti { _resource: fd },
+      | Op::Ftruncate { fd, .. } => match fd {
+        OpFd::Os(resource) => Self::Resource { _resource: resource },
+        OpFd::Direct(_) => Self::None,
+      },
       Op::OpenAt { dir_fd, path, .. } => {
         Self::OpenAt { _dir_fd: dir_fd, _path: path, direct, sync_direct }
       }
@@ -153,8 +156,6 @@ impl PendingKeep {
         }
       }
       Op::Stat { target, .. } => Self::Stat { _target: target },
-      Op::CloseDirect { .. } => Self::CloseDirect,
-      Op::LinkTimeout { .. } => Self::LinkTimeout,
       Op::Nop | Op::Socket { .. } => Self::None,
       other => {
         unreachable!("unexpected op reached io_uring pending table: {other:?}")
@@ -163,10 +164,8 @@ impl PendingKeep {
   }
 }
 
-/// One request the ring has: what the kernel's completion is matched to.
 #[derive(Debug)]
-struct PendingOp {
-  /// Holds the operation's resources until the kernel reports the request.
+struct InFlightOp {
   keep: PendingKeep,
   lowered: LoweredState,
 }
@@ -397,7 +396,7 @@ impl LoweredState {
 
   fn lower_in(
     op: &Op,
-    hints: SubmitHints,
+    in_chain: bool,
     arena: &mut Arena,
     single_socket: bool,
     single_rw: bool,
@@ -410,7 +409,6 @@ impl LoweredState {
         Self::lower_rw_in(*iovecs, *iov_count, arena, single_rw)?
       }
       Op::Recv { msg, .. } => {
-        // The non-vectored opcode needs no native msghdr or iovec storage.
         // SAFETY: validated message descriptors remain live until completion.
         if single_socket
           && msg.buf_count.get() == 1
@@ -425,7 +423,6 @@ impl LoweredState {
         Self::Msg(NonNull::from(arena.alloc(state)))
       }
       Op::Send { msg, .. } => {
-        // Keep addressed and oversized messages on the general sendmsg path.
         // SAFETY: validated message descriptors remain live until completion.
         if single_socket
           && msg.buf_count.get() == 1
@@ -442,13 +439,11 @@ impl LoweredState {
       Op::Accept { addr, .. } => Self::Socket(NonNull::from(
         arena.alloc(NativeSocketState::from_accept(*addr)),
       )),
-      // The kernel copies the address at submission time, so it has to live
-      // in the arena rather than on the stack of `create_entry`.
       Op::Connect { addr, .. } | Op::Bind { addr, .. } => Self::Socket(
         NonNull::from(arena.alloc(NativeSocketState::from_addr(addr)?)),
       ),
       Op::Stat { out, .. } => {
-        if hints.is_plain() {
+        if !in_chain {
           Self::Stat
         } else {
           // SAFETY: zeroed `statx` is valid scratch storage before kernel writes it.
@@ -456,13 +451,6 @@ impl LoweredState {
             NativeStatxState { statx: unsafe { mem::zeroed() }, out: *out };
           Self::Statx(NonNull::from(arena.alloc(state)))
         }
-      }
-      Op::LinkTimeout { duration } => {
-        let ts = KernelTimespec {
-          tv_sec: duration.as_secs().min(i64::MAX as u64) as i64,
-          tv_nsec: i64::from(duration.subsec_nanos()),
-        };
-        Self::LinkTimeout(NonNull::from(arena.alloc(ts)))
       }
       Op::OpenAt { .. }
       | Op::UnlinkAt { .. }
@@ -473,18 +461,15 @@ impl LoweredState {
     })
   }
 
-  fn create_entry(self, op: &Op, hints: SubmitHints) -> Entry {
+  fn create_entry(self, op: &Op, edge: ChainEdge) -> Entry {
     match self {
-      Self::Plain => IoUring::create_plain_entry(op, hints),
+      Self::Plain => IoUring::create_plain_entry(op, edge.target_slot),
       Self::SingleRw { ptr, len } => match op {
-        // `ReadFlags` has no flags yet, so there are none to apply.
-        Op::Read { fd, offset, .. } => {
-          Read::new(IoUring::sqe_fd(fd, hints), ptr, len)
-            .offset(IoUring::io_offset(*offset))
-            .build()
-        }
+        Op::Read { fd, offset, .. } => Read::new(IoUring::sqe_fd(fd), ptr, len)
+          .offset(IoUring::io_offset(*offset))
+          .build(),
         Op::Write { fd, offset, flags, .. } => {
-          Write::new(IoUring::sqe_fd(fd, hints), ptr.cast_const(), len)
+          Write::new(IoUring::sqe_fd(fd), ptr.cast_const(), len)
             .offset(IoUring::io_offset(*offset))
             .rw_flags(crate::backend::native::write_flags(*flags))
             .build()
@@ -493,13 +478,13 @@ impl LoweredState {
       },
       Self::SingleMsg { ptr, len } => match op {
         Op::Recv { fd, flags, .. } => {
-          Recv::new(IoUring::sqe_fd(fd, hints), ptr.as_ptr(), len)
+          Recv::new(IoUring::sqe_fd(fd), ptr.as_ptr(), len)
             .flags(crate::backend::native::recv_flags(*flags))
             .build()
         }
         Op::Send { fd, flags, .. } => {
-          Send::new(IoUring::sqe_fd(fd, hints), ptr.as_ptr(), len)
-            .flags(IoUring::send_sqe_flags(*flags, hints))
+          Send::new(IoUring::sqe_fd(fd), ptr.as_ptr(), len)
+            .flags(IoUring::send_sqe_flags(*flags, edge.link))
             .build()
         }
         _ => unreachable!("single message requires send/recv op"),
@@ -507,17 +492,19 @@ impl LoweredState {
       Self::Rw(state) => {
         // SAFETY: `state` points into the bump arena backing this lowered op
         // and remains valid until submission finishes.
-        IoUring::create_rw_entry(op, hints, unsafe { state.as_ref() })
+        IoUring::create_rw_entry(op, unsafe { state.as_ref() })
       }
       Self::Msg(state) => {
         // SAFETY: `state` points into the bump arena backing this lowered op
         // and remains valid until submission finishes.
-        IoUring::create_msg_entry(op, hints, unsafe { state.as_ref() })
+        IoUring::create_msg_entry(op, edge.link, unsafe { state.as_ref() })
       }
       Self::Socket(state) => {
         // SAFETY: `state` points into the bump arena backing this lowered op
         // and remains valid until submission finishes.
-        IoUring::create_socket_entry(op, hints, unsafe { state.as_ref() })
+        IoUring::create_socket_entry(op, edge.target_slot, unsafe {
+          state.as_ref()
+        })
       }
       Self::Stat => {
         unreachable!(
@@ -532,10 +519,10 @@ impl LoweredState {
           StatTarget::Path { dir_fd, path, follow_symlinks } => {
             let flags =
               if *follow_symlinks { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-            (IoUring::sqe_fd(dir_fd, hints), path.as_ptr(), flags)
+            (dir_fd.as_raw_fd(), path.as_ptr(), flags)
           }
           StatTarget::Fd { fd } => {
-            (IoUring::sqe_fd(fd, hints), c"".as_ptr(), libc::AT_EMPTY_PATH)
+            (fd.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH)
           }
         };
         // SAFETY: `state` lives in the step arena until the op completes.
@@ -546,7 +533,7 @@ impl LoweredState {
           .build()
       }
       Self::LinkTimeout(ts) => LinkTimeout::new(ts.as_ptr()).build(),
-      Self::Path => IoUring::create_path_entry(op, hints),
+      Self::Path => IoUring::create_path_entry(op, edge.target_slot),
     }
   }
 
@@ -762,8 +749,10 @@ pub struct IoUring {
   deferred_completions: bool,
   /// Ring-local fixed-file slot allocator and kernel alloc range.
   fixed: FixedFiles,
+  chain_remaining: usize,
+  chain_pushed: usize,
   /// The requests the ring has, by the key that is their `user_data`.
-  pending: PerOp<PendingOp>,
+  pending: PerOp<InFlightOp>,
   /// Which operations are worth trying on this thread: see `try_here`.
   tries: Tries,
   alloc: AllocHandle,
@@ -855,13 +844,13 @@ impl Tries {
     attempt: impl FnOnce() -> Option<isize>,
   ) -> Option<isize> {
     let gate = match op {
-      Op::Read { fd, offset: Some(offset), .. } => {
+      Op::Read { fd: OpFd::Os(fd), offset: Some(offset), .. } => {
         if self.cold.take(fd.as_raw_fd()) {
           return None;
         }
         if *offset == 0 { &mut self.file_starts } else { &mut self.reads }
       }
-      Op::Write { offset: Some(_), .. } => &mut self.writes,
+      Op::Write { fd: OpFd::Os(_), offset: Some(_), .. } => &mut self.writes,
       Op::OpenAt { .. } => {
         let opened = attempt();
         if let Some(fd) = opened {
@@ -885,11 +874,11 @@ impl Tries {
     self.cold.set(result, cold);
   }
 
-  fn open_async_flag(&mut self, op: &Op, hints: SubmitHints) -> (bool, bool) {
+  fn open_async_flag(&mut self, op: &Op, is_plain: bool) -> (bool, bool) {
     if !matches!(op, Op::OpenAt { .. }) {
       return (false, false);
     }
-    if hints.is_plain() {
+    if is_plain {
       return (true, false);
     }
     if self.direct_opens.backoff > 0 && self.pending_sync_direct_opens > 0 {
@@ -1137,7 +1126,7 @@ impl IoUring {
   /// [`reap`](Self::reap), with the ring borrowed elsewhere.
   #[inline]
   fn reap_in(
-    pending: &mut PerOp<PendingOp>,
+    pending: &mut PerOp<InFlightOp>,
     tries: &mut Tries,
     fixed: &mut FixedFiles,
     user_data: u64,
@@ -1477,38 +1466,26 @@ impl IoUring {
   }
 
   #[inline]
-  fn sqe_fd(
-    fd: &crate::api::resource::Resource,
-    hints: SubmitHints,
-  ) -> std::os::fd::RawFd {
-    hints
-      .fixed_fd
-      .map_or_else(|| fd.as_raw_fd(), |slot| slot as std::os::fd::RawFd)
+  fn sqe_fd(fd: &OpFd) -> std::os::fd::RawFd {
+    match fd {
+      OpFd::Os(resource) => resource.as_raw_fd(),
+      OpFd::Direct(slot) => slot.raw() as std::os::fd::RawFd,
+    }
   }
 
-  fn sqe_flags_for(op: &Op, hints: SubmitHints, async_flag: bool) -> SqeFlags {
-    if matches!(
-      op,
-      Op::OpenAt { .. }
-        | Op::UnlinkAt { .. }
-        | Op::MkdirAt { .. }
-        | Op::RenameAt { .. }
-    ) {
-      assert!(hints.fixed_fd.is_none());
+  #[inline]
+  fn link_sqe_flags(link: LinkFlag) -> SqeFlags {
+    match link {
+      LinkFlag::None => SqeFlags::NONE,
+      LinkFlag::Soft => SqeFlags::IO_LINK,
+      LinkFlag::Hard => SqeFlags::IO_HARDLINK,
     }
-    let mut flags = SqeFlags::NONE;
-    if hints.fixed_fd.is_some()
-      && !matches!(
-        op,
-        Op::CloseDirect { .. } | Op::Socket { .. } | Op::LinkTimeout { .. }
-      )
-    {
+  }
+
+  fn sqe_flags_for(op: &Op, link: LinkFlag, async_flag: bool) -> SqeFlags {
+    let mut flags = Self::link_sqe_flags(link);
+    if op.has_direct_fd() {
       flags = flags | SqeFlags::FIXED_FILE;
-    }
-    match hints.link {
-      LinkFlag::None => {}
-      LinkFlag::Soft => flags = flags | SqeFlags::IO_LINK,
-      LinkFlag::Hard => flags = flags | SqeFlags::IO_HARDLINK,
     }
     if async_flag {
       flags = flags | SqeFlags::ASYNC;
@@ -1516,19 +1493,17 @@ impl IoUring {
     flags
   }
 
-  fn create_path_entry(op: &Op, hints: SubmitHints) -> Entry {
-    assert!(hints.fixed_fd.is_none());
+  fn create_path_entry(op: &Op, target_slot: Option<FixedSlot>) -> Entry {
     match op {
       Op::OpenAt { dir_fd, path, flags, mode } => {
-        // Invalid flags were rejected by `validate_op`. Direct fixed files
-        // have no process fd table entry, so the kernel rejects `O_CLOEXEC`
-        // with `EINVAL` when `file_index` is set.
+        // Direct fixed files have no process fd table entry, so the kernel
+        // rejects `O_CLOEXEC` with `EINVAL` when `file_index` is set.
         let mut raw_flags =
           crate::backend::native::open_flags(*flags).unwrap_or(0);
         let mut open = OpenAt::new(dir_fd.as_raw_fd(), path.as_ptr());
-        if let Some(slot) = hints.target_slot {
+        if let Some(slot) = target_slot {
           raw_flags &= !libc::O_CLOEXEC;
-          open = open.file_index(Some(slot));
+          open = open.file_index(Some(slot.raw()));
         }
         open
           .flags(raw_flags)
@@ -1560,7 +1535,7 @@ impl IoUring {
     }
   }
 
-  fn create_plain_entry(op: &Op, hints: SubmitHints) -> Entry {
+  fn create_plain_entry(op: &Op, target_slot: Option<FixedSlot>) -> Entry {
     match op {
       Op::Nop => Nop::new().build(),
       Op::Socket { domain, ty, proto } => {
@@ -1570,19 +1545,13 @@ impl IoUring {
           unreachable!("socket op must be validated before entry creation");
         };
         let mut sock = Socket::new(domain, ty, proto);
-        if let Some(slot) = hints.target_slot {
-          sock = sock.file_index(Some(slot));
+        if let Some(slot) = target_slot {
+          sock = sock.file_index(Some(slot.raw()));
         }
         sock.build()
       }
-      Op::CloseDirect { slot } => Close::new(0).file_index(Some(*slot)).build(),
-      Op::AcceptMulti { fd, direct } => {
-        AcceptMulti::new(Self::sqe_fd(fd, hints))
-          .allocate_file_index(*direct)
-          .build()
-      }
       Op::Listen { fd, backlog } => {
-        Listen::new(Self::sqe_fd(fd, hints), *backlog).build()
+        Listen::new(Self::sqe_fd(fd), *backlog).build()
       }
       Op::Shutdown { fd, how } => {
         let how = match how {
@@ -1590,24 +1559,23 @@ impl IoUring {
           crate::backend::op::ShutdownHow::Write => libc::SHUT_WR,
           crate::backend::op::ShutdownHow::Both => libc::SHUT_RDWR,
         };
-        Shutdown::new(Self::sqe_fd(fd, hints), how).build()
+        Shutdown::new(Self::sqe_fd(fd), how).build()
       }
       Op::Fsync { fd, data_only } => {
-        let mut entry = Fsync::new(Self::sqe_fd(fd, hints));
+        let mut entry = Fsync::new(Self::sqe_fd(fd));
         if *data_only {
           entry = entry.flags(FsyncFlags::DATASYNC);
         }
         entry.build()
       }
       Op::Ftruncate { fd, len } => {
-        Ftruncate::new(Self::sqe_fd(fd, hints), *len).build()
+        Ftruncate::new(Self::sqe_fd(fd), *len).build()
       }
       Op::OpenAt { .. }
       | Op::UnlinkAt { .. }
       | Op::RenameAt { .. }
       | Op::MkdirAt { .. }
       | Op::LinkAt { .. }
-      | Op::LinkTimeout { .. }
       | Op::Stat { .. }
       | Op::ReadlinkAt { .. }
       | Op::GetCwd { .. }
@@ -1629,22 +1597,17 @@ impl IoUring {
     }
   }
 
-  fn create_rw_entry(
-    op: &Op,
-    hints: SubmitHints,
-    native_rw: &NativeRwState,
-  ) -> Entry {
+  fn create_rw_entry(op: &Op, native_rw: &NativeRwState) -> Entry {
     match op {
-      // `ReadFlags` has no flags yet, so there are none to apply.
       Op::Read { fd, iov_count, offset, .. } => Readv::new(
-        Self::sqe_fd(fd, hints),
+        Self::sqe_fd(fd),
         native_rw.iovecs.as_ptr(),
         *iov_count as u32,
       )
       .offset(Self::io_offset(*offset))
       .build(),
       Op::Write { fd, iov_count, offset, flags, .. } => Writev::new(
-        Self::sqe_fd(fd, hints),
+        Self::sqe_fd(fd),
         native_rw.iovecs.as_ptr(),
         *iov_count as u32,
       )
@@ -1658,12 +1621,12 @@ impl IoUring {
   #[inline]
   fn send_sqe_flags(
     flags: crate::backend::op::SendFlags,
-    hints: SubmitHints,
+    link: LinkFlag,
   ) -> i32 {
     let mut os_flags = crate::backend::native::send_flags(flags);
     // Soft-linked sends use MSG_WAITALL so io_uring completes the full write
     // or fails the link on a short send, matching SeqRunner's breaks_soft_link.
-    if matches!(hints.link, LinkFlag::Soft) {
+    if matches!(link, LinkFlag::Soft) {
       os_flags |= libc::MSG_WAITALL;
     }
     os_flags
@@ -1671,19 +1634,19 @@ impl IoUring {
 
   fn create_msg_entry(
     op: &Op,
-    hints: SubmitHints,
+    link: LinkFlag,
     native_msg: &NativeMsgState,
   ) -> Entry {
     match op {
       Op::Recv { fd, flags, .. } => RecvMsg::new(
-        Self::sqe_fd(fd, hints),
+        Self::sqe_fd(fd),
         (&native_msg.hdr as *const libc::msghdr).cast_mut(),
       )
       .flags(crate::backend::native::recv_flags(*flags) as u32)
       .build(),
       Op::Send { fd, flags, .. } => {
-        SendMsg::new(Self::sqe_fd(fd, hints), &native_msg.hdr)
-          .flags(Self::send_sqe_flags(*flags, hints) as u32)
+        SendMsg::new(Self::sqe_fd(fd), &native_msg.hdr)
+          .flags(Self::send_sqe_flags(*flags, link) as u32)
           .build()
       }
       _ => unreachable!("msg entry requires recv/send op"),
@@ -1692,31 +1655,31 @@ impl IoUring {
 
   fn create_socket_entry(
     op: &Op,
-    hints: SubmitHints,
+    target_slot: Option<FixedSlot>,
     native_socket: &NativeSocketState,
   ) -> Entry {
     match op {
       Op::Accept { fd, .. } => {
         let mut accept = Accept::new(
-          Self::sqe_fd(fd, hints),
+          Self::sqe_fd(fd),
           (&native_socket.storage as *const libc::sockaddr_storage)
             .cast_mut()
             .cast(),
           (&native_socket.len as *const libc::socklen_t).cast_mut(),
         );
-        if let Some(slot) = hints.target_slot {
-          accept = accept.file_index(Some(slot));
+        if let Some(slot) = target_slot {
+          accept = accept.file_index(Some(slot.raw()));
         }
         accept.build()
       }
       Op::Connect { fd, .. } => Connect::new(
-        Self::sqe_fd(fd, hints),
+        Self::sqe_fd(fd),
         (&native_socket.storage as *const libc::sockaddr_storage).cast(),
         native_socket.len,
       )
       .build(),
       Op::Bind { fd, .. } => Bind::new(
-        Self::sqe_fd(fd, hints),
+        Self::sqe_fd(fd),
         (&native_socket.storage as *const libc::sockaddr_storage).cast(),
         native_socket.len,
       )
@@ -1851,34 +1814,40 @@ impl IoUring {
   fn try_now(op: &Op, lowered: LoweredState) -> Option<isize> {
     match (op, lowered) {
       (
-        Op::Read { fd, offset: Some(offset), .. },
+        Op::Read { fd: OpFd::Os(fd), offset: Some(offset), .. },
         LoweredState::SingleRw { ptr, len },
       ) => {
         let one = libc::iovec { iov_base: ptr.cast(), iov_len: len as usize };
         Self::read_here(fd.as_raw_fd(), &[one], *offset)
       }
-      (Op::Read { fd, offset: Some(offset), .. }, LoweredState::Rw(state)) => {
+      (
+        Op::Read { fd: OpFd::Os(fd), offset: Some(offset), .. },
+        LoweredState::Rw(state),
+      ) => {
         // SAFETY: `state` points into the step arena, which outlives this
         // call.
         let iovecs = unsafe { state.as_ref().iovecs.as_slice() };
         Self::read_here(fd.as_raw_fd(), iovecs, *offset)
       }
       (
-        Op::Write { fd, offset: Some(offset), flags, .. },
+        Op::Write { fd: OpFd::Os(fd), offset: Some(offset), flags, .. },
         LoweredState::SingleRw { ptr, len },
       ) => {
         let one = libc::iovec { iov_base: ptr.cast(), iov_len: len as usize };
         Self::write_here(fd.as_raw_fd(), &[one], *offset, *flags)
       }
       (
-        Op::Write { fd, offset: Some(offset), flags, .. },
+        Op::Write { fd: OpFd::Os(fd), offset: Some(offset), flags, .. },
         LoweredState::Rw(state),
       ) => {
         // SAFETY: as above.
         let iovecs = unsafe { state.as_ref().iovecs.as_slice() };
         Self::write_here(fd.as_raw_fd(), iovecs, *offset, *flags)
       }
-      (Op::Send { fd, flags, .. }, LoweredState::SingleMsg { ptr, len }) => {
+      (
+        Op::Send { fd: OpFd::Os(fd), flags, .. },
+        LoweredState::SingleMsg { ptr, len },
+      ) => {
         let flags =
           crate::backend::native::send_flags(*flags) | libc::MSG_DONTWAIT;
         // SAFETY: `ptr` is the operation's buffer of `len` bytes, valid
@@ -2059,7 +2028,7 @@ impl IoUring {
       Op::GetCwd { out } => unix_ops::getcwd(*out),
       Op::ReadDir { .. } => unix_ops::read_dir(op, Self::read_dir_entries),
       Op::Spawn { spec } => unix_ops::spawn(spec),
-      Op::Ftruncate { fd, len } if !ftruncate_supported => {
+      Op::Ftruncate { fd: OpFd::Os(fd), len } if !ftruncate_supported => {
         unix_ops::ftruncate(fd, *len)
       }
       Op::SetTimes { target, accessed, modified } => {
@@ -2179,37 +2148,183 @@ impl IoUring {
     Ok(())
   }
 
-  fn push_ring_op(
+  fn finish_chain_step(&mut self) {
+    assert!(self.chain_remaining > 0);
+    self.chain_remaining -= 1;
+    self.chain_pushed += 1;
+    if self.chain_remaining == 0 {
+      self.chain_pushed = 0;
+    }
+  }
+
+  fn push_raw_sqe(
     &mut self,
     key: OpKey,
-    op: &mut Op,
-    lowered: LoweredState,
-    hints: SubmitHints,
+    entry: Entry,
+    flags: SqeFlags,
+    in_flight: InFlightOp,
+    in_chain: bool,
     done: &mut Done<'_>,
-  ) {
-    lowered.prepare();
+  ) -> bool {
     assert_op_user_data(key);
-    let (async_flag, sync_direct_open) = self.tries.open_async_flag(op, hints);
-    let flags = Self::sqe_flags_for(op, hints, async_flag);
     let ring = self.ring();
-    // SAFETY: the entry points into the operation's memory and into its
-    // step arena. Both stay in place until the key is reported, which
-    // happens when the kernel's completion for it is reaped.
-    let push = |ring: &mut LioUring| unsafe {
-      ring.push_with_flags(lowered.create_entry(op, hints), key.as_u64(), flags)
-    };
-    let pushed = push(ring).or_else(|_| ring.submit().and_then(|_| push(ring)));
-    if let Err(err) = pushed {
-      Self::finish_here(done, key, -(err.raw() as isize));
-      return;
+    if !in_chain && ring.sq_space_left() == 0 {
+      if let Err(err) = ring.submit() {
+        Self::finish_here(done, key, -(err.raw() as isize));
+        return false;
+      }
+      self.needs_submit = false;
     }
-    if sync_direct_open {
+    let ring = self.ring();
+    // SAFETY: the entry points into the operation's memory and step arena,
+    // which remain valid until `key` is reported through `Done`.
+    if let Err(err) =
+      unsafe { ring.push_with_flags(entry, key.as_u64(), flags) }
+    {
+      Self::finish_here(done, key, -(err.raw() as isize));
+      return false;
+    }
+    self.pending.insert(key, in_flight);
+    self.needs_submit = true;
+    if in_chain {
+      self.finish_chain_step();
+    }
+    true
+  }
+
+  fn skip_refused_chain_step(&mut self) {
+    if self.chain_pushed > 0 {
+      self.ring().clear_last_sqe_link_flags();
+      self.chain_pushed = 0;
+    }
+    self.chain_remaining = self.chain_remaining.saturating_sub(1);
+  }
+
+  fn finish_plain_now(
+    &mut self,
+    op: &Op,
+    lowered: LoweredState,
+    attempted: bool,
+  ) -> Option<isize> {
+    if matches!(op, Op::Nop) {
+      return Some(0);
+    }
+    if matches!(lowered, LoweredState::Stat) {
+      return Some(Self::stat_here(op));
+    }
+    if !attempted && let Some(result) = Self::here(&mut self.tries, op, lowered)
+    {
+      return Some(result);
+    }
+    Self::execute_immediate(op, self.ftruncate_supported)
+  }
+
+  fn start_op(
+    &mut self,
+    queued: Queued<'_>,
+    edge: ChainEdge,
+    in_chain: bool,
+    step_arena: &mut Arena,
+    done: &mut Done<'_>,
+  ) -> Started {
+    let uses_direct = queued.as_op().has_direct_fd();
+    if (uses_direct || edge.target_slot.is_some()) && !self.fixed.enabled {
+      if in_chain {
+        self.skip_refused_chain_step();
+      }
+      return queued.refuse(-(libc::ENOTSUP as isize));
+    }
+    let lowered = LoweredState::lower_in(
+      queued.as_op(),
+      in_chain,
+      step_arena,
+      self.single_socket,
+      self.single_rw,
+    );
+    let refused = match &lowered {
+      Err(err) => Some(crate::backend::impls::syscall::neg_errno(err)),
+      Ok(_) => Self::validate_op(queued.as_op()),
+    };
+    let (Ok(lowered), None) = (lowered, refused) else {
+      if in_chain {
+        self.skip_refused_chain_step();
+      }
+      return queued.refuse(refused.unwrap_or(-(libc::EIO as isize)));
+    };
+
+    let plain = !in_chain && edge.target_slot.is_none() && !uses_direct;
+    let attempted = queued.was_attempted();
+    let (started, key, op) = queued.begin();
+    if plain && let Some(result) = self.finish_plain_now(op, lowered, attempted)
+    {
+      Self::finish_here(done, key, result);
+      return started;
+    }
+
+    lowered.prepare();
+    let (async_flag, sync_direct_open) = self.tries.open_async_flag(op, plain);
+    let flags = Self::sqe_flags_for(op, edge.link, async_flag);
+    let entry = lowered.create_entry(op, edge);
+    let keep =
+      PendingKeep::take(op, edge.target_slot.is_some(), sync_direct_open);
+    if self.push_raw_sqe(
+      key,
+      entry,
+      flags,
+      InFlightOp { keep, lowered },
+      in_chain,
+      done,
+    ) && sync_direct_open
+    {
       self.tries.start_sync_direct_open();
     }
-    let keep =
-      PendingKeep::take(op, hints.target_slot.is_some(), sync_direct_open);
-    self.pending.insert(key, PendingOp { keep, lowered });
-    self.needs_submit = true;
+    started
+  }
+
+  fn step_linkable(&self, step: ChainStepDesc, has_next: bool) -> bool {
+    if (step.uses_direct || step.creates_direct) && !self.fixed.enabled {
+      return false;
+    }
+    match step.op {
+      OpTag::Send => {
+        !(has_next && matches!(step.link, LinkFlag::Soft))
+          || self.send_waitall_supported
+      }
+      // Linux 6.12's `io_uring/fs.c` (`io_unlinkat`, `io_mkdirat`,
+      // `io_renameat`) does not set `REQ_F_FAIL` on error, so an outgoing
+      // soft link (`IOSQE_IO_LINK`) would fail to cancel the successor.
+      OpTag::UnlinkAt | OpTag::MkdirAt | OpTag::RenameAt => {
+        !(has_next && matches!(step.link, LinkFlag::Soft))
+      }
+      // `IORING_OP_STATX` rejects `IOSQE_FIXED_FILE` with `EBADF` and does
+      // not set `REQ_F_FAIL` on soft links on Linux 6.12.
+      OpTag::Stat => {
+        !step.uses_direct && !(has_next && matches!(step.link, LinkFlag::Soft))
+      }
+      OpTag::Ftruncate => self.ftruncate_supported,
+      OpTag::ReadDir
+      | OpTag::ReadlinkAt
+      | OpTag::GetCwd
+      | OpTag::Spawn
+      | OpTag::LinkAt
+      | OpTag::SetTimes => false,
+      _ => true,
+    }
+  }
+
+  fn reserve_sqes(&mut self, len: usize) -> bool {
+    self.flush_pending_closes();
+    let Some(ring) = self.ring.as_mut() else {
+      return false;
+    };
+    if ring.sq_space_left() >= len {
+      return true;
+    }
+    if ring.submit().is_err() {
+      return false;
+    }
+    self.needs_submit = false;
+    ring.sq_space_left() >= len
   }
 }
 
@@ -2218,41 +2333,43 @@ impl IoBackend for IoUring {
     let op = offered.as_op();
     let result = match op {
       Op::Nop => Some(0),
-      // What `try_here` and `stat_here` perform. An operation that is not
-      // valid is left for `start` to refuse.
-      // One region, the common case, is lowered to one `iovec` on the
-      // stack.
-      Op::Read { fd, iovecs, iov_count: 1, offset: Some(offset), .. }
-        if Self::validate_op(op).is_none() =>
-      {
+      Op::Read {
+        fd: OpFd::Os(fd),
+        iovecs,
+        iov_count: 1,
+        offset: Some(offset),
+        ..
+      } if Self::validate_op(op).is_none() => {
         // SAFETY: the op's one region stays live until this call returns.
         let one = unsafe { Self::attempt_iovec(*iovecs) };
         self.tries.make(op, || Self::read_here(fd.as_raw_fd(), &[one], *offset))
       }
-      Op::Write { fd, iovecs, iov_count: 1, offset: Some(offset), flags }
-        if Self::validate_op(op).is_none() =>
-      {
+      Op::Write {
+        fd: OpFd::Os(fd),
+        iovecs,
+        iov_count: 1,
+        offset: Some(offset),
+        flags,
+      } if Self::validate_op(op).is_none() => {
         // SAFETY: as above.
         let one = unsafe { Self::attempt_iovec(*iovecs) };
         self.tries.make(op, || {
           Self::write_here(fd.as_raw_fd(), &[one], *offset, *flags)
         })
       }
-      // More are lowered on the stack too: no arena.
-      Op::Read { iovecs, iov_count, offset: Some(_), .. }
-        if Self::validate_op(op).is_none() =>
-      {
+      Op::Read {
+        fd: OpFd::Os(_), iovecs, iov_count, offset: Some(_), ..
+      } if Self::validate_op(op).is_none() => {
         Self::attempt_rw(&mut self.tries, op, *iovecs, *iov_count)
       }
-      Op::Write { iovecs, iov_count, offset: Some(_), .. }
-        if Self::validate_op(op).is_none() =>
-      {
+      Op::Write {
+        fd: OpFd::Os(_), iovecs, iov_count, offset: Some(_), ..
+      } if Self::validate_op(op).is_none() => {
         Self::attempt_rw(&mut self.tries, op, *iovecs, *iov_count)
       }
-      Op::Send { fd, msg, flags } if msg.buf_count.get() == 1 => {
+      Op::Send { fd: OpFd::Os(fd), msg, flags } if msg.buf_count.get() == 1 => {
         Self::attempt_send_one(fd, msg, *flags)
       }
-      // A receive is not tried here: see `try_here`.
       Op::Stat { .. } => Some(Self::stat_here(op)),
       Op::OpenAt { .. } if Self::validate_op(op).is_none() => {
         Self::here(&mut self.tries, op, LoweredState::Path)
@@ -2263,12 +2380,10 @@ impl IoBackend for IoUring {
       | Op::LinkAt { .. } => {
         Self::here(&mut self.tries, op, LoweredState::Path)
       }
-      // What `start` performs with a system call of its own, which never
-      // goes on the ring.
       Op::ReadDir { .. } | Op::ReadlinkAt { .. } | Op::GetCwd { .. } => {
         Self::execute_immediate(op, self.ftruncate_supported)
       }
-      Op::Ftruncate { .. }
+      Op::Ftruncate { fd: OpFd::Os(_), .. }
         if !self.ftruncate_supported && Self::validate_op(op).is_none() =>
       {
         Self::execute_immediate(op, false)
@@ -2313,6 +2428,8 @@ impl IoBackend for IoUring {
     self.tries.cold.reset_in(alloc.clone());
     self.ring = Some(ring);
     self.needs_submit = false;
+    self.chain_remaining = 0;
+    self.chain_pushed = 0;
     self.pending = pending;
     self.alloc = alloc;
     Ok(())
@@ -2324,76 +2441,19 @@ impl IoBackend for IoUring {
     step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
-    self.start_hinted(queued, SubmitHints::default(), step_arena, done)
-  }
-
-  fn start_hinted(
-    &mut self,
-    queued: Queued<'_>,
-    hints: SubmitHints,
-    step_arena: &mut Arena,
-    done: &mut Done<'_>,
-  ) -> Started {
-    let lowered = LoweredState::lower_in(
-      queued.as_op(),
-      hints,
-      step_arena,
-      self.single_socket,
-      self.single_rw,
-    );
-    let refused = match &lowered {
-      Err(err) => Some(crate::backend::impls::syscall::neg_errno(err)),
-      Ok(_) => Self::validate_op(queued.as_op()),
-    };
-    let (Ok(lowered), None) = (lowered, refused) else {
-      return queued.refuse(refused.unwrap_or(-(libc::EIO as isize)));
-    };
-
-    let plain = hints.is_plain();
-    let attempted = queued.was_attempted();
-    let (started, key, op) = queued.begin();
-    if plain && matches!(op, Op::Nop) {
-      Self::finish_here(done, key, 0);
-      return started;
-    }
-    if plain && matches!(lowered, LoweredState::Stat) {
-      Self::finish_here(done, key, Self::stat_here(op));
-      return started;
-    }
-    if plain
-      && !attempted
-      && let Some(result) = Self::here(&mut self.tries, op, lowered)
-    {
-      Self::finish_here(done, key, result);
-      return started;
-    }
-    if plain
-      && let Some(result) =
-        Self::execute_immediate(op, self.ftruncate_supported)
-    {
-      Self::finish_here(done, key, result);
-      return started;
-    }
-
-    self.push_ring_op(key, op, lowered, hints, done);
-    started
+    self.start_op(queued, ChainEdge::default(), false, step_arena, done)
   }
 
   fn cancel(&mut self, key: OpKey, _done: &mut Done<'_>) {
     let Some(entry) = self.pending.get(key) else {
       return;
     };
-    // Never cancel a direct close: letting it finish guarantees the fixed
-    // file slot is closed and never leaked.
     if matches!(entry.keep, PendingKeep::CloseDirect) {
       return;
     }
-    // The kernel may be using the op's buffers: it stays pending, and its
-    // own completion (`-ECANCELED`, or its result if it won the race)
-    // finishes it as usual.
     let ring = self.ring();
     if ring.sq_space_left() == 0 && ring.submit().is_err() {
-      return; // The operation completes on its own instead.
+      return;
     }
     let entry = AsyncCancel::new(key.as_u64()).build();
     // SAFETY: a cancellation request references no memory.
@@ -2408,8 +2468,6 @@ impl IoBackend for IoUring {
     done: &mut Done<'_>,
   ) -> io::Result<()> {
     self.flush_pending_closes();
-    // What was performed at `start` is ready already: the ring is not
-    // looked at until the driver has taken that.
     if done.waiting() > 0 {
       return Ok(());
     }
@@ -2425,8 +2483,6 @@ impl IoBackend for IoUring {
         self.drain_ring(done)?;
       }
       Some(d) => {
-        // One system call for both, where submitting and then waiting
-        // would be two. Without anything to submit it is a timed wait.
         let first = self.ring().submit_and_wait_timeout(d)?;
         self.needs_submit = false;
         self.flush_pending_closes();
@@ -2451,73 +2507,204 @@ impl IoBackend for IoUring {
     crate::api::resource::ResourceClose::native()
   }
 
-  fn supports_direct_fds(&self) -> bool {
-    self.fixed.enabled
+  fn direct_fds(&mut self) -> Option<&mut dyn DirectFdBackend> {
+    self.fixed.enabled.then_some(self)
   }
 
-  fn supports_chains(&self) -> bool {
-    self.ring.is_some()
+  fn chains(&mut self) -> Option<&mut dyn ChainBackend> {
+    self.ring.is_some().then_some(self)
   }
 
-  fn can_link_op(
-    &self,
-    kind: ChainOpKind,
-    link: LinkFlag,
-    has_next: bool,
-    uses_direct: bool,
-  ) -> bool {
-    if self.ring.is_none() {
-      return false;
-    }
-    match kind {
-      ChainOpKind::Io => true,
-      ChainOpKind::Send => {
-        !(has_next && matches!(link, LinkFlag::Soft))
-          || self.send_waitall_supported
-      }
-      // Linux 6.12's `io_uring/fs.c` (`io_unlinkat`, `io_mkdirat`,
-      // `io_renameat`) does not set `REQ_F_FAIL` on error, so an outgoing
-      // soft link (`IOSQE_IO_LINK`) would fail to cancel the successor.
-      ChainOpKind::FsPath => !(has_next && matches!(link, LinkFlag::Soft)),
-      // `IORING_OP_STATX` rejects `IOSQE_FIXED_FILE` with `EBADF` and does
-      // not set `REQ_F_FAIL` on soft links on Linux 6.12.
-      ChainOpKind::Stat => {
-        !uses_direct && !(has_next && matches!(link, LinkFlag::Soft))
-      }
-    }
+  fn multishot(&mut self) -> Option<&mut dyn MultishotBackend> {
+    self.ring.is_some().then_some(self)
+  }
+}
+
+impl DirectFdBackend for IoUring {
+  fn alloc_slot(&mut self) -> Option<FixedSlot> {
+    // SAFETY: `FixedFiles::alloc` hands out an unused registered fixed slot
+    // owned by this ring until released or scheduled for close.
+    self.fixed.alloc().map(|raw| unsafe { FixedSlot::from_raw(raw) })
   }
 
-  fn supports_multishot_accept(&self) -> bool {
-    self.fixed.enabled && self.fixed.alloc_range_enabled
+  fn release_slot(&mut self, slot: FixedSlot) {
+    self.fixed.release(slot.raw());
   }
 
-  fn alloc_fixed_slot(&mut self) -> Option<u32> {
-    self.fixed.alloc()
-  }
-
-  fn release_fixed_slot(&mut self, slot: u32) {
-    self.fixed.release(slot);
-  }
-
-  fn close_fixed_slot(&mut self, slot: u32) {
+  fn schedule_close(&mut self, slot: FixedSlot) {
     let Self { ring, fixed, needs_submit, .. } = self;
     if let Some(ring) = ring.as_mut() {
-      fixed.schedule_close(ring, needs_submit, slot);
+      fixed.schedule_close(ring, needs_submit, slot.raw());
     }
   }
 
-  fn reserve_chain(&mut self, len: usize) -> bool {
-    self.flush_pending_closes();
-    let Some(ring) = self.ring.as_mut() else {
+  fn start_create(
+    &mut self,
+    op: Queued<'_>,
+    target_slot: FixedSlot,
+    step_arena: &mut Arena,
+    done: &mut Done<'_>,
+  ) -> Started {
+    let edge =
+      ChainEdge { link: LinkFlag::None, target_slot: Some(target_slot) };
+    self.start_op(op, edge, false, step_arena, done)
+  }
+
+  fn start_close(
+    &mut self,
+    pending: PendingOp,
+    slot: FixedSlot,
+    done: &mut Done<'_>,
+  ) -> Started {
+    if !self.fixed.enabled {
+      return pending.refuse(-(libc::ENOTSUP as isize));
+    }
+    let (started, key) = pending.begin();
+    let entry = Close::new(0).file_index(Some(slot.raw())).build();
+    self.push_raw_sqe(
+      key,
+      entry,
+      SqeFlags::NONE,
+      InFlightOp {
+        keep: PendingKeep::CloseDirect,
+        lowered: LoweredState::Plain,
+      },
+      false,
+      done,
+    );
+    started
+  }
+}
+
+impl ChainBackend for IoUring {
+  fn prepare_chain(&mut self, steps: &[ChainStepDesc]) -> bool {
+    if self.ring.is_none() || self.chain_remaining != 0 {
       return false;
+    }
+    let mut sqes = 0usize;
+    for (idx, &step) in steps.iter().enumerate() {
+      let has_next = idx + 1 < steps.len();
+      if !self.step_linkable(step, has_next) {
+        return false;
+      }
+      sqes += 1 + usize::from(step.has_timeout);
+    }
+    if !self.reserve_sqes(sqes) {
+      return false;
+    }
+    self.chain_remaining = sqes;
+    self.chain_pushed = 0;
+    true
+  }
+
+  fn start_chained(
+    &mut self,
+    op: Queued<'_>,
+    edge: ChainEdge,
+    step_arena: &mut Arena,
+    done: &mut Done<'_>,
+  ) -> Started {
+    self.start_op(op, edge, true, step_arena, done)
+  }
+
+  fn start_link_timeout(
+    &mut self,
+    pending: PendingOp,
+    duration: Duration,
+    link: LinkFlag,
+    step_arena: &mut Arena,
+    done: &mut Done<'_>,
+  ) -> Started {
+    let (started, key) = pending.begin();
+    let ts = KernelTimespec {
+      tv_sec: duration.as_secs().min(i64::MAX as u64) as i64,
+      tv_nsec: i64::from(duration.subsec_nanos()),
     };
-    if ring.sq_space_left() >= len {
-      return true;
+    let ts = NonNull::from(step_arena.alloc(ts));
+    let entry = LinkTimeout::new(ts.as_ptr()).build();
+    self.push_raw_sqe(
+      key,
+      entry,
+      Self::link_sqe_flags(link),
+      InFlightOp {
+        keep: PendingKeep::LinkTimeout,
+        lowered: LoweredState::LinkTimeout(ts),
+      },
+      true,
+      done,
+    );
+    started
+  }
+
+  fn start_close_direct(
+    &mut self,
+    pending: PendingOp,
+    slot: FixedSlot,
+    link: LinkFlag,
+    done: &mut Done<'_>,
+  ) -> Started {
+    if !self.fixed.enabled {
+      self.abort_chain();
+      return pending.refuse(-(libc::ENOTSUP as isize));
     }
-    if ring.submit().is_err() {
-      return false;
+    let (started, key) = pending.begin();
+    let entry = Close::new(0).file_index(Some(slot.raw())).build();
+    self.push_raw_sqe(
+      key,
+      entry,
+      Self::link_sqe_flags(link),
+      InFlightOp {
+        keep: PendingKeep::CloseDirect,
+        lowered: LoweredState::Plain,
+      },
+      true,
+      done,
+    );
+    started
+  }
+
+  fn abort_chain(&mut self) {
+    if self.chain_remaining > 0 {
+      if self.chain_pushed > 0 {
+        self.ring().clear_last_sqe_link_flags();
+      }
+      self.chain_remaining = 0;
+      self.chain_pushed = 0;
     }
-    self.needs_submit = false;
-    ring.sq_space_left() >= len
+  }
+}
+
+impl MultishotBackend for IoUring {
+  fn supports_accept(&mut self, direct: bool) -> bool {
+    direct && self.fixed.enabled && self.fixed.alloc_range_enabled
+  }
+
+  fn start_accept_multi(
+    &mut self,
+    pending: PendingOp,
+    fd: OpFd,
+    direct: bool,
+    done: &mut Done<'_>,
+  ) -> Started {
+    let uses_direct = fd.as_direct().is_some();
+    if (direct && !self.supports_accept(true))
+      || (uses_direct && !self.fixed.enabled)
+    {
+      return pending.refuse(-(libc::ENOTSUP as isize));
+    }
+    let (started, key) = pending.begin();
+    let entry =
+      AcceptMulti::new(Self::sqe_fd(&fd)).allocate_file_index(direct).build();
+    let flags = if uses_direct { SqeFlags::FIXED_FILE } else { SqeFlags::NONE };
+    let keep = PendingKeep::AcceptMulti { _resource: fd.into_os() };
+    self.push_raw_sqe(
+      key,
+      entry,
+      flags,
+      InFlightOp { keep, lowered: LoweredState::Plain },
+      false,
+      done,
+    );
+    started
   }
 }

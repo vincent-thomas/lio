@@ -61,7 +61,7 @@ use crate::api::resource::{RawResource, ResourceClose};
 use crate::backend::native;
 use crate::backend::op::{
   ByteSpan, DirEntryRef, FileStat, FileTime, FileTimeUpdate, FileType,
-  LinkKind, Op, OpenFlags, ReadDirResult, SetTimesTarget, ShutdownHow,
+  LinkKind, Op, OpFd, OpenFlags, ReadDirResult, SetTimesTarget, ShutdownHow,
   SockDomain, SockProto, SockType, SocketAddrBuf, StatTarget, UnlinkKind,
   WriteFlags, is_supported_socket, is_valid_file_offset, is_valid_file_time,
   socket_addr_from_buf, socket_addr_into_buf,
@@ -79,6 +79,13 @@ const TIMER: u64 = u64::MAX;
 /// standard streams and whatever descriptors wasi-libc hands out, which this
 /// backend does not own.
 const FIRST_ID: RawResource = 1 << 16;
+
+fn os_raw_fd(fd: &OpFd) -> RawResource {
+  let Some(res) = fd.as_os() else {
+    unreachable!("direct descriptors are rejected in start");
+  };
+  res.as_raw_fd()
+}
 
 fn fail(errno: i32) -> isize {
   -(errno as isize)
@@ -1413,9 +1420,9 @@ impl Wasi {
       // A directory has one listing, read by one operation at a time.
       Op::ReadDir { fd, .. } => return Some((fd.as_raw_fd(), Way::In)),
       Op::Read { fd, .. } | Op::Recv { fd, .. } | Op::Accept { fd, .. } => {
-        (fd.as_raw_fd(), Way::In)
+        (os_raw_fd(fd), Way::In)
       }
-      Op::Write { fd, .. } | Op::Send { fd, .. } => (fd.as_raw_fd(), Way::Out),
+      Op::Write { fd, .. } | Op::Send { fd, .. } => (os_raw_fd(fd), Way::Out),
       _ => return None,
     };
     let at_cursor = matches!(
@@ -1514,7 +1521,7 @@ impl Wasi {
         if !flags.is_empty() {
           return Err(fail(libc::ENOTSUP));
         }
-        let raw = fd.as_raw_fd();
+        let raw = os_raw_fd(fd);
         if with_table(|table| table.kind(raw)) != Some(Kind::Udp) {
           return self.begin_transfer(id, pending);
         }
@@ -1524,7 +1531,7 @@ impl Wasi {
         if !flags.is_empty() {
           return Err(fail(libc::ENOTSUP));
         }
-        let raw = fd.as_raw_fd();
+        let raw = os_raw_fd(fd);
         if with_table(|table| table.kind(raw)) != Some(Kind::Udp) {
           return self.begin_transfer(id, pending);
         }
@@ -1534,24 +1541,24 @@ impl Wasi {
         return Err(self.socket(*domain, *ty, *proto));
       }
       Op::Bind { fd, addr } => {
-        return Err(bind(fd.as_raw_fd(), address(addr)?));
+        return Err(bind(os_raw_fd(fd), address(addr)?));
       }
       Op::Listen { fd, backlog } => {
-        return Err(self.listen(fd.as_raw_fd(), *backlog));
+        return Err(self.listen(os_raw_fd(fd), *backlog));
       }
       Op::Accept { fd, .. } => {
-        return self.begin_accept(id, pending, fd.as_raw_fd());
+        return self.begin_accept(id, pending, os_raw_fd(fd));
       }
       Op::Connect { fd, addr } => {
         let remote = address(addr)?;
-        let raw = fd.as_raw_fd();
+        let raw = os_raw_fd(fd);
         if with_table(|table| table.kind(raw)) == Some(Kind::Udp) {
           return Err(connect_udp(raw, remote));
         }
         connect_call(raw, remote)?
       }
       Op::Shutdown { fd, how } => {
-        return Err(self.shutdown(fd.as_raw_fd(), *how));
+        return Err(self.shutdown(os_raw_fd(fd), *how));
       }
       Op::GetCwd { out } => {
         write_cwd(*out);
@@ -1762,16 +1769,16 @@ impl Wasi {
   ) -> Result<(), isize> {
     let (raw, offset, writing, flags, socket_op) = match &pending.op {
       Op::Read { fd, offset, .. } => {
-        (fd.as_raw_fd(), *offset, false, WriteFlags::empty(), false)
+        (os_raw_fd(fd), *offset, false, WriteFlags::empty(), false)
       }
       Op::Write { fd, offset, flags, .. } => {
-        (fd.as_raw_fd(), *offset, true, *flags, false)
+        (os_raw_fd(fd), *offset, true, *flags, false)
       }
       Op::Recv { fd, .. } => {
-        (fd.as_raw_fd(), None, false, WriteFlags::empty(), true)
+        (os_raw_fd(fd), None, false, WriteFlags::empty(), true)
       }
       Op::Send { fd, .. } => {
-        (fd.as_raw_fd(), None, true, WriteFlags::empty(), true)
+        (os_raw_fd(fd), None, true, WriteFlags::empty(), true)
       }
       _ => unreachable!("only reads, writes, receives and sends transfer"),
     };
@@ -2656,16 +2663,16 @@ fn file_call(op: &'static Op) -> Result<Call, isize> {
       )
     }
     Op::Fsync { fd, data_only: false } => {
-      descriptor(fd.as_raw_fd(), fs::Sync::new).map(Call::Sync)
+      descriptor(os_raw_fd(fd), fs::Sync::new).map(Call::Sync)
     }
     Op::Fsync { fd, data_only: true } => {
-      descriptor(fd.as_raw_fd(), fs::SyncData::new).map(Call::SyncData)
+      descriptor(os_raw_fd(fd), fs::SyncData::new).map(Call::SyncData)
     }
     Op::Ftruncate { fd, len } => {
       if !is_valid_file_offset(Some(*len)) {
         return Err(fail(libc::EINVAL));
       }
-      descriptor(fd.as_raw_fd(), |d| fs::SetSize::new(d, *len))
+      descriptor(os_raw_fd(fd), |d| fs::SetSize::new(d, *len))
         .map(Call::SetSize)
     }
     Op::SetTimes { target, accessed, modified } => {
@@ -2902,6 +2909,9 @@ impl IoBackend for Wasi {
     done: &mut Done<'_>,
   ) -> crate::backend::Started {
     self.close_deferred();
+    if queued.as_op().has_direct_fd() {
+      return queued.refuse(fail(libc::ENOTSUP));
+    }
     let (started, key, op) = queued.begin();
     // Kept until the host has finished every step.
     let op = std::mem::replace(op, Op::Nop);

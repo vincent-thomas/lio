@@ -91,7 +91,8 @@ use crate::alloc::{AllocHandle, Arena, oom};
 use crate::api::op::Action;
 use crate::driver::{Attempt, OpRef, PlaceOp, Spawned, Trial, WeakLio};
 use crate::registration::{
-  ActionFn, CompleteFn, LendFn, Regions, Registration, ReturnFn,
+  ActionFn, ChainLendFn, ChainOpFn, CompleteFn, DirectOpFn, LendFn,
+  MultishotOpFn, Regions, Registration, ReturnFn,
 };
 
 /// A piece of I/O work that produces one result, run by polling it.
@@ -411,10 +412,7 @@ impl<'a> Cx<'a> {
   ) -> Ticket<Out> {
     let attempt = match action(&mut state) {
       Action::Io(op) => self.lio.attempt(op.as_op()),
-      Action::IoHinted(op, hints) if hints.is_plain() => {
-        self.lio.attempt(op.as_op())
-      }
-      Action::IoHinted(..) | Action::Sleep(_) => Attempt::NotOffered,
+      Action::Sleep(_) => Attempt::NotOffered,
     };
     let attempted = match attempt {
       Attempt::Done(completion) => {
@@ -488,10 +486,7 @@ impl<'a> Cx<'a> {
     let mut regions = Regions::<R>::empty();
     let attempt = match action(&mut state, &mut regions) {
       Action::Io(op) => self.lio.attempt(op.as_op()),
-      Action::IoHinted(op, hints) if hints.is_plain() => {
-        self.lio.attempt(op.as_op())
-      }
-      Action::IoHinted(..) | Action::Sleep(_) => Attempt::NotOffered,
+      Action::Sleep(_) => Attempt::NotOffered,
     };
     let attempted = match attempt {
       Attempt::Done(completion) => {
@@ -508,18 +503,61 @@ impl<'a> Cx<'a> {
     )
   }
 
-  /// [`submit_lending`](Self::submit_lending) without offering the operation
-  /// to `attempt` first (used for fixed-fd and linked-chain submissions).
   #[inline]
-  pub(crate) fn submit_lending_direct<S: 'static, R: 'static, Out: 'static>(
+  pub(crate) fn submit_direct<S: 'static, Out: 'static>(
     &mut self,
     state: S,
-    action: LendFn<S, R>,
+    build: DirectOpFn<S>,
+    complete: CompleteFn<S, Out>,
+  ) -> Ticket<Out> {
+    self.ticket(
+      move |reg: &mut Registration, arena: &mut Arena, waiter| {
+        reg.start_direct_op(arena, state, build, complete, waiter)
+      },
+      false,
+    )
+  }
+
+  #[inline]
+  pub(crate) fn submit_chain<S: 'static, Out: 'static>(
+    &mut self,
+    state: S,
+    build: ChainOpFn<S>,
+    complete: CompleteFn<S, Out>,
+  ) -> Ticket<Out> {
+    self.ticket(
+      move |reg: &mut Registration, arena: &mut Arena, waiter| {
+        reg.start_chain_op(arena, state, build, complete, waiter)
+      },
+      false,
+    )
+  }
+
+  #[inline]
+  pub(crate) fn submit_chain_lending<S: 'static, R: 'static, Out: 'static>(
+    &mut self,
+    state: S,
+    build: ChainLendFn<S, R>,
     complete: ReturnFn<S, R, Out>,
   ) -> Ticket<Out> {
     self.ticket(
       move |reg: &mut Registration, arena: &mut Arena, waiter| {
-        reg.start_lending_op(arena, state, action, complete, waiter)
+        reg.start_chain_lending_op(arena, state, build, complete, waiter)
+      },
+      false,
+    )
+  }
+
+  #[inline]
+  pub(crate) fn submit_multishot<S: 'static, Out: 'static>(
+    &mut self,
+    state: S,
+    build: MultishotOpFn<S>,
+    complete: CompleteFn<S, Out>,
+  ) -> Ticket<Out> {
+    self.ticket(
+      move |reg: &mut Registration, arena: &mut Arena, waiter| {
+        reg.start_multishot_op(arena, state, build, complete, waiter)
       },
       false,
     )
@@ -1422,5 +1460,79 @@ mod chain_box_tests {
       drop(boxed);
     }));
     assert!(res.is_err());
+  }
+
+  struct AttemptNop {
+    attempted: Rc<Cell<usize>>,
+    started: Rc<Cell<usize>>,
+  }
+
+  impl crate::backend::IoBackend for AttemptNop {
+    fn init(&mut self, _: usize) -> std::io::Result<()> {
+      Ok(())
+    }
+    fn resource_close(&self) -> crate::api::resource::ResourceClose {
+      crate::api::resource::ResourceClose::noop()
+    }
+    fn attempt(
+      &mut self,
+      op: crate::backend::Offered<'_>,
+    ) -> crate::backend::Attempted {
+      self.attempted.set(self.attempted.get() + 1);
+      // SAFETY: `Op::Nop` borrows no memory.
+      unsafe { op.finish(7) }
+    }
+    fn start(
+      &mut self,
+      op: crate::backend::Queued<'_>,
+      _: &mut crate::alloc::Arena,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      self.started.set(self.started.get() + 1);
+      op.refuse(-1)
+    }
+    fn cancel(
+      &mut self,
+      _: crate::backend::OpKey,
+      _: &mut crate::backend::Done<'_>,
+    ) {
+    }
+    fn wait(
+      &mut self,
+      _: Option<std::time::Duration>,
+      _: &mut crate::backend::Done<'_>,
+    ) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  struct RepeatableNop;
+  impl super::OpModel for RepeatableNop {
+    type Item = isize;
+    fn poll(&mut self, cx: &mut super::Cx<'_>) -> super::Step<Self::Item> {
+      let mut ticket = cx.submit_repeatable(
+        (),
+        |_| crate::api::op::Action::nop(),
+        |_, done| done.result(),
+      );
+      ticket.poll(cx)
+    }
+  }
+
+  #[test]
+  fn submit_repeatable_uses_attempt_fast_path_for_action_io() {
+    let attempted = Rc::new(Cell::new(0));
+    let started = Rc::new(Cell::new(0));
+    let lio = Lio::new_with_backend(
+      AttemptNop { attempted: attempted.clone(), started: started.clone() },
+      2,
+    )
+    .unwrap();
+    let got = Rc::new(Cell::new(0));
+    let got_c = got.clone();
+    let _task = super::spawn(&lio, RepeatableNop, move |v| got_c.set(v));
+    assert_eq!(got.get(), 7);
+    assert_eq!(attempted.get(), 1);
+    assert_eq!(started.get(), 0);
   }
 }

@@ -89,7 +89,9 @@ use std::cell::Cell;
 use std::io;
 use std::sync::Arc;
 
+use crate::Lio;
 use crate::alloc::AllocRc;
+use crate::backend::op::{FixedSlot, OpFd};
 use crate::driver::WeakLio;
 
 /// The native value behind a [`Resource`]: a file descriptor on Unix, a
@@ -700,7 +702,7 @@ impl std::fmt::Debug for Resource {
 }
 
 struct FixedInner {
-  slot: u32,
+  slot: FixedSlot,
   opened: Cell<bool>,
   handled: Cell<bool>,
   open_err: Cell<Option<i32>>,
@@ -747,7 +749,7 @@ enum DirectRepr {
 pub struct DirectResource(DirectRepr);
 
 impl DirectResource {
-  pub(crate) fn from_fixed_slot(slot: u32, lio: WeakLio) -> Self {
+  pub(crate) fn from_fixed_slot(slot: FixedSlot, lio: WeakLio) -> Self {
     let alloc = lio.alloc_handle();
     Self(DirectRepr::Fixed(AllocRc::new_in(
       FixedInner {
@@ -761,7 +763,7 @@ impl DirectResource {
     )))
   }
 
-  pub(crate) fn pending_chain_slot(slot: u32, lio: WeakLio) -> Self {
+  pub(crate) fn pending_chain_slot(slot: FixedSlot, lio: WeakLio) -> Self {
     let alloc = lio.alloc_handle();
     Self(DirectRepr::Fixed(AllocRc::new_in(
       FixedInner {
@@ -814,10 +816,34 @@ impl DirectResource {
     }
   }
 
-  pub(crate) fn fixed_slot(&self) -> Option<u32> {
+  pub(crate) fn fixed_slot(&self) -> Option<FixedSlot> {
     match &self.0 {
       DirectRepr::Fixed(inner) => Some(inner.slot),
       DirectRepr::Os(_) => None,
+    }
+  }
+
+  pub(crate) fn fixed_slot_for(
+    &self,
+    lio: &Lio,
+  ) -> io::Result<Option<FixedSlot>> {
+    match &self.0 {
+      DirectRepr::Os(_) => Ok(None),
+      DirectRepr::Fixed(inner) => {
+        if !inner.lio.is(lio) {
+          return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "direct resource belongs to a different Lio instance",
+          ));
+        }
+        if inner.handled.get() {
+          return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "direct resource is already closed",
+          ));
+        }
+        Ok(Some(inner.slot))
+      }
     }
   }
 
@@ -861,7 +887,7 @@ impl DirectResource {
     }
   }
 
-  pub(crate) fn take_fixed_for_close(self) -> Option<(u32, WeakLio)> {
+  pub(crate) fn take_fixed_for_close(self) -> Option<(FixedSlot, WeakLio)> {
     match &self.0 {
       DirectRepr::Fixed(inner)
         if AllocRc::strong_count(inner) == 1
@@ -873,6 +899,21 @@ impl DirectResource {
       }
       _ => None,
     }
+  }
+
+  pub(crate) fn take_fixed_for_close_on(
+    self,
+    lio: &Lio,
+  ) -> io::Result<Option<(FixedSlot, WeakLio)>> {
+    if let DirectRepr::Fixed(inner) = &self.0
+      && !inner.lio.is(lio)
+    {
+      return Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "direct resource belongs to a different Lio instance",
+      ));
+    }
+    Ok(self.take_fixed_for_close())
   }
 }
 
@@ -898,66 +939,53 @@ pub enum Descriptor {
 }
 
 impl Descriptor {
-  /// Returns `(fd_for_op, fixed_slot)` using an uncounted alias when backed
-  /// by an OS [`Resource`].
-  ///
+  #[inline]
+  pub(crate) fn validate_for(&self, lio: &Lio) -> io::Result<()> {
+    if let Descriptor::Direct(direct) = self {
+      direct.fixed_slot_for(lio)?;
+    }
+    Ok(())
+  }
+
   /// # Safety
   ///
-  /// The returned [`Resource`] must not be dropped (must be wrapped in
-  /// `action_lent!` / `BorrowedOp::aliasing`), and `self` must stay alive
-  /// until the backend finishes the operation.
+  /// The returned `OpFd::Os` alias must not be dropped (must be wrapped in
+  /// `BorrowedOp::aliasing`), `self` must stay alive until completion, and
+  /// `validate_for` must have succeeded on the target `Lio`.
   #[inline]
-  pub(crate) unsafe fn alias_for_op(&self) -> (Resource, Option<u32>) {
+  pub(crate) unsafe fn alias_op_fd(&self) -> OpFd {
     match self {
       Descriptor::Os(res) => {
         // SAFETY: caller keeps `self` alive and never drops the alias.
-        (unsafe { res.alias() }, None)
+        OpFd::Os(unsafe { res.alias() })
       }
       Descriptor::Direct(direct) => match &direct.0 {
         DirectRepr::Os(res) => {
           // SAFETY: caller keeps `self` alive and never drops the alias.
-          (unsafe { res.alias() }, None)
+          OpFd::Os(unsafe { res.alias() })
         }
         DirectRepr::Fixed(inner) => {
-          let fixed = (!inner.handled.get()).then_some(inner.slot);
-          // SAFETY: caller keeps `self` alive and never drops the alias.
-          (unsafe { Self::invalid_alias() }, fixed)
+          assert!(!inner.handled.get());
+          OpFd::Direct(inner.slot)
         }
       },
     }
   }
 
-  /// Returns an owned `(Resource, fixed_slot)` pair for operations that own
-  /// their `Op` directly.
   #[inline]
-  pub(crate) fn resource_for_op(&self) -> (Resource, Option<u32>) {
+  pub(crate) fn owned_op_fd(&self, lio: &Lio) -> io::Result<OpFd> {
     match self {
-      Descriptor::Os(res) => (res.clone(), None),
+      Descriptor::Os(res) => Ok(OpFd::Os(res.clone())),
       Descriptor::Direct(direct) => match &direct.0 {
-        DirectRepr::Os(res) => (res.clone(), None),
-        DirectRepr::Fixed(inner) => {
-          let fixed = (!inner.handled.get()).then_some(inner.slot);
-          (Resource::invalid(), fixed)
+        DirectRepr::Os(res) => Ok(OpFd::Os(res.clone())),
+        DirectRepr::Fixed(_) => {
+          let Some(slot) = direct.fixed_slot_for(lio)? else {
+            unreachable!("fixed DirectResource always yields a slot");
+          };
+          Ok(OpFd::Direct(slot))
         }
       },
     }
-  }
-
-  /// Returns an uncounted alias to a thread-local [`Resource::invalid`].
-  ///
-  /// # Safety
-  ///
-  /// The returned [`Resource`] must never be dropped.
-  #[inline]
-  pub(crate) unsafe fn invalid_alias() -> Resource {
-    thread_local! {
-      static INVALID_RES: Resource = Resource::invalid();
-    }
-    INVALID_RES.with(|res| {
-      // SAFETY: `INVALID_RES` lives for the thread's lifetime, and the caller
-      // never drops the alias.
-      unsafe { res.alias() }
-    })
   }
 }
 
@@ -1141,11 +1169,40 @@ mod tests {
 
   #[derive(Default)]
   struct SlotLog {
-    released: Vec<u32>,
-    closed: Vec<u32>,
+    released: Vec<FixedSlot>,
+    closed: Vec<FixedSlot>,
   }
 
   struct SlotBackend(std::rc::Rc<std::cell::RefCell<SlotLog>>);
+
+  impl crate::backend::DirectFdBackend for SlotBackend {
+    fn alloc_slot(&mut self) -> Option<FixedSlot> {
+      None
+    }
+    fn release_slot(&mut self, slot: FixedSlot) {
+      self.0.borrow_mut().released.push(slot);
+    }
+    fn schedule_close(&mut self, slot: FixedSlot) {
+      self.0.borrow_mut().closed.push(slot);
+    }
+    fn start_create(
+      &mut self,
+      op: crate::backend::Queued<'_>,
+      _: FixedSlot,
+      _: &mut crate::alloc::Arena,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      op.refuse(-1)
+    }
+    fn start_close(
+      &mut self,
+      pending: crate::backend::PendingOp,
+      _: FixedSlot,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      pending.refuse(-1)
+    }
+  }
 
   impl crate::backend::IoBackend for SlotBackend {
     fn init(&mut self, _: usize) -> io::Result<()> {
@@ -1175,11 +1232,10 @@ mod tests {
     ) -> io::Result<()> {
       Ok(())
     }
-    fn release_fixed_slot(&mut self, slot: u32) {
-      self.0.borrow_mut().released.push(slot);
-    }
-    fn close_fixed_slot(&mut self, slot: u32) {
-      self.0.borrow_mut().closed.push(slot);
+    fn direct_fds(
+      &mut self,
+    ) -> Option<&mut dyn crate::backend::DirectFdBackend> {
+      Some(self)
     }
   }
 
@@ -1191,12 +1247,33 @@ mod tests {
     use crate::Lio;
     use crate::api::op::Completion;
 
+    // SAFETY: synthetic fixed slots for testing lifecycle accounting.
+    let s3 = unsafe { FixedSlot::from_raw(3) };
+    // SAFETY: synthetic fixed slots for testing lifecycle accounting.
+    let s4 = unsafe { FixedSlot::from_raw(4) };
+    // SAFETY: synthetic fixed slots for testing lifecycle accounting.
+    let s5 = unsafe { FixedSlot::from_raw(5) };
+    // SAFETY: synthetic fixed slots for testing lifecycle accounting.
+    let s6 = unsafe { FixedSlot::from_raw(6) };
+    // SAFETY: synthetic fixed slots for testing lifecycle accounting.
+    let s7 = unsafe { FixedSlot::from_raw(7) };
+
     let log = Rc::new(RefCell::new(SlotLog::default()));
     let lio = Lio::new_with_backend(SlotBackend(Rc::clone(&log)), 2).unwrap();
+    let other_lio = Lio::new_with_backend(
+      SlotBackend(Rc::new(RefCell::new(SlotLog::default()))),
+      2,
+    )
+    .unwrap();
 
-    let opened = DirectResource::from_fixed_slot(3, lio.downgrade());
+    let opened = DirectResource::from_fixed_slot(s3, lio.downgrade());
     assert!(opened.is_direct());
-    assert_eq!(opened.fixed_slot(), Some(3));
+    assert_eq!(opened.fixed_slot(), Some(s3));
+    assert_eq!(opened.fixed_slot_for(&lio).unwrap(), Some(s3));
+    assert_eq!(
+      opened.fixed_slot_for(&other_lio).unwrap_err().kind(),
+      io::ErrorKind::InvalidInput
+    );
     assert!(opened.as_os_resource().is_none());
     assert!(opened.will_close());
     let clone = opened.clone();
@@ -1205,31 +1282,42 @@ mod tests {
     assert!(clone.take_fixed_for_close().is_none());
     assert_eq!(opened.count(), 1);
     drop(opened);
-    assert_eq!(log.borrow().closed, vec![3]);
+    assert_eq!(log.borrow().closed, vec![s3]);
 
-    let pending = DirectResource::pending_chain_slot(4, lio.downgrade());
+    let pending = DirectResource::pending_chain_slot(s4, lio.downgrade());
     assert!(!pending.will_close());
     drop(pending);
-    assert_eq!(log.borrow().released, vec![4]);
+    assert_eq!(log.borrow().released, vec![s4]);
 
-    let kept_ok = DirectResource::pending_chain_slot(5, lio.downgrade());
+    let kept_ok = DirectResource::pending_chain_slot(s5, lio.downgrade());
     kept_ok.record_chain_open(&Completion::new(0));
     let kept_ok = kept_ok.into_kept().unwrap();
-    let (slot, _) = kept_ok.take_fixed_for_close().unwrap();
-    assert_eq!(slot, 5);
-    assert_eq!(log.borrow().closed, vec![3]);
+    let Err(foreign_err) = kept_ok.clone().take_fixed_for_close_on(&other_lio)
+    else {
+      panic!("expected foreign Lio rejection");
+    };
+    assert_eq!(foreign_err.kind(), io::ErrorKind::InvalidInput);
+    let Ok(Some((slot, _))) = kept_ok.take_fixed_for_close_on(&lio) else {
+      panic!("expected owned fixed slot");
+    };
+    assert_eq!(slot, s5);
+    assert_eq!(log.borrow().closed, vec![s3]);
 
-    let kept_err = DirectResource::pending_chain_slot(6, lio.downgrade());
+    let kept_err = DirectResource::pending_chain_slot(s6, lio.downgrade());
     kept_err.record_chain_open(&Completion::new(-2));
     let err = kept_err.into_kept().unwrap_err();
     assert_eq!(err.raw_os_error(), Some(2));
-    assert_eq!(log.borrow().released, vec![4, 6]);
+    assert_eq!(log.borrow().released, vec![s4, s6]);
 
-    let chain_closed = DirectResource::pending_chain_slot(7, lio.downgrade());
+    let chain_closed = DirectResource::pending_chain_slot(s7, lio.downgrade());
     chain_closed.record_chain_open(&Completion::new(0));
     chain_closed.finish_chain_close(&Completion::new(0));
+    assert_eq!(
+      chain_closed.fixed_slot_for(&lio).unwrap_err().kind(),
+      io::ErrorKind::InvalidInput
+    );
     drop(chain_closed);
-    assert_eq!(log.borrow().released, vec![4, 6, 7]);
-    assert_eq!(log.borrow().closed, vec![3]);
+    assert_eq!(log.borrow().released, vec![s4, s6, s7]);
+    assert_eq!(log.borrow().closed, vec![s3]);
   }
 }

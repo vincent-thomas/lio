@@ -14,7 +14,7 @@ use crate::alloc::{
   AllocHandle, AllocRc, Arena, try_vec_resize_with, try_vec_with_capacity_in,
 };
 use crate::api::resource::ResourceClose;
-use crate::backend::op::{BorrowedOp, Op};
+use crate::backend::op::{BorrowedOp, FixedSlot, Op, OpFd, OpTag};
 
 /// One finished operation: what [`Tracked::wait`] reports.
 ///
@@ -522,47 +522,109 @@ pub enum LinkFlag {
   Hard,
 }
 
-/// Broad operation category queried via [`IoBackend::can_link_op`] when
-/// deciding whether a chain can run natively on a backend.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChainOpKind {
-  /// Standard file, socket, or descriptor-creating operation.
-  Io,
-  /// Socket send (`IORING_OP_SEND` / `IORING_OP_SENDMSG`).
-  Send,
-  /// Path-based filesystem mutation (`unlinkat`, `mkdirat`, `renameat`).
-  FsPath,
-  /// Metadata query (`fstat`, `statat`).
-  Stat,
+#[derive(Debug)]
+pub struct PendingOp {
+  key: OpKey,
+  id: u64,
 }
 
-/// Optional backend-level submission hints for direct descriptors and operation
-/// chaining. Backends that do not support them ignore the hints and run via
-/// [`IoBackend::start`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SubmitHints {
-  /// If `Some(slot)`, the operation's primary descriptor refers to direct
-  /// table slot `slot`.
-  pub fixed_fd: Option<u32>,
-  /// If `Some(slot)`, the operation installs into or closes direct table slot
-  /// `slot`.
-  pub target_slot: Option<u32>,
-  /// Link edge to the immediately following submission.
-  pub link: LinkFlag,
-  /// Whether this submission belongs to an ordered chain and must not execute
-  /// out-of-order via a synchronous immediate fast path.
-  pub chained: bool,
-}
-
-impl SubmitHints {
-  /// Whether no hint is set that prevents using the plain `start` path.
+impl PendingOp {
   #[inline]
-  pub const fn is_plain(self) -> bool {
-    self.fixed_fd.is_none()
-      && self.target_slot.is_none()
-      && matches!(self.link, LinkFlag::None)
-      && !self.chained
+  pub fn id(&self) -> u64 {
+    self.id
   }
+
+  #[inline]
+  pub fn begin(self) -> (Started, OpKey) {
+    (Started(Outcome::Begun), self.key)
+  }
+
+  #[inline]
+  pub fn refuse(self, result: isize) -> Started {
+    assert!(result < 0, "an operation that never ran reports an error");
+    Started(Outcome::Refused(result))
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainStepDesc {
+  pub op: OpTag,
+  pub link: LinkFlag,
+  pub uses_direct: bool,
+  pub creates_direct: bool,
+  pub has_timeout: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChainEdge {
+  pub link: LinkFlag,
+  pub target_slot: Option<FixedSlot>,
+}
+
+pub trait DirectFdBackend {
+  fn alloc_slot(&mut self) -> Option<FixedSlot>;
+
+  fn release_slot(&mut self, slot: FixedSlot);
+
+  fn schedule_close(&mut self, slot: FixedSlot);
+
+  fn start_create(
+    &mut self,
+    op: Queued<'_>,
+    target_slot: FixedSlot,
+    step_arena: &mut Arena,
+    done: &mut Done<'_>,
+  ) -> Started;
+
+  fn start_close(
+    &mut self,
+    pending: PendingOp,
+    slot: FixedSlot,
+    done: &mut Done<'_>,
+  ) -> Started;
+}
+
+pub trait ChainBackend {
+  fn prepare_chain(&mut self, steps: &[ChainStepDesc]) -> bool;
+
+  fn start_chained(
+    &mut self,
+    op: Queued<'_>,
+    edge: ChainEdge,
+    step_arena: &mut Arena,
+    done: &mut Done<'_>,
+  ) -> Started;
+
+  fn start_link_timeout(
+    &mut self,
+    pending: PendingOp,
+    duration: Duration,
+    link: LinkFlag,
+    step_arena: &mut Arena,
+    done: &mut Done<'_>,
+  ) -> Started;
+
+  fn start_close_direct(
+    &mut self,
+    pending: PendingOp,
+    slot: FixedSlot,
+    link: LinkFlag,
+    done: &mut Done<'_>,
+  ) -> Started;
+
+  fn abort_chain(&mut self);
+}
+
+pub trait MultishotBackend {
+  fn supports_accept(&mut self, direct: bool) -> bool;
+
+  fn start_accept_multi(
+    &mut self,
+    pending: PendingOp,
+    fd: OpFd,
+    direct: bool,
+    done: &mut Done<'_>,
+  ) -> Started;
 }
 
 /// Unified I/O backend trait: executes the operations the driver submits.
@@ -696,74 +758,19 @@ pub trait IoBackend {
     done: &mut Done<'_>,
   ) -> io::Result<()>;
 
-  /// Whether this backend supports ring-local fixed file descriptors.
   #[inline]
-  fn supports_direct_fds(&self) -> bool {
-    false
-  }
-
-  /// Whether this backend supports native linked operation chains.
-  #[inline]
-  fn supports_chains(&self) -> bool {
-    false
-  }
-
-  /// Whether this backend can natively link an operation of `kind` with the
-  /// given outgoing `link` edge, `has_next` successor, and direct-descriptor
-  /// usage while preserving portable cancel-on-error semantics.
-  #[inline]
-  fn can_link_op(
-    &self,
-    _kind: ChainOpKind,
-    _link: LinkFlag,
-    _has_next: bool,
-    _uses_direct: bool,
-  ) -> bool {
-    self.supports_chains()
-  }
-
-  /// Whether this backend supports native multishot direct accept.
-  #[inline]
-  fn supports_multishot_accept(&self) -> bool {
-    false
-  }
-
-  /// Allocates a free caller-managed direct descriptor slot, if available.
-  #[inline]
-  fn alloc_fixed_slot(&mut self) -> Option<u32> {
+  fn direct_fds(&mut self) -> Option<&mut dyn DirectFdBackend> {
     None
   }
 
-  /// Returns an unused (never opened or already closed) direct descriptor slot
-  /// to the caller-managed pool.
   #[inline]
-  fn release_fixed_slot(&mut self, _slot: u32) {}
-
-  /// Schedules an asynchronous fire-and-forget direct close of `slot`,
-  /// returning it to the pool once closed (if caller-managed).
-  #[inline]
-  fn close_fixed_slot(&mut self, _slot: u32) {}
-
-  /// Ensures at least `len` contiguous chain submissions can be enqueued
-  /// without flushing mid-chain. Returns `false` if the backend cannot
-  /// accommodate `len` submissions in one chain.
-  #[inline]
-  fn reserve_chain(&mut self, _len: usize) -> bool {
-    true
+  fn chains(&mut self) -> Option<&mut dyn ChainBackend> {
+    None
   }
 
-  /// Like [`start`](Self::start), with optional [`SubmitHints`] for direct
-  /// descriptors and operation chaining.
   #[inline]
-  fn start_hinted(
-    &mut self,
-    op: Queued<'_>,
-    hints: SubmitHints,
-    step_arena: &mut Arena,
-    done: &mut Done<'_>,
-  ) -> Started {
-    let _ = hints;
-    self.start(op, step_arena, done)
+  fn multishot(&mut self) -> Option<&mut dyn MultishotBackend> {
+    None
   }
 }
 
@@ -813,60 +820,18 @@ impl<B: IoBackend + ?Sized, A: Allocator> IoBackend for Box<B, A> {
   }
 
   #[inline]
-  fn supports_direct_fds(&self) -> bool {
-    (**self).supports_direct_fds()
+  fn direct_fds(&mut self) -> Option<&mut dyn DirectFdBackend> {
+    (**self).direct_fds()
   }
 
   #[inline]
-  fn supports_chains(&self) -> bool {
-    (**self).supports_chains()
+  fn chains(&mut self) -> Option<&mut dyn ChainBackend> {
+    (**self).chains()
   }
 
   #[inline]
-  fn can_link_op(
-    &self,
-    kind: ChainOpKind,
-    link: LinkFlag,
-    has_next: bool,
-    uses_direct: bool,
-  ) -> bool {
-    (**self).can_link_op(kind, link, has_next, uses_direct)
-  }
-
-  #[inline]
-  fn supports_multishot_accept(&self) -> bool {
-    (**self).supports_multishot_accept()
-  }
-
-  #[inline]
-  fn alloc_fixed_slot(&mut self) -> Option<u32> {
-    (**self).alloc_fixed_slot()
-  }
-
-  #[inline]
-  fn release_fixed_slot(&mut self, slot: u32) {
-    (**self).release_fixed_slot(slot)
-  }
-
-  #[inline]
-  fn close_fixed_slot(&mut self, slot: u32) {
-    (**self).close_fixed_slot(slot)
-  }
-
-  #[inline]
-  fn reserve_chain(&mut self, len: usize) -> bool {
-    (**self).reserve_chain(len)
-  }
-
-  #[inline]
-  fn start_hinted(
-    &mut self,
-    op: Queued<'_>,
-    hints: SubmitHints,
-    step_arena: &mut Arena,
-    done: &mut Done<'_>,
-  ) -> Started {
-    (**self).start_hinted(op, hints, step_arena, done)
+  fn multishot(&mut self) -> Option<&mut dyn MultishotBackend> {
+    (**self).multishot()
   }
 }
 
@@ -1034,21 +999,116 @@ impl<B: IoBackend> Tracked<B> {
     keep: Keep,
     attempted: bool,
   ) {
-    let slot = self.claim(id);
-    self.start_with_hints(slot, op, SubmitHints::default(), keep, attempted);
+    let mut op = op.into_op();
+    self.start_with(id, keep, |backend, key, id, arena, done| {
+      let queued = Queued { key, id, op: &mut op, attempted };
+      backend.start(queued, arena, done)
+    });
   }
 
   #[inline]
-  pub(crate) fn push_model_hinted(
+  pub(crate) fn push_create_direct(
     &mut self,
     id: u64,
     op: BorrowedOp<'_>,
-    hints: SubmitHints,
+    target_slot: FixedSlot,
     keep: Keep,
-    attempted: bool,
   ) {
-    let slot = self.claim(id);
-    self.start_with_hints(slot, op, hints, keep, attempted);
+    let mut op = op.into_op();
+    self.start_with(id, keep, |backend, key, id, arena, done| {
+      let Some(direct) = backend.direct_fds() else {
+        unreachable!("DirectFdBackend unavailable for create_direct");
+      };
+      let queued = Queued { key, id, op: &mut op, attempted: false };
+      direct.start_create(queued, target_slot, arena, done)
+    });
+  }
+
+  #[inline]
+  pub(crate) fn push_close_direct(
+    &mut self,
+    id: u64,
+    slot: FixedSlot,
+    keep: Keep,
+  ) {
+    self.start_with(id, keep, |backend, key, id, _arena, done| {
+      let Some(direct) = backend.direct_fds() else {
+        unreachable!("DirectFdBackend unavailable for close_direct");
+      };
+      direct.start_close(PendingOp { key, id }, slot, done)
+    });
+  }
+
+  #[inline]
+  pub(crate) fn push_chained(
+    &mut self,
+    id: u64,
+    op: BorrowedOp<'_>,
+    edge: ChainEdge,
+    keep: Keep,
+  ) {
+    let mut op = op.into_op();
+    self.start_with(id, keep, |backend, key, id, arena, done| {
+      let Some(chains) = backend.chains() else {
+        unreachable!("ChainBackend unavailable for start_chained");
+      };
+      let queued = Queued { key, id, op: &mut op, attempted: false };
+      chains.start_chained(queued, edge, arena, done)
+    });
+  }
+
+  #[inline]
+  pub(crate) fn push_link_timeout(
+    &mut self,
+    id: u64,
+    duration: Duration,
+    link: LinkFlag,
+    keep: Keep,
+  ) {
+    self.start_with(id, keep, |backend, key, id, arena, done| {
+      let Some(chains) = backend.chains() else {
+        unreachable!("ChainBackend unavailable for start_link_timeout");
+      };
+      chains.start_link_timeout(
+        PendingOp { key, id },
+        duration,
+        link,
+        arena,
+        done,
+      )
+    });
+  }
+
+  #[inline]
+  pub(crate) fn push_chain_close_direct(
+    &mut self,
+    id: u64,
+    slot: FixedSlot,
+    link: LinkFlag,
+    keep: Keep,
+  ) {
+    self.start_with(id, keep, |backend, key, id, _arena, done| {
+      let Some(chains) = backend.chains() else {
+        unreachable!("ChainBackend unavailable for start_close_direct");
+      };
+      chains.start_close_direct(PendingOp { key, id }, slot, link, done)
+    });
+  }
+
+  #[inline]
+  pub(crate) fn push_accept_multi(
+    &mut self,
+    id: u64,
+    fd: OpFd,
+    direct: bool,
+    keep: Keep,
+  ) {
+    self.start_with(id, keep, |backend, key, id, _arena, done| {
+      let Some(multishot) = backend.multishot() else {
+        unreachable!("MultishotBackend unavailable for accept_multi");
+      };
+      multishot.start_accept_multi(PendingOp { key, id }, fd, direct, done)
+    });
   }
 
   /// Offers the backend an operation before it has a place here. Returns
@@ -1082,43 +1142,24 @@ impl<B: IoBackend> Tracked<B> {
     slot
   }
 
-  /// Hands the backend the operation of a slot that was just claimed.
   #[inline]
-  fn start_with_hints(
-    &mut self,
-    slot: usize,
-    op: BorrowedOp<'_>,
-    hints: SubmitHints,
-    keep: Keep,
-    attempted: bool,
-  ) {
+  fn start_with<F>(&mut self, id: u64, keep: Keep, f: F)
+  where
+    F: FnOnce(&mut B, OpKey, u64, &mut Arena, &mut Done<'_>) -> Started,
+  {
+    let slot = self.claim(id);
     let Self { backend, entries, arenas, ready, live, cap, alloc: _ } = self;
     let entry = &mut entries[slot];
-    // Paired with `claim`: the slot holds no operation in flight.
     assert!(entry.keep.is_none());
     *live += 1;
     assert!(*live <= *cap, "IoBackend: more operations in flight than room");
     entry.generation = entry.generation.wrapping_add(1);
-    // From here on it is the backend's, unless the backend refuses it. One
-    // the backend panics on stays that way: its memory is kept.
     entry.keep = Some(keep);
     let key = OpKey::new(slot as u32, entry.generation);
-    let id = entry.id;
-    // Moved, not cloned: the operation was built for this push. What the
-    // backend does not take goes when this returns, with the resources it
-    // holds.
-    let mut op = op.into_op();
-    let queued = Queued { key, id, op: &mut op, attempted };
     let mut done = Done { entries: &mut entries[..], ready, live };
-    let started = if hints.is_plain() {
-      backend.start(queued, &mut arenas[slot], &mut done)
-    } else {
-      backend.start_hinted(queued, hints, &mut arenas[slot], &mut done)
-    };
+    let started = f(backend, key, id, &mut arenas[slot], &mut done);
     if let Outcome::Refused(result) = started.0 {
-      // The backend never had the key, so it cannot have reported it.
       done.report(key, result, false);
-      // So this report is the one `take_started` finds.
       assert!(entries[slot].keep.is_none());
       assert_eq!(ready.last().map(OpCompleted::registration_id), Some(id));
     }
@@ -1156,12 +1197,16 @@ impl<B: IoBackend> Tracked<B> {
   /// If as many operations as the capacity are in flight already, or the
   /// slot of `id` holds one of them.
   pub unsafe fn push(&mut self, id: u64, op: BorrowedOp<'_>) {
-    // Checked first: the arena of a slot that is in use holds what the
-    // backend lowered for the operation there.
-    let slot = self.claim(id);
+    let slot = self.slot_of(id);
+    assert!(
+      self.entries[slot].keep.is_none(),
+      "IoBackend: pushed operation {id} while operation {} is still in flight \
+       in its slot",
+      self.entries[slot].id
+    );
     self.arenas[slot].reset();
     let keep = Keep::new_in(self.alloc.clone());
-    self.start_with_hints(slot, op, SubmitHints::default(), keep, false);
+    self.push_model(id, op, keep, false);
   }
 
   /// Asks for operation `id` to finish early.
@@ -1496,31 +1541,92 @@ mod tests {
     assert_eq!(state.keys().collect::<Vec<_>>(), [keys[1], keys[2]]);
   }
 
-  #[test]
-  fn submit_hints_is_plain_checks_every_field() {
-    assert!(SubmitHints::default().is_plain());
-    assert!(
-      !SubmitHints { fixed_fd: Some(0), ..Default::default() }.is_plain()
-    );
-    assert!(
-      !SubmitHints { target_slot: Some(0), ..Default::default() }.is_plain()
-    );
-    assert!(
-      !SubmitHints { link: LinkFlag::Soft, ..Default::default() }.is_plain()
-    );
-    assert!(
-      !SubmitHints { link: LinkFlag::Hard, ..Default::default() }.is_plain()
-    );
-    assert!(!SubmitHints { chained: true, ..Default::default() }.is_plain());
-  }
-
   struct Caps {
     direct: bool,
     chains: bool,
     multishot: bool,
-    slot: Option<u32>,
+    slot: Option<FixedSlot>,
     reserve: bool,
-    log: std::rc::Rc<std::cell::RefCell<(Vec<u32>, Vec<u32>)>>,
+    log: std::rc::Rc<std::cell::RefCell<(Vec<FixedSlot>, Vec<FixedSlot>)>>,
+  }
+
+  impl DirectFdBackend for Caps {
+    fn alloc_slot(&mut self) -> Option<FixedSlot> {
+      self.slot
+    }
+    fn release_slot(&mut self, slot: FixedSlot) {
+      self.log.borrow_mut().0.push(slot);
+    }
+    fn schedule_close(&mut self, slot: FixedSlot) {
+      self.log.borrow_mut().1.push(slot);
+    }
+    fn start_create(
+      &mut self,
+      op: Queued<'_>,
+      _: FixedSlot,
+      _: &mut Arena,
+      _: &mut Done<'_>,
+    ) -> Started {
+      op.begin().0
+    }
+    fn start_close(
+      &mut self,
+      pending: PendingOp,
+      _: FixedSlot,
+      _: &mut Done<'_>,
+    ) -> Started {
+      pending.begin().0
+    }
+  }
+
+  impl ChainBackend for Caps {
+    fn prepare_chain(&mut self, _: &[ChainStepDesc]) -> bool {
+      self.reserve
+    }
+    fn start_chained(
+      &mut self,
+      op: Queued<'_>,
+      _: ChainEdge,
+      _: &mut Arena,
+      _: &mut Done<'_>,
+    ) -> Started {
+      op.begin().0
+    }
+    fn start_link_timeout(
+      &mut self,
+      pending: PendingOp,
+      _: Duration,
+      _: LinkFlag,
+      _: &mut Arena,
+      _: &mut Done<'_>,
+    ) -> Started {
+      pending.begin().0
+    }
+    fn start_close_direct(
+      &mut self,
+      pending: PendingOp,
+      _: FixedSlot,
+      _: LinkFlag,
+      _: &mut Done<'_>,
+    ) -> Started {
+      pending.begin().0
+    }
+    fn abort_chain(&mut self) {}
+  }
+
+  impl MultishotBackend for Caps {
+    fn supports_accept(&mut self, _: bool) -> bool {
+      self.multishot
+    }
+    fn start_accept_multi(
+      &mut self,
+      pending: PendingOp,
+      _: OpFd,
+      _: bool,
+      _: &mut Done<'_>,
+    ) -> Started {
+      pending.begin().0
+    }
   }
 
   impl IoBackend for Caps {
@@ -1546,64 +1652,48 @@ mod tests {
     ) -> io::Result<()> {
       Ok(())
     }
-    fn supports_direct_fds(&self) -> bool {
-      self.direct
+    fn direct_fds(&mut self) -> Option<&mut dyn DirectFdBackend> {
+      self.direct.then_some(self)
     }
-    fn supports_chains(&self) -> bool {
-      self.chains
+    fn chains(&mut self) -> Option<&mut dyn ChainBackend> {
+      self.chains.then_some(self)
     }
-    fn supports_multishot_accept(&self) -> bool {
-      self.multishot
-    }
-    fn alloc_fixed_slot(&mut self) -> Option<u32> {
-      self.slot
-    }
-    fn release_fixed_slot(&mut self, slot: u32) {
-      self.log.borrow_mut().0.push(slot);
-    }
-    fn close_fixed_slot(&mut self, slot: u32) {
-      self.log.borrow_mut().1.push(slot);
-    }
-    fn reserve_chain(&mut self, _: usize) -> bool {
-      self.reserve
+    fn multishot(&mut self) -> Option<&mut dyn MultishotBackend> {
+      self.multishot.then_some(self)
     }
   }
 
   #[test]
   fn default_and_boxed_backend_capabilities_forward_accurately() {
     let mut default_backend = Fussy::default();
-    assert!(!default_backend.supports_direct_fds());
-    assert!(!default_backend.supports_chains());
-    assert!(!default_backend.can_link_op(
-      ChainOpKind::Io,
-      LinkFlag::Soft,
-      true,
-      false
-    ));
-    assert!(!default_backend.supports_multishot_accept());
-    assert_eq!(default_backend.alloc_fixed_slot(), None);
-    assert!(default_backend.reserve_chain(4));
+    assert!(default_backend.direct_fds().is_none());
+    assert!(default_backend.chains().is_none());
+    assert!(default_backend.multishot().is_none());
 
+    // SAFETY: test slot index for capability forwarding check.
+    let slot7 = unsafe { FixedSlot::from_raw(7) };
+    // SAFETY: test slot index for capability forwarding check.
+    let slot9 = unsafe { FixedSlot::from_raw(9) };
     let log =
       std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
     let mut boxed_on: Box<dyn IoBackend> = Box::new(Caps {
       direct: true,
       chains: true,
       multishot: true,
-      slot: Some(7),
+      slot: Some(slot7),
       reserve: true,
       log: log.clone(),
     });
-    assert!(boxed_on.supports_direct_fds());
-    assert!(boxed_on.supports_chains());
-    assert!(boxed_on.can_link_op(ChainOpKind::Io, LinkFlag::Soft, true, false));
-    assert!(boxed_on.supports_multishot_accept());
-    assert_eq!(boxed_on.alloc_fixed_slot(), Some(7));
-    assert!(boxed_on.reserve_chain(3));
-    boxed_on.release_fixed_slot(7);
-    boxed_on.close_fixed_slot(9);
-    assert_eq!(log.borrow().0, vec![7]);
-    assert_eq!(log.borrow().1, vec![9]);
+    {
+      let direct = boxed_on.direct_fds().unwrap();
+      assert_eq!(direct.alloc_slot(), Some(slot7));
+      direct.release_slot(slot7);
+      direct.schedule_close(slot9);
+    }
+    assert!(boxed_on.chains().unwrap().prepare_chain(&[]));
+    assert!(boxed_on.multishot().unwrap().supports_accept(true));
+    assert_eq!(log.borrow().0, vec![slot7]);
+    assert_eq!(log.borrow().1, vec![slot9]);
 
     let mut boxed_off: Box<dyn IoBackend> = Box::new(Caps {
       direct: false,
@@ -1613,17 +1703,9 @@ mod tests {
       reserve: false,
       log,
     });
-    assert!(!boxed_off.supports_direct_fds());
-    assert!(!boxed_off.supports_chains());
-    assert!(!boxed_off.can_link_op(
-      ChainOpKind::Io,
-      LinkFlag::Soft,
-      true,
-      false
-    ));
-    assert!(!boxed_off.supports_multishot_accept());
-    assert_eq!(boxed_off.alloc_fixed_slot(), None);
-    assert!(!boxed_off.reserve_chain(3));
+    assert!(boxed_off.direct_fds().is_none());
+    assert!(boxed_off.chains().is_none());
+    assert!(boxed_off.multishot().is_none());
   }
 
   #[test]

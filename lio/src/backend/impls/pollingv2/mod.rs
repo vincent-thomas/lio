@@ -41,8 +41,8 @@ use crate::backend::{
   impls::unix_ops,
   impls::unix_stat::{file_stat_from_raw, file_type_from_dirent_dtype},
   op::{
-    DirEntryRef, MsgRecv, MsgSend, Op, ReadDirResult, RecvFlags, SendFlags,
-    WriteFlags, is_valid_file_offset, is_valid_file_time,
+    DirEntryRef, MsgRecv, MsgSend, Op, OpFd, ReadDirResult, RecvFlags,
+    SendFlags, WriteFlags, is_valid_file_offset, is_valid_file_time,
   },
 };
 mod fd_map;
@@ -578,7 +578,7 @@ impl Poller {
 
   /// Resets speculative read backoff once a probe succeeds.
   fn reset_read_backoff(&mut self, op: &Op) {
-    if let Op::Recv { fd, .. } = op
+    if let Op::Recv { fd: OpFd::Os(fd), .. } = op
       && let Some(registration) = self.registrations.get_mut(&fd.as_raw_fd())
       && registration.is_for(fd)
     {
@@ -1100,15 +1100,22 @@ impl Poller {
     }
   }
 
-  /// The descriptor `op` waits on, and for what, if it is one that waits.
+  #[inline]
+  fn os_fd(fd: &OpFd) -> RawFd {
+    let Some(res) = fd.as_os() else {
+      unreachable!("direct descriptors are rejected by validate_op");
+    };
+    res.as_raw_fd()
+  }
+
   fn waits_on(op: &Op) -> Option<(&Resource, Interest)> {
     match op {
-      Op::Read { fd, .. } => Some((fd, Interest::READ)),
-      Op::Write { fd, .. } => Some((fd, Interest::WRITE)),
-      Op::Recv { fd, .. } => Some((fd, Interest::READ)),
-      Op::Send { fd, .. } => Some((fd, Interest::WRITE)),
-      Op::Accept { fd, .. } => Some((fd, Interest::READ)),
-      Op::Connect { fd, .. } => Some((fd, Interest::WRITE)),
+      Op::Read { fd, .. } => Some((fd.as_os()?, Interest::READ)),
+      Op::Write { fd, .. } => Some((fd.as_os()?, Interest::WRITE)),
+      Op::Recv { fd, .. } => Some((fd.as_os()?, Interest::READ)),
+      Op::Send { fd, .. } => Some((fd.as_os()?, Interest::WRITE)),
+      Op::Accept { fd, .. } => Some((fd.as_os()?, Interest::READ)),
+      Op::Connect { fd, .. } => Some((fd.as_os()?, Interest::WRITE)),
       Op::Socket { .. } => None,
       Op::Bind { .. } => None,
       Op::Listen { .. } => None,
@@ -1127,22 +1134,16 @@ impl Poller {
       Op::GetCwd { .. } => None,
       #[cfg(unix)]
       Op::Spawn { .. } => None,
-      Op::CloseDirect { .. }
-      | Op::LinkTimeout { .. }
-      | Op::AcceptMulti { .. }
-      | Op::Nop => None,
+      Op::Nop => None,
     }
   }
 
   fn should_complete_immediately(op: &crate::backend::op::Op) -> bool {
     let fd = match op {
-      // Only a file that can be sought takes an offset: a pipe or a
-      // socket fails with `ESPIPE`, without waiting. That saves asking
-      // what the descriptor is.
       Op::Read { offset: Some(_), .. } | Op::Write { offset: Some(_), .. } => {
         return true;
       }
-      Op::Read { fd, .. } | Op::Write { fd, .. } => fd.as_raw_fd(),
+      Op::Read { fd, .. } | Op::Write { fd, .. } => Self::os_fd(fd),
       Op::Socket { .. } => return true,
       Op::Bind { .. } => return true,
       Op::Listen { .. } => return true,
@@ -1161,9 +1162,6 @@ impl Poller {
       Op::GetCwd { .. } => return true,
       #[cfg(unix)]
       Op::Spawn { .. } => return true,
-      Op::CloseDirect { .. }
-      | Op::LinkTimeout { .. }
-      | Op::AcceptMulti { .. } => return true,
       _ => return false,
     };
 
@@ -1209,6 +1207,9 @@ impl Poller {
 
   /// Validate malformed ops that should fail immediately without readiness registration.
   fn validate_op(op: &crate::backend::op::Op) -> Option<isize> {
+    if op.has_direct_fd() {
+      return Some(-(libc::ENOTSUP as isize));
+    }
     match op {
       Op::Read { offset, .. } | Op::Write { offset, .. }
         if !is_valid_file_offset(*offset) =>
@@ -1244,7 +1245,13 @@ impl Poller {
   #[inline]
   fn at_offset_now(op: &Op) -> Option<isize> {
     match op {
-      Op::Read { fd, iovecs, iov_count: 1, offset: Some(offset), flags: _ } => {
+      Op::Read {
+        fd: OpFd::Os(fd),
+        iovecs,
+        iov_count: 1,
+        offset: Some(offset),
+        flags: _,
+      } => {
         let offset = Self::seek_offset(*offset)?;
         // SAFETY: the op's one region stays live until this call returns.
         let region = unsafe { iovecs.as_ref() };
@@ -1255,9 +1262,13 @@ impl Poller {
           offset
         )))
       }
-      Op::Write { fd, iovecs, iov_count: 1, offset: Some(offset), flags }
-        if flags.is_empty() =>
-      {
+      Op::Write {
+        fd: OpFd::Os(fd),
+        iovecs,
+        iov_count: 1,
+        offset: Some(offset),
+        flags,
+      } if flags.is_empty() => {
         let offset = Self::seek_offset(*offset)?;
         // SAFETY: as above.
         let region = unsafe { iovecs.as_ref() };
@@ -1313,27 +1324,20 @@ impl Poller {
         // returns.
         let buf = unsafe { msg.bufs.as_ref() };
         let os_flags = crate::backend::native::send_flags(*flags);
+        let raw = Self::os_fd(fd);
         let result = match msg.to {
-          None => {
-            Self::send_one(fd.as_raw_fd(), buf.ptr.as_ptr(), buf.len, os_flags)
+          None => Self::send_one(raw, buf.ptr.as_ptr(), buf.len, os_flags),
+          Some(to) => {
+            Self::sendto_one(raw, buf.ptr.as_ptr(), buf.len, os_flags, to)
           }
-          Some(to) => Self::sendto_one(
-            fd.as_raw_fd(),
-            buf.ptr.as_ptr(),
-            buf.len,
-            os_flags,
-            to,
-          ),
         };
         return match result {
           Some(result) => Now::Done(result),
           None => Now::NotReady,
         };
       }
-      // A send that does not wait may stop short where a blocking socket
-      // would go on, so a blocking one is left to wait for room.
       Op::Send { fd, .. } => {
-        let flags = syscall!(raw fcntl(fd.as_raw_fd(), libc::F_GETFL));
+        let flags = syscall!(raw fcntl(Self::os_fd(fd), libc::F_GETFL));
         if flags < 0 || flags & libc::O_NONBLOCK as isize == 0 {
           return Now::Untried;
         }
@@ -1465,7 +1469,12 @@ impl Poller {
       }
       Op::GetCwd { out } => unix_ops::getcwd(*out),
       Op::Spawn { spec } => unix_ops::spawn(spec),
-      Op::Ftruncate { fd, len } => unix_ops::ftruncate(fd, *len),
+      Op::Ftruncate { fd, len } => {
+        let Some(fd) = fd.as_os() else {
+          unreachable!("direct descriptors are rejected by validate_op");
+        };
+        unix_ops::ftruncate(fd, *len)
+      }
       Op::SetTimes { target, accessed, modified } => {
         unix_ops::set_times(target, *accessed, *modified)
       }
@@ -1483,34 +1492,32 @@ impl Poller {
       // One region, the common case, is a plain read: no array of regions
       // to build, and a cheaper call than the vectored one.
       Op::Read { fd, iovecs, iov_count: 1, offset, flags: _ } => {
-        Self::exec_read_one(fd.as_raw_fd(), *iovecs, *offset)
+        Self::exec_read_one(Self::os_fd(fd), *iovecs, *offset)
       }
       Op::Read { fd, iovecs, iov_count, offset, flags: _ } => {
-        Self::exec_read_vectored(fd.as_raw_fd(), *iovecs, *iov_count, *offset)
+        Self::exec_read_vectored(Self::os_fd(fd), *iovecs, *iov_count, *offset)
       }
       Op::Write { fd, iovecs, iov_count: 1, offset, flags } => {
-        Self::exec_write_one(fd.as_raw_fd(), *iovecs, *offset, *flags)
+        Self::exec_write_one(Self::os_fd(fd), *iovecs, *offset, *flags)
       }
       Op::Write { fd, iovecs, iov_count, offset, flags } => {
-        let fd = fd.as_raw_fd();
+        let fd = Self::os_fd(fd);
         Self::exec_write_vectored(fd, *iovecs, *iov_count, *offset, *flags)
       }
-      // One buffer and no address to report, the common case, is a plain
-      // receive: no message header to build, and a cheaper call.
       Op::Recv { fd, msg, flags } if Self::recv_is_plain(msg) => {
-        Self::exec_recv_one(fd.as_raw_fd(), msg, *flags, socket_flags)
+        Self::exec_recv_one(Self::os_fd(fd), msg, *flags, socket_flags)
       }
       Op::Recv { fd, msg, flags } => {
-        Self::exec_recv_msg(fd.as_raw_fd(), msg, *flags, socket_flags)
+        Self::exec_recv_msg(Self::os_fd(fd), msg, *flags, socket_flags)
       }
       Op::Send { fd, msg, flags } if Self::send_is_plain(msg) => {
-        Self::exec_send_one(fd.as_raw_fd(), msg, *flags, socket_flags)
+        Self::exec_send_one(Self::os_fd(fd), msg, *flags, socket_flags)
       }
       Op::Send { fd, msg, flags } => {
-        Self::exec_send_msg(fd.as_raw_fd(), msg, *flags, socket_flags)
+        Self::exec_send_msg(Self::os_fd(fd), msg, *flags, socket_flags)
       }
-      Op::Accept { fd, addr } => Self::exec_accept(fd.as_raw_fd(), *addr),
-      Op::Connect { fd, .. } => Self::exec_connect(fd.as_raw_fd()),
+      Op::Accept { fd, addr } => Self::exec_accept(Self::os_fd(fd), *addr),
+      Op::Connect { fd, .. } => Self::exec_connect(Self::os_fd(fd)),
       Op::OpenAt { dir_fd, path, flags, mode } => {
         Self::exec_open_at(dir_fd.as_raw_fd(), path, *flags, *mode)
       }
@@ -1518,17 +1525,14 @@ impl Poller {
       Op::Socket { domain, ty, proto } => {
         Self::exec_socket(*domain, *ty, *proto)
       }
-      Op::Bind { fd, addr } => Self::exec_bind(fd.as_raw_fd(), addr),
+      Op::Bind { fd, addr } => Self::exec_bind(Self::os_fd(fd), addr),
       Op::Listen { fd, backlog } => {
-        syscall!(raw listen(fd.as_raw_fd(), *backlog))
+        syscall!(raw listen(Self::os_fd(fd), *backlog))
       }
-      Op::Shutdown { fd, how } => Self::exec_shutdown(fd.as_raw_fd(), *how),
+      Op::Shutdown { fd, how } => Self::exec_shutdown(Self::os_fd(fd), *how),
       Op::Fsync { fd, data_only } => {
-        Self::exec_fsync(fd.as_raw_fd(), *data_only)
+        Self::exec_fsync(Self::os_fd(fd), *data_only)
       }
-      Op::CloseDirect { .. }
-      | Op::LinkTimeout { .. }
-      | Op::AcceptMulti { .. } => -(libc::ENOTSUP as isize),
       Op::Nop => 0,
       _ => unreachable!("filesystem op handled by exec_fs_op"),
     }
@@ -2007,7 +2011,7 @@ impl IoBackend for Poller {
         return started;
       };
       let result = syscall!(raw connect(
-        fd.as_raw_fd(),
+        Self::os_fd(fd),
         (&storage as *const libc::sockaddr_storage).cast(),
         len,
       ));

@@ -18,7 +18,9 @@ use std::ptr::NonNull;
 use std::task::Waker;
 
 use crate::alloc::Arena;
-use crate::api::op::{Action, Completion, CompletionFlags};
+use crate::api::op::{
+  Action, ChainOp, Completion, CompletionFlags, DirectOp, MultishotOp,
+};
 use crate::buf::IOV_COUNT_MAX;
 use crate::model::{Cx, Drive, Turn};
 
@@ -27,6 +29,12 @@ use crate::model::{Cx, Drive, Turn};
 /// Pointers in the action borrow that memory. The driver keeps it in place,
 /// untouched, until the backend has finished the submission.
 pub(crate) type ActionFn<S> = for<'a> fn(&'a mut S) -> Action<'a>;
+
+pub(crate) type DirectOpFn<S> = for<'a> fn(&'a mut S) -> DirectOp<'a>;
+
+pub(crate) type ChainOpFn<S> = for<'a> fn(&'a mut S) -> ChainOp<'a>;
+
+pub(crate) type MultishotOpFn<S> = fn(&mut S) -> MultishotOp;
 
 /// Reads an operation's result out of its memory, given what the backend
 /// reported for the action [`ActionFn`] built from that same memory.
@@ -38,10 +46,20 @@ pub(crate) type CompleteFn<S, Out> = fn(&mut S, Completion) -> Out;
 pub(crate) type LendFn<S, R> =
   for<'a> fn(&'a mut S, &'a mut Regions<R>) -> Action<'a>;
 
+pub(crate) type ChainLendFn<S, R> =
+  for<'a> fn(&'a mut S, &'a mut Regions<R>) -> ChainOp<'a>;
+
 /// Reads the result of an operation that lent a buffer, given the regions
 /// its [`LendFn`] lent.
 pub(crate) type ReturnFn<S, R, Out> =
   fn(&mut S, &Regions<R>, Completion) -> Out;
+
+pub(crate) trait SubmitTarget {
+  fn submit_action(&mut self, action: Action<'_>);
+  fn submit_direct(&mut self, op: DirectOp<'_>);
+  fn submit_chain(&mut self, op: ChainOp<'_>);
+  fn submit_multishot(&mut self, op: MultishotOp);
+}
 
 /// The regions of a buffer that are lent to the backend, in the form `R`
 /// the backend takes them in.
@@ -123,9 +141,7 @@ impl<R> Regions<R> {
   }
 }
 
-/// Calls the closure with an operation's action, for any lifetime of that
-/// action.
-type WithActionFn = fn(*mut (), &mut dyn for<'a> FnMut(Action<'a>));
+type SubmitFn = fn(*mut (), &mut dyn SubmitTarget);
 
 // ============================================================================
 // The model a slot runs
@@ -238,21 +254,21 @@ impl RawTask {
 /// `result` comes first so that a ticket, which knows `Out` but not `S`, can
 /// reach it through a pointer to this.
 #[repr(C)]
-struct OpPayload<S, Out> {
+struct OpPayload<S, Out, Build> {
   result: Option<Out>,
   state: Option<S>,
-  action: ActionFn<S>,
+  build: Build,
   complete: CompleteFn<S, Out>,
 }
 
 /// The memory of an operation that lends a buffer: as [`OpPayload`], with
 /// the regions it lends.
 #[repr(C)]
-struct LendingPayload<S, R, Out> {
+struct LendingPayload<S, R, Out, Build> {
   result: Option<Out>,
   state: Option<S>,
   regions: Regions<R>,
-  action: LendFn<S, R>,
+  build: Build,
   complete: ReturnFn<S, R, Out>,
 }
 
@@ -280,7 +296,7 @@ struct OpCell {
   /// The slot of the model to poll when the result is in.
   waiter: u64,
   payload: *mut (),
-  with_action_fn: WithActionFn,
+  submit_fn: SubmitFn,
   complete_fn: fn(*mut (), Completion, bool),
   drop_fn: fn(*mut ()),
 }
@@ -351,7 +367,7 @@ pub struct Registration {
   cell: OpCell,
 }
 
-fn no_action(_: *mut (), _: &mut dyn for<'a> FnMut(Action<'a>)) {}
+fn no_submit(_: *mut (), _: &mut dyn SubmitTarget) {}
 fn no_completion(_: *mut (), _: Completion, _: bool) {}
 fn no_drop(_: *mut ()) {}
 
@@ -368,7 +384,7 @@ impl Registration {
         seq: 0,
         waiter: 0,
         payload: std::ptr::null_mut(),
-        with_action_fn: no_action,
+        submit_fn: no_submit,
         complete_fn: no_completion,
         drop_fn: no_drop,
       },
@@ -716,18 +732,88 @@ impl Registration {
     complete: CompleteFn<S, Out>,
     waiter: u64,
   ) -> u64 {
-    let payload: &mut OpPayload<S, Out> = arena.alloc_with(|| OpPayload {
-      result: None,
-      state: Some(state),
+    self.start_op_with(
+      arena,
+      state,
       action,
       complete,
+      waiter,
+      Self::submit_action_impl::<S, Out>,
+    )
+  }
+
+  pub(crate) fn start_direct_op<S: 'static, Out: 'static>(
+    &mut self,
+    arena: &mut Arena,
+    state: S,
+    build: DirectOpFn<S>,
+    complete: CompleteFn<S, Out>,
+    waiter: u64,
+  ) -> u64 {
+    self.start_op_with(
+      arena,
+      state,
+      build,
+      complete,
+      waiter,
+      Self::submit_direct_impl::<S, Out>,
+    )
+  }
+
+  pub(crate) fn start_chain_op<S: 'static, Out: 'static>(
+    &mut self,
+    arena: &mut Arena,
+    state: S,
+    build: ChainOpFn<S>,
+    complete: CompleteFn<S, Out>,
+    waiter: u64,
+  ) -> u64 {
+    self.start_op_with(
+      arena,
+      state,
+      build,
+      complete,
+      waiter,
+      Self::submit_chain_impl::<S, Out>,
+    )
+  }
+
+  pub(crate) fn start_multishot_op<S: 'static, Out: 'static>(
+    &mut self,
+    arena: &mut Arena,
+    state: S,
+    build: MultishotOpFn<S>,
+    complete: CompleteFn<S, Out>,
+    waiter: u64,
+  ) -> u64 {
+    self.start_op_with(
+      arena,
+      state,
+      build,
+      complete,
+      waiter,
+      Self::submit_multishot_impl::<S, Out>,
+    )
+  }
+
+  fn start_op_with<S: 'static, Out: 'static, Build: 'static>(
+    &mut self,
+    arena: &mut Arena,
+    state: S,
+    build: Build,
+    complete: CompleteFn<S, Out>,
+    waiter: u64,
+    submit_fn: SubmitFn,
+  ) -> u64 {
+    let payload: &mut OpPayload<S, Out, Build> = arena.alloc_with(|| {
+      OpPayload { result: None, state: Some(state), build, complete }
     });
     self.occupy(
-      (payload as *mut OpPayload<S, Out>).cast(),
+      (payload as *mut OpPayload<S, Out, Build>).cast(),
       waiter,
-      Self::with_action_impl::<S, Out>,
-      Self::complete_impl::<S, Out>,
-      Self::drop_op_impl::<S, Out>,
+      submit_fn,
+      Self::complete_impl::<S, Out, Build>,
+      Self::drop_op_impl::<S, Out, Build>,
     )
   }
 
@@ -743,26 +829,68 @@ impl Registration {
     complete: ReturnFn<S, R, Out>,
     waiter: u64,
   ) -> u64 {
+    self.start_lending_op_with(
+      arena,
+      state,
+      action,
+      complete,
+      waiter,
+      Self::lend_action_impl::<S, R, Out>,
+    )
+  }
+
+  pub(crate) fn start_chain_lending_op<S: 'static, R: 'static, Out: 'static>(
+    &mut self,
+    arena: &mut Arena,
+    state: S,
+    build: ChainLendFn<S, R>,
+    complete: ReturnFn<S, R, Out>,
+    waiter: u64,
+  ) -> u64 {
+    self.start_lending_op_with(
+      arena,
+      state,
+      build,
+      complete,
+      waiter,
+      Self::lend_chain_impl::<S, R, Out>,
+    )
+  }
+
+  fn start_lending_op_with<
+    S: 'static,
+    R: 'static,
+    Out: 'static,
+    Build: 'static,
+  >(
+    &mut self,
+    arena: &mut Arena,
+    state: S,
+    build: Build,
+    complete: ReturnFn<S, R, Out>,
+    waiter: u64,
+    submit_fn: SubmitFn,
+  ) -> u64 {
     let payload = arena
-      .alloc_layout(Layout::new::<LendingPayload<S, R, Out>>())
-      .cast::<LendingPayload<S, R, Out>>()
+      .alloc_layout(Layout::new::<LendingPayload<S, R, Out, Build>>())
+      .cast::<LendingPayload<S, R, Out, Build>>()
       .as_ptr();
     // SAFETY: `payload` is a fresh allocation with the layout of a
-    // `LendingPayload<S, R, Out>`. Every field is written here before
+    // `LendingPayload<S, R, Out, Build>`. Every field is written here before
     // anything reads it.
     unsafe {
       (&raw mut (*payload).result).write(None);
       (&raw mut (*payload).state).write(Some(state));
       Regions::init(&raw mut (*payload).regions);
-      (&raw mut (*payload).action).write(action);
+      (&raw mut (*payload).build).write(build);
       (&raw mut (*payload).complete).write(complete);
     }
     self.occupy(
       payload.cast(),
       waiter,
-      Self::lend_impl::<S, R, Out>,
-      Self::return_impl::<S, R, Out>,
-      Self::drop_lending_impl::<S, R, Out>,
+      submit_fn,
+      Self::return_impl::<S, R, Out, Build>,
+      Self::drop_lending_impl::<S, R, Out, Build>,
     )
   }
 
@@ -771,7 +899,7 @@ impl Registration {
     &mut self,
     payload: *mut (),
     waiter: u64,
-    with_action_fn: WithActionFn,
+    submit_fn: SubmitFn,
     complete_fn: fn(*mut (), Completion, bool),
     drop_fn: fn(*mut ()),
   ) -> u64 {
@@ -786,33 +914,51 @@ impl Registration {
     self.cell.cancelled = false;
     self.cell.waiter = waiter;
     self.cell.payload = payload;
-    self.cell.with_action_fn = with_action_fn;
+    self.cell.submit_fn = submit_fn;
     self.cell.complete_fn = complete_fn;
     self.cell.drop_fn = drop_fn;
     self.cell.seq
   }
 
-  fn lend_impl<S, R, Out>(
+  fn lend_action_impl<S, R, Out>(
     payload: *mut (),
-    f: &mut dyn for<'a> FnMut(Action<'a>),
+    target: &mut dyn SubmitTarget,
   ) {
-    // SAFETY: `payload` was created from a `LendingPayload<S, R, Out>` in
-    // `start_lending_op` and stays valid until the slot's next operation.
-    let payload = unsafe { &mut *payload.cast::<LendingPayload<S, R, Out>>() };
+    // SAFETY: `payload` was created from a `LendingPayload` in
+    // `start_lending_op_with` and stays valid until the slot's next operation.
+    let payload = unsafe {
+      &mut *payload.cast::<LendingPayload<S, R, Out, LendFn<S, R>>>()
+    };
     let Some(state) = payload.state.as_mut() else {
       unreachable!("an operation was submitted after it was completed");
     };
-    f((payload.action)(state, &mut payload.regions));
+    target.submit_action((payload.build)(state, &mut payload.regions));
   }
 
-  fn return_impl<S, R, Out>(
+  fn lend_chain_impl<S, R, Out>(
+    payload: *mut (),
+    target: &mut dyn SubmitTarget,
+  ) {
+    // SAFETY: `payload` was created from a `LendingPayload` in
+    // `start_lending_op_with` and stays valid until the slot's next operation.
+    let payload = unsafe {
+      &mut *payload.cast::<LendingPayload<S, R, Out, ChainLendFn<S, R>>>()
+    };
+    let Some(state) = payload.state.as_mut() else {
+      unreachable!("an operation was submitted after it was completed");
+    };
+    target.submit_chain((payload.build)(state, &mut payload.regions));
+  }
+
+  fn return_impl<S, R, Out, Build>(
     payload: *mut (),
     completion: Completion,
     keep: bool,
   ) {
-    // SAFETY: as in `lend_impl`. The operation is marked busy, so this is
-    // the only reference to its memory.
-    let payload = unsafe { &mut *payload.cast::<LendingPayload<S, R, Out>>() };
+    // SAFETY: as in `lend_action_impl`. The operation is marked busy, so this
+    // is the only reference to its memory.
+    let payload =
+      unsafe { &mut *payload.cast::<LendingPayload<S, R, Out, Build>>() };
     let Some(state) = payload.state.as_mut() else {
       unreachable!("an operation was completed twice");
     };
@@ -824,35 +970,79 @@ impl Registration {
     }
   }
 
-  fn drop_lending_impl<S, R, Out>(payload: *mut ()) {
-    // SAFETY: as in `lend_impl`. Taking both leaves nothing to drop twice.
-    // The regions are plain descriptions of memory and own nothing.
-    let payload = unsafe { &mut *payload.cast::<LendingPayload<S, R, Out>>() };
+  fn drop_lending_impl<S, R, Out, Build>(payload: *mut ()) {
+    // SAFETY: as in `lend_action_impl`. Taking both leaves nothing to drop
+    // twice. The regions are plain descriptions of memory and own nothing.
+    let payload =
+      unsafe { &mut *payload.cast::<LendingPayload<S, R, Out, Build>>() };
     payload.state = None;
     payload.result = None;
   }
 
-  fn with_action_impl<S, Out>(
+  fn submit_action_impl<S, Out>(
     payload: *mut (),
-    f: &mut dyn for<'a> FnMut(Action<'a>),
+    target: &mut dyn SubmitTarget,
   ) {
-    // SAFETY: `payload` was created from an `OpPayload<S, Out>` in
-    // `start_op` and stays valid until the slot's next operation.
-    let payload = unsafe { &mut *payload.cast::<OpPayload<S, Out>>() };
+    // SAFETY: `payload` was created from an `OpPayload` in `start_op_with`
+    // and stays valid until the slot's next operation.
+    let payload =
+      unsafe { &mut *payload.cast::<OpPayload<S, Out, ActionFn<S>>>() };
     let Some(state) = payload.state.as_mut() else {
       unreachable!("an operation was submitted after it was completed");
     };
-    f((payload.action)(state));
+    target.submit_action((payload.build)(state));
   }
 
-  fn complete_impl<S, Out>(
+  fn submit_direct_impl<S, Out>(
+    payload: *mut (),
+    target: &mut dyn SubmitTarget,
+  ) {
+    // SAFETY: `payload` was created from an `OpPayload` in `start_op_with`
+    // and stays valid until the slot's next operation.
+    let payload =
+      unsafe { &mut *payload.cast::<OpPayload<S, Out, DirectOpFn<S>>>() };
+    let Some(state) = payload.state.as_mut() else {
+      unreachable!("an operation was submitted after it was completed");
+    };
+    target.submit_direct((payload.build)(state));
+  }
+
+  fn submit_chain_impl<S, Out>(
+    payload: *mut (),
+    target: &mut dyn SubmitTarget,
+  ) {
+    // SAFETY: `payload` was created from an `OpPayload` in `start_op_with`
+    // and stays valid until the slot's next operation.
+    let payload =
+      unsafe { &mut *payload.cast::<OpPayload<S, Out, ChainOpFn<S>>>() };
+    let Some(state) = payload.state.as_mut() else {
+      unreachable!("an operation was submitted after it was completed");
+    };
+    target.submit_chain((payload.build)(state));
+  }
+
+  fn submit_multishot_impl<S, Out>(
+    payload: *mut (),
+    target: &mut dyn SubmitTarget,
+  ) {
+    // SAFETY: `payload` was created from an `OpPayload` in `start_op_with`
+    // and stays valid until the slot's next operation.
+    let payload =
+      unsafe { &mut *payload.cast::<OpPayload<S, Out, MultishotOpFn<S>>>() };
+    let Some(state) = payload.state.as_mut() else {
+      unreachable!("an operation was submitted after it was completed");
+    };
+    target.submit_multishot((payload.build)(state));
+  }
+
+  fn complete_impl<S, Out, Build>(
     payload: *mut (),
     completion: Completion,
     keep: bool,
   ) {
-    // SAFETY: as in `with_action_impl`. The operation is marked busy, so
+    // SAFETY: as in `submit_action_impl`. The operation is marked busy, so
     // this is the only reference to its memory.
-    let payload = unsafe { &mut *payload.cast::<OpPayload<S, Out>>() };
+    let payload = unsafe { &mut *payload.cast::<OpPayload<S, Out, Build>>() };
     let Some(state) = payload.state.as_mut() else {
       unreachable!("an operation was completed twice");
     };
@@ -867,25 +1057,22 @@ impl Registration {
     }
   }
 
-  fn drop_op_impl<S, Out>(payload: *mut ()) {
-    // SAFETY: as in `with_action_impl`. Taking both leaves nothing to drop
+  fn drop_op_impl<S, Out, Build>(payload: *mut ()) {
+    // SAFETY: as in `submit_action_impl`. Taking both leaves nothing to drop
     // twice.
-    let payload = unsafe { &mut *payload.cast::<OpPayload<S, Out>>() };
+    let payload = unsafe { &mut *payload.cast::<OpPayload<S, Out, Build>>() };
     payload.state = None;
     payload.result = None;
   }
 
-  /// Runs `f` on the operation's action while its memory is borrowed.
-  ///
-  /// The driver calls this once, when it submits the operation.
   #[inline]
-  pub(crate) fn with_action(&mut self, f: &mut dyn for<'a> FnMut(Action<'a>)) {
+  pub(crate) fn submit_to(&mut self, target: &mut dyn SubmitTarget) {
     assert_eq!(
       self.cell.stage,
       Stage::InFlight,
       "driver: submitted an operation that was not just started"
     );
-    (self.cell.with_action_fn)(self.cell.payload, f);
+    (self.cell.submit_fn)(self.cell.payload, target);
   }
 
   /// The operation could not be submitted: drops its memory and frees the
@@ -1083,17 +1270,22 @@ impl Registration {
       && self.task.as_ref().is_none_or(|task| task.finished && !task.held)
   }
 
-  /// The operation's action, with its borrow of the operation's memory
-  /// erased, for a test to inspect.
   #[cfg(test)]
   pub(crate) fn action(&mut self) -> Option<Action<'static>> {
-    let mut erased = None;
-    self.with_action(&mut |action| {
-      // SAFETY: tests inspect the action while this registration is alive
-      // and never submit it.
-      erased = Some(unsafe { action.erase_lifetime() });
-    });
-    erased
+    struct CaptureAction(Option<Action<'static>>);
+    impl SubmitTarget for CaptureAction {
+      fn submit_action(&mut self, action: Action<'_>) {
+        // SAFETY: tests inspect the action while this registration is alive
+        // and never submit it.
+        self.0 = Some(unsafe { action.erase_lifetime() });
+      }
+      fn submit_direct(&mut self, _: DirectOp<'_>) {}
+      fn submit_chain(&mut self, _: ChainOp<'_>) {}
+      fn submit_multishot(&mut self, _: MultishotOp) {}
+    }
+    let mut capture = CaptureAction(None);
+    self.submit_to(&mut capture);
+    capture.0
   }
 
   /// A slot holding one nop, in flight, whose memory holds `guard`.
@@ -1247,12 +1439,6 @@ mod tests {
   fn the_action_is_the_one_the_memory_builds() {
     let mut arena = Arena::new();
     let mut reg = Registration::nop_in(&mut arena, ());
-    let mut seen = 0;
-    reg.with_action(&mut |action| {
-      assert!(action.is_nop());
-      seen += 1;
-    });
-    assert_eq!(seen, 1);
     assert!(reg.action().is_some_and(|action| action.is_nop()));
   }
 

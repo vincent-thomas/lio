@@ -3,13 +3,17 @@ use crate::{
     AllocDeque, AllocHandle, AllocRc, AllocWeak, Arena, try_box_in,
     try_vec_with_capacity_in,
   },
-  api::op::{Action, Completion, CompletionFlags},
+  api::op::{
+    Action, ChainOp, Completion, CompletionFlags, DirectOp, MultishotOp,
+  },
   backend::{
     IoBackend, OpCompleted, Tracked,
     store::{Detached, OpStore},
   },
   model::{Cx, Drive, Turn},
-  registration::{Abandon, AfterPoll, Mail, RawTask, Registration, Task},
+  registration::{
+    Abandon, AfterPoll, Mail, RawTask, Registration, SubmitTarget, Task,
+  },
   time::TimeManager,
 };
 
@@ -228,6 +232,63 @@ where
     waiter: u64,
   ) -> u64 {
     self(reg, arena, waiter)
+  }
+}
+
+struct DriverSubmit<'a, F> {
+  io: &'a mut Tracked<Box<dyn IoBackend, AllocHandle>>,
+  time: &'a mut TimeManager,
+  id: u64,
+  keep: crate::backend::Keep,
+  attempted: bool,
+  on_dispatch: F,
+}
+
+impl<F: FnMut()> SubmitTarget for DriverSubmit<'_, F> {
+  fn submit_action(&mut self, action: Action<'_>) {
+    (self.on_dispatch)();
+    match action {
+      Action::Io(op) => {
+        self.io.push_model(self.id, op, self.keep.clone(), self.attempted)
+      }
+      Action::Sleep(duration) => self.time.schedule(self.id, duration),
+    }
+  }
+
+  fn submit_direct(&mut self, op: DirectOp<'_>) {
+    (self.on_dispatch)();
+    match op {
+      DirectOp::Create(op, slot) => {
+        self.io.push_create_direct(self.id, op, slot, self.keep.clone())
+      }
+      DirectOp::Close(slot) => {
+        self.io.push_close_direct(self.id, slot, self.keep.clone())
+      }
+    }
+  }
+
+  fn submit_chain(&mut self, op: ChainOp<'_>) {
+    (self.on_dispatch)();
+    match op {
+      ChainOp::Io(op, edge) => {
+        self.io.push_chained(self.id, op, edge, self.keep.clone())
+      }
+      ChainOp::LinkTimeout(duration, link) => {
+        self.io.push_link_timeout(self.id, duration, link, self.keep.clone())
+      }
+      ChainOp::CloseDirect(slot, link) => {
+        self.io.push_chain_close_direct(self.id, slot, link, self.keep.clone())
+      }
+    }
+  }
+
+  fn submit_multishot(&mut self, op: MultishotOp) {
+    (self.on_dispatch)();
+    match op {
+      MultishotOp::Accept { fd, direct } => {
+        self.io.push_accept_multi(self.id, fd, direct, self.keep.clone())
+      }
+    }
   }
 }
 
@@ -550,33 +611,41 @@ impl Lio {
 
   #[inline]
   pub(crate) fn supports_direct_fds(&self) -> bool {
-    self.inner.borrow().io.backend().supports_direct_fds()
+    self.inner.borrow_mut().io.backend_mut().direct_fds().is_some()
   }
 
   #[inline]
-  pub(crate) fn supports_chains(&self) -> bool {
-    self.inner.borrow().io.backend().supports_chains()
-  }
-
-  #[inline]
-  pub(crate) fn can_link_op(
+  pub(crate) fn prepare_chain(
     &self,
-    kind: crate::backend::ChainOpKind,
-    link: crate::backend::LinkFlag,
-    has_next: bool,
-    uses_direct: bool,
+    steps: &[crate::backend::ChainStepDesc],
   ) -> bool {
-    self.inner.borrow().io.backend().can_link_op(
-      kind,
-      link,
-      has_next,
-      uses_direct,
-    )
+    self
+      .inner
+      .borrow_mut()
+      .io
+      .backend_mut()
+      .chains()
+      .is_some_and(|chains| chains.prepare_chain(steps))
   }
 
   #[inline]
-  pub(crate) fn supports_multishot_accept(&self) -> bool {
-    self.inner.borrow().io.backend().supports_multishot_accept()
+  pub(crate) fn abort_chain(&self) {
+    if let Ok(mut inner) = self.inner.try_borrow_mut()
+      && let Some(chains) = inner.io.backend_mut().chains()
+    {
+      chains.abort_chain();
+    }
+  }
+
+  #[inline]
+  pub(crate) fn supports_multishot_accept(&self, direct: bool) -> bool {
+    self
+      .inner
+      .borrow_mut()
+      .io
+      .backend_mut()
+      .multishot()
+      .is_some_and(|ms| ms.supports_accept(direct))
   }
 
   #[inline]
@@ -586,27 +655,34 @@ impl Lio {
   }
 
   #[inline]
-  pub(crate) fn alloc_fixed_slot(&self) -> Option<u32> {
-    self.inner.borrow_mut().io.backend_mut().alloc_fixed_slot()
+  pub(crate) fn alloc_fixed_slot(
+    &self,
+  ) -> Option<crate::backend::op::FixedSlot> {
+    self
+      .inner
+      .borrow_mut()
+      .io
+      .backend_mut()
+      .direct_fds()
+      .and_then(|direct| direct.alloc_slot())
   }
 
   #[inline]
-  pub(crate) fn release_fixed_slot(&self, slot: u32) {
-    if let Ok(mut inner) = self.inner.try_borrow_mut() {
-      inner.io.backend_mut().release_fixed_slot(slot);
+  pub(crate) fn release_fixed_slot(&self, slot: crate::backend::op::FixedSlot) {
+    if let Ok(mut inner) = self.inner.try_borrow_mut()
+      && let Some(direct) = inner.io.backend_mut().direct_fds()
+    {
+      direct.release_slot(slot);
     }
   }
 
   #[inline]
-  pub(crate) fn close_fixed_slot(&self, slot: u32) {
-    if let Ok(mut inner) = self.inner.try_borrow_mut() {
-      inner.io.backend_mut().close_fixed_slot(slot);
+  pub(crate) fn close_fixed_slot(&self, slot: crate::backend::op::FixedSlot) {
+    if let Ok(mut inner) = self.inner.try_borrow_mut()
+      && let Some(direct) = inner.io.backend_mut().direct_fds()
+    {
+      direct.schedule_close(slot);
     }
-  }
-
-  #[inline]
-  pub(crate) fn reserve_chain(&self, len: usize) -> bool {
-    self.inner.borrow_mut().io.backend_mut().reserve_chain(len)
   }
 
   #[inline]
@@ -1401,19 +1477,20 @@ impl Lio {
       assert!(seq >= FIRST_OP, "driver: an operation was started as none");
       let mut abort = AbortOp { reg, armed: true };
       let AbortOp { reg, armed } = &mut abort;
-      reg.with_action(&mut |action| {
-        // After this, a panic must not free the operation's memory: the
-        // table has a copy of its addresses. A panic while building the action
-        // happens first, and frees it.
-        *armed = false;
-        match action {
-          Action::Io(op) => io.push_model(id, op, lease.clone(), attempted),
-          Action::IoHinted(op, hints) => {
-            io.push_model_hinted(id, op, hints, lease.clone(), attempted)
-          }
-          Action::Sleep(duration) => time.schedule(id, duration),
-        }
-      });
+      let mut target = DriverSubmit {
+        io,
+        time,
+        id,
+        keep: lease.clone(),
+        attempted,
+        on_dispatch: || {
+          // After this, a panic must not free the operation's memory: the
+          // table has a copy of its addresses. A panic while building the
+          // submission happens first, and frees it.
+          *armed = false;
+        },
+      };
+      reg.submit_to(&mut target);
       Ok(seq)
     });
     let Some(started) = started else {
@@ -1449,19 +1526,20 @@ impl Lio {
           seq, FIRST_OP,
           "driver: a fresh slot's operation is not its first"
         );
-        reg.with_action(&mut |action| {
-          // After this, a panic must not free the operation's memory: the
-          // table has a copy of its addresses. A panic while building
-          // the action happens first and still frees the slot.
-          insert.keep_on_panic();
-          match action {
-            Action::Io(op) => io.push_model(id, op, lease.clone(), attempted),
-            Action::IoHinted(op, hints) => {
-              io.push_model_hinted(id, op, hints, lease.clone(), attempted)
-            }
-            Action::Sleep(duration) => time.schedule(id, duration),
-          }
-        });
+        let mut target = DriverSubmit {
+          io,
+          time,
+          id,
+          keep: lease.clone(),
+          attempted,
+          on_dispatch: || {
+            // After this, a panic must not free the operation's memory: the
+            // table has a copy of its addresses. A panic while building
+            // the submission happens first and still frees the slot.
+            insert.keep_on_panic();
+          },
+        };
+        reg.submit_to(&mut target);
       },
     );
     let Some(id) = inserted else {
@@ -3949,10 +4027,10 @@ mod tests {
     direct: bool,
     chains: bool,
     multishot: bool,
-    slot: Option<u32>,
+    slot: Option<crate::backend::op::FixedSlot>,
     reserve: bool,
-    released: Vec<u32>,
-    closed: Vec<u32>,
+    released: Vec<crate::backend::op::FixedSlot>,
+    closed: Vec<crate::backend::op::FixedSlot>,
     cancelled: Vec<crate::backend::OpKey>,
     in_flight: Vec<crate::backend::OpKey>,
     script: Vec<(crate::backend::OpKey, isize, bool)>,
@@ -4004,36 +4082,126 @@ mod tests {
       }
       Ok(())
     }
-    fn supports_direct_fds(&self) -> bool {
-      self.0.borrow().direct
+    fn direct_fds(
+      &mut self,
+    ) -> Option<&mut dyn crate::backend::DirectFdBackend> {
+      let enabled = self.0.borrow().direct;
+      enabled.then_some(self)
     }
-    fn supports_chains(&self) -> bool {
-      self.0.borrow().chains
+    fn chains(&mut self) -> Option<&mut dyn crate::backend::ChainBackend> {
+      let enabled = self.0.borrow().chains;
+      enabled.then_some(self)
     }
-    fn supports_multishot_accept(&self) -> bool {
-      self.0.borrow().multishot
+    fn multishot(
+      &mut self,
+    ) -> Option<&mut dyn crate::backend::MultishotBackend> {
+      let enabled = self.0.borrow().multishot;
+      enabled.then_some(self)
     }
-    fn alloc_fixed_slot(&mut self) -> Option<u32> {
+  }
+
+  impl crate::backend::DirectFdBackend for MultiBackend {
+    fn alloc_slot(&mut self) -> Option<crate::backend::op::FixedSlot> {
       self.0.borrow().slot
     }
-    fn release_fixed_slot(&mut self, slot: u32) {
+    fn release_slot(&mut self, slot: crate::backend::op::FixedSlot) {
       self.0.borrow_mut().released.push(slot);
     }
-    fn close_fixed_slot(&mut self, slot: u32) {
+    fn schedule_close(&mut self, slot: crate::backend::op::FixedSlot) {
       self.0.borrow_mut().closed.push(slot);
     }
-    fn reserve_chain(&mut self, _: usize) -> bool {
+    fn start_create(
+      &mut self,
+      op: crate::backend::Queued<'_>,
+      _: crate::backend::op::FixedSlot,
+      _: &mut crate::alloc::Arena,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      let (started, key, _) = op.begin();
+      self.0.borrow_mut().in_flight.push(key);
+      started
+    }
+    fn start_close(
+      &mut self,
+      pending: crate::backend::PendingOp,
+      _: crate::backend::op::FixedSlot,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      let (started, key) = pending.begin();
+      self.0.borrow_mut().in_flight.push(key);
+      started
+    }
+  }
+
+  impl crate::backend::ChainBackend for MultiBackend {
+    fn prepare_chain(&mut self, _: &[crate::backend::ChainStepDesc]) -> bool {
       self.0.borrow().reserve
+    }
+    fn start_chained(
+      &mut self,
+      op: crate::backend::Queued<'_>,
+      _: crate::backend::ChainEdge,
+      _: &mut crate::alloc::Arena,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      let (started, key, _) = op.begin();
+      self.0.borrow_mut().in_flight.push(key);
+      started
+    }
+    fn start_link_timeout(
+      &mut self,
+      pending: crate::backend::PendingOp,
+      _: Duration,
+      _: crate::backend::LinkFlag,
+      _: &mut crate::alloc::Arena,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      let (started, key) = pending.begin();
+      self.0.borrow_mut().in_flight.push(key);
+      started
+    }
+    fn start_close_direct(
+      &mut self,
+      pending: crate::backend::PendingOp,
+      _: crate::backend::op::FixedSlot,
+      _: crate::backend::LinkFlag,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      let (started, key) = pending.begin();
+      self.0.borrow_mut().in_flight.push(key);
+      started
+    }
+    fn abort_chain(&mut self) {}
+  }
+
+  impl crate::backend::MultishotBackend for MultiBackend {
+    fn supports_accept(&mut self, _: bool) -> bool {
+      self.0.borrow().multishot
+    }
+    fn start_accept_multi(
+      &mut self,
+      pending: crate::backend::PendingOp,
+      _: crate::backend::op::OpFd,
+      _: bool,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      let (started, key) = pending.begin();
+      self.0.borrow_mut().in_flight.push(key);
+      started
     }
   }
 
   #[test]
   fn lio_forwards_backend_capabilities_and_checks_free_slots() {
+    // SAFETY: synthetic fixed slots for testing forwarding.
+    let slot7 = unsafe { crate::backend::op::FixedSlot::from_raw(7) };
+    // SAFETY: synthetic fixed slots for testing forwarding.
+    let slot9 = unsafe { crate::backend::op::FixedSlot::from_raw(9) };
     let state = Rc::new(RefCell::new(MultiState {
       direct: true,
       chains: true,
       multishot: true,
-      slot: Some(7),
+      slot: Some(slot7),
       reserve: true,
       released: Vec::new(),
       closed: Vec::new(),
@@ -4043,20 +4211,13 @@ mod tests {
     }));
     let lio = Lio::new_with_backend(MultiBackend(state.clone()), 2).unwrap();
     assert!(lio.supports_direct_fds());
-    assert!(lio.supports_chains());
-    assert!(lio.can_link_op(
-      crate::backend::ChainOpKind::Io,
-      crate::backend::LinkFlag::Soft,
-      true,
-      false,
-    ));
-    assert!(lio.supports_multishot_accept());
-    assert_eq!(lio.alloc_fixed_slot(), Some(7));
-    assert!(lio.reserve_chain(3));
-    lio.release_fixed_slot(7);
-    lio.close_fixed_slot(9);
-    assert_eq!(state.borrow().released, vec![7]);
-    assert_eq!(state.borrow().closed, vec![9]);
+    assert!(lio.prepare_chain(&[]));
+    assert!(lio.supports_multishot_accept(true));
+    assert_eq!(lio.alloc_fixed_slot(), Some(slot7));
+    lio.release_fixed_slot(slot7);
+    lio.close_fixed_slot(slot9);
+    assert_eq!(state.borrow().released, vec![slot7]);
+    assert_eq!(state.borrow().closed, vec![slot9]);
 
     {
       let mut s = state.borrow_mut();
@@ -4067,16 +4228,9 @@ mod tests {
       s.reserve = false;
     }
     assert!(!lio.supports_direct_fds());
-    assert!(!lio.supports_chains());
-    assert!(!lio.can_link_op(
-      crate::backend::ChainOpKind::Io,
-      crate::backend::LinkFlag::Soft,
-      true,
-      false,
-    ));
-    assert!(!lio.supports_multishot_accept());
+    assert!(!lio.prepare_chain(&[]));
+    assert!(!lio.supports_multishot_accept(true));
     assert_eq!(lio.alloc_fixed_slot(), None);
-    assert!(!lio.reserve_chain(3));
 
     assert!(lio.has_free_slots(2));
     assert!(!lio.has_free_slots(3));

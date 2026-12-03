@@ -389,6 +389,24 @@ impl LioUring {
     Ok(())
   }
 
+  /// Clears `IOSQE_IO_LINK` and `IOSQE_IO_HARDLINK` on the most recently
+  /// pushed, not-yet-submitted SQE, if one exists.
+  pub fn clear_last_sqe_link_flags(&mut self) {
+    let sq = &mut self.ring.sq;
+    if sq.sqe_tail == sq.sqe_head {
+      return;
+    }
+    let last = sq.sqe_tail.wrapping_sub(1);
+    let shift = u32::from(self.flags & bindings::IORING_SETUP_SQE128 != 0);
+    let idx = ((last & sq.ring_mask) << shift) as usize;
+    let mask = SqeFlags::IO_LINK.bits() | SqeFlags::IO_HARDLINK.bits();
+    // SAFETY: `sqe_tail != sqe_head` guarantees slot `idx` holds an
+    // unsubmitted SQE owned exclusively by userspace until `submit()`.
+    unsafe {
+      (*sq.sqes.add(idx)).flags &= !mask;
+    }
+  }
+
   /// Submit queued operations to the kernel.
   ///
   /// When SQPOLL is enabled, this avoids the syscall if the kernel thread

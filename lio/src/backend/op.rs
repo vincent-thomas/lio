@@ -11,7 +11,6 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
-use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SockDomain(u8);
@@ -968,6 +967,99 @@ pub enum StatTarget {
   Fd { fd: Resource },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FixedSlot(u32);
+
+impl FixedSlot {
+  /// # Safety
+  ///
+  /// `slot` must name an open fixed-file slot on the target backend that stays
+  /// open and unclosed until every operation referencing it is reported.
+  #[inline]
+  pub const unsafe fn from_raw(slot: u32) -> Self {
+    Self(slot)
+  }
+
+  #[inline]
+  pub const fn raw(self) -> u32 {
+    self.0
+  }
+}
+
+#[derive(Clone, Debug)]
+pub enum OpFd {
+  Os(Resource),
+  Direct(FixedSlot),
+}
+
+impl OpFd {
+  #[inline]
+  pub fn as_os(&self) -> Option<&Resource> {
+    match self {
+      Self::Os(res) => Some(res),
+      Self::Direct(_) => None,
+    }
+  }
+
+  #[inline]
+  pub fn into_os(self) -> Option<Resource> {
+    match self {
+      Self::Os(res) => Some(res),
+      Self::Direct(_) => None,
+    }
+  }
+
+  #[inline]
+  pub const fn as_direct(&self) -> Option<FixedSlot> {
+    match self {
+      Self::Os(_) => None,
+      Self::Direct(slot) => Some(*slot),
+    }
+  }
+}
+
+impl From<Resource> for OpFd {
+  #[inline]
+  fn from(res: Resource) -> Self {
+    Self::Os(res)
+  }
+}
+
+impl From<FixedSlot> for OpFd {
+  #[inline]
+  fn from(slot: FixedSlot) -> Self {
+    Self::Direct(slot)
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpTag {
+  Read,
+  Write,
+  Recv,
+  Send,
+  Stat,
+  ReadDir,
+  Accept,
+  Connect,
+  OpenAt,
+  UnlinkAt,
+  RenameAt,
+  MkdirAt,
+  LinkAt,
+  ReadlinkAt,
+  GetCwd,
+  Spawn,
+  Socket,
+  Bind,
+  Listen,
+  Shutdown,
+  Fsync,
+  Ftruncate,
+  SetTimes,
+  Nop,
+}
+
 #[derive(Clone, Debug)]
 pub enum SetTimesTarget {
   Path { dir_fd: Resource, path: CString, follow_symlinks: bool },
@@ -998,7 +1090,7 @@ pub enum Op {
   /// operation completes.
   Read {
     /// File descriptor to read from
-    fd: Resource,
+    fd: OpFd,
     /// Scatter buffers. Each one is writable.
     iovecs: NonNull<RawBufMut<'static>>,
     /// Number of iovecs
@@ -1023,7 +1115,7 @@ pub enum Op {
   /// operation completes.
   Write {
     /// File descriptor to write to
-    fd: Resource,
+    fd: OpFd,
     /// Gather buffers
     iovecs: NonNull<RawBuf<'static>>,
     /// Number of iovecs
@@ -1046,7 +1138,7 @@ pub enum Op {
   /// operation completes.
   Recv {
     /// Socket to receive from
-    fd: Resource,
+    fd: OpFd,
     /// Portable message descriptor lowered by the backend.
     msg: MsgRecv,
     /// Portable receive flags.
@@ -1062,7 +1154,7 @@ pub enum Op {
   /// operation completes.
   Send {
     /// Socket to send to
-    fd: Resource,
+    fd: OpFd,
     /// Portable message descriptor lowered by the backend.
     msg: MsgSend,
     /// Portable send flags.
@@ -1115,7 +1207,7 @@ pub enum Op {
   /// completes.
   Accept {
     /// Listening socket to accept from.
-    fd: Resource,
+    fd: OpFd,
     /// Peer address output storage.
     addr: NonNull<SocketAddrBuf>,
   },
@@ -1130,7 +1222,7 @@ pub enum Op {
   /// does not borrow caller memory.
   Connect {
     /// Socket to connect.
-    fd: Resource,
+    fd: OpFd,
     /// Destination socket address.
     addr: SocketAddrBuf,
   },
@@ -1247,19 +1339,19 @@ pub enum Op {
   /// as it is pushed and surface its completion on the next `wait()`.
   Bind {
     /// Socket resource to bind.
-    fd: Resource,
+    fd: OpFd,
     /// Local socket address (IP or Unix path).
     addr: SocketAddrBuf,
   },
   Listen {
     /// Socket resource to mark listening.
-    fd: Resource,
+    fd: OpFd,
     /// Backlog depth passed to listen(2).
     backlog: i32,
   },
   Shutdown {
     /// Socket resource to shut down.
-    fd: Resource,
+    fd: OpFd,
     /// Which side(s) of the socket to shut down.
     how: ShutdownHow,
   },
@@ -1273,7 +1365,7 @@ pub enum Op {
   /// on completion-based backends.
   Fsync {
     /// Resource to synchronize.
-    fd: Resource,
+    fd: OpFd,
     /// Synchronize data only (`fdatasync`), rather than full metadata.
     data_only: bool,
   },
@@ -1283,7 +1375,7 @@ pub enum Op {
   /// with `EINVAL`.
   Ftruncate {
     /// Open file resource to resize.
-    fd: Resource,
+    fd: OpFd,
     /// Target length in bytes.
     len: u64,
   },
@@ -1299,36 +1391,57 @@ pub enum Op {
     /// New modification time, or omit/now.
     modified: FileTimeUpdate,
   },
-  /// Closes a driver-local direct descriptor slot asynchronously.
-  ///
-  /// Only supported on backends with direct descriptors; other backends
-  /// complete this with `ENOTSUP`.
-  CloseDirect {
-    /// Direct descriptor table slot index to close.
-    slot: u32,
-  },
-  /// Relative timeout attached to the immediately preceding submission in a
-  /// native linked chain.
-  ///
-  /// Backends that support native chains complete this with `0` when the
-  /// timeout expires, or cancel it (`done.cancelled`) when the linked operation
-  /// finishes first. Other backends complete this with `ENOTSUP`.
-  LinkTimeout {
-    /// Relative timeout duration.
-    duration: Duration,
-  },
-  /// Multi-completion accept on a listening socket.
-  ///
-  /// When `direct` is `true`, accepted connections are installed into the
-  /// backend's direct descriptor table. Only supported on backends with native
-  /// multishot accept; other backends complete this with `ENOTSUP`.
-  AcceptMulti {
-    /// Listening socket to accept from.
-    fd: Resource,
-    /// Whether to install accepted connections into the direct descriptor table.
-    direct: bool,
-  },
   Nop,
+}
+
+impl Op {
+  #[inline]
+  pub const fn tag(&self) -> OpTag {
+    match self {
+      Self::Read { .. } => OpTag::Read,
+      Self::Write { .. } => OpTag::Write,
+      Self::Recv { .. } => OpTag::Recv,
+      Self::Send { .. } => OpTag::Send,
+      Self::Stat { .. } => OpTag::Stat,
+      Self::ReadDir { .. } => OpTag::ReadDir,
+      Self::Accept { .. } => OpTag::Accept,
+      Self::Connect { .. } => OpTag::Connect,
+      Self::OpenAt { .. } => OpTag::OpenAt,
+      Self::UnlinkAt { .. } => OpTag::UnlinkAt,
+      Self::RenameAt { .. } => OpTag::RenameAt,
+      Self::MkdirAt { .. } => OpTag::MkdirAt,
+      Self::LinkAt { .. } => OpTag::LinkAt,
+      Self::ReadlinkAt { .. } => OpTag::ReadlinkAt,
+      Self::GetCwd { .. } => OpTag::GetCwd,
+      Self::Spawn { .. } => OpTag::Spawn,
+      Self::Socket { .. } => OpTag::Socket,
+      Self::Bind { .. } => OpTag::Bind,
+      Self::Listen { .. } => OpTag::Listen,
+      Self::Shutdown { .. } => OpTag::Shutdown,
+      Self::Fsync { .. } => OpTag::Fsync,
+      Self::Ftruncate { .. } => OpTag::Ftruncate,
+      Self::SetTimes { .. } => OpTag::SetTimes,
+      Self::Nop => OpTag::Nop,
+    }
+  }
+
+  #[inline]
+  pub const fn has_direct_fd(&self) -> bool {
+    matches!(
+      self,
+      Self::Read { fd: OpFd::Direct(_), .. }
+        | Self::Write { fd: OpFd::Direct(_), .. }
+        | Self::Recv { fd: OpFd::Direct(_), .. }
+        | Self::Send { fd: OpFd::Direct(_), .. }
+        | Self::Accept { fd: OpFd::Direct(_), .. }
+        | Self::Connect { fd: OpFd::Direct(_), .. }
+        | Self::Bind { fd: OpFd::Direct(_), .. }
+        | Self::Listen { fd: OpFd::Direct(_), .. }
+        | Self::Shutdown { fd: OpFd::Direct(_), .. }
+        | Self::Fsync { fd: OpFd::Direct(_), .. }
+        | Self::Ftruncate { fd: OpFd::Direct(_), .. }
+    )
+  }
 }
 
 /// An [`Op`] whose buffers are borrowed for `'a`.
@@ -1437,14 +1550,14 @@ impl<'a> BorrowedOp<'a> {
   /// Each descriptor is a [`RawBufMut`]: the backend may write those bytes.
   /// A shared slice cannot build one.
   pub fn read(
-    fd: Resource,
+    fd: impl Into<OpFd>,
     iovecs: &'a [RawBufMut<'a>],
     offset: Option<u64>,
     flags: ReadFlags,
   ) -> Self {
     let (iovecs, iov_count) = descriptor_list(iovecs);
     let iovecs = iovecs.cast::<RawBufMut<'static>>();
-    branded(Op::Read { fd, iovecs, iov_count, offset, flags })
+    branded(Op::Read { fd: fd.into(), iovecs, iov_count, offset, flags })
   }
 
   /// Writes `iovecs`.
@@ -1452,14 +1565,14 @@ impl<'a> BorrowedOp<'a> {
   /// Each descriptor is a [`RawBuf`]: the bytes are initialized, and the
   /// backend may read them. An uninitialized buffer cannot build one.
   pub fn write(
-    fd: Resource,
+    fd: impl Into<OpFd>,
     iovecs: &'a [RawBuf<'a>],
     offset: Option<u64>,
     flags: WriteFlags,
   ) -> Self {
     let (iovecs, iov_count) = descriptor_list(iovecs);
     let iovecs = iovecs.cast::<RawBuf<'static>>();
-    branded(Op::Write { fd, iovecs, iov_count, offset, flags })
+    branded(Op::Write { fd: fd.into(), iovecs, iov_count, offset, flags })
   }
 
   /// Receives into `bufs`. Each descriptor borrows the bytes it names.
@@ -1468,11 +1581,15 @@ impl<'a> BorrowedOp<'a> {
   ///
   /// Panics if `bufs` is empty.
   pub fn recv(
-    fd: Resource,
+    fd: impl Into<OpFd>,
     bufs: &'a [BorrowedMsgBufMut<'a>],
     flags: RecvFlags,
   ) -> Self {
-    branded(Op::Recv { fd, msg: MsgRecv::new(as_msg_buf_mut(bufs)), flags })
+    branded(Op::Recv {
+      fd: fd.into(),
+      msg: MsgRecv::new(as_msg_buf_mut(bufs)),
+      flags,
+    })
   }
 
   /// Sends `bufs`. Each descriptor borrows the bytes it names.
@@ -1481,12 +1598,16 @@ impl<'a> BorrowedOp<'a> {
   ///
   /// Panics if `bufs` is empty.
   pub fn send(
-    fd: Resource,
+    fd: impl Into<OpFd>,
     bufs: &'a [BorrowedMsgBuf<'a>],
     to: Option<SocketAddr>,
     flags: SendFlags,
   ) -> Self {
-    branded(Op::Send { fd, msg: MsgSend::new(as_msg_buf(bufs), to), flags })
+    branded(Op::Send {
+      fd: fd.into(),
+      msg: MsgSend::new(as_msg_buf(bufs), to),
+      flags,
+    })
   }
 
   /// Stats `target`, writing the result to `out`.
@@ -1520,13 +1641,16 @@ impl<'a> BorrowedOp<'a> {
   }
 
   /// Accepts a connection, writing the peer address to `addr`.
-  pub fn accept(fd: Resource, addr: &'a mut SocketAddrBuf) -> Self {
-    branded(Op::Accept { fd, addr: NonNull::from(addr) })
+  pub fn accept(fd: impl Into<OpFd>, addr: &'a mut SocketAddrBuf) -> Self {
+    branded(Op::Accept { fd: fd.into(), addr: NonNull::from(addr) })
   }
 
   /// Connects `fd` to `addr`.
-  pub fn connect(fd: Resource, addr: SocketAddrBuf) -> BorrowedOp<'static> {
-    branded(Op::Connect { fd, addr })
+  pub fn connect(
+    fd: impl Into<OpFd>,
+    addr: SocketAddrBuf,
+  ) -> BorrowedOp<'static> {
+    branded(Op::Connect { fd: fd.into(), addr })
   }
 
   /// Opens `path` relative to `dir_fd`.
@@ -1618,33 +1742,36 @@ impl<'a> BorrowedOp<'a> {
   }
 
   /// Binds `fd` to `addr`.
-  pub fn bind(fd: Resource, addr: SocketAddrBuf) -> BorrowedOp<'static> {
-    branded(Op::Bind { fd, addr })
+  pub fn bind(fd: impl Into<OpFd>, addr: SocketAddrBuf) -> BorrowedOp<'static> {
+    branded(Op::Bind { fd: fd.into(), addr })
   }
 
   /// Listens on `fd`.
-  pub fn listen(fd: Resource, backlog: i32) -> BorrowedOp<'static> {
-    branded(Op::Listen { fd, backlog })
+  pub fn listen(fd: impl Into<OpFd>, backlog: i32) -> BorrowedOp<'static> {
+    branded(Op::Listen { fd: fd.into(), backlog })
   }
 
   /// Shuts down `fd`.
-  pub fn shutdown(fd: Resource, how: ShutdownHow) -> BorrowedOp<'static> {
-    branded(Op::Shutdown { fd, how })
+  pub fn shutdown(
+    fd: impl Into<OpFd>,
+    how: ShutdownHow,
+  ) -> BorrowedOp<'static> {
+    branded(Op::Shutdown { fd: fd.into(), how })
   }
 
   /// Syncs `fd` (data and metadata).
-  pub fn fsync(fd: Resource) -> BorrowedOp<'static> {
-    branded(Op::Fsync { fd, data_only: false })
+  pub fn fsync(fd: impl Into<OpFd>) -> BorrowedOp<'static> {
+    branded(Op::Fsync { fd: fd.into(), data_only: false })
   }
 
   /// Syncs `fd` data only (`fdatasync`).
-  pub fn fdatasync(fd: Resource) -> BorrowedOp<'static> {
-    branded(Op::Fsync { fd, data_only: true })
+  pub fn fdatasync(fd: impl Into<OpFd>) -> BorrowedOp<'static> {
+    branded(Op::Fsync { fd: fd.into(), data_only: true })
   }
 
   /// Truncates or extends `fd` to `len` bytes.
-  pub fn ftruncate(fd: Resource, len: u64) -> BorrowedOp<'static> {
-    branded(Op::Ftruncate { fd, len })
+  pub fn ftruncate(fd: impl Into<OpFd>, len: u64) -> BorrowedOp<'static> {
+    branded(Op::Ftruncate { fd: fd.into(), len })
   }
 
   /// Updates access and modification timestamps of `target`.

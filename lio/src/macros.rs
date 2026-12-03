@@ -1,3 +1,23 @@
+macro_rules! borrowed_op {
+  ($op:expr) => {{
+    let op = $op;
+    // SAFETY: `op` points only at memory owned by the model that builds this
+    // submission, or borrows nothing. The driver keeps that memory pinned, and
+    // does not move those buffers, until the backend reports completion.
+    unsafe { $crate::backend::op::BorrowedOp::from_op(op) }
+  }};
+}
+
+macro_rules! borrowed_lent {
+  ($op:expr) => {{
+    let op = $op;
+    // SAFETY: as for `borrowed_op!`. The resources `op` names are aliases
+    // of ones in the model that builds this submission, which it borrows,
+    // and `op` owns nothing besides.
+    unsafe { $crate::backend::op::BorrowedOp::aliasing(op) }
+  }};
+}
+
 /// Builds an [`Action::Io`](crate::api::op::Action::Io) from an [`Op`](crate::backend::op::Op)
 /// whose addresses the surrounding model owns.
 ///
@@ -10,57 +30,14 @@
 /// The operation is bound outside the `unsafe` block. The driver keeps the
 /// model pinned until the backend finishes the submission.
 macro_rules! action_io {
-  ($op:expr) => {{
-    let op = $op;
-    // SAFETY: `op` points only at memory owned by the model that builds this
-    // action, or it borrows nothing. The driver keeps that model pinned, and
-    // does not move those buffers, until the backend reports the operation
-    // finished.
-    $crate::api::op::Action::Io(unsafe {
-      $crate::backend::op::BorrowedOp::from_op(op)
-    })
-  }};
+  ($op:expr) => {{ $crate::api::op::Action::Io(borrowed_op!($op)) }};
 }
 
 /// [`action_io!`] for an operation that names its resources by
 /// [`Resource::alias`](crate::api::resource::Resource::alias) of ones the
 /// model holds, and owns nothing else.
 macro_rules! action_lent {
-  ($op:expr) => {{
-    let op = $op;
-    // SAFETY: as for `action_io!`. The resources `op` names are aliases
-    // of ones in the model that builds this action, which the action
-    // borrows, and `op` owns nothing besides.
-    $crate::api::op::Action::Io(unsafe {
-      $crate::backend::op::BorrowedOp::aliasing(op)
-    })
-  }};
-}
-
-/// [`action_io!`] with backend [`SubmitHints`](crate::backend::SubmitHints).
-macro_rules! action_io_hinted {
-  ($op:expr, $hints:expr) => {{
-    let op = $op;
-    let hints = $hints;
-    // SAFETY: `op` points only at memory owned by the model that builds this
-    // action, or borrows nothing. The driver keeps that memory pinned until
-    // the backend reports completion.
-    let borrowed = unsafe { $crate::backend::op::BorrowedOp::from_op(op) };
-    $crate::api::op::Action::IoHinted(borrowed, hints)
-  }};
-}
-
-/// [`action_lent!`] with backend [`SubmitHints`](crate::backend::SubmitHints).
-macro_rules! action_lent_hinted {
-  ($op:expr, $hints:expr) => {{
-    let op = $op;
-    let hints = $hints;
-    // SAFETY: as for `action_lent!`. The resources `op` names are aliases of
-    // ones owned by the model that builds this action, and `op` owns nothing
-    // besides.
-    let borrowed = unsafe { $crate::backend::op::BorrowedOp::aliasing(op) };
-    $crate::api::op::Action::IoHinted(borrowed, hints)
-  }};
+  ($op:expr) => {{ $crate::api::op::Action::Io(borrowed_lent!($op)) }};
 }
 
 /// Declares the type of one operation: what it was asked to do, held

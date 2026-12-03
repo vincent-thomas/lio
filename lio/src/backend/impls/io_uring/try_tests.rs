@@ -55,7 +55,7 @@ fn read(offset: Option<u64>) -> Op {
 
 fn read_on(fd: &Resource, offset: Option<u64>) -> Op {
   Op::Read {
-    fd: fd.clone(),
+    fd: OpFd::Os(fd.clone()),
     iovecs: NonNull::dangling(),
     iov_count: 1,
     offset,
@@ -74,7 +74,7 @@ fn open() -> Op {
 
 fn write(offset: Option<u64>) -> Op {
   Op::Write {
-    fd: Resource::cwd(),
+    fd: OpFd::Os(Resource::cwd()),
     iovecs: NonNull::dangling(),
     iov_count: 1,
     offset,
@@ -232,7 +232,7 @@ fn reap_in_disambiguates_high_generation_op_keys_from_direct_closes() {
   let mut pending = PerOp::new(512);
   pending.insert(
     op_key,
-    PendingOp { keep: PendingKeep::None, lowered: LoweredState::Plain },
+    InFlightOp { keep: PendingKeep::None, lowered: LoweredState::Plain },
   );
   let mut tries = Tries::default();
   let mut fixed = FixedFiles {
@@ -271,35 +271,27 @@ fn reap_in_disambiguates_high_generation_op_keys_from_direct_closes() {
 fn direct_open_async_gate_backs_off_when_opens_remain_pending_and_resets() {
   let mut tries = Tries::default();
   let open_op = open();
-  let direct_hints =
-    SubmitHints { target_slot: Some(0), ..SubmitHints::default() };
 
-  assert_eq!(
-    tries.open_async_flag(&open_op, SubmitHints::default()),
-    (true, false)
-  );
-  assert_eq!(
-    tries.open_async_flag(&read(Some(0)), direct_hints),
-    (false, false)
-  );
+  assert_eq!(tries.open_async_flag(&open_op, true), (true, false));
+  assert_eq!(tries.open_async_flag(&read(Some(0)), false), (false, false));
 
-  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
+  assert_eq!(tries.open_async_flag(&open_op, false), (false, true));
   tries.start_sync_direct_open();
   tries.finish_sync_direct_open();
   tries.record_direct_open_batch();
-  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
+  assert_eq!(tries.open_async_flag(&open_op, false), (false, true));
 
   tries.start_sync_direct_open();
   tries.record_direct_open_batch();
-  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (true, false));
+  assert_eq!(tries.open_async_flag(&open_op, false), (true, false));
   tries.finish_sync_direct_open();
-  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (true, false));
+  assert_eq!(tries.open_async_flag(&open_op, false), (true, false));
 
-  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
+  assert_eq!(tries.open_async_flag(&open_op, false), (false, true));
   tries.start_sync_direct_open();
-  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (true, false));
+  assert_eq!(tries.open_async_flag(&open_op, false), (true, false));
   tries.finish_sync_direct_open();
   tries.record_direct_open_batch();
-  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
-  assert_eq!(tries.open_async_flag(&open_op, direct_hints), (false, true));
+  assert_eq!(tries.open_async_flag(&open_op, false), (false, true));
+  assert_eq!(tries.open_async_flag(&open_op, false), (false, true));
 }
