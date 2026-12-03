@@ -6,13 +6,23 @@
 completions, and provide type-safe abstractions — nothing more.
 
 - **All actual I/O** (syscalls, kernel submissions, polling) belongs in `IoBackend`
-  implementations (`backend/impls/`). The `IoBackend` trait and `Op` data types in
-  `backend/op.rs` define the contract surface; they hold data, not platform code.
+  implementations (`backend/impls/`). The core `IoBackend` trait stays minimal
+  (6 lifecycle methods: `init`/`init_in`, `resource_close`, `attempt`, `start`,
+  `cancel`, `wait`) plus opt-in capability sub-traits (`DirectFdBackend`,
+  `ChainBackend`, `MultishotBackend`, `BufRingBackend`). `Op` in
+  `backend/op.rs` is pure cross-platform data carrying `OpFd` (`Os(Resource)` or
+  opaque `Direct(FixedSlot)`) on descriptor-target ops and zero backend-specific
+  variants.
+- **Explicit backend configuration:** `IoUringConfig::new()` and
+  `PollerConfig::new()` default to non-blocking, non-spinning execution.
+  Workload-tuned modes (`IoUringConfig::throughput()`,
+  `PollerConfig::low_latency()`) are opt-in.
 - **No `libc`**, no `windows-sys`, no `cfg(target_os)` conditional code shall appear
   outside of a backend implementation crate. The main `lio` crate must be
   platform-independent.
-- **Allocation** (future goal) should follow the same pattern — outsourced to a
-  pluggable allocator interface.
+- **Pluggable allocation:** core driver bookkeeping, arenas (`lio::alloc::Arena`),
+  and backend tables route through Rust's `std::alloc::Allocator` via
+  `Lio::with_allocator` / `Lio::new_with_allocator`.
 
 ### Remaining platform-specific code in the main crate
 
@@ -110,8 +120,7 @@ known gaps are listed at the end.
   wheel, driver, api layer) has had an assertion pass; the rest of the
   crate is well under two per function.
 - `usize` is used for counts and lengths throughout.
-- lio still allocates after startup.
-- `bumpalo` is a dependency.
+- Some high-level operations still allocate after startup.
 - The scripts in `scripts/` are shell.
 - Not yet audited: options structs for arguments that can be mixed up,
   callbacks last, `index`/`count`/`size` naming, comment style, and

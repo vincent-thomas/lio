@@ -8,8 +8,23 @@
 //!
 //! The backend system is designed for thread-per-core runtime integration:
 //!
-//! - **[`IoBackend`]**: Unified trait for submission and completion. Each platform has
-//!   specific implementations (io_uring on Linux, kqueue on macOS/BSD, IOCP on Windows).
+//! - **[`IoBackend`]**: Minimal 6-method lifecycle contract (`init`/`init_in`,
+//!   `resource_close`, `attempt`, `start`, `cancel`, `wait`) implemented by
+//!   every platform backend (`IoUring` on Linux, `Poller` on Unix, `Iocp` on
+//!   Windows, `Wasi` on WASI).
+//! - **Opt-in capability sub-traits**: Backends expose accelerator features
+//!   only when supported via `Option<&mut dyn ...>` accessors on [`IoBackend`]:
+//!   [`DirectFdBackend`] (registered fixed-file slots via [`op::FixedSlot`]),
+//!   [`ChainBackend`] (kernel SQE chains with atomic `prepare_chain`),
+//!   [`MultishotBackend`] (multishot accept), and [`BufRingBackend`]
+//!   (provided buffer rings for multishot recv).
+//! - **Pure cross-platform [`op::Op`]**: Descriptor-target operations carry
+//!   [`op::OpFd`] (`Os(Resource)` or opaque `Direct(FixedSlot)`), and `Op` has
+//!   no backend-specific variants.
+//! - **Explicit configuration**: Platform backends default to non-blocking,
+//!   non-spinning execution (`IoUringConfig::new()`, `PollerConfig::new()`),
+//!   with workload presets (`throughput()`, `low_latency()`) opted into
+//!   explicitly.
 //!
 //! # Design Goals
 //!

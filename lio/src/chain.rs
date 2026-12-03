@@ -1,7 +1,7 @@
 //! Fluent linked-operation chains (`cx.chain()`).
 //!
 //! A [`Chain`] describes a sequence of I/O operations that run in order and
-//! return a single [`Ticket`](crate::model::Ticket) with a flat tuple of step
+//! return a single [`Ticket`] with a flat tuple of step
 //! results.
 //!
 //! - On Linux `io_uring`, the chain lowers to linked SQEs (`IOSQE_IO_LINK` /

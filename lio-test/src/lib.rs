@@ -4,7 +4,7 @@
 //! [`test_io_backend!`] validates a backend against the deterministic
 //! `IoBackend` contract.
 
-/// Shared contract tests for [`IoBackend`](crate::backend::IoBackend)
+/// Shared contract tests for `lio::backend::IoBackend`
 /// implementations.
 ///
 /// Backends that pass `test_io_backend!` conform to the standard observable
@@ -29,7 +29,7 @@
 /// - completion is surfaced on the next `wait()` and never replayed
 ///
 /// `Op::Read`:
-/// - the destination is a [`RawBufMut`](lio::backend::op::RawBufMut): writable
+/// - the destination is a `lio::backend::op::RawBufMut`: writable
 ///   memory, including uninitialized memory, never a shared `&[u8]`
 /// - success may return short positive byte counts, but repeated successful
 ///   submissions must eventually transfer the exact total byte count
@@ -45,7 +45,7 @@
 /// - invalid fd returns exact raw `-EBADF`
 ///
 /// `Op::Write`:
-/// - the source is a [`RawBuf`](lio::backend::op::RawBuf): initialized bytes
+/// - the source is a `lio::backend::op::RawBuf`: initialized bytes
 ///   the backend may read
 /// - success may return short positive byte counts, but repeated successful
 ///   submissions must eventually transfer the exact total byte count

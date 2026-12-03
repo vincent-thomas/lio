@@ -1198,7 +1198,7 @@ pub fn write<P: AsRef<Path>>(
   Io::from_op(WriteFile::new(path.as_ref(), contents.into(), false))
 }
 
-/// Like [`write`], and flushes the file's data and metadata (`fsync`) before
+/// Like [`write()`], and flushes the file's data and metadata (`fsync`) before
 /// completing.
 ///
 /// A path containing a NUL byte fails with [`io::ErrorKind::InvalidInput`].

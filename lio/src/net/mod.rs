@@ -72,8 +72,8 @@
 //!
 //! # Unix Domain Sockets
 //!
-//! Unix domain sockets are supported on Unix-like platforms via the `unix`
-//! feature. See [`UnixListener`] and [`UnixStream`] for details.
+//! Unix domain sockets are available on Unix-like platforms (under the `high`
+//! feature). See [`UnixListener`] and [`UnixStream`] for details.
 //!
 //! # See Also
 //!

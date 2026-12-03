@@ -367,7 +367,7 @@ pub fn accept(res: &impl AsDescriptor) -> Io<ops::Accept> {
   Io::from_op(ops::Accept::new(res.to_descriptor()))
 }
 
-/// Continuously accepts incoming connections into OS [`Resource`] handles,
+/// Continuously accepts incoming connections into OS [`resource::Resource`] handles,
 /// using `io_uring` multishot accept where supported and falling back to
 /// repeated [`accept`] calls elsewhere.
 #[inline]

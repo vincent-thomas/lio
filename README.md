@@ -10,8 +10,12 @@ are consumed, and which backend is used underneath.
 This repository contains:
 
 - `lio`: the main cross-platform I/O crate
-- `lio-uring`: the Linux `io_uring` backend crate
+- `lio-uring`: the Linux `io_uring` low-level bindings crate
+- `lio-test`: shared backend contract test macros
+- `lio-tls`: TLS stream integration built on `lio`
+- `lio-dns`: async DNS client built on `lio`
 - `examples/busybox`: a larger example application built on top of `lio`
+- `examples/wasi`: WASI Preview 3 example binaries built on `lio`
 
 The project is still evolving, but the direction is stable: stay low-level,
 preserve explicit ownership and control, and keep the abstraction close to the
