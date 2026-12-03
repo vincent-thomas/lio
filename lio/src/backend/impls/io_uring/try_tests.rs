@@ -295,3 +295,17 @@ fn direct_open_async_gate_backs_off_when_opens_remain_pending_and_resets() {
   assert_eq!(tries.open_async_flag(&open_op, false), (false, true));
   assert_eq!(tries.open_async_flag(&open_op, false), (false, true));
 }
+
+#[test]
+fn config_defaults_are_non_blocking_and_throughput_opts_in() {
+  let default = IoUringConfig::new();
+  assert!(!default.deferred_completions);
+  assert!(!default.inline_blocking_ops);
+  assert!(default.speculative_nowait);
+  assert_eq!(default.fixed_files_cap, None);
+
+  let throughput = IoUringConfig::throughput();
+  assert!(throughput.deferred_completions);
+  assert!(throughput.inline_blocking_ops);
+  assert!(throughput.speculative_nowait);
+}

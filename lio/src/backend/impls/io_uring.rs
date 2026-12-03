@@ -15,9 +15,9 @@ use lio_uring::{
   Entry, Errno, KernelTimespec, LioUring, SqeFlags,
   operation::{
     Accept, AcceptMulti, AsyncCancel, Bind, Close, Connect, Fsync, FsyncFlags,
-    Ftruncate, LinkTimeout, Listen, MkDirAt, Nop, OpenAt, Read, Readv, Recv,
-    RecvMsg, RenameAt, Send, SendMsg, Shutdown, Socket, Statx, UnlinkAt, Write,
-    Writev,
+    Ftruncate, LinkAt, LinkTimeout, Listen, MkDirAt, Nop, OpenAt, Read, Readv,
+    Recv, RecvMsg, RenameAt, Send, SendMsg, Shutdown, Socket, Statx, SymlinkAt,
+    UnlinkAt, Write, Writev,
   },
 };
 
@@ -31,8 +31,9 @@ use crate::backend::{
     unix_stat::{file_type_from_dirent_dtype, file_type_from_mode},
   },
   op::{
-    DirEntryRef, FileStat, FileTime, FixedSlot, Op, OpFd, OpTag, ReadDirResult,
-    StatTarget, UnlinkKind, is_valid_file_offset, is_valid_file_time,
+    DirEntryRef, FileStat, FileTime, FixedSlot, LinkKind, Op, OpFd, OpTag,
+    ReadDirResult, StatTarget, UnlinkKind, is_valid_file_offset,
+    is_valid_file_time,
   },
 };
 
@@ -155,6 +156,14 @@ impl PendingKeep {
           _new_path: new_path,
         }
       }
+      Op::LinkAt {
+        source_dir_fd, source_path, new_dir_fd, new_path, ..
+      } => Self::Rename {
+        _old_dir: source_dir_fd,
+        _old_path: source_path,
+        _new_dir: new_dir_fd,
+        _new_path: new_path,
+      },
       Op::Stat { target, .. } => Self::Stat { _target: target },
       Op::Nop | Op::Socket { .. } => Self::None,
       other => {
@@ -396,7 +405,7 @@ impl LoweredState {
 
   fn lower_in(
     op: &Op,
-    in_chain: bool,
+    inline_stat: bool,
     arena: &mut Arena,
     single_socket: bool,
     single_rw: bool,
@@ -443,7 +452,7 @@ impl LoweredState {
         NonNull::from(arena.alloc(NativeSocketState::from_addr(addr)?)),
       ),
       Op::Stat { out, .. } => {
-        if !in_chain {
+        if inline_stat {
           Self::Stat
         } else {
           // SAFETY: zeroed `statx` is valid scratch storage before kernel writes it.
@@ -628,7 +637,13 @@ impl Default for FixedFiles {
 }
 
 impl FixedFiles {
-  fn init(&mut self, ring: &mut LioUring, cap: usize, alloc: &AllocHandle) {
+  fn init(
+    &mut self,
+    ring: &mut LioUring,
+    cap: usize,
+    fixed_files_cap: Option<usize>,
+    alloc: &AllocHandle,
+  ) {
     self.enabled = false;
     self.alloc_range_enabled = false;
     self.alloc_count = 0;
@@ -636,7 +651,11 @@ impl FixedFiles {
     self.free_slots = Vec::new_in(alloc.clone());
     self.pending_closes = Vec::new_in(alloc.clone());
 
-    let half = cap.clamp(256, 16_384);
+    let half = match fixed_files_cap {
+      Some(0) => return,
+      Some(total) => (total / 2).max(1),
+      None => cap.clamp(256, 16_384),
+    };
     let total = half * 2;
     let mut empty = Vec::new_in(alloc.clone());
     if try_vec_resize_with(&mut empty, total, || Ok(-1i32)).is_err() {
@@ -738,6 +757,60 @@ impl FixedFiles {
   }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoUringConfig {
+  pub deferred_completions: bool,
+  pub inline_blocking_ops: bool,
+  pub speculative_nowait: bool,
+  pub fixed_files_cap: Option<usize>,
+}
+
+impl Default for IoUringConfig {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl IoUringConfig {
+  pub const fn new() -> Self {
+    Self {
+      deferred_completions: false,
+      inline_blocking_ops: false,
+      speculative_nowait: true,
+      fixed_files_cap: None,
+    }
+  }
+
+  pub const fn throughput() -> Self {
+    Self {
+      deferred_completions: true,
+      inline_blocking_ops: true,
+      speculative_nowait: true,
+      fixed_files_cap: None,
+    }
+  }
+
+  pub const fn deferred_completions(mut self, enabled: bool) -> Self {
+    self.deferred_completions = enabled;
+    self
+  }
+
+  pub const fn inline_blocking_ops(mut self, enabled: bool) -> Self {
+    self.inline_blocking_ops = enabled;
+    self
+  }
+
+  pub const fn speculative_nowait(mut self, enabled: bool) -> Self {
+    self.speculative_nowait = enabled;
+    self
+  }
+
+  pub const fn fixed_files_cap(mut self, cap: Option<usize>) -> Self {
+    self.fixed_files_cap = cap;
+    self
+  }
+}
+
 #[derive(Default)]
 pub struct IoUring {
   ring: Option<LioUring>,
@@ -745,8 +818,9 @@ pub struct IoUring {
   single_socket: bool,
   single_rw: bool,
   ftruncate_supported: bool,
+  linkat_supported: bool,
   send_waitall_supported: bool,
-  deferred_completions: bool,
+  config: IoUringConfig,
   /// Ring-local fixed-file slot allocator and kernel alloc range.
   fixed: FixedFiles,
   chain_remaining: usize,
@@ -995,10 +1069,15 @@ impl IoUring {
   /// let backend = IoUring::with_deferred_completions();
   /// std::thread::spawn(move || drop(backend));
   /// ```
-  pub fn with_deferred_completions() -> Self {
+  #[allow(clippy::field_reassign_with_default)]
+  pub fn with_config(config: IoUringConfig) -> Self {
     let mut backend = Self::default();
-    backend.deferred_completions = true;
+    backend.config = config;
     backend
+  }
+
+  pub fn with_deferred_completions() -> Self {
+    Self::with_config(IoUringConfig::new().deferred_completions(true))
   }
 
   fn create_ring_with_params(
@@ -1036,7 +1115,7 @@ impl IoUring {
   }
 
   pub fn new() -> Self {
-    Self::default()
+    Self::with_config(IoUringConfig::new())
   }
 
   /// Cancels every operation still in the kernel and waits for their
@@ -1531,6 +1610,23 @@ impl IoUring {
         )
         .build()
       }
+      Op::LinkAt { kind, source_dir_fd, source_path, new_dir_fd, new_path } => {
+        match kind {
+          LinkKind::Hard => LinkAt::new(
+            source_dir_fd.as_raw_fd(),
+            source_path.as_ptr(),
+            new_dir_fd.as_raw_fd(),
+            new_path.as_ptr(),
+          )
+          .build(),
+          LinkKind::Soft => SymlinkAt::new(
+            new_dir_fd.as_raw_fd(),
+            source_path.as_ptr(),
+            new_path.as_ptr(),
+          )
+          .build(),
+        }
+      }
       _ => unreachable!("unexpected path op reached io_uring ring"),
     }
   }
@@ -1883,8 +1979,14 @@ impl IoUring {
 
   /// What this thread can do for the operation itself: `path_here`, then
   /// `try_here`.
-  fn here(tries: &mut Tries, op: &Op, lowered: LoweredState) -> Option<isize> {
-    if let LoweredState::Path = lowered
+  fn here(
+    tries: &mut Tries,
+    op: &Op,
+    lowered: LoweredState,
+    config: IoUringConfig,
+  ) -> Option<isize> {
+    if config.inline_blocking_ops
+      && let LoweredState::Path = lowered
       && let Some(result) = Self::path_here(op)
     {
       if let Op::OpenAt { .. } = op {
@@ -1892,7 +1994,11 @@ impl IoUring {
       }
       return Some(result);
     }
-    Self::try_here(tries, op, lowered)
+    if config.speculative_nowait {
+      Self::try_here(tries, op, lowered)
+    } else {
+      None
+    }
   }
 
   /// A positional read of what the page cache holds. `None` when the rest
@@ -2020,7 +2126,11 @@ impl IoUring {
   }
 
   /// Makes the system call of an operation that never goes on the ring.
-  fn execute_immediate(op: &Op, ftruncate_supported: bool) -> Option<isize> {
+  fn execute_immediate(
+    op: &Op,
+    ftruncate_supported: bool,
+    linkat_supported: bool,
+  ) -> Option<isize> {
     Some(match op {
       Op::ReadlinkAt { dir_fd, path, buf, buf_len } => {
         unix_ops::readlinkat(dir_fd, path, *buf, *buf_len)
@@ -2030,6 +2140,17 @@ impl IoUring {
       Op::Spawn { spec } => unix_ops::spawn(spec),
       Op::Ftruncate { fd: OpFd::Os(fd), len } if !ftruncate_supported => {
         unix_ops::ftruncate(fd, *len)
+      }
+      Op::LinkAt { kind, source_dir_fd, source_path, new_dir_fd, new_path }
+        if !linkat_supported =>
+      {
+        unix_ops::linkat(
+          *kind,
+          source_dir_fd,
+          source_path,
+          new_dir_fd,
+          new_path,
+        )
       }
       Op::SetTimes { target, accessed, modified } => {
         unix_ops::set_times(target, *accessed, *modified)
@@ -2212,11 +2333,13 @@ impl IoUring {
     if matches!(lowered, LoweredState::Stat) {
       return Some(Self::stat_here(op));
     }
-    if !attempted && let Some(result) = Self::here(&mut self.tries, op, lowered)
+    if !attempted
+      && let Some(result) =
+        Self::here(&mut self.tries, op, lowered, self.config)
     {
       return Some(result);
     }
-    Self::execute_immediate(op, self.ftruncate_supported)
+    Self::execute_immediate(op, self.ftruncate_supported, self.linkat_supported)
   }
 
   fn start_op(
@@ -2234,9 +2357,10 @@ impl IoUring {
       }
       return queued.refuse(-(libc::ENOTSUP as isize));
     }
+    let inline_stat = !in_chain && self.config.inline_blocking_ops;
     let lowered = LoweredState::lower_in(
       queued.as_op(),
-      in_chain,
+      inline_stat,
       step_arena,
       self.single_socket,
       self.single_rw,
@@ -2326,13 +2450,11 @@ impl IoUring {
     self.needs_submit = false;
     ring.sq_space_left() >= len
   }
-}
-
-impl IoBackend for IoUring {
-  fn attempt(&mut self, offered: Offered<'_>) -> Attempted {
-    let op = offered.as_op();
-    let result = match op {
-      Op::Nop => Some(0),
+  fn attempt_speculative(&mut self, op: &Op) -> Option<isize> {
+    if !self.config.speculative_nowait {
+      return None;
+    }
+    match op {
       Op::Read {
         fd: OpFd::Os(fd),
         iovecs,
@@ -2370,28 +2492,57 @@ impl IoBackend for IoUring {
       Op::Send { fd: OpFd::Os(fd), msg, flags } if msg.buf_count.get() == 1 => {
         Self::attempt_send_one(fd, msg, *flags)
       }
-      Op::Stat { .. } => Some(Self::stat_here(op)),
-      Op::OpenAt { .. } if Self::validate_op(op).is_none() => {
-        Self::here(&mut self.tries, op, LoweredState::Path)
+      _ => None,
+    }
+  }
+}
+
+impl IoBackend for IoUring {
+  fn attempt(&mut self, offered: Offered<'_>) -> Attempted {
+    let op = offered.as_op();
+    let result = match op {
+      Op::Nop => Some(0),
+      Op::Stat { .. } if self.config.inline_blocking_ops => {
+        Some(Self::stat_here(op))
+      }
+      Op::OpenAt { .. }
+        if (self.config.inline_blocking_ops
+          || self.config.speculative_nowait)
+          && Self::validate_op(op).is_none() =>
+      {
+        Self::here(&mut self.tries, op, LoweredState::Path, self.config)
       }
       Op::UnlinkAt { .. }
       | Op::MkdirAt { .. }
       | Op::RenameAt { .. }
-      | Op::LinkAt { .. } => {
-        Self::here(&mut self.tries, op, LoweredState::Path)
+      | Op::LinkAt { .. }
+        if self.config.inline_blocking_ops =>
+      {
+        Self::here(&mut self.tries, op, LoweredState::Path, self.config)
       }
       Op::ReadDir { .. } | Op::ReadlinkAt { .. } | Op::GetCwd { .. } => {
-        Self::execute_immediate(op, self.ftruncate_supported)
+        Self::execute_immediate(
+          op,
+          self.ftruncate_supported,
+          self.linkat_supported,
+        )
       }
       Op::Ftruncate { fd: OpFd::Os(_), .. }
         if !self.ftruncate_supported && Self::validate_op(op).is_none() =>
       {
-        Self::execute_immediate(op, false)
+        Self::execute_immediate(op, false, self.linkat_supported)
+      }
+      Op::LinkAt { .. } if !self.linkat_supported => {
+        Self::execute_immediate(op, self.ftruncate_supported, false)
       }
       Op::SetTimes { .. } if Self::validate_op(op).is_none() => {
-        Self::execute_immediate(op, self.ftruncate_supported)
+        Self::execute_immediate(
+          op,
+          self.ftruncate_supported,
+          self.linkat_supported,
+        )
       }
-      _ => None,
+      _ => self.attempt_speculative(op),
     };
     match result {
       // SAFETY: the kernel never saw a request, so nothing but this thread
@@ -2411,7 +2562,7 @@ impl IoBackend for IoUring {
     let pending = PerOp::try_new_in(cap, alloc.clone()).map_err(oom)?;
     let base =
       lio_uring::Params { sq_entries: cap as u32, ..Default::default() };
-    let params = if self.deferred_completions {
+    let params = if self.config.deferred_completions {
       base.deferred_taskrun()
     } else {
       base.coop_taskrun()
@@ -2421,10 +2572,12 @@ impl IoBackend for IoUring {
     self.single_socket = ring.supports_opcodes(&[Send::CODE, Recv::CODE]);
     self.single_rw = ring.supports_opcodes(&[Read::CODE, Write::CODE]);
     self.ftruncate_supported = ring.supports_opcodes(&[Ftruncate::CODE]);
+    self.linkat_supported =
+      ring.supports_opcodes(&[LinkAt::CODE, SymlinkAt::CODE]);
     // MSG_WAITALL short-send link failure landed in Linux 5.18; IORING_OP_SOCKET
     // landed in 5.19 and serves as a probeable floor.
     self.send_waitall_supported = ring.supports_opcodes(&[Socket::CODE]);
-    self.fixed.init(&mut ring, cap, &alloc);
+    self.fixed.init(&mut ring, cap, self.config.fixed_files_cap, &alloc);
     self.tries.cold.reset_in(alloc.clone());
     self.ring = Some(ring);
     self.needs_submit = false;

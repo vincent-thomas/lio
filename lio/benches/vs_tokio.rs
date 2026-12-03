@@ -287,7 +287,12 @@ fn backends() -> Vec<(&'static str, MakeLio)> {
   backends.push((
     "io_uring",
     Box::new(|cap| {
-      Lio::new_with_backend(lio::backend::impls::IoUring::new(), cap)
+      Lio::new_with_backend(
+        lio::backend::impls::IoUring::with_config(
+          lio::backend::impls::IoUringConfig::throughput(),
+        ),
+        cap,
+      )
     }),
   ));
   #[cfg(all(
@@ -307,7 +312,12 @@ fn backends() -> Vec<(&'static str, MakeLio)> {
   backends.push((
     "poller",
     Box::new(|cap| {
-      Lio::new_with_backend(lio::backend::impls::Poller::new(), cap)
+      Lio::new_with_backend(
+        lio::backend::impls::Poller::with_config(
+          lio::backend::impls::PollerConfig::low_latency(),
+        ),
+        cap,
+      )
     }),
   ));
   #[cfg(all(feature = "backend_impls", windows))]

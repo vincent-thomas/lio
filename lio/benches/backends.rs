@@ -158,7 +158,11 @@ fn run_available(criterion: &mut Criterion) -> bool {
   let mut ran = false;
   #[cfg(all(feature = "backend_impls", target_os = "linux"))]
   {
-    ran |= bench_udp(criterion, "io_uring", lio::backend::impls::IoUring::new);
+    ran |= bench_udp(criterion, "io_uring", || {
+      lio::backend::impls::IoUring::with_config(
+        lio::backend::impls::IoUringConfig::throughput(),
+      )
+    });
   }
   #[cfg(all(
     feature = "backend_impls",
@@ -175,7 +179,11 @@ fn run_available(criterion: &mut Criterion) -> bool {
     )
   ))]
   {
-    ran |= bench_udp(criterion, "poller", lio::backend::impls::Poller::new);
+    ran |= bench_udp(criterion, "poller", || {
+      lio::backend::impls::Poller::with_config(
+        lio::backend::impls::PollerConfig::low_latency(),
+      )
+    });
   }
   #[cfg(all(feature = "backend_impls", windows))]
   {

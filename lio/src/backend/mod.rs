@@ -54,7 +54,7 @@ pub mod impls {
   mod io_uring;
 
   #[cfg(target_os = "linux")]
-  pub use io_uring::IoUring;
+  pub use io_uring::{IoUring, IoUringConfig};
 
   #[cfg(any(
     target_os = "linux",
@@ -79,7 +79,7 @@ pub mod impls {
     target_os = "openbsd",
     target_os = "netbsd"
   ))]
-  pub use pollingv2::Poller;
+  pub use pollingv2::{Poller, PollerConfig};
 
   #[cfg(windows)]
   mod iocp;
