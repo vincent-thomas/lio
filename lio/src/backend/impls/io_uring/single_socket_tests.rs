@@ -49,50 +49,46 @@ fn lowering_selects_single_buffers_without_arena_allocation() {
   let mut data = [0; 4];
   let recv = [MsgBufMut::from_slice(&mut data)];
   let op = Op::Recv {
-    fd: fd.clone(),
+    fd: OpFd::Os(fd.clone()),
     msg: MsgRecv::new(&recv),
     flags: RecvFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, SubmitHints::default(), &mut arena, true, true)
-      .unwrap(),
+    LoweredState::lower_in(&op, false, &mut arena, true, true).unwrap(),
     LoweredState::SingleMsg { len: 4, .. }
   ));
   let send = [MsgBuf::from_slice(&data)];
   let op = Op::Send {
-    fd: fd.clone(),
+    fd: OpFd::Os(fd.clone()),
     msg: MsgSend::new(&send, None),
     flags: SendFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, SubmitHints::default(), &mut arena, true, true)
-      .unwrap(),
+    LoweredState::lower_in(&op, false, &mut arena, true, true).unwrap(),
     LoweredState::SingleMsg { len: 4, .. }
   ));
   let raw_mut = [RawBufMut::from_mut(&mut data)];
   let op = Op::Read {
-    fd: fd.clone(),
+    fd: OpFd::Os(fd.clone()),
     iovecs: NonNull::from(&raw_mut[0]).cast(),
     iov_count: 1,
     offset: Some(0),
     flags: ReadFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, SubmitHints::default(), &mut arena, true, true)
-      .unwrap(),
+    LoweredState::lower_in(&op, false, &mut arena, true, true).unwrap(),
     LoweredState::SingleRw { len: 4, .. }
   ));
   let raw = [RawBuf::new(&data)];
   let op = Op::Write {
-    fd,
+    fd: OpFd::Os(fd),
     iovecs: NonNull::from(&raw[0]).cast(),
     iov_count: 1,
     offset: Some(0),
     flags: WriteFlags::empty(),
   };
   assert!(matches!(
-    LoweredState::lower_in(&op, SubmitHints::default(), &mut arena, true, true)
-      .unwrap(),
+    LoweredState::lower_in(&op, false, &mut arena, true, true).unwrap(),
     LoweredState::SingleRw { len: 4, .. }
   ));
   assert_eq!(arena.allocated_bytes(), 0);
@@ -104,14 +100,7 @@ fn lower(
   single_socket: bool,
   single_rw: bool,
 ) -> LoweredState {
-  LoweredState::lower_in(
-    op,
-    SubmitHints::default(),
-    arena,
-    single_socket,
-    single_rw,
-  )
-  .unwrap()
+  LoweredState::lower_in(op, false, arena, single_socket, single_rw).unwrap()
 }
 
 #[test]
@@ -126,7 +115,7 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
     (&send[..1], None, false),
   ] {
     let op = Op::Send {
-      fd: fd.clone(),
+      fd: OpFd::Os(fd.clone()),
       msg: MsgSend::new(bufs, to),
       flags: SendFlags::empty(),
     };
@@ -139,13 +128,13 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
   let recv = [MsgBufMut::from_slice(&mut data)];
   let mut from = SocketAddrBuf::unspecified();
   let op = Op::Recv {
-    fd: fd.clone(),
+    fd: OpFd::Os(fd.clone()),
     msg: MsgRecv::with_from(&recv, NonNull::from(&mut from)),
     flags: RecvFlags::empty(),
   };
   assert!(matches!(lower(&mut arena, &op, true, true), LoweredState::Msg(_)));
   let op = Op::Recv {
-    fd: fd.clone(),
+    fd: OpFd::Os(fd.clone()),
     msg: MsgRecv::new(&recv),
     flags: RecvFlags::empty(),
   };
@@ -153,7 +142,7 @@ fn lowering_preserves_general_path_and_unsupported_kernel_fallback() {
   let raw = [RawBuf::new(&data), RawBuf::new(&data)];
   for (count, supported) in [(2, true), (1, false)] {
     let op = Op::Write {
-      fd: fd.clone(),
+      fd: OpFd::Os(fd.clone()),
       iovecs: NonNull::from(&raw[0]).cast(),
       iov_count: count,
       offset: Some(0),
@@ -178,20 +167,22 @@ fn oversized_buffers_are_not_truncated_to_u32() {
   // must not be dereferenced.
   let bufs = [MsgBuf { ptr: NonNull::dangling(), len }];
   let op = Op::Send {
-    fd: fd.clone(),
+    fd: OpFd::Os(fd.clone()),
     msg: MsgSend::new(&bufs, None),
     flags: SendFlags::empty(),
   };
   assert_lowered_len(&mut arena, &op, len);
   let bufs = [MsgBufMut { ptr: NonNull::dangling(), len }];
-  let op = Op::Recv { fd, msg: MsgRecv::new(&bufs), flags: RecvFlags::empty() };
+  let op = Op::Recv {
+    fd: OpFd::Os(fd),
+    msg: MsgRecv::new(&bufs),
+    flags: RecvFlags::empty(),
+  };
   assert_lowered_len(&mut arena, &op, len);
 }
 
 fn assert_lowered_len(arena: &mut Arena, op: &Op, len: usize) {
-  let lowered =
-    LoweredState::lower_in(op, SubmitHints::default(), arena, true, true)
-      .unwrap();
+  let lowered = LoweredState::lower_in(op, false, arena, true, true).unwrap();
   let LoweredState::Msg(state) = lowered else {
     panic!("a length above u32::MAX must stay on the message path");
   };
@@ -216,14 +207,15 @@ fn udp_peek_truncation_and_zero_length_match_general_path() {
     for flags in [RecvFlags::PEEK, RecvFlags::empty()] {
       let mut data = [0; 3];
       let bufs = [MsgBufMut::from_slice(&mut data)];
-      let op = Op::Recv { fd: fd.clone(), msg: MsgRecv::new(&bufs), flags };
+      let op =
+        Op::Recv { fd: OpFd::Os(fd.clone()), msg: MsgRecv::new(&bufs), flags };
       assert_eq!(complete(&mut backend, op), 3);
       assert_eq!(&data, b"pay");
     }
     // A zero-length datagram must still be sent and consumed as a message.
     let bufs = [MsgBuf::from_slice(&[])];
     let op = Op::Send {
-      fd: fd.clone(),
+      fd: OpFd::Os(fd.clone()),
       msg: MsgSend::new(&bufs, None),
       flags: SendFlags::empty(),
     };
@@ -232,8 +224,11 @@ fn udp_peek_truncation_and_zero_length_match_general_path() {
     peer.send(&[]).unwrap();
     let mut empty = [];
     let bufs = [MsgBufMut::from_slice(&mut empty)];
-    let op =
-      Op::Recv { fd, msg: MsgRecv::new(&bufs), flags: RecvFlags::empty() };
+    let op = Op::Recv {
+      fd: OpFd::Os(fd),
+      msg: MsgRecv::new(&bufs),
+      flags: RecvFlags::empty(),
+    };
     assert_eq!(complete(&mut backend, op), 0);
   }
 }

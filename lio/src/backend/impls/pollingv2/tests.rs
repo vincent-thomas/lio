@@ -13,7 +13,7 @@ mod immediate_sockets {
   use crate::api::{op::Action, resource::Resource};
   use crate::backend::Tracked;
   use crate::backend::op::{
-    MsgBuf, MsgBufMut, MsgRecv, MsgSend, Op, RecvFlags, SendFlags,
+    MsgBuf, MsgBufMut, MsgRecv, MsgSend, Op, OpFd, RecvFlags, SendFlags,
   };
   use std::io::{Read, Write};
   use std::os::fd::{FromRawFd, IntoRawFd};
@@ -59,7 +59,7 @@ mod immediate_sockets {
       let region =
         self.region.insert(unsafe { MsgBufMut::from_raw_parts(bytes, 5) });
       action_io!(Op::Recv {
-        fd: self.socket.clone(),
+        fd: OpFd::Os(self.socket.clone()),
         msg: MsgRecv::new(std::slice::from_ref(region)),
         flags: RecvFlags::empty(),
       })
@@ -81,7 +81,7 @@ mod immediate_sockets {
     fn action(&mut self) -> Action<'_> {
       let region = self.region.insert(MsgBuf::from_slice(&self.bytes));
       action_io!(Op::Send {
-        fd: self.socket.clone(),
+        fd: OpFd::Os(self.socket.clone()),
         msg: MsgSend::new(std::slice::from_ref(region), None),
         flags: SendFlags::empty(),
       })
@@ -280,7 +280,7 @@ mod immediate_sockets {
       backend.push(
         18,
         crate::backend::op::BorrowedOp::from_op(Op::Read {
-          fd: socket,
+          fd: OpFd::Os(socket),
           iovecs: NonNull::new(raws.as_ptr().cast_mut()).unwrap(),
           iov_count: raws.len(),
           offset: None,
@@ -383,7 +383,7 @@ mod persistent_registrations {
   use crate::api::resource::Resource;
   use crate::backend::Tracked;
   use crate::backend::op::{
-    BorrowedOp, MsgBufMut, MsgRecv, Op, RawBufMut, ReadFlags, RecvFlags,
+    BorrowedOp, MsgBufMut, MsgRecv, Op, OpFd, RawBufMut, ReadFlags, RecvFlags,
   };
   use std::io::Write;
   use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -437,7 +437,7 @@ mod persistent_registrations {
       backend.push(
         id,
         BorrowedOp::from_op(Op::Read {
-          fd: fd.clone(),
+          fd: OpFd::Os(fd.clone()),
           iovecs: NonNull::from(&to.read[0]),
           iov_count: 1,
           offset: None,
@@ -464,7 +464,7 @@ mod persistent_registrations {
       backend.push(
         id,
         BorrowedOp::from_op(Op::Recv {
-          fd: fd.clone(),
+          fd: OpFd::Os(fd.clone()),
           msg: MsgRecv::new(&to.recv),
           flags,
         }),
@@ -671,7 +671,7 @@ mod persistent_registrations {
       backend.push(
         2,
         BorrowedOp::from_op(Op::Read {
-          fd: socket.clone(),
+          fd: OpFd::Os(socket.clone()),
           iovecs: NonNull::from(&second.read[0]),
           iov_count: 1,
           offset: Some(0),

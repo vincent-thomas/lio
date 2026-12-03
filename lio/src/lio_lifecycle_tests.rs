@@ -57,7 +57,10 @@ impl Cx<'_> {
     self.submit(
       (tag, log),
       |(tag, _)| {
-        action_io!(Op::Listen { fd: Resource::stdin(), backlog: *tag as i32 })
+        action_io!(Op::Listen {
+          fd: crate::backend::op::OpFd::Os(Resource::stdin()),
+          backlog: *tag as i32,
+        })
       },
       |(tag, _), completion| (*tag, completion.result()),
     )

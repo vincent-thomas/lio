@@ -29,7 +29,10 @@ impl crate::model::Cx<'_> {
     self.submit(
       tag,
       |tag| {
-        action_io!(Op::Listen { fd: Resource::stdin(), backlog: *tag as i32 })
+        action_io!(Op::Listen {
+          fd: crate::backend::op::OpFd::Os(Resource::stdin()),
+          backlog: *tag as i32,
+        })
       },
       |tag, completion| (*tag, completion.result()),
     )

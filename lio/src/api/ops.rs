@@ -35,15 +35,16 @@ use std::ptr::NonNull;
 use std::time::Duration;
 
 use crate::api::Pid;
-use crate::api::op::{Action, Completion, CompletionFlags};
+use crate::api::op::{
+  Action, Completion, CompletionFlags, DirectOp, MultishotOp,
+};
 use crate::api::resource::{Descriptor, DirectResource, Resource};
-use crate::backend::SubmitHints;
 use crate::backend::op::{
-  FileMode, FileStat, FileTimeUpdate, MsgBuf, MsgBufMut, MsgRecv, MsgSend, Op,
-  OpenFlags, RawBuf, RawBufMut, ReadDirBuf, ReadFlags, RecvFlags, SendFlags,
-  SetTimesTarget, ShutdownHow, SockDomain, SockProto, SockType, SocketAddrBuf,
-  SocketAddrFamily, SpawnSpec, StatTarget, UnlinkKind, WriteFlags,
-  is_valid_file_offset, is_valid_file_time, socket_addr_from_buf,
+  FileMode, FileStat, FileTimeUpdate, FixedSlot, MsgBuf, MsgBufMut, MsgRecv,
+  MsgSend, Op, OpFd, OpenFlags, RawBuf, RawBufMut, ReadDirBuf, ReadFlags,
+  RecvFlags, SendFlags, SetTimesTarget, ShutdownHow, SockDomain, SockProto,
+  SockType, SocketAddrBuf, SocketAddrFamily, SpawnSpec, StatTarget, UnlinkKind,
+  WriteFlags, is_valid_file_offset, is_valid_file_time, socket_addr_from_buf,
 };
 use crate::driver::Attempt;
 use crate::model::{Cx, Next, OpModel, OpStream, Ticket};
@@ -130,7 +131,7 @@ impl Cx<'_> {
   /// `out` returns: for a request that is known to be invalid, so that its
   /// error still arrives the way a result does.
   #[inline]
-  fn refused<Out: 'static>(
+  pub(crate) fn refused<Out: 'static>(
     &mut self,
     out: impl FnOnce() -> Out + 'static,
   ) -> Ticket<Out> {
@@ -342,21 +343,16 @@ impl Cx<'_> {
     listener: Descriptor,
     peer: fn(&SocketAddrBuf) -> io::Result<A>,
   ) -> Ticket<io::Result<(Resource, A)>> {
+    if let Err(err) = listener.validate_for(self.lio()) {
+      return self.refused(move || Err(err));
+    }
     self.submit(
       (listener, SocketAddrBuf::unspecified(), peer),
       |(listener, addr, _)| {
-        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
-        // and the operation's state holds `listener` until completion.
-        let (fd, fixed) = unsafe { listener.alias_for_op() };
-        let op = Op::Accept { fd, addr: NonNull::from(addr) };
-        if let Some(slot) = fixed {
-          action_lent_hinted!(
-            op,
-            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-          )
-        } else {
-          action_lent!(op)
-        }
+        // SAFETY: `listener` was validated on this driver, stays owned by this
+        // state until completion, and `action_lent!` prevents dropping aliases.
+        let fd = unsafe { listener.alias_op_fd() };
+        action_lent!(Op::Accept { fd, addr: NonNull::from(addr) })
       },
       |(_, addr, peer), done| {
         // SAFETY: a successful accept completion carries a new owned socket.
@@ -393,25 +389,33 @@ leaf!(
 
 impl Cx<'_> {
   #[inline]
+  fn status_descriptor(
+    &mut self,
+    desc: Descriptor,
+    build: impl FnOnce(OpFd) -> Op + 'static,
+  ) -> Ticket<io::Result<()>> {
+    if let Err(err) = desc.validate_for(self.lio()) {
+      return self.refused(move || Err(err));
+    }
+    self.submit(
+      (desc, Some(build)),
+      |(desc, build)| {
+        // SAFETY: `desc` was validated on this driver, stays owned by this
+        // state until completion, and `action_lent!` prevents dropping aliases.
+        let fd = unsafe { desc.alias_op_fd() };
+        action_lent!(held(build.take())(fd))
+      },
+      |_, done| done.status(),
+    )
+  }
+
+  #[inline]
   pub(crate) fn connect(
     &mut self,
     socket: Descriptor,
     addr: SocketAddrBuf,
   ) -> Ticket<io::Result<()>> {
-    let (fd, fixed) = socket.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Connect { fd, addr });
-    };
-    self.submit(
-      (socket, Some(Op::Connect { fd, addr }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
+    self.status_descriptor(socket, move |fd| Op::Connect { fd, addr })
   }
 
   #[inline]
@@ -420,20 +424,7 @@ impl Cx<'_> {
     socket: Descriptor,
     addr: SocketAddrBuf,
   ) -> Ticket<io::Result<()>> {
-    let (fd, fixed) = socket.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Bind { fd, addr });
-    };
-    self.submit(
-      (socket, Some(Op::Bind { fd, addr }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
+    self.status_descriptor(socket, move |fd| Op::Bind { fd, addr })
   }
 
   #[inline]
@@ -442,20 +433,7 @@ impl Cx<'_> {
     socket: Descriptor,
     backlog: i32,
   ) -> Ticket<io::Result<()>> {
-    let (fd, fixed) = socket.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Listen { fd, backlog });
-    };
-    self.submit(
-      (socket, Some(Op::Listen { fd, backlog }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
+    self.status_descriptor(socket, move |fd| Op::Listen { fd, backlog })
   }
 
   #[inline]
@@ -464,20 +442,7 @@ impl Cx<'_> {
     socket: Descriptor,
     how: ShutdownHow,
   ) -> Ticket<io::Result<()>> {
-    let (fd, fixed) = socket.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Shutdown { fd, how });
-    };
-    self.submit(
-      (socket, Some(Op::Shutdown { fd, how }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
+    self.status_descriptor(socket, move |fd| Op::Shutdown { fd, how })
   }
 }
 
@@ -537,18 +502,10 @@ impl<B: IoBufMutVec> Receiving<B> {
       Some(from) => MsgRecv::with_from(regions, NonNull::from(from)),
       None => MsgRecv::new(regions),
     };
-    // SAFETY: the alias is kept from being dropped by `action_lent*!`, and
-    // the model holds `socket` for as long as the action.
-    let (fd, fixed) = unsafe { self.socket.alias_for_op() };
-    let op = Op::Recv { fd, msg, flags: self.flags };
-    if let Some(slot) = fixed {
-      action_lent_hinted!(
-        op,
-        SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-      )
-    } else {
-      action_lent!(op)
-    }
+    // SAFETY: `self.socket` was validated on this driver, stays owned until
+    // completion, and `action_lent!` prevents dropping aliases.
+    let fd = unsafe { self.socket.alias_op_fd() };
+    action_lent!(Op::Recv { fd, msg, flags: self.flags })
   }
 
   fn received(
@@ -570,6 +527,9 @@ impl Cx<'_> {
     buf: B,
     flags: RecvFlags,
   ) -> Ticket<BufResult<usize, B>> {
+    if let Err(err) = socket.validate_for(self.lio()) {
+      return self.refused(move || (Err(err), buf));
+    }
     self.submit_lending(
       Receiving::new(socket, buf, flags, false),
       Receiving::recv,
@@ -584,6 +544,9 @@ impl Cx<'_> {
     buf: B,
     flags: RecvFlags,
   ) -> Ticket<(io::Result<usize>, B, Option<SocketAddr>)> {
+    if let Err(err) = socket.validate_for(self.lio()) {
+      return self.refused(move || (Err(err), buf, None));
+    }
     self.submit_lending(
       Receiving::new(socket, buf, flags, true),
       Receiving::recv,
@@ -619,6 +582,9 @@ impl Cx<'_> {
     to: Option<SocketAddr>,
     flags: SendFlags,
   ) -> Ticket<BufResult<usize, B>> {
+    if let Err(err) = socket.validate_for(self.lio()) {
+      return self.refused(move || (Err(err), buf));
+    }
     self.submit_lending(
       (socket, Some(buf), to, flags),
       |(socket, buf, to, flags), regions: &mut Regions<MsgBuf>| {
@@ -630,18 +596,10 @@ impl Cx<'_> {
           unsafe { MsgBuf::from_raw_parts(NonNull::dangling(), 0) }
         });
         let msg = MsgSend::new(regions, *to);
-        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
-        // and the model holds `socket` for as long as the action.
-        let (fd, fixed) = unsafe { socket.alias_for_op() };
-        let op = Op::Send { fd, msg, flags: *flags };
-        if let Some(slot) = fixed {
-          action_lent_hinted!(
-            op,
-            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-          )
-        } else {
-          action_lent!(op)
-        }
+        // SAFETY: `socket` was validated on this driver, stays owned until
+        // completion, and `action_lent!` prevents dropping aliases.
+        let fd = unsafe { socket.alias_op_fd() };
+        action_lent!(Op::Send { fd, msg, flags: *flags })
       },
       |(_, buf, ..), _, done| (done.count(), held(buf.take())),
     )
@@ -678,6 +636,9 @@ impl Cx<'_> {
     if !is_valid_file_offset(offset) {
       return self.refused(move || (Err(offset_out_of_range_error()), buf));
     }
+    if let Err(err) = file.validate_for(self.lio()) {
+      return self.refused(move || (Err(err), buf));
+    }
     self.submit_lending(
       (file, Some(buf), offset),
       |(file, buf, offset), regions: &mut Regions<RawBufMut<'static>>| {
@@ -686,24 +647,16 @@ impl Cx<'_> {
           // valid in place until the result is read.
           unsafe { RawBufMut::from_raw_parts(ptr.as_ptr(), len) }
         });
-        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
-        // and the model holds `file` for as long as the action.
-        let (fd, fixed) = unsafe { file.alias_for_op() };
-        let op = Op::Read {
+        // SAFETY: `file` was validated on this driver, stays owned until
+        // completion, and `action_lent!` prevents dropping aliases.
+        let fd = unsafe { file.alias_op_fd() };
+        action_lent!(Op::Read {
           fd,
           iovecs: regions.as_ptr().cast(),
           iov_count: regions.count(),
           offset: *offset,
           flags: ReadFlags::empty(),
-        };
-        if let Some(slot) = fixed {
-          action_lent_hinted!(
-            op,
-            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-          )
-        } else {
-          action_lent!(op)
-        }
+        })
       },
       |(_, buf, _), regions, done| {
         filled(held(buf.take()), regions, &done, |region| {
@@ -740,6 +693,9 @@ impl Cx<'_> {
     if !is_valid_file_offset(offset) {
       return self.refused(move || (Err(offset_out_of_range_error()), buf));
     }
+    if let Err(err) = file.validate_for(self.lio()) {
+      return self.refused(move || (Err(err), buf));
+    }
     self.submit_lending(
       (file, Some(buf), offset),
       |(file, buf, offset), regions: &mut Regions<RawBuf<'static>>| {
@@ -752,24 +708,16 @@ impl Cx<'_> {
             RawBuf::from_raw_parts(bytes.as_ptr().cast_mut(), bytes.len())
           }
         }));
-        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
-        // and the model holds `file` for as long as the action.
-        let (fd, fixed) = unsafe { file.alias_for_op() };
-        let op = Op::Write {
+        // SAFETY: `file` was validated on this driver, stays owned until
+        // completion, and `action_lent!` prevents dropping aliases.
+        let fd = unsafe { file.alias_op_fd() };
+        action_lent!(Op::Write {
           fd,
           iovecs: regions.as_ptr().cast(),
           iov_count: regions.count(),
           offset: *offset,
           flags: WriteFlags::empty(),
-        };
-        if let Some(slot) = fixed {
-          action_lent_hinted!(
-            op,
-            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-          )
-        } else {
-          action_lent!(op)
-        }
+        })
       },
       |(_, buf, _), _, done| (done.count(), held(buf.take())),
     )
@@ -795,20 +743,7 @@ impl Cx<'_> {
     file: Descriptor,
     data_only: bool,
   ) -> Ticket<io::Result<()>> {
-    let (fd, fixed) = file.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Fsync { fd, data_only });
-    };
-    self.submit(
-      (file, Some(Op::Fsync { fd, data_only }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
+    self.status_descriptor(file, move |fd| Op::Fsync { fd, data_only })
   }
 
   #[inline]
@@ -820,20 +755,7 @@ impl Cx<'_> {
     if !is_valid_file_offset(Some(len)) {
       return self.refused(|| Err(offset_out_of_range_error()));
     }
-    let (fd, fixed) = file.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Ftruncate { fd, len });
-    };
-    self.submit(
-      (file, Some(Op::Ftruncate { fd, len }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
+    self.status_descriptor(file, move |fd| Op::Ftruncate { fd, len })
   }
 }
 
@@ -1181,18 +1103,11 @@ impl Cx<'_> {
     flags: OpenFlags,
     mode: FileMode,
   ) -> Ticket<io::Result<DirectResource>> {
-    if self.lio().supports_direct_fds()
-      && let Some(slot) = self.lio().alloc_fixed_slot()
-    {
+    if let Some(slot) = self.lio().alloc_fixed_slot() {
       let lio = self.lio().downgrade();
-      return self.submit(
+      return self.submit_direct(
         (Some(Op::OpenAt { dir_fd: dir, path, flags, mode }), slot, lio),
-        |(op, slot, _)| {
-          action_io_hinted!(
-            held(op.take()),
-            SubmitHints { target_slot: Some(*slot), ..SubmitHints::default() }
-          )
-        },
+        |(op, slot, _)| DirectOp::Create(borrowed_op!(held(op.take())), *slot),
         |(_, slot, lio), done| {
           if done.result() >= 0 {
             Ok(DirectResource::from_fixed_slot(*slot, lio.clone()))
@@ -1217,23 +1132,20 @@ impl Cx<'_> {
     &mut self,
     listener: Descriptor,
   ) -> Ticket<io::Result<(DirectResource, SocketAddr)>> {
-    if self.lio().supports_direct_fds()
-      && let Some(slot) = self.lio().alloc_fixed_slot()
-    {
+    if let Err(err) = listener.validate_for(self.lio()) {
+      return self.refused(move || Err(err));
+    }
+    if let Some(slot) = self.lio().alloc_fixed_slot() {
       let lio = self.lio().downgrade();
-      return self.submit(
+      return self.submit_direct(
         (listener, SocketAddrBuf::unspecified(), slot, lio),
         |(listener, addr, slot, _)| {
-          // SAFETY: the alias is kept from being dropped by `action_lent_hinted!`,
-          // and the operation's state holds `listener` until completion.
-          let (fd, fixed_fd) = unsafe { listener.alias_for_op() };
-          action_lent_hinted!(
-            Op::Accept { fd, addr: NonNull::from(addr) },
-            SubmitHints {
-              fixed_fd,
-              target_slot: Some(*slot),
-              ..SubmitHints::default()
-            }
+          // SAFETY: `listener` was validated on this driver, stays owned until
+          // completion, and `borrowed_lent!` prevents dropping aliases.
+          let fd = unsafe { listener.alias_op_fd() };
+          DirectOp::Create(
+            borrowed_lent!(Op::Accept { fd, addr: NonNull::from(addr) }),
+            *slot,
           )
         },
         |(_, addr, slot, lio), done| {
@@ -1257,18 +1169,10 @@ impl Cx<'_> {
     self.submit(
       (listener, SocketAddrBuf::unspecified()),
       |(listener, addr)| {
-        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
-        // and the operation's state holds `listener` until completion.
-        let (fd, fixed_fd) = unsafe { listener.alias_for_op() };
-        let op = Op::Accept { fd, addr: NonNull::from(addr) };
-        if let Some(slot) = fixed_fd {
-          action_lent_hinted!(
-            op,
-            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-          )
-        } else {
-          action_lent!(op)
-        }
+        // SAFETY: `listener` was validated on this driver, stays owned until
+        // completion, and `action_lent!` prevents dropping aliases.
+        let fd = unsafe { listener.alias_op_fd() };
+        action_lent!(Op::Accept { fd, addr: NonNull::from(addr) })
       },
       |(_, addr), done| {
         // SAFETY: a successful accept completion carries a new owned socket.
@@ -1288,18 +1192,11 @@ impl Cx<'_> {
     ty: SockType,
     proto: SockProto,
   ) -> Ticket<io::Result<DirectResource>> {
-    if self.lio().supports_direct_fds()
-      && let Some(slot) = self.lio().alloc_fixed_slot()
-    {
+    if let Some(slot) = self.lio().alloc_fixed_slot() {
       let lio = self.lio().downgrade();
-      return self.submit(
+      return self.submit_direct(
         (Some(Op::Socket { domain, ty, proto }), slot, lio),
-        |(op, slot, _)| {
-          action_io_hinted!(
-            held(op.take()),
-            SubmitHints { target_slot: Some(*slot), ..SubmitHints::default() }
-          )
-        },
+        |(op, slot, _)| DirectOp::Create(borrowed_op!(held(op.take())), *slot),
         |(_, slot, lio), done| {
           if done.result() >= 0 {
             Ok(DirectResource::from_fixed_slot(*slot, lio.clone()))
@@ -1323,12 +1220,16 @@ impl Cx<'_> {
     &mut self,
     res: DirectResource,
   ) -> Ticket<io::Result<()>> {
-    let Some((slot, lio)) = res.take_fixed_for_close() else {
+    let slot_opt = match res.take_fixed_for_close_on(self.lio()) {
+      Ok(slot_opt) => slot_opt,
+      Err(err) => return self.refused(move || Err(err)),
+    };
+    let Some((slot, lio)) = slot_opt else {
       return self.finished(Ok(()));
     };
-    self.submit(
+    self.submit_direct(
       (slot, lio),
-      |(slot, _)| action_io!(Op::CloseDirect { slot: *slot }),
+      |(slot, _)| DirectOp::Close(*slot),
       |(slot, lio), done| {
         if let Some(lio) = lio.upgrade() {
           lio.release_fixed_slot(*slot);
@@ -1377,31 +1278,30 @@ impl AcceptMultiDirect {
     queue: &AllocRc<RefCell<AcceptMultiQueue>>,
     cx: &mut Cx<'_>,
   ) -> Ticket<Option<io::Error>> {
+    let fd = match listener.owned_op_fd(cx.lio()) {
+      Ok(fd) => fd,
+      Err(err) => return cx.refused(move || Some(err)),
+    };
     let weak_lio = cx.lio().downgrade();
-    cx.submit(
-      (listener.clone(), AllocRc::clone(queue), weak_lio),
-      |(listener, _, _)| {
-        // SAFETY: the alias is kept from being dropped by `action_lent_hinted!`,
-        // and the operation's state holds `listener` until completion.
-        let (fd, fixed_fd) = unsafe { listener.alias_for_op() };
-        action_lent_hinted!(
-          Op::AcceptMulti { fd, direct: true },
-          SubmitHints { fixed_fd, ..SubmitHints::default() }
-        )
-      },
-      |(_, queue, lio), done| {
+    cx.submit_multishot(
+      (listener.clone(), Some(fd), AllocRc::clone(queue), weak_lio),
+      |(_, fd, _, _)| MultishotOp::Accept { fd: held(fd.take()), direct: true },
+      |(_, _, queue, lio), done| {
         let more = done.flags().contains(CompletionFlags::MORE);
         if AllocRc::strong_count(queue) == 1 {
           if done.result() >= 0
             && let Some(lio) = lio.upgrade()
           {
-            lio.close_fixed_slot(done.result() as u32);
+            // SAFETY: kernel-allocated fixed slot returned by multishot accept.
+            let slot = unsafe { FixedSlot::from_raw(done.result() as u32) };
+            lio.close_fixed_slot(slot);
           }
           return None;
         }
         if done.result() >= 0 {
-          let res =
-            DirectResource::from_fixed_slot(done.result() as u32, lio.clone());
+          // SAFETY: kernel-allocated fixed slot returned by multishot accept.
+          let slot = unsafe { FixedSlot::from_raw(done.result() as u32) };
+          let res = DirectResource::from_fixed_slot(slot, lio.clone());
           queue.borrow_mut().ready.push_back(res);
           None
         } else if !more {
@@ -1477,7 +1377,7 @@ impl OpStream for AcceptMultiDirect {
 
   fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<Self::Item> {
     if matches!(self.mode, AcceptMultiMode::Idle) {
-      if cx.lio().supports_multishot_accept() {
+      if cx.lio().supports_multishot_accept(true) {
         let alloc = cx.lio().alloc_handle();
         let queue = AllocRc::new_in(
           RefCell::new(AcceptMultiQueue {
@@ -2059,7 +1959,7 @@ mod tests {
     started: usize,
     in_flight: Vec<crate::backend::OpKey>,
     events: VecDeque<(isize, bool, bool)>,
-    closed_slots: Vec<u32>,
+    closed_slots: Vec<FixedSlot>,
   }
 
   #[derive(Clone)]
@@ -2146,12 +2046,68 @@ mod tests {
       Ok(())
     }
 
-    fn supports_multishot_accept(&self) -> bool {
+    fn direct_fds(
+      &mut self,
+    ) -> Option<&mut dyn crate::backend::DirectFdBackend> {
+      Some(self)
+    }
+
+    fn multishot(
+      &mut self,
+    ) -> Option<&mut dyn crate::backend::MultishotBackend> {
+      let enabled = self.0.borrow().multishot;
+      enabled.then_some(self)
+    }
+  }
+
+  impl crate::backend::DirectFdBackend for MockAcceptBackend {
+    fn alloc_slot(&mut self) -> Option<FixedSlot> {
+      None
+    }
+
+    fn release_slot(&mut self, _: FixedSlot) {}
+
+    fn schedule_close(&mut self, slot: FixedSlot) {
+      self.0.borrow_mut().closed_slots.push(slot);
+    }
+
+    fn start_create(
+      &mut self,
+      op: crate::backend::Queued<'_>,
+      _: FixedSlot,
+      _: &mut crate::alloc::Arena,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      op.refuse(-1)
+    }
+
+    fn start_close(
+      &mut self,
+      pending: crate::backend::PendingOp,
+      _: FixedSlot,
+      _: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      pending.refuse(-1)
+    }
+  }
+
+  impl crate::backend::MultishotBackend for MockAcceptBackend {
+    fn supports_accept(&mut self, _direct: bool) -> bool {
       self.0.borrow().multishot
     }
 
-    fn close_fixed_slot(&mut self, slot: u32) {
-      self.0.borrow_mut().closed_slots.push(slot);
+    fn start_accept_multi(
+      &mut self,
+      pending: crate::backend::PendingOp,
+      _fd: OpFd,
+      _direct: bool,
+      _done: &mut crate::backend::Done<'_>,
+    ) -> crate::backend::Started {
+      let (started, key) = pending.begin();
+      let mut state = self.0.borrow_mut();
+      state.started += 1;
+      state.in_flight.push(key);
+      started
     }
   }
 

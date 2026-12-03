@@ -29,17 +29,17 @@ use std::ptr::NonNull;
 use std::time::Duration;
 
 use crate::alloc::AllocHandle;
-use crate::api::op::Completion;
+use crate::api::op::{ChainOp, Completion};
 use crate::api::resource::{
   AsDescriptor, Descriptor, DirectResource, Resource,
 };
-use crate::backend::SubmitHints;
 use crate::backend::op::{
-  FileMode, FileStat, MsgBuf, MsgBufMut, MsgRecv, MsgSend, Op, OpenFlags,
-  RawBuf, RawBufMut, ReadFlags, RecvFlags, SendFlags, ShutdownHow, SockDomain,
-  SockProto, SockType, SocketAddrBuf, StatTarget, UnlinkKind, WriteFlags,
-  socket_addr_from_buf, socket_addr_into_buf,
+  FileMode, FileStat, MsgBuf, MsgBufMut, MsgRecv, MsgSend, Op, OpFd, OpTag,
+  OpenFlags, RawBuf, RawBufMut, ReadFlags, RecvFlags, SendFlags, ShutdownHow,
+  SockDomain, SockProto, SockType, SocketAddrBuf, StatTarget, UnlinkKind,
+  WriteFlags, socket_addr_from_buf, socket_addr_into_buf,
 };
+use crate::backend::{ChainEdge, ChainStepDesc, LinkFlag};
 use crate::model::{ChainPoll, Cx, Step, Ticket};
 use crate::registration::Regions;
 use crate::{BufResult, Initialized, IoBufMutVec, IoBufVec, IoSlicesMut};
@@ -232,6 +232,7 @@ impl ChainClose for DirectResource {
 // ============================================================================
 
 const MAX_CHAIN_FDS: usize = 12;
+const MAX_CHAIN_STEPS: usize = 32;
 const SEQ_INLINE_FDS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -384,20 +385,25 @@ fn is_short_or_err<B: IoBufVec>(out: &BufResult<usize, B>) -> bool {
   }
 }
 
-fn resolve_linked(
-  target: &TargetRef,
-  slots: &ChainSlots,
-) -> (Descriptor, Resource, Option<u32>) {
+fn resolve_linked_desc(target: &TargetRef, slots: &ChainSlots) -> Descriptor {
   match target {
-    TargetRef::Chain(id) => {
-      let direct = slots.get(*id).clone();
-      let slot = direct.fixed_slot();
-      (Descriptor::Direct(direct), Resource::invalid(), slot)
-    }
-    TargetRef::External(desc) => {
-      let (fd, fixed) = desc.resource_for_op();
-      (desc.clone(), fd, fixed)
-    }
+    TargetRef::Chain(id) => Descriptor::Direct(slots.get(*id).clone()),
+    TargetRef::External(desc) => desc.clone(),
+  }
+}
+
+fn target_uses_direct(target: &TargetRef) -> bool {
+  match target {
+    TargetRef::Chain(_) => true,
+    TargetRef::External(Descriptor::Direct(d)) => d.is_direct(),
+    TargetRef::External(Descriptor::Os(_)) => false,
+  }
+}
+
+fn target_valid_for_linked(target: &TargetRef, lio: &crate::Lio) -> bool {
+  match target {
+    TargetRef::Chain(_) => true,
+    TargetRef::External(desc) => desc.validate_for(lio).is_ok(),
   }
 }
 
@@ -412,20 +418,14 @@ fn resolve_seq(target: &TargetRef, fds: &[SeqFd]) -> Option<Descriptor> {
   }
 }
 
-/// Submits a `LinkTimeout` attached to the preceding op with outgoing edge `link`.
 fn submit_link_timeout(
   cx: &mut Cx<'_>,
   duration: Duration,
-  link: crate::backend::LinkFlag,
+  link: LinkFlag,
 ) -> Ticket<io::Result<()>> {
-  cx.submit(
+  cx.submit_chain(
     (duration, link),
-    |(duration, link)| {
-      action_io_hinted!(
-        Op::LinkTimeout { duration: *duration },
-        SubmitHints { link: *link, chained: true, ..SubmitHints::default() }
-      )
-    },
+    |(duration, link)| ChainOp::LinkTimeout(*duration, *link),
     |_, done| done.status(),
   )
 }
@@ -530,17 +530,13 @@ pub trait ChainStep: 'static {
     false
   }
 
-  /// Whether this step can run inside a native linked chain on `lio` with
-  /// outgoing edge `link` and `has_next` successor.
   #[doc(hidden)]
-  fn can_link(
+  fn step_desc(
     &self,
     lio: &crate::Lio,
-    link: crate::backend::LinkFlag,
-    has_next: bool,
-  ) -> bool {
-    lio.can_link_op(crate::backend::ChainOpKind::Io, link, has_next, false)
-  }
+    link: LinkFlag,
+    has_timeout: bool,
+  ) -> Option<ChainStepDesc>;
 }
 
 /// Replaces an error with `TimedOut` after the step was cancelled by a timeout.
@@ -566,36 +562,31 @@ impl<B: IoBufMutVec> ChainStep for ReadStep<B> {
     self,
     cx: &mut Cx<'_>,
     slots: &ChainSlots,
-    link: crate::backend::LinkFlag,
+    link: LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (desc, fd, fixed) = resolve_linked(&self.target, slots);
-    cx.submit_lending_direct(
-      (desc, fd, Some(self.buf), self.offset, fixed, link),
-      |(_, fd, buf, offset, fixed, link),
-       regions: &mut Regions<RawBufMut<'static>>| {
+    let desc = resolve_linked_desc(&self.target, slots);
+    cx.submit_chain_lending(
+      (desc, Some(self.buf), self.offset, link),
+      |(desc, buf, offset, link), regions: &mut Regions<RawBufMut<'static>>| {
         lend_writable(held(buf.as_mut()), regions, |ptr, len| {
           // SAFETY: buffer lives in the pinned lending payload until completion.
           unsafe { RawBufMut::from_raw_parts(ptr.as_ptr(), len) }
         });
-        // SAFETY: `fd` lives in the pinned lending payload until completion.
-        let alias = unsafe { fd.alias() };
-        action_lent_hinted!(
-          Op::Read {
-            fd: alias,
+        // SAFETY: `desc` was validated for this driver and stays pinned until
+        // completion; `borrowed_lent!` prevents dropping OS aliases.
+        let fd = unsafe { desc.alias_op_fd() };
+        ChainOp::Io(
+          borrowed_lent!(Op::Read {
+            fd,
             iovecs: regions.as_ptr().cast(),
             iov_count: regions.count(),
             offset: *offset,
             flags: ReadFlags::empty(),
-          },
-          SubmitHints {
-            fixed_fd: *fixed,
-            link: *link,
-            chained: true,
-            ..SubmitHints::default()
-          }
+          }),
+          ChainEdge { link: *link, target_slot: None },
         )
       },
-      |(_, _, buf, _, _, _), regions, done| {
+      |(_, buf, _, _), regions, done| {
         filled(held(buf.take()), regions, &done, |r| (r.ptr, r.len))
       },
     )
@@ -623,6 +614,24 @@ impl<B: IoBufMutVec> ChainStep for ReadStep<B> {
   fn apply_timeout(out: &mut Self::Out) {
     apply_timeout_result(&mut out.0);
   }
+
+  fn step_desc(
+    &self,
+    lio: &crate::Lio,
+    link: LinkFlag,
+    has_timeout: bool,
+  ) -> Option<ChainStepDesc> {
+    if !target_valid_for_linked(&self.target, lio) {
+      return None;
+    }
+    Some(ChainStepDesc {
+      op: OpTag::Read,
+      link,
+      uses_direct: target_uses_direct(&self.target),
+      creates_direct: false,
+      has_timeout,
+    })
+  }
 }
 
 // --- WriteStep --------------------------------------------------------------
@@ -641,13 +650,12 @@ impl<B: IoBufVec + 'static> ChainStep for WriteStep<B> {
     self,
     cx: &mut Cx<'_>,
     slots: &ChainSlots,
-    link: crate::backend::LinkFlag,
+    link: LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (desc, fd, fixed) = resolve_linked(&self.target, slots);
-    cx.submit_lending_direct(
-      (desc, fd, Some(self.buf), self.offset, fixed, link),
-      |(_, fd, buf, offset, fixed, link),
-       regions: &mut Regions<RawBuf<'static>>| {
+    let desc = resolve_linked_desc(&self.target, slots);
+    cx.submit_chain_lending(
+      (desc, Some(self.buf), self.offset, link),
+      |(desc, buf, offset, link), regions: &mut Regions<RawBuf<'static>>| {
         let b = held(buf.as_ref());
         regions.lend((0..b.buf_count()).map(|i| {
           let bytes = b.buf(i);
@@ -656,25 +664,21 @@ impl<B: IoBufVec + 'static> ChainStep for WriteStep<B> {
             RawBuf::from_raw_parts(bytes.as_ptr().cast_mut(), bytes.len())
           }
         }));
-        // SAFETY: `fd` lives in the pinned lending payload until completion.
-        let alias = unsafe { fd.alias() };
-        action_lent_hinted!(
-          Op::Write {
-            fd: alias,
+        // SAFETY: `desc` was validated for this driver and stays pinned until
+        // completion; `borrowed_lent!` prevents dropping OS aliases.
+        let fd = unsafe { desc.alias_op_fd() };
+        ChainOp::Io(
+          borrowed_lent!(Op::Write {
+            fd,
             iovecs: regions.as_ptr().cast(),
             iov_count: regions.count(),
             offset: *offset,
             flags: WriteFlags::empty(),
-          },
-          SubmitHints {
-            fixed_fd: *fixed,
-            link: *link,
-            chained: true,
-            ..SubmitHints::default()
-          }
+          }),
+          ChainEdge { link: *link, target_slot: None },
         )
       },
-      |(_, _, buf, _, _, _), _, done| (done.count(), held(buf.take())),
+      |(_, buf, _, _), _, done| (done.count(), held(buf.take())),
     )
   }
 
@@ -700,6 +704,24 @@ impl<B: IoBufVec + 'static> ChainStep for WriteStep<B> {
   fn apply_timeout(out: &mut Self::Out) {
     apply_timeout_result(&mut out.0);
   }
+
+  fn step_desc(
+    &self,
+    lio: &crate::Lio,
+    link: LinkFlag,
+    has_timeout: bool,
+  ) -> Option<ChainStepDesc> {
+    if !target_valid_for_linked(&self.target, lio) {
+      return None;
+    }
+    Some(ChainStepDesc {
+      op: OpTag::Write,
+      link,
+      uses_direct: target_uses_direct(&self.target),
+      creates_direct: false,
+      has_timeout,
+    })
+  }
 }
 
 // --- RecvStep ---------------------------------------------------------------
@@ -718,12 +740,12 @@ impl<B: IoBufMutVec> ChainStep for RecvStep<B> {
     self,
     cx: &mut Cx<'_>,
     slots: &ChainSlots,
-    link: crate::backend::LinkFlag,
+    link: LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (desc, fd, fixed) = resolve_linked(&self.target, slots);
-    cx.submit_lending_direct(
-      (desc, fd, Some(self.buf), self.flags, fixed, link),
-      |(_, fd, buf, flags, fixed, link), regions: &mut Regions<MsgBufMut>| {
+    let desc = resolve_linked_desc(&self.target, slots);
+    cx.submit_chain_lending(
+      (desc, Some(self.buf), self.flags, link),
+      |(desc, buf, flags, link), regions: &mut Regions<MsgBufMut>| {
         lend_writable(held(buf.as_mut()), regions, |ptr, len| {
           // SAFETY: buffer lives in the pinned lending payload until completion.
           unsafe { MsgBufMut::from_raw_parts(ptr, len) }
@@ -733,19 +755,15 @@ impl<B: IoBufMutVec> ChainStep for RecvStep<B> {
           unsafe { MsgBufMut::from_raw_parts(NonNull::dangling(), 0) }
         });
         let msg = MsgRecv::new(lent);
-        // SAFETY: `fd` lives in the pinned lending payload until completion.
-        let alias = unsafe { fd.alias() };
-        action_lent_hinted!(
-          Op::Recv { fd: alias, msg, flags: *flags },
-          SubmitHints {
-            fixed_fd: *fixed,
-            link: *link,
-            chained: true,
-            ..SubmitHints::default()
-          }
+        // SAFETY: `desc` was validated for this driver and stays pinned until
+        // completion; `borrowed_lent!` prevents dropping OS aliases.
+        let fd = unsafe { desc.alias_op_fd() };
+        ChainOp::Io(
+          borrowed_lent!(Op::Recv { fd, msg, flags: *flags }),
+          ChainEdge { link: *link, target_slot: None },
         )
       },
-      |(_, _, buf, _, _, _), regions, done| {
+      |(_, buf, _, _), regions, done| {
         filled(held(buf.take()), regions, &done, |r| (r.ptr.as_ptr(), r.len))
       },
     )
@@ -773,6 +791,24 @@ impl<B: IoBufMutVec> ChainStep for RecvStep<B> {
   fn apply_timeout(out: &mut Self::Out) {
     apply_timeout_result(&mut out.0);
   }
+
+  fn step_desc(
+    &self,
+    lio: &crate::Lio,
+    link: LinkFlag,
+    has_timeout: bool,
+  ) -> Option<ChainStepDesc> {
+    if !target_valid_for_linked(&self.target, lio) {
+      return None;
+    }
+    Some(ChainStepDesc {
+      op: OpTag::Recv,
+      link,
+      uses_direct: target_uses_direct(&self.target),
+      creates_direct: false,
+      has_timeout,
+    })
+  }
 }
 
 // --- SendStep ---------------------------------------------------------------
@@ -791,12 +827,12 @@ impl<B: IoBufVec + 'static> ChainStep for SendStep<B> {
     self,
     cx: &mut Cx<'_>,
     slots: &ChainSlots,
-    link: crate::backend::LinkFlag,
+    link: LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (desc, fd, fixed) = resolve_linked(&self.target, slots);
-    cx.submit_lending_direct(
-      (desc, fd, Some(self.buf), self.flags, fixed, link),
-      |(_, fd, buf, flags, fixed, link), regions: &mut Regions<MsgBuf>| {
+    let desc = resolve_linked_desc(&self.target, slots);
+    cx.submit_chain_lending(
+      (desc, Some(self.buf), self.flags, link),
+      |(desc, buf, flags, link), regions: &mut Regions<MsgBuf>| {
         let b = held(buf.as_ref());
         regions.lend((0..b.buf_count()).map(|i| MsgBuf::from_slice(b.buf(i))));
         let lent = regions.lent_or(|| {
@@ -804,19 +840,15 @@ impl<B: IoBufVec + 'static> ChainStep for SendStep<B> {
           unsafe { MsgBuf::from_raw_parts(NonNull::dangling(), 0) }
         });
         let msg = MsgSend::new(lent, None);
-        // SAFETY: `fd` lives in the pinned lending payload until completion.
-        let alias = unsafe { fd.alias() };
-        action_lent_hinted!(
-          Op::Send { fd: alias, msg, flags: *flags },
-          SubmitHints {
-            fixed_fd: *fixed,
-            link: *link,
-            chained: true,
-            ..SubmitHints::default()
-          }
+        // SAFETY: `desc` was validated for this driver and stays pinned until
+        // completion; `borrowed_lent!` prevents dropping OS aliases.
+        let fd = unsafe { desc.alias_op_fd() };
+        ChainOp::Io(
+          borrowed_lent!(Op::Send { fd, msg, flags: *flags }),
+          ChainEdge { link: *link, target_slot: None },
         )
       },
-      |(_, _, buf, _, _, _), _, done| (done.count(), held(buf.take())),
+      |(_, buf, _, _), _, done| (done.count(), held(buf.take())),
     )
   }
 
@@ -843,13 +875,22 @@ impl<B: IoBufVec + 'static> ChainStep for SendStep<B> {
     apply_timeout_result(&mut out.0);
   }
 
-  fn can_link(
+  fn step_desc(
     &self,
     lio: &crate::Lio,
-    link: crate::backend::LinkFlag,
-    has_next: bool,
-  ) -> bool {
-    lio.can_link_op(crate::backend::ChainOpKind::Send, link, has_next, false)
+    link: LinkFlag,
+    has_timeout: bool,
+  ) -> Option<ChainStepDesc> {
+    if !target_valid_for_linked(&self.target, lio) {
+      return None;
+    }
+    Some(ChainStepDesc {
+      op: OpTag::Send,
+      link,
+      uses_direct: target_uses_direct(&self.target),
+      creates_direct: false,
+      has_timeout,
+    })
   }
 }
 
@@ -898,30 +939,43 @@ impl ChainStep for StatusOp {
     self,
     cx: &mut Cx<'_>,
     slots: &ChainSlots,
-    link: crate::backend::LinkFlag,
+    link: LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (desc, op, fixed) = match self {
+    let lio = cx.lio();
+    let (desc, op) = match self {
       StatusOp::Fsync { target, data_only } => {
-        let (d, fd, fixed) = resolve_linked(&target, slots);
-        (Some(d), Op::Fsync { fd, data_only }, fixed)
+        let d = resolve_linked_desc(&target, slots);
+        let fd = d
+          .owned_op_fd(lio)
+          .unwrap_or_else(|_| unreachable!("validated before submit_linked"));
+        (Some(d), Op::Fsync { fd, data_only })
       }
       StatusOp::Ftruncate { target, len } => {
-        let (d, fd, fixed) = resolve_linked(&target, slots);
-        (Some(d), Op::Ftruncate { fd, len }, fixed)
+        let d = resolve_linked_desc(&target, slots);
+        let fd = d
+          .owned_op_fd(lio)
+          .unwrap_or_else(|_| unreachable!("validated before submit_linked"));
+        (Some(d), Op::Ftruncate { fd, len })
       }
       StatusOp::Connect { target, addr } => {
-        let (d, fd, fixed) = resolve_linked(&target, slots);
-        (Some(d), Op::Connect { fd, addr }, fixed)
+        let d = resolve_linked_desc(&target, slots);
+        let fd = d
+          .owned_op_fd(lio)
+          .unwrap_or_else(|_| unreachable!("validated before submit_linked"));
+        (Some(d), Op::Connect { fd, addr })
       }
       StatusOp::Shutdown { target, how } => {
-        let (d, fd, fixed) = resolve_linked(&target, slots);
-        (Some(d), Op::Shutdown { fd, how }, fixed)
+        let d = resolve_linked_desc(&target, slots);
+        let fd = d
+          .owned_op_fd(lio)
+          .unwrap_or_else(|_| unreachable!("validated before submit_linked"));
+        (Some(d), Op::Shutdown { fd, how })
       }
       StatusOp::UnlinkAt { dir, path, kind } => {
-        (None, Op::UnlinkAt { dir_fd: dir, path, kind }, None)
+        (None, Op::UnlinkAt { dir_fd: dir, path, kind })
       }
       StatusOp::MkdirAt { dir, path, mode } => {
-        (None, Op::MkdirAt { dir_fd: dir, path, mode }, None)
+        (None, Op::MkdirAt { dir_fd: dir, path, mode })
       }
       StatusOp::RenameAt { old_dir, old_path, new_dir, new_path } => (
         None,
@@ -931,20 +985,14 @@ impl ChainStep for StatusOp {
           new_dir_fd: new_dir,
           new_path,
         },
-        None,
       ),
     };
-    cx.submit(
-      (desc, Some(op), fixed, link),
-      |(_, op, fixed, link)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints {
-            fixed_fd: *fixed,
-            link: *link,
-            chained: true,
-            ..SubmitHints::default()
-          }
+    cx.submit_chain(
+      (desc, Some(op), link),
+      |(_, op, link)| {
+        ChainOp::Io(
+          borrowed_op!(held(op.take())),
+          ChainEdge { link: *link, target_slot: None },
         )
       },
       |_, done| done.status(),
@@ -1018,19 +1066,33 @@ impl ChainStep for StatusOp {
     apply_timeout_result(out);
   }
 
-  fn can_link(
+  fn step_desc(
     &self,
     lio: &crate::Lio,
-    link: crate::backend::LinkFlag,
-    has_next: bool,
-  ) -> bool {
-    let kind = match self {
-      StatusOp::UnlinkAt { .. }
-      | StatusOp::MkdirAt { .. }
-      | StatusOp::RenameAt { .. } => crate::backend::ChainOpKind::FsPath,
-      _ => crate::backend::ChainOpKind::Io,
+    link: LinkFlag,
+    has_timeout: bool,
+  ) -> Option<ChainStepDesc> {
+    let (op, target) = match self {
+      StatusOp::Fsync { target, .. } => (OpTag::Fsync, Some(target)),
+      StatusOp::Ftruncate { target, .. } => (OpTag::Ftruncate, Some(target)),
+      StatusOp::Connect { target, .. } => (OpTag::Connect, Some(target)),
+      StatusOp::Shutdown { target, .. } => (OpTag::Shutdown, Some(target)),
+      StatusOp::UnlinkAt { .. } => (OpTag::UnlinkAt, None),
+      StatusOp::MkdirAt { .. } => (OpTag::MkdirAt, None),
+      StatusOp::RenameAt { .. } => (OpTag::RenameAt, None),
     };
-    lio.can_link_op(kind, link, has_next, false)
+    if let Some(target) = target
+      && !target_valid_for_linked(target, lio)
+    {
+      return None;
+    }
+    Some(ChainStepDesc {
+      op,
+      link,
+      uses_direct: target.is_some_and(target_uses_direct),
+      creates_direct: false,
+      has_timeout,
+    })
   }
 }
 
@@ -1049,31 +1111,33 @@ impl ChainStep for StatStep {
     self,
     cx: &mut Cx<'_>,
     slots: &ChainSlots,
-    link: crate::backend::LinkFlag,
+    link: LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (desc, target, fixed) = match self {
+    let (desc, target) = match self {
       StatStep::Fd(target) => {
-        let (d, fd, fixed) = resolve_linked(&target, slots);
-        (Some(d), StatTarget::Fd { fd }, fixed)
+        let d = resolve_linked_desc(&target, slots);
+        let Some(fd) = d.owned_op_fd(cx.lio()).ok().and_then(OpFd::into_os)
+        else {
+          unreachable!("StatStep only runs linked on OS descriptors");
+        };
+        (Some(d), StatTarget::Fd { fd })
       }
       StatStep::Path { dir, path, follow_symlinks } => {
-        (None, StatTarget::Path { dir_fd: dir, path, follow_symlinks }, None)
+        (None, StatTarget::Path { dir_fd: dir, path, follow_symlinks })
       }
     };
-    cx.submit(
-      (desc, Some(target), FileStat::zeroed(), fixed, link),
-      |(_, target, out, fixed, link)| {
-        action_io_hinted!(
-          Op::Stat { target: held(target.take()), out: NonNull::from(out) },
-          SubmitHints {
-            fixed_fd: *fixed,
-            link: *link,
-            chained: true,
-            ..SubmitHints::default()
-          }
+    cx.submit_chain(
+      (desc, Some(target), FileStat::zeroed(), link),
+      |(_, target, out, link)| {
+        ChainOp::Io(
+          borrowed_op!(Op::Stat {
+            target: held(target.take()),
+            out: NonNull::from(out),
+          }),
+          ChainEdge { link: *link, target_slot: None },
         )
       },
-      |(_, _, out, _, _), done| done.status().map(|()| *out),
+      |(_, _, out, _), done| done.status().map(|()| *out),
     )
   }
 
@@ -1087,13 +1151,16 @@ impl ChainStep for StatStep {
         let Some(desc) = resolve_seq(&target, &seq.fds) else {
           return Err(Err(cancelled_error()));
         };
-        let (fd, fixed) = desc.resource_for_op();
-        if fixed.is_some() {
-          return Err(Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "fstat is not supported on a ring-local direct descriptor",
-          )));
-        }
+        let fd = match desc.owned_op_fd(cx.lio()) {
+          Ok(OpFd::Os(fd)) => fd,
+          Ok(OpFd::Direct(_)) => {
+            return Err(Err(io::Error::new(
+              io::ErrorKind::Unsupported,
+              "fstat is not supported on a ring-local direct descriptor",
+            )));
+          }
+          Err(err) => return Err(Err(err)),
+        };
         crate::api::ops::StatOf::File(fd)
       }
       StatStep::Path { dir, path, follow_symlinks } => {
@@ -1115,25 +1182,31 @@ impl ChainStep for StatStep {
     apply_timeout_result(out);
   }
 
-  fn can_link(
+  fn step_desc(
     &self,
     lio: &crate::Lio,
-    link: crate::backend::LinkFlag,
-    has_next: bool,
-  ) -> bool {
+    link: LinkFlag,
+    has_timeout: bool,
+  ) -> Option<ChainStepDesc> {
     let uses_direct = match self {
-      StatStep::Fd(TargetRef::Chain(_)) => true,
-      StatStep::Fd(TargetRef::External(desc)) => {
-        desc.resource_for_op().1.is_some()
+      StatStep::Fd(target) => {
+        if !target_valid_for_linked(target, lio) {
+          return None;
+        }
+        target_uses_direct(target)
       }
       StatStep::Path { .. } => false,
     };
-    lio.can_link_op(
-      crate::backend::ChainOpKind::Stat,
+    if uses_direct {
+      return None;
+    }
+    Some(ChainStepDesc {
+      op: OpTag::Stat,
       link,
-      has_next,
-      uses_direct,
-    )
+      uses_direct: false,
+      creates_direct: false,
+      has_timeout,
+    })
   }
 }
 
@@ -1155,7 +1228,7 @@ impl ChainStep for OpenAtStep {
     self,
     cx: &mut Cx<'_>,
     slots: &ChainSlots,
-    link: crate::backend::LinkFlag,
+    link: LinkFlag,
   ) -> Ticket<Self::Out> {
     let target_direct = slots.get(self.fd_id).clone();
     let target_slot = target_direct.fixed_slot();
@@ -1165,17 +1238,12 @@ impl ChainStep for OpenAtStep {
       flags: self.flags,
       mode: self.mode,
     };
-    cx.submit(
+    cx.submit_chain(
       (target_direct, Some(op), target_slot, link),
       |(_, op, target_slot, link)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints {
-            target_slot: *target_slot,
-            link: *link,
-            chained: true,
-            ..SubmitHints::default()
-          }
+        ChainOp::Io(
+          borrowed_op!(held(op.take())),
+          ChainEdge { link: *link, target_slot: *target_slot },
         )
       },
       |(target_direct, _, _, _), done| {
@@ -1208,6 +1276,21 @@ impl ChainStep for OpenAtStep {
   fn is_creator_of(&self, fd_id: u16) -> bool {
     self.fd_id == fd_id
   }
+
+  fn step_desc(
+    &self,
+    _lio: &crate::Lio,
+    link: LinkFlag,
+    has_timeout: bool,
+  ) -> Option<ChainStepDesc> {
+    Some(ChainStepDesc {
+      op: OpTag::OpenAt,
+      link,
+      uses_direct: false,
+      creates_direct: true,
+      has_timeout,
+    })
+  }
 }
 
 #[doc(hidden)]
@@ -1223,35 +1306,23 @@ impl ChainStep for AcceptStep {
     self,
     cx: &mut Cx<'_>,
     slots: &ChainSlots,
-    link: crate::backend::LinkFlag,
+    link: LinkFlag,
   ) -> Ticket<Self::Out> {
-    let (l_desc, fd, fixed_l) = resolve_linked(&self.listener, slots);
+    let l_desc = resolve_linked_desc(&self.listener, slots);
     let target_direct = slots.get(self.fd_id).clone();
     let target_slot = target_direct.fixed_slot();
-    cx.submit(
-      (
-        l_desc,
-        fd,
-        target_direct,
-        SocketAddrBuf::unspecified(),
-        fixed_l,
-        target_slot,
-        link,
-      ),
-      |(_, fd, _, addr, fixed_l, target_slot, link)| {
-        // SAFETY: `fd` lives in the pinned payload until completion.
-        let alias = unsafe { fd.alias() };
-        action_lent_hinted!(
-          Op::Accept { fd: alias, addr: NonNull::from(addr) },
-          SubmitHints {
-            fixed_fd: *fixed_l,
-            target_slot: *target_slot,
-            link: *link,
-            chained: true,
-          }
+    cx.submit_chain(
+      (l_desc, target_direct, SocketAddrBuf::unspecified(), target_slot, link),
+      |(l_desc, _, addr, target_slot, link)| {
+        // SAFETY: `l_desc` was validated for this driver and stays pinned until
+        // completion; `borrowed_lent!` prevents dropping OS aliases.
+        let fd = unsafe { l_desc.alias_op_fd() };
+        ChainOp::Io(
+          borrowed_lent!(Op::Accept { fd, addr: NonNull::from(addr) }),
+          ChainEdge { link: *link, target_slot: *target_slot },
         )
       },
-      |(_, _, target_direct, addr, _, _, _), done| {
+      |(_, target_direct, addr, _, _), done| {
         target_direct.record_chain_open(&done);
         done.status()?;
         socket_addr_from_buf(addr).map_err(|_| {
@@ -1284,6 +1355,24 @@ impl ChainStep for AcceptStep {
   fn is_creator_of(&self, fd_id: u16) -> bool {
     self.fd_id == fd_id
   }
+
+  fn step_desc(
+    &self,
+    lio: &crate::Lio,
+    link: LinkFlag,
+    has_timeout: bool,
+  ) -> Option<ChainStepDesc> {
+    if !target_valid_for_linked(&self.listener, lio) {
+      return None;
+    }
+    Some(ChainStepDesc {
+      op: OpTag::Accept,
+      link,
+      uses_direct: target_uses_direct(&self.listener),
+      creates_direct: true,
+      has_timeout,
+    })
+  }
 }
 
 #[doc(hidden)]
@@ -1301,22 +1390,17 @@ impl ChainStep for SocketStep {
     self,
     cx: &mut Cx<'_>,
     slots: &ChainSlots,
-    link: crate::backend::LinkFlag,
+    link: LinkFlag,
   ) -> Ticket<Self::Out> {
     let target_direct = slots.get(self.fd_id).clone();
     let target_slot = target_direct.fixed_slot();
     let op = Op::Socket { domain: self.domain, ty: self.ty, proto: self.proto };
-    cx.submit(
+    cx.submit_chain(
       (target_direct, Some(op), target_slot, link),
       |(_, op, target_slot, link)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints {
-            target_slot: *target_slot,
-            link: *link,
-            chained: true,
-            ..SubmitHints::default()
-          }
+        ChainOp::Io(
+          borrowed_op!(held(op.take())),
+          ChainEdge { link: *link, target_slot: *target_slot },
         )
       },
       |(target_direct, _, _, _), done| {
@@ -1348,6 +1432,21 @@ impl ChainStep for SocketStep {
 
   fn is_creator_of(&self, fd_id: u16) -> bool {
     self.fd_id == fd_id
+  }
+
+  fn step_desc(
+    &self,
+    _lio: &crate::Lio,
+    link: LinkFlag,
+    has_timeout: bool,
+  ) -> Option<ChainStepDesc> {
+    Some(ChainStepDesc {
+      op: OpTag::Socket,
+      link,
+      uses_direct: false,
+      creates_direct: true,
+      has_timeout,
+    })
   }
 }
 
@@ -1382,7 +1481,13 @@ pub trait ChainNode: 'static {
   fn op_count(&self) -> usize;
 
   #[doc(hidden)]
-  fn can_link(&self, lio: &crate::Lio, has_next: bool) -> bool;
+  fn collect_descs(
+    &self,
+    lio: &crate::Lio,
+    has_next: bool,
+    out: &mut [ChainStepDesc; MAX_CHAIN_STEPS],
+    len: &mut usize,
+  ) -> bool;
 
   #[doc(hidden)]
   fn submit_linked(
@@ -1435,7 +1540,13 @@ impl ChainNode for EmptyNode {
   }
 
   #[inline]
-  fn can_link(&self, _lio: &crate::Lio, _has_next: bool) -> bool {
+  fn collect_descs(
+    &self,
+    _lio: &crate::Lio,
+    _has_next: bool,
+    _out: &mut [ChainStepDesc; MAX_CHAIN_STEPS],
+    _len: &mut usize,
+  ) -> bool {
     true
   }
 
@@ -1639,9 +1750,27 @@ where
     self.prev.op_count() + 1 + usize::from(self.timeout.is_some())
   }
 
-  fn can_link(&self, lio: &crate::Lio, has_next: bool) -> bool {
-    self.prev.can_link(lio, true)
-      && self.step.can_link(lio, self.link, has_next)
+  fn collect_descs(
+    &self,
+    lio: &crate::Lio,
+    has_next: bool,
+    out: &mut [ChainStepDesc; MAX_CHAIN_STEPS],
+    len: &mut usize,
+  ) -> bool {
+    if !self.prev.collect_descs(lio, true, out, len) {
+      return false;
+    }
+    let edge = if has_next { self.link } else { LinkFlag::None };
+    let Some(desc) = self.step.step_desc(lio, edge, self.timeout.is_some())
+    else {
+      return false;
+    };
+    if *len >= MAX_CHAIN_STEPS {
+      return false;
+    }
+    out[*len] = desc;
+    *len += 1;
+    true
   }
 
   fn submit_linked(
@@ -1954,9 +2083,27 @@ where
     self.prev.op_count() + 1 + usize::from(self.timeout.is_some())
   }
 
-  fn can_link(&self, lio: &crate::Lio, has_next: bool) -> bool {
-    self.prev.can_link(lio, true)
-      && self.step.can_link(lio, self.link, has_next)
+  fn collect_descs(
+    &self,
+    lio: &crate::Lio,
+    has_next: bool,
+    out: &mut [ChainStepDesc; MAX_CHAIN_STEPS],
+    len: &mut usize,
+  ) -> bool {
+    if !self.prev.collect_descs(lio, true, out, len) {
+      return false;
+    }
+    let edge = if has_next { self.link } else { LinkFlag::None };
+    let Some(desc) = self.step.step_desc(lio, edge, self.timeout.is_some())
+    else {
+      return false;
+    };
+    if *len >= MAX_CHAIN_STEPS {
+      return false;
+    }
+    out[*len] = desc;
+    *len += 1;
+    true
   }
 
   fn submit_linked(
@@ -2088,7 +2235,7 @@ fn submit_close_target_linked(
   cx: &mut Cx<'_>,
   target: CloseTarget,
   slots: &ChainSlots,
-  edge: crate::backend::LinkFlag,
+  edge: LinkFlag,
 ) -> Ticket<io::Result<()>> {
   match target {
     CloseTarget::Chain(id) => {
@@ -2096,18 +2243,9 @@ fn submit_close_target_linked(
       let Some(slot) = direct.fixed_slot() else {
         unreachable!("chain close target must be fixed slot");
       };
-      cx.submit(
+      cx.submit_chain(
         (direct, slot, edge),
-        |(_, slot, edge)| {
-          action_io_hinted!(
-            Op::CloseDirect { slot: *slot },
-            SubmitHints {
-              link: *edge,
-              chained: true,
-              ..SubmitHints::default()
-            }
-          )
-        },
+        |(_, slot, edge)| ChainOp::CloseDirect(*slot, *edge),
         |(direct, _, _), done| {
           direct.finish_chain_close(&done);
           done.status()
@@ -2115,19 +2253,14 @@ fn submit_close_target_linked(
       )
     }
     CloseTarget::Direct(res) => {
-      if let Some((slot, weak_lio)) = res.take_fixed_for_close() {
-        cx.submit(
+      let slot_opt = match res.take_fixed_for_close_on(cx.lio()) {
+        Ok(slot_opt) => slot_opt,
+        Err(err) => return cx.refused(move || Err(err)),
+      };
+      if let Some((slot, weak_lio)) = slot_opt {
+        cx.submit_chain(
           (slot, weak_lio, edge),
-          |(slot, _, edge)| {
-            action_io_hinted!(
-              Op::CloseDirect { slot: *slot },
-              SubmitHints {
-                link: *edge,
-                chained: true,
-                ..SubmitHints::default()
-              }
-            )
-          },
+          |(slot, _, edge)| ChainOp::CloseDirect(*slot, *edge),
           |(slot, weak_lio, _), done| {
             if let Some(lio) = weak_lio.upgrade() {
               lio.release_fixed_slot(*slot);
@@ -2136,16 +2269,12 @@ fn submit_close_target_linked(
           },
         )
       } else {
-        cx.submit(
+        cx.submit_chain(
           edge,
           |edge| {
-            action_io_hinted!(
-              Op::Nop,
-              SubmitHints {
-                link: *edge,
-                chained: true,
-                ..SubmitHints::default()
-              }
+            ChainOp::Io(
+              borrowed_op!(Op::Nop),
+              ChainEdge { link: *edge, target_slot: None },
             )
           },
           |_, done| done.status(),
@@ -2164,8 +2293,42 @@ impl<Prev: ChainNode> ChainNode for CloseNode<Prev> {
     self.prev.op_count() + usize::from(self.active)
   }
 
-  fn can_link(&self, lio: &crate::Lio, has_next: bool) -> bool {
-    self.prev.can_link(lio, if self.active { true } else { has_next })
+  fn collect_descs(
+    &self,
+    lio: &crate::Lio,
+    has_next: bool,
+    out: &mut [ChainStepDesc; MAX_CHAIN_STEPS],
+    len: &mut usize,
+  ) -> bool {
+    if !self.prev.collect_descs(
+      lio,
+      if self.active { true } else { has_next },
+      out,
+      len,
+    ) {
+      return false;
+    }
+    if !self.active {
+      return true;
+    }
+    if let CloseTarget::Direct(res) = &self.target
+      && res.fixed_slot_for(lio).is_err()
+    {
+      return false;
+    }
+    if *len >= MAX_CHAIN_STEPS {
+      return false;
+    }
+    let edge = if has_next { self.link } else { LinkFlag::None };
+    out[*len] = ChainStepDesc {
+      op: OpTag::Nop,
+      link: edge,
+      uses_direct: true,
+      creates_direct: false,
+      has_timeout: false,
+    };
+    *len += 1;
+    true
   }
 
   fn submit_linked(
@@ -2291,8 +2454,14 @@ where
     self.prev.op_count()
   }
 
-  fn can_link(&self, lio: &crate::Lio, has_next: bool) -> bool {
-    self.prev.can_link(lio, has_next)
+  fn collect_descs(
+    &self,
+    lio: &crate::Lio,
+    has_next: bool,
+    out: &mut [ChainStepDesc; MAX_CHAIN_STEPS],
+    len: &mut usize,
+  ) -> bool {
+    self.prev.collect_descs(lio, has_next, out, len)
   }
 
   fn submit_linked(
@@ -2924,14 +3093,27 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
     let op_count = self.node.op_count();
     let fd_count = self.fds.len();
 
-    let can_link = op_count > 0
-      && self.cx.lio().supports_chains()
-      && self.node.can_link(self.cx.lio(), false)
+    let mut descs = [ChainStepDesc {
+      op: OpTag::Nop,
+      link: LinkFlag::None,
+      uses_direct: false,
+      creates_direct: false,
+      has_timeout: false,
+    }; MAX_CHAIN_STEPS];
+    let mut desc_len = 0usize;
+
+    let can_prepare = op_count > 0
+      && op_count <= MAX_CHAIN_STEPS
       && (fd_count == 0 || self.cx.lio().supports_direct_fds())
       && self.cx.lio().has_free_slots(op_count)
-      && self.cx.lio().reserve_chain(op_count);
+      && self.node.collect_descs(
+        self.cx.lio(),
+        false,
+        &mut descs,
+        &mut desc_len,
+      );
 
-    if can_link {
+    if can_prepare {
       let mut slots = ChainSlots::new();
       let mut all_alloc = true;
       if fd_count > 0 {
@@ -2946,8 +3128,21 @@ impl<'b, 'a, N: ChainNode> Chain<'b, 'a, N> {
           }
         }
       }
-      if all_alloc {
+      if all_alloc && self.cx.lio().prepare_chain(&descs[..desc_len]) {
+        struct ChainAbortGuard<'a> {
+          lio: &'a crate::Lio,
+          armed: bool,
+        }
+        impl Drop for ChainAbortGuard<'_> {
+          fn drop(&mut self) {
+            if self.armed {
+              self.lio.abort_chain();
+            }
+          }
+        }
+        let mut guard = ChainAbortGuard { lio: self.cx.lio(), armed: true };
         let linked = self.node.submit_linked(self.cx, &slots, false);
+        guard.armed = false;
         return Ticket::from_chain(
           self.cx.lio(),
           LinkedRunner { node: linked },
@@ -3273,5 +3468,132 @@ mod tests {
     lio.run_timeout(std::time::Duration::from_millis(1)).unwrap();
     lio.try_run().unwrap();
     assert!(backend.in_flight().is_empty());
+  }
+
+  #[test]
+  fn linked_chain_submits_all_steps_with_edges_direct_slot_and_auto_close() {
+    use crate::backend::LinkFlag;
+    use crate::backend::op::OpFd;
+    use std::ffi::CString;
+
+    let backend = ScriptedBackend::new().with_direct_fds(4).with_chains();
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 16).unwrap();
+    let dir = Resource::cwd();
+    let path = CString::new("linked.txt").unwrap();
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .openat(
+          &dir,
+          path,
+          crate::api::OpenFlags::READ,
+          crate::api::FileMode::empty(),
+          |f, c| c.read(&f, Vec::<u8>::with_capacity(8)),
+        )
+        .submit()
+    });
+
+    lio.try_run().unwrap();
+    let in_flight = backend.in_flight();
+    assert_eq!(in_flight.len(), 3);
+    let edges = backend.chain_edges();
+    assert_eq!(edges.len(), 3);
+    assert_eq!(edges[0].1.link, LinkFlag::Soft);
+    assert!(edges[0].1.target_slot.is_some());
+    assert_eq!(edges[1].1.link, LinkFlag::Hard);
+    assert_eq!(edges[2].1.link, LinkFlag::None);
+    assert_eq!(backend.scheduled_closes().len(), 1);
+    let slot = edges[0].1.target_slot.unwrap();
+    assert!(matches!(
+      backend.op(in_flight[1]),
+      Some(Op::Read { fd: OpFd::Direct(s), .. }) if s == slot
+    ));
+
+    backend.complete(in_flight[0], 0);
+    backend.complete(in_flight[1], 5);
+    backend.complete(in_flight[2], 0);
+    lio.try_run().unwrap();
+
+    let (open_res, (read_res, buf)) = out.borrow_mut().take().unwrap();
+    open_res.unwrap();
+    assert_eq!(read_res.unwrap(), 5);
+    assert_eq!(buf.len(), 5);
+  }
+
+  #[test]
+  fn cross_driver_direct_resource_is_rejected_without_touching_backend() {
+    let b1 = ScriptedBackend::new().with_direct_fds(4).with_chains();
+    let lio1 = Lio::new_with_backend(Checked::new(b1.clone()), 8).unwrap();
+    let b2 = ScriptedBackend::new().with_direct_fds(4).with_chains();
+    let lio2 = Lio::new_with_backend(Checked::new(b2.clone()), 8).unwrap();
+
+    // SAFETY: synthetic fixed slot owned by `lio1` for cross-driver test.
+    let slot = unsafe { crate::backend::op::FixedSlot::from_raw(0) };
+    let foreign = crate::api::resource::DirectResource::from_fixed_slot(
+      slot,
+      lio1.downgrade(),
+    );
+    let out = spawn_chain(&lio2, move |cx| {
+      cx.chain().read(&foreign, Vec::<u8>::with_capacity(4)).submit()
+    });
+
+    lio2.try_run().unwrap();
+    let in_flight = b2.in_flight();
+    assert_eq!(in_flight.len(), 1);
+    assert!(matches!(b2.op(in_flight[0]), Some(Op::Nop)));
+    b2.complete(in_flight[0], 0);
+    lio2.try_run().unwrap();
+    let (res, _) = out.borrow_mut().take().unwrap();
+    assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+  }
+
+  #[test]
+  fn collect_descs_records_all_step_types_and_counts() {
+    let backend = ScriptedBackend::new().with_direct_fds(4).with_chains();
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 16).unwrap();
+    let os = Resource::stdin();
+    let dir = Resource::cwd();
+    let path = std::ffi::CString::new("a").unwrap();
+    let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+
+    let out = spawn_chain(&lio, move |cx| {
+      cx.chain()
+        .openat(
+          &dir,
+          path,
+          crate::api::OpenFlags::READ,
+          crate::api::FileMode::empty(),
+          |f, c| {
+            c.write(&f, vec![1u8; 2])
+              .recv(&os, Vec::<u8>::with_capacity(2), None)
+              .send(&f, vec![2u8; 2], None)
+              .fsync(&os)
+              .fstat(&os)
+              .accept(&f, |conn, c2| c2.keep(conn))
+          },
+        )
+        .connect(&os, addr)
+        .submit()
+    });
+
+    lio.try_run().unwrap();
+    let prepared = backend.prepared_descs();
+    assert_eq!(prepared.len(), 1);
+    let descs = &prepared[0];
+    assert_eq!(descs.len(), 9);
+    assert!(descs[0].creates_direct);
+    assert!(descs[1].uses_direct);
+    assert!(!descs[2].uses_direct);
+    assert!(descs[3].uses_direct);
+    assert!(!descs[4].uses_direct);
+    assert!(!descs[5].uses_direct);
+    assert!(descs[6].uses_direct);
+    assert!(descs[7].uses_direct);
+    assert!(!descs[8].uses_direct);
+
+    for id in backend.in_flight() {
+      backend.complete(id, 0);
+    }
+    lio.try_run().unwrap();
+    assert!(out.borrow().is_some());
   }
 }

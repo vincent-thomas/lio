@@ -1,10 +1,10 @@
 //! What the driver passes between an operation's memory and the backend.
 
 use crate::api::resource::ResourceClose;
-use crate::backend::SubmitHints;
-use crate::backend::op::BorrowedOp;
 #[cfg(test)]
 use crate::backend::op::Op;
+use crate::backend::op::{BorrowedOp, FixedSlot, OpFd};
+use crate::backend::{ChainEdge, LinkFlag};
 use std::time::Duration;
 
 /// What the backend reported for one submitted [`Action`].
@@ -111,14 +111,28 @@ impl CompletionFlags {
 const _: () = assert!(CompletionFlags::TIMER.0 != CompletionFlags::empty().0);
 const _: () = assert!(CompletionFlags::MORE.0 != CompletionFlags::empty().0);
 
-/// What one operation asks the driver to do.
+/// What one plain operation asks the driver to do.
 ///
 /// `Io` actions are submitted to the backend, while `Sleep` actions are driven
 /// directly by `Lio`'s timer machinery.
 pub enum Action<'a> {
   Io(BorrowedOp<'a>),
-  IoHinted(BorrowedOp<'a>, SubmitHints),
   Sleep(Duration),
+}
+
+pub(crate) enum DirectOp<'a> {
+  Create(BorrowedOp<'a>, FixedSlot),
+  Close(FixedSlot),
+}
+
+pub(crate) enum ChainOp<'a> {
+  Io(BorrowedOp<'a>, ChainEdge),
+  LinkTimeout(Duration, LinkFlag),
+  CloseDirect(FixedSlot, LinkFlag),
+}
+
+pub(crate) enum MultishotOp {
+  Accept { fd: OpFd, direct: bool },
 }
 
 impl<'a> Action<'a> {
@@ -148,7 +162,7 @@ impl<'a> Action<'a> {
   /// The submitted operation, when this action is I/O.
   pub fn as_op(&self) -> Option<&Op> {
     match self {
-      Action::Io(op) | Action::IoHinted(op, _) => Some(op.as_op()),
+      Action::Io(op) => Some(op.as_op()),
       Action::Sleep(_) => None,
     }
   }

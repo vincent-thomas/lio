@@ -993,8 +993,11 @@ fn lio_chains_and_direct_resources_use_custom_allocator() {
   let lio = Lio::new_with_allocator(backend.clone(), 4, alloc).unwrap();
 
   let before_direct = stats.borrow().total_allocs;
-  let direct =
-    crate::api::resource::DirectResource::from_fixed_slot(0, lio.downgrade());
+  let direct = crate::api::resource::DirectResource::from_fixed_slot(
+    // SAFETY: synthetic slot for allocator-tracking unit test.
+    unsafe { crate::backend::op::FixedSlot::from_raw(0) },
+    lio.downgrade(),
+  );
   assert!(stats.borrow().total_allocs > before_direct);
   assert!(direct.is_direct());
   drop(direct);

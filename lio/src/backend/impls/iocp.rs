@@ -66,10 +66,11 @@ use crate::backend::impls::sockaddr::{
 use crate::backend::native::CWD as CWD_HANDLE;
 use crate::backend::op::{
   ByteSpan, DirEntryRef, FileStat, FileTime, FileTimeUpdate, FileType,
-  LinkKind, MsgRecv, MsgSend, Op, OpaqueDropFn, OpenFlags, RawBuf, RawBufMut,
-  ReadDirResult, ReadFlags, RecvFlags, SendFlags, SetTimesTarget, ShutdownHow,
-  SockDomain, SockProto, SockType, SocketAddrBuf, SocketAddrFamily, SpawnSpec,
-  StatTarget, UnlinkKind, WriteFlags, is_valid_file_offset, is_valid_file_time,
+  LinkKind, MsgRecv, MsgSend, Op, OpFd, OpaqueDropFn, OpenFlags, RawBuf,
+  RawBufMut, ReadDirResult, ReadFlags, RecvFlags, SendFlags, SetTimesTarget,
+  ShutdownHow, SockDomain, SockProto, SockType, SocketAddrBuf,
+  SocketAddrFamily, SpawnSpec, StatTarget, UnlinkKind, WriteFlags,
+  is_valid_file_offset, is_valid_file_time,
 };
 use crate::backend::{Done, IoBackend, OpKey, PerOp, Queued, Started};
 
@@ -543,49 +544,56 @@ impl Iocp {
     match op {
       Op::Nop => Some(0),
       Op::Read { fd, iovecs, iov_count, offset, flags } => {
-        self.submit_read(key, fd, iovecs, iov_count, offset, flags)
+        self.submit_read(key, os_resource(fd), iovecs, iov_count, offset, flags)
       }
-      Op::Write { fd, iovecs, iov_count, offset, flags } => {
-        self.submit_write(key, fd, iovecs, iov_count, offset, flags)
-      }
+      Op::Write { fd, iovecs, iov_count, offset, flags } => self.submit_write(
+        key,
+        os_resource(fd),
+        iovecs,
+        iov_count,
+        offset,
+        flags,
+      ),
       Op::Recv { fd, msg, flags } => {
-        let socket = socket_of(&fd);
+        let fd = os_resource_ref(&fd);
+        let socket = socket_of(fd);
         if let Err(code) = probe_socket(socket) {
           return Some(code);
         }
         let bufs = recv_bufs(&msg);
-        self.start_recv(key, &fd, bufs, recv_flags(flags), msg.from)
+        self.start_recv(key, fd, bufs, recv_flags(flags), msg.from)
       }
       Op::Send { fd, msg, flags } => {
-        let socket = socket_of(&fd);
+        let fd = os_resource_ref(&fd);
+        let socket = socket_of(fd);
         if let Err(code) = probe_socket(socket) {
           return Some(code);
         }
         let bufs = send_bufs(&msg);
-        self.start_send(key, &fd, bufs, send_flags(flags), msg.to)
+        self.start_send(key, fd, bufs, send_flags(flags), msg.to)
       }
-      Op::Accept { fd, addr } => self.start_accept(key, &fd, addr),
-      Op::Connect { fd, addr } => self.start_connect(key, &fd, &addr),
+      Op::Accept { fd, addr } => {
+        self.start_accept(key, os_resource_ref(&fd), addr)
+      }
+      Op::Connect { fd, addr } => {
+        self.start_connect(key, os_resource_ref(&fd), &addr)
+      }
       Op::Socket { domain, ty, proto } => {
         Some(submit_socket(domain, ty, proto))
       }
-      Op::Bind { fd, addr } => Some(submit_bind(&fd, &addr)),
+      Op::Bind { fd, addr } => Some(submit_bind(os_resource_ref(&fd), &addr)),
       Op::Listen { fd, backlog } => {
         // SAFETY: no pointers are passed.
-        let rc = unsafe { ws::listen(socket_of(&fd), backlog) };
+        let rc =
+          unsafe { ws::listen(socket_of(os_resource_ref(&fd)), backlog) };
         Some(if rc == 0 { 0 } else { last_wsa_error() })
       }
       Op::Shutdown { fd, how } => {
-        let how = match how {
-          ShutdownHow::Read => ws::SD_RECEIVE,
-          ShutdownHow::Write => ws::SD_SEND,
-          ShutdownHow::Both => ws::SD_BOTH,
-        };
-        // SAFETY: no pointers are passed.
-        let rc = unsafe { ws::shutdown(socket_of(&fd), how) };
-        Some(if rc == 0 { 0 } else { last_wsa_error() })
+        Some(submit_shutdown(os_resource_ref(&fd), how))
       }
-      Op::Ftruncate { fd, len } => self.submit_ftruncate(key, fd, len),
+      Op::Ftruncate { fd, len } => {
+        self.submit_ftruncate(key, os_resource(fd), len)
+      }
       Op::SetTimes { target, accessed, modified } => {
         self.submit_set_times(key, target, accessed, modified)
       }
@@ -600,9 +608,6 @@ impl Iocp {
       | Op::ReadlinkAt { .. }
       | Op::GetCwd { .. }
       | Op::Spawn { .. } => self.offload(key, op),
-      Op::CloseDirect { .. }
-      | Op::LinkTimeout { .. }
-      | Op::AcceptMulti { .. } => Some(neg(ERROR_NOT_SUPPORTED)),
     }
   }
 
@@ -619,7 +624,7 @@ impl Iocp {
     if let Err(code) = check_handle(handle_of(&fd)) {
       return Some(code);
     }
-    self.offload(key, Op::Ftruncate { fd, len })
+    self.offload(key, Op::Ftruncate { fd: OpFd::Os(fd), len })
   }
 
   /// Validates and offloads a `SetTimes` request.
@@ -668,7 +673,10 @@ impl Iocp {
     if let Err(code) = check_handle(handle_of(&fd)) {
       return Some(code);
     }
-    self.offload(key, Op::Read { fd, iovecs, iov_count, offset, flags })
+    self.offload(
+      key,
+      Op::Read { fd: OpFd::Os(fd), iovecs, iov_count, offset, flags },
+    )
   }
 
   /// Starts a `Write`: overlapped on a socket, on the blocking pool for any
@@ -698,7 +706,10 @@ impl Iocp {
     if let Err(code) = check_handle(handle_of(&fd)) {
       return Some(code);
     }
-    self.offload(key, Op::Write { fd, iovecs, iov_count, offset, flags })
+    self.offload(
+      key,
+      Op::Write { fd: OpFd::Os(fd), iovecs, iov_count, offset, flags },
+    )
   }
 
   /// Hands an operation to the blocking pool; its result arrives through the
@@ -1312,6 +1323,9 @@ impl IoBackend for Iocp {
     _step_arena: &mut Arena,
     done: &mut Done<'_>,
   ) -> Started {
+    if queued.as_op().has_direct_fd() {
+      return queued.refuse(neg(ERROR_NOT_SUPPORTED));
+    }
     let (started, key, op) = queued.begin();
     // Every path keeps it: in an `Overlapped`, in a job, or for one call.
     let op = mem::replace(op, Op::Nop);
@@ -1387,26 +1401,42 @@ fn run_blocking(op: Op) -> isize {
 /// Runs an operation on a pool worker and returns its raw result, or `None`
 /// when it has no blocking form. Operations on paths are in
 /// `blocking_path_result`.
+fn os_resource(fd: OpFd) -> Resource {
+  let Some(res) = fd.into_os() else {
+    unreachable!("direct descriptors are rejected in start");
+  };
+  res
+}
+
+fn os_resource_ref(fd: &OpFd) -> &Resource {
+  let Some(res) = fd.as_os() else {
+    unreachable!("direct descriptors are rejected in start");
+  };
+  res
+}
+
 fn blocking_result(op: Op) -> Option<isize> {
   match op {
     Op::Read { fd, iovecs, iov_count, offset, .. } => {
       // SAFETY: the op model keeps `iov_count` buffers alive until done.
       let bufs =
         unsafe { std::slice::from_raw_parts(iovecs.as_ptr(), iov_count) };
-      Some(file_transfer(handle_of(&fd), bufs, offset, false))
+      Some(file_transfer(handle_of(os_resource_ref(&fd)), bufs, offset, false))
     }
     Op::Write { fd, iovecs, iov_count, offset, .. } => {
       // SAFETY: the op model keeps `iov_count` buffers alive until done.
       let bufs =
         unsafe { std::slice::from_raw_parts(iovecs.as_ptr(), iov_count) };
-      Some(file_transfer(handle_of(&fd), bufs, offset, true))
+      Some(file_transfer(handle_of(os_resource_ref(&fd)), bufs, offset, true))
     }
     Op::Fsync { fd, data_only: _ } => {
       // SAFETY: no pointers are passed.
-      let ok = unsafe { FlushFileBuffers(handle_of(&fd)) };
+      let ok = unsafe { FlushFileBuffers(handle_of(os_resource_ref(&fd))) };
       Some(if ok == FALSE { last_error() } else { 0 })
     }
-    Op::Ftruncate { fd, len } => Some(ftruncate(handle_of(&fd), len)),
+    Op::Ftruncate { fd, len } => {
+      Some(ftruncate(handle_of(os_resource_ref(&fd)), len))
+    }
     Op::SetTimes { target, accessed, modified } => {
       Some(set_times(&target, accessed, modified).map_or_else(io_error, |()| 0))
     }
@@ -1567,6 +1597,17 @@ fn submit_bind(fd: &Resource, addr: &SocketAddrBuf) -> isize {
     }
     Err(err) => io_error(err),
   }
+}
+
+fn submit_shutdown(fd: &Resource, how: ShutdownHow) -> isize {
+  let how = match how {
+    ShutdownHow::Read => ws::SD_RECEIVE,
+    ShutdownHow::Write => ws::SD_SEND,
+    ShutdownHow::Both => ws::SD_BOTH,
+  };
+  // SAFETY: no pointers are passed.
+  let rc = unsafe { ws::shutdown(socket_of(fd), how) };
+  if rc == 0 { 0 } else { last_wsa_error() }
 }
 
 /// Fails fast on handles that are not open, as the readiness backends do,

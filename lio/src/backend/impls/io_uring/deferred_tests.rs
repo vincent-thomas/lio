@@ -283,7 +283,7 @@ fn nonblocking_waits_make_progress_on_file_completions() {
       backend.push(
         id as u64,
         BorrowedOp::from_op(Op::Read {
-          fd: file.clone(),
+          fd: OpFd::Os(file.clone()),
           iovecs: NonNull::from(raw).cast(),
           iov_count: 1,
           offset: Some(0),
@@ -339,7 +339,7 @@ fn read_with_more_iovecs_than_the_native_array_is_rejected() {
     backend.push(
       1,
       BorrowedOp::from_op(Op::Read {
-        fd: reader,
+        fd: OpFd::Os(reader),
         iovecs: NonNull::new(raws.as_ptr().cast_mut()).unwrap(),
         iov_count: raws.len(),
         offset: None,
@@ -372,7 +372,7 @@ fn drop_waits_for_operations_in_the_kernel() {
     backend.push(
       1,
       BorrowedOp::from_op(Op::Read {
-        fd: reader.clone(),
+        fd: OpFd::Os(reader.clone()),
         iovecs: NonNull::from(&raw).cast(),
         iov_count: 1,
         offset: None,
