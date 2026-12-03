@@ -217,9 +217,9 @@ impl TcpStream {
   ///
   /// # Returns
   ///
-  /// A tuple containing:
-  /// - The buffer (returned for reuse)
-  /// - The number of bytes read
+  /// A tuple `(result, buffer)` containing:
+  /// - `result`: `io::Result<usize>` with the number of bytes read
+  /// - `buffer`: the buffer (returned for reuse)
   ///
   /// # Examples
   ///
@@ -256,9 +256,9 @@ impl TcpStream {
   ///
   /// # Returns
   ///
-  /// A tuple containing:
-  /// - The buffer (returned for reuse)
-  /// - The number of bytes sent
+  /// A tuple `(result, buffer)` containing:
+  /// - `result`: `io::Result<usize>` with the number of bytes sent
+  /// - `buffer`: the buffer (returned for reuse)
   ///
   /// # Examples
   ///

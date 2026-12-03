@@ -1572,7 +1572,6 @@ mod tests {
     assert_eq!(wait(&mut io), vec![1]);
     assert_eq!(io.backend().in_flight(), 0);
 
-    // Refused chained start must clear `Checked`'s in-flight set.
     let mut refusing = Tracked::new(Checked::new(CapsBackend {
       direct: true,
       chains: true,

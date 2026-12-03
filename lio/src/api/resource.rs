@@ -736,7 +736,7 @@ enum DirectRepr {
 /// registered fixed-file table (`IOSQE_FIXED_FILE`). Creating, using, and
 /// closing one bypasses the process-wide POSIX file descriptor table lock.
 ///
-/// Because fixed-file slots belong to a single [`Lio`](crate::Lio) instance,
+/// Because fixed-file slots belong to a single [`Lio`] instance,
 /// `DirectResource` is `!Send` and `!Sync`, and is cheaply cloneable via
 /// single-threaded reference counting. Dropping the last clone submits an
 /// asynchronous direct close on its ring (or relies on the kernel closing the

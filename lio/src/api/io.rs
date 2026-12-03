@@ -30,16 +30,16 @@
 //! ```no_run
 //! use lio::{Lio, api};
 //!
-//! let mut lio = Lio::new(64).unwrap();
+//! let lio = Lio::new(64).unwrap();
 //! let fd = api::resource::Resource::stdout();
 //!
 //! // Callbacks via .when_done()
-//! api::write(&fd, vec![0; 10]).with_lio(&mut lio).when_done(|(result, buf)| {
+//! api::write(&fd, vec![0; 10]).with_lio(&lio).when_done(|(result, buf)| {
 //!     // Handle result
 //! });
 //!
 //! // Channels via .send()
-//! let receiver = api::write(&fd, vec![0; 10]).with_lio(&mut lio).send();
+//! let receiver = api::write(&fd, vec![0; 10]).with_lio(&lio).send();
 //! lio.try_run().unwrap();
 //! let (result, buf) = receiver.recv();
 //! ```
@@ -328,9 +328,9 @@ impl<T> Receiver<T> {
   /// use lio::{Lio, api};
   /// use std::time::Duration;
   ///
-  /// let mut lio = Lio::new(64).unwrap();
+  /// let lio = Lio::new(64).unwrap();
   /// let fd = api::resource::Resource::stdout();
-  /// let mut receiver = api::write(&fd, vec![0; 10]).with_lio(&mut lio).send();
+  /// let mut receiver = api::write(&fd, vec![0; 10]).with_lio(&lio).send();
   ///
   /// // Poll with timeout
   /// match receiver.recv_timeout(Duration::from_secs(5)) {
@@ -378,9 +378,9 @@ impl<T> Receiver<T> {
   /// ```no_run
   /// use lio::{Lio, api};
   ///
-  /// let mut lio = Lio::new(64).unwrap();
+  /// let lio = Lio::new(64).unwrap();
   /// let fd = api::resource::Resource::stdout();
-  /// let mut receiver = api::write(&fd, vec![0; 10]).with_lio(&mut lio).send();
+  /// let mut receiver = api::write(&fd, vec![0; 10]).with_lio(&lio).send();
   ///
   /// loop {
   ///     lio.try_run().unwrap(); // Process completions
@@ -426,8 +426,9 @@ impl<T> Io<T> {
 impl<T, D> Io<T, D> {
   /// Binds a Lio instance to this operation.
   ///
-  /// This must be called before consuming the operation via `.await`, `.wait()`,
-  /// `.send()`, or `.when_done()`.
+  /// This must be called before consuming the operation via `.await`,
+  /// `.send()`, or `.when_done()` unless a thread-local global driver is
+  /// installed.
   ///
   /// # Example
   ///

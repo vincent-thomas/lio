@@ -23,18 +23,20 @@ That is the center of the crate. Everything else makes more sense once you see `
 From the current public source, `lio` lets you control:
 
 - timers and no-op wakeups
-- socket creation, binding, listening, accepting, connecting, sending, receiving, and shutdown
+- socket creation, binding, listening, accepting (single-shot and multishot), connecting, sending, receiving (single-shot and multishot into [`RecvBuf`]), and shutdown
 - buffered file and socket reads and writes
 - path-relative filesystem operations such as open, stat, directory iteration, rename, unlink, mkdir, link, and readlink
 - Unix process spawning
-- higher-level TCP wrappers through `lio::net` with the `high` feature
+- chained operation pipelines via [`chain`] (lowered to linked SQEs where the backend supports [`backend::ChainBackend`], and run sequentially elsewhere)
+- pluggable allocation through [`alloc`] and [`Lio::with_allocator`]
+- higher-level TCP, UDP, Unix socket, and file wrappers through `lio::net` and `lio::fs` with the `high` feature
 
 ## Buffer and resource design
 
 Two ideas shape most of the API:
 
-- [`api::resource::Resource`] is the shared wrapper around OS resources
-- I/O buffers move into operations and come back on completion
+- [`api::resource::Resource`] is the shared wrapper around OS resources, paired with [`api::resource::DirectResource`] for backend-registered direct descriptors where supported
+- I/O buffers move into operations and come back on completion (or are borrowed from backend provided buffer rings via [`RecvBuf`])
 
 That ownership model is how `lio` keeps in-flight I/O memory-safe without hiding lifecycle details behind background tasks or borrowed buffers.
 

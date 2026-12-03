@@ -14,10 +14,6 @@ use crate::api;
 use crate::backend::testing::ScriptedBackend;
 use crate::backend::{Done, IoBackend, OpKey, Queued, Started};
 
-// ============================================================================
-// Tracking & failing test allocators
-// ============================================================================
-
 #[derive(Default)]
 struct TrackStats {
   live: HashMap<usize, Layout>,
@@ -136,10 +132,6 @@ unsafe impl Allocator for AlignedAlloc {
   }
 }
 
-// ============================================================================
-// AllocHandle tests
-// ============================================================================
-
 #[test]
 fn alloc_handle_global_fast_path_and_custom_lifecycle() {
   assert_eq!(size_of::<AllocHandle>(), size_of::<*const ()>());
@@ -148,7 +140,6 @@ fn alloc_handle_global_fast_path_and_custom_lifecycle() {
   assert!(h_global.0.is_none());
   assert_eq!(format!("{h_global:?}"), "AllocHandle(Global)");
 
-  // Exercise `std::alloc::Allocator` methods on the `Global` fast path.
   let l16 = Layout::from_size_align(16, 8).unwrap();
   let l64 = Layout::from_size_align(64, 8).unwrap();
   let p = h_global.allocate(l16).unwrap();
@@ -170,8 +161,6 @@ fn alloc_handle_global_fast_path_and_custom_lifecycle() {
   assert_eq!(stats.borrow().live.len(), 1);
   assert!(!stats.borrow().dropped);
 
-  // Exercise `std::alloc::Allocator` (`allocate`, `grow`, `deallocate`) on the
-  // custom allocator path.
   let p = handle.allocate(l16).unwrap();
   // SAFETY: `p` is 16 writable bytes.
   unsafe { p.cast::<u8>().as_ptr().write_bytes(0x3C, 16) };
@@ -194,7 +183,6 @@ fn alloc_handle_global_fast_path_and_custom_lifecycle() {
   assert_eq!(stats.borrow().live_bytes, 0);
   assert!(stats.borrow().live.is_empty());
 
-  // High-alignment custom allocator inside `AllocHandle`.
   let (tracking, stats) = TrackingAlloc::new();
   let handle =
     AllocHandle::new(AlignedAlloc { inner: tracking, _pad: [0; 64] }).unwrap();
@@ -205,14 +193,9 @@ fn alloc_handle_global_fast_path_and_custom_lifecycle() {
   drop(handle);
   assert_eq!(stats.borrow().live_bytes, 0);
 
-  // Failing allocator on `AllocHandle::new`.
   let (failing, _) = TrackingAlloc::failing_after(0);
   assert_eq!(AllocHandle::new(failing).unwrap_err(), AllocError);
 }
-
-// ============================================================================
-// Arena tests
-// ============================================================================
 
 #[test]
 fn arena_zst_alignment_provenance_growth_reset_and_oom() {
@@ -224,22 +207,18 @@ fn arena_zst_alignment_provenance_growth_reset_and_oom() {
   assert_eq!(arena.allocated_bytes(), 0);
   assert!(format!("{arena:?}").contains("allocated_bytes: 0"));
 
-  // ZSTs do not allocate a chunk.
   let _ = arena.alloc(());
   let _ = arena.alloc([0u8; 0]);
   let zst_ptr = arena.alloc_layout(Layout::from_size_align(0, 64).unwrap());
   assert_eq!((zst_ptr.as_ptr() as usize) % 64, 0);
   assert_eq!(arena.allocated_bytes(), 0);
 
-  // Sequential allocations with raw pointers kept alive across subsequent
-  // `&mut Arena` calls (critical Miri provenance test).
   let p1: *mut u64 = arena.alloc(0x1122_3344_5566_7788u64);
   let p2: *mut u8 = arena.alloc(42u8);
   let p3: *mut Aligned64 = arena.alloc_with(|| Aligned64([0x5A; 64]));
   assert_eq!((p3 as usize) % 64, 0);
   let p4: *mut u32 = arena.alloc(0xDEAD_BEEFu32);
 
-  // Mutate and read all earlier pointers after later allocations completed.
   // SAFETY: all pointers live in the arena and have not been reset.
   unsafe {
     assert_eq!(*p1, 0x1122_3344_5566_7788);
@@ -259,7 +238,6 @@ fn arena_zst_alignment_provenance_growth_reset_and_oom() {
   let first_bytes = arena.allocated_bytes();
   assert!(first_bytes >= 512);
 
-  // Overflow into multiple chunks (including a large over-aligned allocation).
   let big_layout = Layout::from_size_align(1024, 128).unwrap();
   let big_ptr = arena.try_alloc_layout(big_layout).unwrap();
   assert_eq!((big_ptr.as_ptr() as usize) % 128, 0);
@@ -273,7 +251,6 @@ fn arena_zst_alignment_provenance_growth_reset_and_oom() {
   let after_third = arena.allocated_bytes();
   assert!(after_third > after_second);
 
-  // `reset()` frees overflow chunks and keeps the largest active chunk.
   let live_before_reset = stats.borrow().live.len();
   arena.reset();
   let live_after_reset = stats.borrow().live.len();
@@ -281,7 +258,6 @@ fn arena_zst_alignment_provenance_growth_reset_and_oom() {
   assert!(arena.allocated_bytes() < after_third);
   assert!(arena.allocated_bytes() >= 4096);
 
-  // Subsequent allocations reuse the active chunk from the exact same address.
   let a = arena.alloc(1u64) as *mut u64 as usize;
   arena.reset();
   let b = arena.alloc(2u64) as *mut u64 as usize;
@@ -291,7 +267,6 @@ fn arena_zst_alignment_provenance_growth_reset_and_oom() {
   assert_eq!(stats.borrow().live_bytes, 0);
   assert!(stats.borrow().live.is_empty());
 
-  // OOM on `try_alloc_layout`.
   let (failing, fstats) = TrackingAlloc::failing_after(1); // allows AllocHandle only
   let mut oom_arena = Arena::new_in(failing).unwrap();
   assert_eq!(oom_arena.try_alloc_layout(Layout::new::<u64>()), Err(AllocError));
@@ -299,10 +274,6 @@ fn arena_zst_alignment_provenance_growth_reset_and_oom() {
   drop(oom_arena);
   assert_eq!(fstats.borrow().live_bytes, 0);
 }
-
-// ============================================================================
-// try_box_in, try_vec_*, AllocRc/AllocWeak, AllocDeque unit tests
-// ============================================================================
 
 #[test]
 fn try_box_in_sized_unsized_zst_and_oom() {
@@ -328,7 +299,6 @@ fn try_box_in_sized_unsized_zst_and_oom() {
   let handle = AllocHandle::new(tracking).unwrap();
   let drops = Rc::new(Cell::new(0));
 
-  // ZST `try_box_in` does not allocate or deallocate.
   let allocs_before = stats.borrow().total_allocs;
   let deallocs_before = stats.borrow().total_deallocs;
   let zst_box = try_box_in((), handle.clone()).unwrap();
@@ -350,7 +320,6 @@ fn try_box_in_sized_unsized_zst_and_oom() {
   drop(handle);
   assert_eq!(stats.borrow().live_bytes, 0);
 
-  // OOM frees nothing and drops the unboxed value cleanly.
   let (failing, fstats) = TrackingAlloc::failing_after(1);
   let handle = AllocHandle::new(failing).unwrap();
   let oom_drops = Rc::new(Cell::new(0));
@@ -390,11 +359,9 @@ fn alloc_rc_and_weak_lifecycle() {
   impl Drop for ReentrantDrop {
     fn drop(&mut self) {
       self.dropped.set(true);
-      // Upgrading our own weak during `Drop` must see strong == 0 -> None.
       if let Some(w) = self.weak.borrow().as_ref() {
         assert!(w.upgrade().is_none());
       }
-      // Dropping the weak during `Drop` must not free `RcBox` prematurely.
       self.weak.borrow_mut().take();
     }
   }
@@ -426,13 +393,11 @@ fn alloc_rc_and_weak_lifecycle() {
   drop(upgraded);
   assert_eq!(AllocRc::strong_count(&rc), 1);
 
-  // Drop last strong while `weak_outside` still lives.
   drop(rc);
   assert!(dropped.get());
   assert!(weak_outside.upgrade().is_none());
   assert!(stats.borrow().live_bytes > 0);
 
-  // Dropping last weak frees the `RcBox`.
   drop(weak_outside);
   drop(handle);
   assert_eq!(stats.borrow().live_bytes, 0);
@@ -452,7 +417,6 @@ fn std_vec_with_alloc_handle_and_zst() {
   assert_eq!(v.pop().as_deref(), Some("item-19"));
   assert_eq!(v[0], "item-0");
 
-  // ZST vector never allocates.
   let before = stats.borrow().total_allocs;
   let mut zv: Vec<(), AllocHandle> =
     try_vec_with_capacity_in(16, handle.clone()).unwrap();
@@ -475,24 +439,20 @@ fn alloc_deque_wrap_grow_extend_remove_retain() {
   let handle = AllocHandle::new(tracking).unwrap();
 
   let mut d = AllocDeque::try_with_capacity_in(4, handle.clone()).unwrap();
-  // Advance head so the ring wraps around.
   for i in 0..3 {
     d.push_back(i);
   }
   assert_eq!(d.pop_front(), Some(0));
   assert_eq!(d.pop_front(), Some(1));
-  // Now head == 2, len == 1, cap == 4. Push 3 more to wrap around to physical 0, 1.
   for i in 3..6 {
     d.push_back(i);
   }
-  // Growing while wrapped preserves logical FIFO order.
   for i in 6..12 {
     d.push_back(i);
   }
   let items: Vec<i32> = d.iter().copied().collect();
   assert_eq!(items, (2..12).collect::<Vec<_>>());
 
-  // Remove front, middle, back, and out-of-bounds.
   assert_eq!(d.remove(0), Some(2));
   assert_eq!(d.remove(4), Some(7));
   assert_eq!(d.remove(d.len() - 1), Some(11));
@@ -500,12 +460,10 @@ fn alloc_deque_wrap_grow_extend_remove_retain() {
   let items: Vec<i32> = d.iter().copied().collect();
   assert_eq!(items, vec![3, 4, 5, 6, 8, 9, 10]);
 
-  // Retain even numbers only (preserving order).
   d.retain(|&x| x % 2 == 0);
   let items: Vec<i32> = d.iter().copied().collect();
   assert_eq!(items, vec![4, 6, 8, 10]);
 
-  // `extend_from_vec` wrapping around the ring buffer.
   let mut src = Vec::new_in(handle.clone());
   for i in 100..110 {
     src.push(i);
@@ -521,7 +479,6 @@ fn alloc_deque_wrap_grow_extend_remove_retain() {
     vec![4, 6, 8, 10, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109]
   );
 
-  // Drop non-empty wrapped deque of Drop types.
   let drops = Rc::new(Cell::new(0));
   struct CountDrop(Rc<Cell<usize>>);
   impl Drop for CountDrop {
@@ -548,10 +505,6 @@ fn alloc_deque_wrap_grow_extend_remove_retain() {
   assert_eq!(stats.borrow().live_bytes, 0);
 }
 
-// ============================================================================
-// End-to-end Lio::new_with_allocator tests
-// ============================================================================
-
 #[test]
 fn lio_with_custom_allocator_routes_all_bookkeeping_and_frees_on_drop() {
   let (tracking, stats) = TrackingAlloc::new();
@@ -562,7 +515,6 @@ fn lio_with_custom_allocator_routes_all_bookkeeping_and_frees_on_drop() {
   assert!(stats.borrow().live_bytes > 0);
   assert!(!stats.borrow().dropped);
 
-  // 1. Callbacks + futures across multiple rounds.
   let count = Rc::new(Cell::new(0usize));
   for _ in 0..32 {
     let c = Rc::clone(&count);
@@ -580,7 +532,6 @@ fn lio_with_custom_allocator_routes_all_bookkeeping_and_frees_on_drop() {
   lio.try_run().unwrap();
   assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
 
-  // 2. Timers: schedule, cancel one, fire one.
   crate::time::pause(&lio);
   let fired = Rc::new(Cell::new(false));
   let f = Rc::clone(&fired);
@@ -596,7 +547,6 @@ fn lio_with_custom_allocator_routes_all_bookkeeping_and_frees_on_drop() {
   lio.try_run().unwrap();
   assert!(fired.get());
 
-  // 3. Drop the driver and verify every single byte is freed!
   drop(lio);
   assert!(stats.borrow().dropped, "custom allocator must drop with Lio");
   assert_eq!(stats.borrow().live_bytes, 0);
@@ -610,7 +560,6 @@ fn lio_custom_allocator_handles_overflow_cancellation_and_futures() {
   let backend = ScriptedBackend::new();
   let lio = Lio::new_with_allocator(backend.clone(), 4, alloc).unwrap();
 
-  // Fill all 4 slots + queue 6 overflow submissions.
   let done = Rc::new(Cell::new(0usize));
   let mut handles = Vec::new();
   for _ in 0..10 {
@@ -622,17 +571,14 @@ fn lio_custom_allocator_handles_overflow_cancellation_and_futures() {
   }
   assert!(lio.is_full());
 
-  // Cancel one in-flight op and two queued overflow ops.
   handles.remove(0).cancel();
   handles.remove(5).cancel();
   handles.remove(6).cancel();
 
-  // Also register a future waiting for capacity.
   let mut waiting_fut = Box::pin(api::nop().with_lio(&lio).into_future());
   let mut cx = Context::from_waker(Waker::noop());
   assert!(waiting_fut.as_mut().poll(&mut cx).is_pending());
 
-  // Drain all completions until idle.
   for _ in 0..10 {
     backend.complete_all(0);
     lio.try_run().unwrap();
@@ -750,8 +696,6 @@ fn alloc_rc_debug_and_vec_helpers_edge_cases() {
   assert_eq!(format!("{rc:?}"), "42");
   drop(rc);
 
-  // `try_with_capacity_in` must not allocate for `cap == 0` OR ZST, and
-  // dropping empty/ZST collections must not call `deallocate`.
   let before_allocs = s1.borrow().total_allocs;
   let before_deallocs = s1.borrow().total_deallocs;
   let v_zero = try_vec_with_capacity_in::<u32>(0, h1.clone()).unwrap();
@@ -762,7 +706,6 @@ fn alloc_rc_debug_and_vec_helpers_edge_cases() {
   drop((v_zero, v_zst, d_zero, d_zst));
   assert_eq!(s1.borrow().total_deallocs, before_deallocs);
 
-  // `try_vec_resize_with` grow from 0 -> 2 -> 5, no-op 5 -> 5, shrink 5 -> 2 -> 0.
   let drops = Rc::new(Cell::new(0usize));
   let mut next_id = 0usize;
   let mut v = Vec::new_in(h1.clone());
@@ -812,7 +755,6 @@ fn alloc_deque_wrapped_extend_grow_and_zst() {
   let (t1, s1) = TrackingAlloc::new();
   let h1 = AllocHandle::new(t1).unwrap();
 
-  // `AllocDeque::extend_from_vec`: empty no-op and wrapped copy (`second > 0`).
   let mut dq_wrap = AllocDeque::try_with_capacity_in(4, h1.clone()).unwrap();
   let mut empty_src = Vec::new_in(h1.clone());
   dq_wrap.extend_from_vec(&mut empty_src);
@@ -833,7 +775,6 @@ fn alloc_deque_wrapped_extend_grow_and_zst() {
   assert_eq!(dq_wrap.iter().copied().collect::<Vec<_>>(), [3, 4, 6]);
   drop((empty_src, more, dq_wrap));
 
-  // Asymmetric wrapped `try_reserve`: `cap = 8, head = 5` so `cap - head != cap / head`.
   let mut dq_grow = AllocDeque::try_with_capacity_in(8, h1.clone()).unwrap();
   for x in 0usize..5 {
     dq_grow.push_back(x);
@@ -850,7 +791,6 @@ fn alloc_deque_wrapped_extend_grow_and_zst() {
   );
   drop(dq_grow);
 
-  // ZST `AllocDeque::clear`, `Drop`, `remove`, and `extend_from_vec`.
   ZST_DROPS.with(|c| c.set(0));
   let mut zst_dq = AllocDeque::new_in(h1.clone());
   let mut zst_src = Vec::new_in(h1.clone());
@@ -895,7 +835,6 @@ fn alloc_deque_wrapped_clear_and_drop_order() {
     drop(dq_drop.pop_front());
   }
   drop_order.borrow_mut().clear();
-  // head = 5, cap = 8, len = 5 -> slots 5, 6, 7, 0, 1 are live; 2, 3, 4 are uninit.
   for id in 10..15 {
     dq_drop.push_back(OrderedDrop { id, log: Rc::clone(&drop_order) });
   }
@@ -905,7 +844,6 @@ fn alloc_deque_wrapped_clear_and_drop_order() {
   dq_drop.clear();
   assert_eq!(*drop_order.borrow(), [10, 11, 12, 13, 14]);
 
-  // Wrap again (head = 5, cap = 8, len = 5) and test `Drop`.
   drop_order.borrow_mut().clear();
   for id in 0..5 {
     dq_drop.push_back(OrderedDrop { id, log: Rc::clone(&drop_order) });
