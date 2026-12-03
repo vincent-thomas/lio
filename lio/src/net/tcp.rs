@@ -238,7 +238,7 @@ impl TcpStream {
   /// ```
   pub fn recv<V>(&self, vec: V) -> Io<Recv<V>>
   where
-    V: buf::IoBufMutVec + std::marker::Send + Sync + 'static,
+    V: buf::IoBufMutVec + 'static,
   {
     self.0.recv(vec)
   }
@@ -276,7 +276,7 @@ impl TcpStream {
   /// ```
   pub fn send<V>(&self, vec: V) -> Io<ops::Send<V>>
   where
-    V: buf::IoBufVec + std::marker::Send + Sync + 'static,
+    V: buf::IoBufVec + 'static,
   {
     self.0.send(vec)
   }

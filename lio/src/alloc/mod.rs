@@ -132,12 +132,11 @@ fn vtable_for<A: Allocator>() -> &'static AllocVTable {
   }
 }
 
-/// Internal single-threaded, 8-byte type-erased [`Allocator`] handle.
+/// Single-threaded, pointer-sized type-erased [`Allocator`] handle.
 ///
-/// `None` is the [`Global`] fast path (zero allocation, zero indirection).
-/// `Some(ptr)` points to a refcounted [`ErasedAllocBox`] allocated inside `A`
-/// itself.
-pub(crate) struct AllocHandle(Option<NonNull<AllocHeader>>);
+/// Backed by [`Global`] with zero overhead when constructed with
+/// [`AllocHandle::global`] or [`AllocHandle::new(Global)`](AllocHandle::new).
+pub struct AllocHandle(Option<NonNull<AllocHeader>>);
 
 const _: () = assert!(
   size_of::<AllocHandle>() == size_of::<*const ()>(),
@@ -147,16 +146,14 @@ const _: () = assert!(
 impl AllocHandle {
   /// Returns the zero-cost handle for [`Global`].
   #[inline]
-  pub(crate) const fn global() -> Self {
+  pub const fn global() -> Self {
     Self(None)
   }
 
   /// Wraps `alloc` in a refcounted handle.
   ///
   /// When `A` is [`Global`], returns [`AllocHandle::global`] without allocating.
-  pub(crate) fn new<A: Allocator + 'static>(
-    alloc: A,
-  ) -> Result<Self, AllocError> {
+  pub fn new<A: Allocator + 'static>(alloc: A) -> Result<Self, AllocError> {
     if TypeId::of::<A>() == TypeId::of::<Global>() {
       return Ok(Self::global());
     }

@@ -253,7 +253,7 @@ impl Socket {
   /// ```
   pub fn recv<V>(&self, vec: V) -> Io<Recv<V>>
   where
-    V: buf::IoBufMutVec + std::marker::Send + Sync + 'static,
+    V: buf::IoBufMutVec + 'static,
   {
     api::recv(&self.0, vec, None)
   }
@@ -261,7 +261,7 @@ impl Socket {
   /// Receives data together with the sender's address.
   pub fn recvfrom<V>(&self, vec: V) -> Io<RecvFrom<V>>
   where
-    V: buf::IoBufMutVec + std::marker::Send + Sync + 'static,
+    V: buf::IoBufMutVec + 'static,
   {
     api::recvfrom(&self.0, vec, None)
   }
@@ -295,7 +295,7 @@ impl Socket {
   /// ```
   pub fn send<V>(&self, vec: V) -> Io<Send<V>>
   where
-    V: buf::IoBufVec + std::marker::Send + Sync + 'static,
+    V: buf::IoBufVec + 'static,
   {
     api::send(&self.0, vec, None)
   }
@@ -303,7 +303,7 @@ impl Socket {
   /// Sends data to a specific destination address.
   pub fn sendto<V>(&self, vec: V, addr: SocketAddr) -> Io<Send<V>>
   where
-    V: buf::IoBufVec + std::marker::Send + Sync + 'static,
+    V: buf::IoBufVec + 'static,
   {
     api::sendto(&self.0, vec, addr, None)
   }

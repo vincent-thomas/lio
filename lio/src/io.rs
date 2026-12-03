@@ -25,6 +25,7 @@
 use std::io;
 use std::mem::MaybeUninit;
 
+use crate::alloc::AllocHandle;
 use crate::api::{
   io::Io,
   ops,
@@ -105,11 +106,11 @@ pub struct Copy {
   /// The reader reported its end.
   eof: bool,
   reading: Option<ops::Read<CappedBuf>>,
-  writing: Option<ops::Write<Vec<u8>>>,
+  writing: Option<ops::Write<Vec<u8, AllocHandle>>>,
   /// A chunk read while the one before it was still being written.
-  ready: Option<Vec<u8>>,
+  ready: Option<Vec<u8, AllocHandle>>,
   /// An empty buffer for the next read.
-  spare: Option<Vec<u8>>,
+  spare: Option<Vec<u8, AllocHandle>>,
 }
 
 impl Copy {
@@ -132,11 +133,11 @@ impl Copy {
   }
 
   /// A read of the next chunk, no longer than what is left of the limit.
-  fn next_read(&mut self) -> ops::Read<CappedBuf> {
+  fn next_read(&mut self, alloc: AllocHandle) -> ops::Read<CappedBuf> {
     let len = (self.limit - self.read).min(DEFAULT_BUF_SIZE as u64) as usize;
     let buf = match self.spare.take() {
       Some(buf) => buf,
-      None => Vec::with_capacity(len),
+      None => Vec::with_capacity_in(len, alloc),
     };
     ops::Read::new(
       crate::api::resource::Descriptor::Os(self.reader.clone()),
@@ -145,7 +146,10 @@ impl Copy {
     )
   }
 
-  fn write(&self, chunk: Vec<u8>) -> ops::Write<Vec<u8>> {
+  fn write(
+    &self,
+    chunk: Vec<u8, AllocHandle>,
+  ) -> ops::Write<Vec<u8, AllocHandle>> {
     ops::Write::new(
       crate::api::resource::Descriptor::Os(self.writer.clone()),
       chunk,
@@ -215,7 +219,7 @@ impl OpModel for Copy {
 
       let more = !self.eof && self.read < self.limit;
       if more && self.reading.is_none() && self.ready.is_none() {
-        self.reading = Some(self.next_read());
+        self.reading = Some(self.next_read(cx.lio().alloc_handle()));
         progressed = true;
       }
 
@@ -234,17 +238,17 @@ impl OpModel for Copy {
 /// A `Vec<u8>` lends reads its whole capacity, so reusing one allocation for
 /// a shorter read would let the read overrun the remaining limit.
 struct CappedBuf {
-  buf: Vec<u8>,
+  buf: Vec<u8, AllocHandle>,
   cap: usize,
 }
 
 impl CappedBuf {
-  fn new(buf: Vec<u8>, cap: usize) -> Self {
+  fn new(buf: Vec<u8, AllocHandle>, cap: usize) -> Self {
     let cap = cap.min(buf.capacity());
     Self { buf, cap }
   }
 
-  fn into_inner(self) -> Vec<u8> {
+  fn into_inner(self) -> Vec<u8, AllocHandle> {
     self.buf
   }
 }

@@ -4,6 +4,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 use std::{io, ptr};
 
+use crate::alloc::AllocHandle;
 use crate::backend::impls::pollingv2::ReadinessPoll;
 use crate::backend::impls::pollingv2::fd_map::FdMap;
 use crate::backend::impls::pollingv2::interest::Interest;
@@ -62,18 +63,24 @@ pub struct OsPoller {
   /// and gives events in one call, so they go with the next wait: however
   /// many descriptors gained a waiter since the last one, that is one
   /// system call instead of one each.
-  pending: RefCell<Vec<libc::kevent>>,
+  pending: RefCell<Vec<libc::kevent, AllocHandle>>,
   /// Registrations the kernel refused when a full `pending` was submitted
   /// on its own. They are handed out by the next wait, as it would have
   /// reported them.
-  refused: RefCell<Vec<libc::kevent>>,
+  refused: RefCell<Vec<libc::kevent, AllocHandle>>,
+  alloc: AllocHandle,
   /// Marker to make this type `!Send`
   _not_send: PhantomData<*const ()>,
 }
 
 impl OsPoller {
   /// Create a new kqueue instance
+  #[cfg(test)]
   pub fn new() -> io::Result<Self> {
+    Self::new_in(AllocHandle::global())
+  }
+
+  pub fn new_in(alloc: AllocHandle) -> io::Result<Self> {
     // Create kqueue
     // SAFETY: syscall!(kqueue()) returns a valid file descriptor or error.
     // If successful, we immediately take ownership of it via OwnedFd.
@@ -83,8 +90,9 @@ impl OsPoller {
     Ok(Self {
       kq_fd: kqueue_fd,
       registered_fds: RefCell::new(FdMap::default()),
-      pending: RefCell::new(Vec::new()),
-      refused: RefCell::new(Vec::new()),
+      pending: RefCell::new(Vec::new_in(alloc.clone())),
+      refused: RefCell::new(Vec::new_in(alloc.clone())),
+      alloc,
       _not_send: PhantomData,
     })
   }
@@ -212,13 +220,17 @@ impl OsPoller {
   /// kernel took, so all stay queued: adding one it has again changes
   /// nothing.
   fn submit_pending(&self) -> io::Result<()> {
-    let mut changes = std::mem::take(&mut *self.pending.borrow_mut());
+    let mut changes = std::mem::replace(
+      &mut *self.pending.borrow_mut(),
+      Vec::new_in(self.alloc.clone()),
+    );
     // With a receipt asked for, the call reports on each change and takes
     // no event out of the queue.
     for change in &mut changes {
       change.flags |= libc::EV_RECEIPT;
     }
-    let mut receipts: Vec<libc::kevent> = Vec::with_capacity(changes.len());
+    let mut receipts: Vec<libc::kevent, AllocHandle> =
+      Vec::with_capacity_in(changes.len(), self.alloc.clone());
     let count = syscall!(kevent(
       self.kq_fd.as_raw_fd(),
       changes.as_ptr(),
@@ -256,9 +268,9 @@ impl OsPoller {
   /// Puts back registrations a failed call may not have applied, ahead of
   /// any queued since. It may have applied them too: adding a filter again
   /// changes nothing, and `delete` deletes what may be in the kernel.
-  fn requeue(&self, mut changes: Vec<libc::kevent>) {
+  fn requeue(&self, mut changes: Vec<libc::kevent, AllocHandle>) {
     let mut pending = self.pending.borrow_mut();
-    changes.append(&mut pending);
+    changes.extend_from_slice(&pending);
     *pending = changes;
   }
 
@@ -268,9 +280,10 @@ impl OsPoller {
   fn wait_carried(&self, events: &mut [libc::kevent]) -> usize {
     let mut refused = self.refused.borrow_mut();
     let carried = refused.len().min(events.len());
-    for (slot, event) in events.iter_mut().zip(refused.drain(..carried)) {
-      *slot = event;
-    }
+    events[..carried].copy_from_slice(&refused[..carried]);
+    let remaining = refused.len() - carried;
+    refused.copy_within(carried.., 0);
+    refused.truncate(remaining);
     carried
   }
 
@@ -368,7 +381,10 @@ impl ReadinessPoll for OsPoller {
     if self.pending.borrow().len() > room.len() {
       self.submit_pending()?;
     }
-    let mut changes = std::mem::take(&mut *self.pending.borrow_mut());
+    let mut changes = std::mem::replace(
+      &mut *self.pending.borrow_mut(),
+      Vec::new_in(self.alloc.clone()),
+    );
     let ret = syscall!(kevent(
       self.kq_fd.as_raw_fd(),
       changes.as_ptr(),
