@@ -1,16 +1,10 @@
 //! Pluggable memory allocation for `lio`.
 //!
-//! `lio` uses Rust's standard [`Allocator`] trait
-//! directly, alongside [`Arena`], a bump allocator backed by any [`Allocator`].
-//!
-//! Pass a custom allocator to [`Lio::new_with_allocator`](crate::Lio::new_with_allocator)
-//! (or [`Lio::with_allocator`](crate::Lio::with_allocator)) to route all core
-//! driver bookkeeping through it.
+//! Pass a custom [`Allocator`] to [`Lio::with_allocator`](crate::Lio::with_allocator)
+//! or [`Lio::new_with_allocator`](crate::Lio::new_with_allocator) to route all
+//! core driver bookkeeping through it.
 
-mod arena;
 mod collections;
-
-pub use arena::Arena;
 #[allow(unused_imports)]
 pub(crate) use collections::{
   AllocDeque, AllocRc, AllocWeak, try_box_in, try_vec_resize_with,
@@ -23,12 +17,6 @@ use core::any::TypeId;
 use core::cell::Cell;
 use core::fmt;
 use core::ptr::{self, NonNull};
-
-#[inline]
-pub(crate) fn dangling_ptr(align: usize) -> NonNull<u8> {
-  // SAFETY: `align` comes from `Layout::align()`, which is non-zero.
-  unsafe { NonNull::new_unchecked(core::ptr::without_provenance_mut(align)) }
-}
 
 /// Aborts the operation via panic when an infallible allocation fails.
 #[cold]
@@ -134,11 +122,10 @@ fn vtable_for<A: Allocator>() -> &'static AllocVTable {
   }
 }
 
-/// Internal single-threaded, 8-byte type-erased [`Allocator`] handle.
+/// Single-threaded, pointer-sized type-erased [`Allocator`] handle.
 ///
-/// `None` is the [`Global`] fast path (zero allocation, zero indirection).
-/// `Some(ptr)` points to a refcounted `ErasedAllocBox` allocated inside `A`
-/// itself.
+/// `None` uses [`Global`] with zero allocation or indirection; `Some(ptr)`
+/// points to a refcounted box allocated inside `A` itself.
 pub struct AllocHandle(Option<NonNull<AllocHeader>>);
 
 const _: () = assert!(

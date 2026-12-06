@@ -13,9 +13,10 @@ use std::net::SocketAddr;
 use std::ops::DerefMut;
 
 use lio::api::{self, SockDomain, SockProto, SockType, ops};
-use lio::chain::StepRunOf;
+use lio::chain::{Chain, chain};
+use lio::model::{Cx, OpModel, Step};
 use lio::net::TcpStream;
-use lio::{AsHandle, BufResult, Chain, Cx, Handle, Io, OpModel, Step};
+use lio::{AsHandle, BufResult, Handle, Io};
 use rustls::{ClientConnection, ConnectionCommon, SideData};
 
 use crate::{
@@ -69,10 +70,10 @@ where
 
 type ConnectExchangeOp = Io<
   Chain<(
-    StepRunOf<Io<ops::Socket>>,
-    StepRunOf<Io<ops::Connect>>,
-    StepRunOf<Io<ops::Send<Vec<u8>>>>,
-    StepRunOf<Io<ops::Recv<Vec<u8>>>>,
+    Io<ops::Socket>,
+    Io<ops::Connect>,
+    Io<ops::Send<Vec<u8>>>,
+    Io<ops::Recv<Vec<u8>>>,
   )>,
 >;
 
@@ -83,8 +84,7 @@ type ConnectExchangeOut = (
   BufResult<usize, Vec<u8>>,
 );
 
-type ConnectOnlyOp =
-  Io<Chain<(StepRunOf<Io<ops::Socket>>, StepRunOf<Io<ops::Connect>>)>>;
+type ConnectOnlyOp = Io<Chain<(Io<ops::Socket>, Io<ops::Connect>)>>;
 
 type ConnectOnlyOut = (lio::Result<Handle>, lio::Result<()>);
 
@@ -138,7 +138,7 @@ fn start_connect_chain(
   }
   let domain = ip_domain(addr);
   if client_hello.is_empty() {
-    let (sock, chain) = lio::chain().with_handle(
+    let (sock, chain) = chain().with_handle(
       api::socket(domain, SockType::STREAM, SockProto::TCP),
       |sock, c| {
         let chain = c.push(api::connect(&sock, addr)).build();
@@ -152,7 +152,7 @@ fn start_connect_chain(
     });
   }
   let recv_buf = Vec::with_capacity(RECV_SIZE);
-  let (sock, chain) = lio::chain().with_handle(
+  let (sock, chain) = chain().with_handle(
     api::socket(domain, SockType::STREAM, SockProto::TCP),
     |sock, c| {
       let chain = c

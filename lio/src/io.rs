@@ -210,7 +210,7 @@ impl OpModel for Copy {
 
 /// Writes the entire buffer to `writer`.
 ///
-/// Multi-step composites do not implement [`crate::Atomic`], so calling
+/// Multi-step composites do not implement [`Atomic`](crate::model::Atomic), so calling
 /// `.timeout(...)` directly on `write_all` fails at compile time:
 ///
 /// ```compile_fail
@@ -392,7 +392,7 @@ impl<B: IoBytesMut + 'static> OpModel for ReadExact<B> {
   }
 }
 
-pub struct SpareTail<A: Allocator + 'static>(pub(crate) Vec<u8, A>);
+pub(crate) struct SpareTail<A: Allocator + 'static>(pub(crate) Vec<u8, A>);
 
 // SAFETY: `Vec<u8, A>` keeps its heap allocation at a stable address.
 unsafe impl<A: Allocator + 'static> IoBytes for SpareTail<A> {
@@ -485,7 +485,7 @@ impl<A: Allocator + 'static> OpModel for ReadToEnd<A> {
 mod tests {
   use super::*;
   use crate::Lio;
-  use crate::backend::checked::Checked;
+  use crate::backend::Checked;
   use crate::backend::sys::OpMask;
   use crate::backend::testing::{POISON, ScriptedBackend};
 

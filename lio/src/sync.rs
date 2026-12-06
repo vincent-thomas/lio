@@ -28,40 +28,110 @@ use crate::model::{
 use crate::slab::SlabKey;
 use core::cell::RefCell;
 
-pub struct Join<T> {
-  arms: T,
+mod sealed {
+  use super::*;
+
+  pub trait JoinPoll {
+    type Output;
+
+    fn poll_join<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output>;
+  }
+
+  pub enum ArmPoll<T> {
+    Disabled,
+    Pending,
+    Ready(T),
+  }
+
+  pub trait SelectArm {
+    type Output;
+
+    fn poll_select(&mut self, cx: &mut Cx<'_>) -> ArmPoll<Self::Output>;
+  }
+
+  pub trait SelectPoll {
+    type Output;
+
+    fn poll_arms<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output>;
+  }
+
+  pub trait Joinable {
+    type State: JoinPoll<Output = Self::Output>;
+    type Output;
+
+    fn into_state(self) -> Self::State;
+  }
+
+  pub enum JoinArm<M: OpModel> {
+    Running(M),
+    Done(Option<M::Item>),
+  }
+
+  pub trait Batchable {
+    type State: BatchPoll<Output = Self::Output>;
+    type Output;
+
+    fn into_batch_state(self) -> Self::State;
+  }
+
+  pub trait IntoLeaf {
+    type State: 'static;
+    type Out;
+
+    fn into_leaf(self) -> Leaf<Self::State, Self::Out>;
+  }
+
+  pub enum BatchSlot<S: 'static, Out> {
+    Pending(Leaf<S, Out>),
+    Running {
+      leaf: Leaf<S, Out>,
+      ticket: Ticket<S>,
+      fixed_handle: Option<Handle>,
+    },
+    Done(Option<Out>),
+  }
+
+  pub struct BatchTupleState<T> {
+    pub(super) started: bool,
+    pub(super) leader: Option<SlabKey>,
+    pub(super) slots: T,
+  }
+
+  pub struct BatchVecState<S: 'static, Out> {
+    pub(super) started: bool,
+    pub(super) leader: Option<SlabKey>,
+    pub(super) slots: Vec<BatchSlot<S, Out>>,
+  }
+
+  pub trait BatchPoll {
+    type Output;
+
+    fn poll_batch<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output>;
+  }
+}
+
+pub(crate) use sealed::IntoLeaf;
+use sealed::{
+  ArmPoll, BatchPoll, BatchSlot, BatchTupleState, BatchVecState, Batchable,
+  JoinArm, JoinPoll, Joinable, SelectArm, SelectPoll,
+};
+
+pub struct Join<J: Joinable> {
+  arms: J::State,
 }
 
 #[inline]
-pub fn join<J: Joinable>(arms: J) -> Io<Join<J::State>> {
+pub fn join<J: Joinable>(arms: J) -> Io<Join<J>> {
   Io::new(Join { arms: arms.into_state() })
 }
 
-pub trait Joinable {
-  type State: JoinPoll<Output = Self::Output>;
-  type Output;
-
-  fn into_state(self) -> Self::State;
-}
-
-pub trait JoinPoll {
-  type Output;
-
-  fn poll_join<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output>;
-}
-
-impl<S: JoinPoll> OpModel for Join<S> {
-  type Item = S::Output;
+impl<J: Joinable> OpModel for Join<J> {
+  type Item = J::Output;
 
   #[inline]
   fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
     self.arms.poll_join(cx)
   }
-}
-
-pub enum JoinArm<M: OpModel> {
-  Running(M),
-  Done(Option<M::Item>),
 }
 
 impl<M: OpModel> JoinArm<M> {
@@ -202,18 +272,6 @@ pub enum Branch8<A, B, C, D, E, F, G, H> {
   B7(H),
 }
 
-pub enum ArmPoll<T> {
-  Disabled,
-  Pending,
-  Ready(T),
-}
-
-pub trait SelectArm {
-  type Output;
-
-  fn poll_select(&mut self, cx: &mut Cx<'_>) -> ArmPoll<Self::Output>;
-}
-
 impl<M: OpModel> SelectArm for &mut Option<M> {
   type Output = M::Item;
 
@@ -259,12 +317,6 @@ pub struct Select<T> {
 #[inline]
 pub fn select<T: SelectPoll>(arms: T) -> Select<T> {
   Select { arms }
-}
-
-pub trait SelectPoll {
-  type Output;
-
-  fn poll_arms<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output>;
 }
 
 impl<T: SelectPoll> OpModel for Select<T> {
@@ -763,42 +815,22 @@ impl<M> fmt::Debug for Group<M> {
   }
 }
 
-pub struct Batch<B> {
-  inner: B,
+pub struct Batch<B: Batchable> {
+  inner: B::State,
 }
 
 #[inline]
-pub fn batch<B: Batchable>(ops: B) -> Io<Batch<B::State>> {
+pub fn batch<B: Batchable>(ops: B) -> Io<Batch<B>> {
   Io::new(Batch { inner: ops.into_batch_state() })
 }
 
-pub trait Batchable {
-  type State: BatchPoll<Output = Self::Output>;
-  type Output;
-
-  fn into_batch_state(self) -> Self::State;
-}
-
-pub trait BatchPoll {
-  type Output;
-
-  fn poll_batch<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output>;
-}
-
-impl<S: BatchPoll> OpModel for Batch<S> {
-  type Item = S::Output;
+impl<B: Batchable> OpModel for Batch<B> {
+  type Item = B::Output;
 
   #[inline]
   fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
     self.inner.poll_batch(cx)
   }
-}
-
-pub trait IntoLeaf {
-  type State: 'static;
-  type Out;
-
-  fn into_leaf(self) -> Leaf<Self::State, Self::Out>;
 }
 
 impl<S: 'static, Out> IntoLeaf for Leaf<S, Out> {
@@ -819,16 +851,6 @@ impl<L: IntoLeaf> IntoLeaf for Io<L, crate::model::DefaultDriver> {
   fn into_leaf(self) -> Leaf<L::State, L::Out> {
     self.into_model().into_leaf()
   }
-}
-
-pub enum BatchSlot<S: 'static, Out> {
-  Pending(Leaf<S, Out>),
-  Running {
-    leaf: Leaf<S, Out>,
-    ticket: Ticket<S>,
-    fixed_handle: Option<Handle>,
-  },
-  Done(Option<Out>),
 }
 
 impl<S: 'static, Out> BatchSlot<S, Out> {
@@ -974,12 +996,6 @@ macro_rules! impl_batch_tuple {
   };
 }
 
-pub struct BatchTupleState<T> {
-  started: bool,
-  leader: Option<SlabKey>,
-  slots: T,
-}
-
 impl_batch_tuple!(2, (0, L0, S0, O0), (1, L1, S1, O1));
 impl_batch_tuple!(3, (0, L0, S0, O0), (1, L1, S1, O1), (2, L2, S2, O2));
 impl_batch_tuple!(
@@ -1027,12 +1043,6 @@ impl_batch_tuple!(
   (6, L6, S6, O6),
   (7, L7, S7, O7)
 );
-
-pub struct BatchVecState<S: 'static, Out> {
-  started: bool,
-  leader: Option<SlabKey>,
-  slots: Vec<BatchSlot<S, Out>>,
-}
 
 impl<L: IntoLeaf, A: Allocator> Batchable for Vec<L, A> {
   type State = BatchVecState<L::State, L::Out>;

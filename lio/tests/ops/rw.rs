@@ -2,7 +2,7 @@ use super::common;
 
 use lio::{
   DirHandle, ErrorKind, Handle, Lio, Reason, api,
-  backend::{Checked, sys::OpMask, testing::ScriptedBackend},
+  backend::{Checked, OpMask, testing::ScriptedBackend},
 };
 use proptest::{prelude::*, test_runner::TestRunner};
 use std::ffi::CString;

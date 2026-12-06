@@ -31,7 +31,7 @@ fn epoll_pwait2_raw(
 /// Wrapper around an epoll file descriptor
 ///
 /// This type is intentionally `!Send` to ensure it's only used from a single thread.
-pub struct OsPoller {
+pub(crate) struct OsPoller {
   /// File descriptor for the epoll instance.
   epoll_fd: OwnedFd,
   /// Marker to make this type `!Send`

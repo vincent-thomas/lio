@@ -203,96 +203,6 @@ fn alloc_handle_global_fast_path_and_custom_lifecycle() {
 }
 
 // ============================================================================
-// Arena tests
-// ============================================================================
-
-#[test]
-fn arena_zst_alignment_provenance_growth_reset_and_oom() {
-  #[repr(align(64))]
-  struct Aligned64([u8; 64]);
-
-  let (tracking, stats) = TrackingAlloc::new();
-  let mut arena = Arena::new_in(tracking).unwrap();
-  assert_eq!(arena.allocated_bytes(), 0);
-  assert!(format!("{arena:?}").contains("allocated_bytes: 0"));
-
-  // ZSTs do not allocate a chunk.
-  let _ = arena.alloc(());
-  let _ = arena.alloc([0u8; 0]);
-  let zst_ptr = arena.alloc_layout(Layout::from_size_align(0, 64).unwrap());
-  assert_eq!((zst_ptr.as_ptr() as usize) % 64, 0);
-  assert_eq!(arena.allocated_bytes(), 0);
-
-  // Sequential allocations with raw pointers kept alive across subsequent
-  // `&mut Arena` calls (critical Miri provenance test).
-  let p1: *mut u64 = arena.alloc(0x1122_3344_5566_7788u64);
-  let p2: *mut u8 = arena.alloc(42u8);
-  let p3: *mut Aligned64 = arena.alloc_with(|| Aligned64([0x5A; 64]));
-  assert_eq!((p3 as usize) % 64, 0);
-  let p4: *mut u32 = arena.alloc(0xDEAD_BEEFu32);
-
-  // Mutate and read all earlier pointers after later allocations completed.
-  // SAFETY: all pointers live in the arena and have not been reset.
-  unsafe {
-    assert_eq!(*p1, 0x1122_3344_5566_7788);
-    assert_eq!(*p2, 42);
-    assert_eq!((*p3).0, [0x5A; 64]);
-    assert_eq!(*p4, 0xDEAD_BEEF);
-    *p1 += 1;
-    *p2 += 1;
-    (*p3).0[63] = 0xAA;
-    *p4 ^= 1;
-    assert_eq!(*p1, 0x1122_3344_5566_7789);
-    assert_eq!(*p2, 43);
-    assert_eq!((*p3).0[63], 0xAA);
-    assert_eq!(*p4, 0xDEAD_BEEE);
-  }
-
-  let first_bytes = arena.allocated_bytes();
-  assert!(first_bytes >= 512);
-
-  // Overflow into multiple chunks (including a large over-aligned allocation).
-  let big_layout = Layout::from_size_align(1024, 128).unwrap();
-  let big_ptr = arena.try_alloc_layout(big_layout).unwrap();
-  assert_eq!((big_ptr.as_ptr() as usize) % 128, 0);
-  let after_second = arena.allocated_bytes();
-  assert!(after_second > first_bytes);
-
-  let huge_ptr = arena
-    .try_alloc_layout(Layout::from_size_align(4096, 256).unwrap())
-    .unwrap();
-  assert_eq!((huge_ptr.as_ptr() as usize) % 256, 0);
-  let after_third = arena.allocated_bytes();
-  assert!(after_third > after_second);
-
-  // `reset()` frees overflow chunks and keeps the largest active chunk.
-  let live_before_reset = stats.borrow().live.len();
-  arena.reset();
-  let live_after_reset = stats.borrow().live.len();
-  assert!(live_after_reset < live_before_reset);
-  assert!(arena.allocated_bytes() < after_third);
-  assert!(arena.allocated_bytes() >= 4096);
-
-  // Subsequent allocations reuse the active chunk from the exact same address.
-  let a = arena.alloc(1u64) as *mut u64 as usize;
-  arena.reset();
-  let b = arena.alloc(2u64) as *mut u64 as usize;
-  assert_eq!(a, b);
-
-  drop(arena);
-  assert_eq!(stats.borrow().live_bytes, 0);
-  assert!(stats.borrow().live.is_empty());
-
-  // OOM on `try_alloc_layout`.
-  let (failing, fstats) = TrackingAlloc::failing_after(1); // allows AllocHandle only
-  let mut oom_arena = Arena::new_in(failing).unwrap();
-  assert_eq!(oom_arena.try_alloc_layout(Layout::new::<u64>()), Err(AllocError));
-  assert_eq!(oom_arena.allocated_bytes(), 0);
-  drop(oom_arena);
-  assert_eq!(fstats.borrow().live_bytes, 0);
-}
-
-// ============================================================================
 // try_box_in, try_vec_*, AllocRc/AllocWeak, AllocDeque unit tests
 // ============================================================================
 
@@ -774,11 +684,12 @@ fn alloc_rc_and_weak_alloc_handle_preserve_backing_allocator() {
 #[test]
 fn lio_driver_and_ops_use_custom_allocator_and_free_everything() {
   use crate::api;
-  use crate::backend::checked::Checked;
+  use crate::backend::Checked;
   use crate::backend::sys::{CapFlags, Caps, FileMode, OpMask, OpenFlags};
   use crate::backend::testing::ScriptedBackend;
+  use crate::chain::chain;
   use crate::handle::{DirHandle, Handle};
-  use crate::{Lio, LioConfig, chain, io};
+  use crate::{Lio, LioConfig, io};
 
   let (alloc, stats) = TrackingAlloc::new();
   let caps = Caps {

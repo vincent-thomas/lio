@@ -10,7 +10,7 @@ use std::{
 
 use lio::{
   Lio,
-  backend::{Checked, sys::OpMask, testing::ScriptedBackend},
+  backend::{Checked, OpMask, testing::ScriptedBackend},
   install_global,
 };
 use lio_tls::TlsConnector;

@@ -11,6 +11,7 @@ use core::ops::{Add, Sub};
 use core::time::Duration;
 
 use crate::alloc::AllocHandle;
+#[doc(hidden)]
 pub use clock::{Clock, TimerId};
 use clock::{TICK_MS, ticks_duration};
 

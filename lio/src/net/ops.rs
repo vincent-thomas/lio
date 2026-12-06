@@ -1,15 +1,16 @@
+//! Concrete [`OpModel`] and [`OpStream`] state types returned by [`crate::net`].
+
 use core::marker::PhantomData;
 use core::net::SocketAddr;
 
 use crate::api::{self, NetAddr, SockDomain, SockProto, SockType, ops};
-use crate::chain::{Chain, StepRun, chain};
+use crate::chain::{Chain, chain};
 use crate::error::Result;
 use crate::handle::{FromHandle, Handle};
 use crate::model::{Cx, Io, Next, OpModel, OpStream, Step, Transition};
 use crate::net::{
   Socket, TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream,
 };
-use crate::sync::IntoLeaf;
 
 #[inline]
 fn ip_domain(addr: &SocketAddr) -> SockDomain {
@@ -131,6 +132,7 @@ pub struct BindListener<T> {
 
 pub type TcpBindListener = BindListener<TcpListener>;
 pub type UdpBindSocket = BindListener<UdpSocket>;
+pub type UnixBindListener = BindListener<UnixListener>;
 
 impl<T> BindListener<T> {
   fn with_addr(
@@ -200,10 +202,7 @@ impl UdpBindSocket {
   }
 }
 
-type ConnectChain = Chain<(
-  StepRun<<ops::Socket as IntoLeaf>::State, Result<Handle>>,
-  StepRun<<ops::Connect as IntoLeaf>::State, Result<()>>,
-)>;
+type ConnectChain = Chain<(Io<ops::Socket>, Io<ops::Connect>)>;
 
 pub struct StreamConnect<T> {
   chain: Io<ConnectChain>,
@@ -212,6 +211,7 @@ pub struct StreamConnect<T> {
 
 pub type TcpStreamConnect = StreamConnect<TcpStream>;
 pub type UdpConnectSocket = StreamConnect<UdpSocket>;
+pub type UnixStreamConnect = StreamConnect<UnixStream>;
 
 impl<T> StreamConnect<T> {
   fn build_chain(socket_op: Io<ops::Socket>, addr: NetAddr) -> Self {

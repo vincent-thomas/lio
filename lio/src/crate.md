@@ -40,12 +40,12 @@ while !done.get() {
 
 Two ownership rules keep in-flight kernel DMA safe even when operations are cancelled or dropped mid-flight:
 
-1. **Unified `!Send` [`Handle`]:** Wraps either an OS descriptor (`fd` / `HANDLE`) or a driver-managed ring slot ([`FixedSlot`](handle::FixedSlot), such as `io_uring` `IOSQE_FIXED_FILE`) behind non-atomic reference counting in the driver's allocator. High-level types (`fs::File`, `net::TcpStream`, `net::UdpSocket`) use [`Handle`] transparently without separate `*_direct` APIs. Use [`DirHandle`] (`DirHandle::cwd()`) for `*at` path operations and [`SharedHandle`] (`Send`) to transfer an OS handle across threads.
+1. **Unified `!Send` [`Handle`]:** Wraps either an OS descriptor (`fd` / `HANDLE`) or a driver-managed ring slot ([`FixedSlot`](backend::FixedSlot), such as `io_uring` `IOSQE_FIXED_FILE`) behind non-atomic reference counting in the driver's allocator. High-level types (`fs::File`, `net::TcpStream`, `net::UdpSocket`) use [`Handle`] transparently without separate `*_direct` APIs. Use [`DirHandle`] (`DirHandle::cwd()`) for `*at` path operations and [`SharedHandle`] (`Send`) to transfer an OS handle across threads.
 2. **Move-in, move-back buffers:** Read and write operations take ownership of buffers implementing [`IoBuf`] or [`IoBufMut`] (`Vec<u8>`, `Box<[u8]>`, `[u8; N]`, [`Slice`](buf::Slice) / [`SliceMut`](buf::SliceMut), or tuples/arrays/`Vec`s of buffers for vectored I/O) and return `(Result<usize>, B)` ([`BufResult`]) when the kernel finishes touching the memory.
 
-### State machines: [`OpModel`], linear [`Cx`], and [`op_states!`]
+### State machines: [`OpModel`](model::OpModel), linear [`Cx`](model::Cx), and [`op_states!`]
 
-Every leaf syscall and multi-step workflow implements [`OpModel`]:
+Every leaf syscall and multi-step workflow implements [`OpModel`](model::OpModel):
 
 ```rust,ignore
 pub trait OpModel {
@@ -54,13 +54,13 @@ pub trait OpModel {
 }
 ```
 
-[`Cx<'a>`] is move-only (`!Copy`, `!Clone`). Polling a child either consumes `cx` into [`Step::Pending(Parked<'a>)`](Step::Pending) (proving at compile time that the caller registered at most one active waiter for this turn) or hands `cx` back inside [`Step::Done(value, cx)`](Step::Done) so the next step can run immediately in the same turn.
+[`Cx<'a>`](model::Cx) is move-only (`!Copy`, `!Clone`). Polling a child either consumes `cx` into [`Step::Pending(Parked<'a>)`](model::Step::Pending) (proving at compile time that the caller registered at most one active waiter for this turn) or hands `cx` back inside [`Step::Done(value, cx)`](model::Step::Done) so the next step can run immediately in the same turn.
 
 Sequential state machines use [`op_states!`] and [`ready!`] / [`try_ready!`], which rebind `cx` automatically and size the generated state enum to the largest single step rather than the sum of all steps:
 
 ```rust
 use core::time::Duration;
-use lio::{Lio, model::Sleep, op_states, ready};
+use lio::{Io, Lio, api::{self, ops::Sleep}, op_states, ready};
 
 op_states! {
   struct TwoSleeps(TwoSleepsState) -> u32 {
@@ -68,11 +68,11 @@ op_states! {
       value: u32,
     }
     steps(me, cx) {
-      First(op: Sleep) -> Second => {
+      First(op: Io<Sleep>) -> Second => {
         ready!(cx, op).unwrap();
-        Sleep::new(Duration::ZERO)
+        api::sleep(Duration::ZERO)
       }
-      Second(op: Sleep) => {
+      Second(op: Io<Sleep>) => {
         ready!(cx, op).unwrap();
         me.value + 1
       }
@@ -81,8 +81,8 @@ op_states! {
 }
 
 let lio = Lio::new(16).unwrap();
-let rx = lio::Io::new(TwoSleeps::from_parts(
-  TwoSleepsState::First(Sleep::new(Duration::ZERO)),
+let rx = Io::new(TwoSleeps::from_parts(
+  TwoSleepsState::First(api::sleep(Duration::ZERO)),
   41,
 ))
 .with_lio(&lio)
@@ -93,29 +93,29 @@ assert_eq!(rx.recv().unwrap(), 42);
 
 ### Concurrency, batching, and atomic cancellation
 
-- **[`join()`]:** Polls `2..=8` models concurrently and drives **all** arms to completion so no arm's partial progress or owned buffer is silently discarded.
-- **[`select()`] / [`select_stream`]:** Polls `2..=8` `&mut Option<M>` arms in one turn, clears the winning slot to `None`, and leaves losing arms intact in their `Option` slots for the next turn or explicit cancellation.
-- **[`Group`]:** Dynamic `0..N` concurrent child models as an [`OpStream`] with $O(1)$ intrusive wakeup per completion and structured cancellation of remaining children on drop.
-- **[`batch`] & [`chain()`]:** [`batch`] submits independent leaf operations in a single backend batch; [`chain()`] links dependent operations (`IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK` + ring-local fixed descriptors via [`ChainBuilder::with_handle`](chain::ChainBuilder::with_handle) on `io_uring`, with transparent sequential fallback elsewhere).
-- **Atomic timeouts and cancellation ([`Atomic`]):** `.timeout(dur)` and `.cancel()` exist **only** on single-syscall [`Atomic`] leaves (and `.step_timeout(dur)` per step on [`chain()`]), never on arbitrary multi-step state machines. Calling `.cancel()` requests kernel cancellation while keeping the operation's slot alive so the next poll still returns `(Err(Cancelled) | Ok(n), buf)` with the buffer and any raced bytes intact.
+- **[`sync::join`] / [`join!`]:** Polls `2..=8` models concurrently and drives **all** arms to completion so no arm's partial progress or owned buffer is silently discarded.
+- **[`sync::select`] / [`select!`] / [`sync::select_stream`]:** Polls `2..=8` `&mut Option<M>` arms in one turn, clears the winning slot to `None`, and leaves losing arms intact in their `Option` slots for the next turn or explicit cancellation.
+- **[`sync::Group`]:** Dynamic `0..N` concurrent child models as an [`OpStream`](model::OpStream) with $O(1)$ intrusive wakeup per completion and structured cancellation of remaining children on drop.
+- **[`sync::batch`] & [`chain::chain`]:** [`sync::batch`] submits independent leaf operations in a single backend batch; [`chain::chain`] links dependent operations (`IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK` + ring-local fixed descriptors via [`ChainBuilder::with_handle`](chain::ChainBuilder::with_handle) on `io_uring`, with transparent sequential fallback elsewhere).
+- **Atomic timeouts and cancellation ([`model::Atomic`]):** `.timeout(dur)` and `.cancel()` exist **only** on single-syscall [`Atomic`](model::Atomic) leaves (and `.step_timeout(dur)` per step on [`chain::chain`]), never on arbitrary multi-step state machines. Calling `.cancel()` requests kernel cancellation while keeping the operation's slot alive so the next poll still returns `(Err(Cancelled) | Ok(n), buf)` with the buffer and any raced bytes intact.
 
-## Modules and feature flags
+## Crate layout and feature flags
+
+Root items (`lio::*`) cover the driver ([`Lio`], [`LioConfig`], [`Full`], [`install_global`]), handles ([`Handle`], [`DirHandle`], [`SharedHandle`]), execution & completion wrappers ([`Io`], [`IoStream`], [`Task`], [`LocalReceiver`], [`Receiver`], [`StreamReceiver`], [`Sender`]), buffer traits ([`IoBuf`], [`IoBufMut`], [`BufResult`]), and [`Error`] / [`Result`]. Everything else lives in a single canonical module:
 
 | Module | Purpose | Feature |
 |---|---|---|
-| [`driver`] | [`Lio`], [`LioConfig`], bounded capacity (`Full`), global driver installation | Core (`install_global` requires `std`) |
-| [`handle`] | [`Handle`], [`DirHandle`], [`SharedHandle`], raw/fixed descriptor types | Core |
-| [`model`] | [`OpModel`], [`OpStream`], [`Cx`], [`Io`], [`IoStream`], [`Task`], [`Atomic`] | Core |
-| [`buf`] | [`IoBuf`], [`IoBufMut`], vectored [`BufScratch`](buf::BufScratch), [`Slice`](buf::Slice) / [`SliceMut`](buf::SliceMut) | Core |
-| [`sync`] | [`join()`], [`select()`], [`Group`], [`batch`] | Core |
-| [`chain`](mod@chain) | [`chain()`], [`ChainBuilder`](chain::ChainBuilder), linked SQEs & sequential fallback | Core |
-| [`api`] | Syscall-shaped leaf operations (`read_at`, `write_at`, `openat`, `send`, `recv`, …) | Core |
-| [`io`] | Stream helpers (`read_exact`, `write_all`, `copy`) | Core |
+| [`api`] | Syscall-shaped leaf operations (`read_at`, `write_at`, `openat`, `send`, `recv`, `sleep`, …) and [`api::ops`] models | Core |
+| [`io`] | Multi-step byte-stream helpers (`read_exact`, `write_all`, `copy`) | Core |
 | [`fs`] | [`fs::File`], [`fs::OpenOptions`], [`fs::ReadDir`], `read_to_string`, `write`, `remove_dir_all` | `high` (default) |
-| [`net`] | [`net::Socket`], [`net::TcpListener`], [`net::TcpStream`], [`net::UdpSocket`] | `high` (default) |
-| [`backend`] | [`IoBackend`](backend::IoBackend), [`Checked`](backend::Checked), [`ScriptedBackend`](backend::testing::ScriptedBackend), OS [`impls`](backend::impls) | Core (`impls` requires `backend_impls`, default) |
-| [`alloc`] | [`AllocHandle`](alloc::AllocHandle) and bump [`Arena`](alloc::Arena) over `core::alloc::Allocator` | Core |
-| [`error`] / [`time`] | 8-byte `Copy + Eq` [`Error`] and monotonic [`Instant`] | Core |
+| [`net`] | [`net::Socket`], [`net::TcpListener`], [`net::TcpStream`], [`net::UdpSocket`], [`net::UnixStream`] | `high` (default) |
+| [`sync`] | [`sync::join`], [`sync::select`], [`sync::Group`], [`sync::batch`] | Core |
+| [`chain`] | [`chain::chain`], [`chain::ChainBuilder`], linked SQEs & sequential fallback | Core |
+| [`buf`] | [`IoBuf`], [`IoBufMut`], [`buf::IoBytes`], [`buf::Slice`], [`buf::SliceMut`], [`buf::RecvBuf`] | Core |
+| [`model`] | [`model::OpModel`], [`model::OpStream`], [`model::Cx`], [`model::Step`], [`model::Next`], [`model::Atomic`] | Core |
+| [`time`] | Monotonic [`time::Instant`] and simulated-time controls ([`time::pause`], [`time::resume`], [`time::advance`]) | Core |
+| [`backend`] | [`backend::IoBackend`], [`backend::Checked`], [`backend::SysOp`], OS [`backend::impls`] | Core (`impls` requires `backend_impls`, default) |
+| [`alloc`] | [`alloc::AllocHandle`] over `core::alloc::Allocator` | Core |
 | `ffi` | C ABI (`lio_t`) | `unstable_ffi` |
 
 Disable default features (`default-features = false`) for a pure `#![no_std]` + `alloc` build against custom [`IoBackend`](backend::IoBackend) and `Allocator` implementations.

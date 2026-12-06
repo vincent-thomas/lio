@@ -12,9 +12,9 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use lio::alloc::AllocHandle;
-use lio::backend::sys::{Completions, Cqe, OpId, Submission};
-use lio::handle::RawCloseFn;
-use lio::{Instant, Lio, api};
+use lio::backend::{Completions, Cqe, OpId, RawCloseFn, Submission};
+use lio::time::Instant;
+use lio::{Lio, api};
 
 /// Runs the loop until `done` is set, failing after a generous deadline.
 fn run_until(lio: &Lio, done: &Cell<bool>) {

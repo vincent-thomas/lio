@@ -7,7 +7,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::local::Local;
-use lio::{Handle, Io, OpModel};
+use lio::model::OpModel;
+use lio::{Handle, Io};
 
 use crate::bindings::wasi::filesystem::types::ErrorCode as FsError;
 use crate::bindings::wasi::sockets::types::ErrorCode as SocketError;

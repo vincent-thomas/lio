@@ -5,13 +5,13 @@ use std::task::{Context, Poll, Waker};
 
 use lio::api;
 use lio::api::ops::Read;
-use lio::backend::Checked;
-use lio::backend::sys::{OpId, OpMask};
 use lio::backend::testing::{POISON, ScriptedBackend};
-use lio::model::{Cx, Next, OpModel, OpStream, Step, Task};
+use lio::backend::{Checked, OpId, OpMask};
+use lio::model::{Cx, Next, OpModel, OpStream, Step};
+use lio::sync::{join, select};
 use lio::{
-  BufResult, Error, ErrorKind, Handle, Io, Lio, LioConfig, ready,
-  ready_in_stream,
+  BufResult, Error, ErrorKind, Handle, Io, IoStream, Lio, LioConfig, Task,
+  ready, ready_in_stream,
 };
 
 type ReadOp = Io<Read<Vec<u8>>>;
@@ -33,7 +33,7 @@ where
 {
   let items = Rc::new(RefCell::new(Vec::new()));
   let sink = Rc::clone(&items);
-  let task = api::run(model)
+  let task = Io::new(model)
     .with_lio(lio)
     .when_done(move |item| sink.borrow_mut().push(item));
   (items, task)
@@ -185,7 +185,7 @@ fn copy_stops_at_the_first_error() {
 fn join_has_both_operations_in_flight_and_waits_for_both() {
   let (backend, lio) = scripted(4);
   let stdin = Handle::stdin();
-  let join = lio::join((
+  let join = join((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
   ));
@@ -211,10 +211,8 @@ fn join_has_both_operations_in_flight_and_waits_for_both() {
 fn composites_nest() {
   let (backend, lio) = scripted(4);
   let (stdin, stdout) = (Handle::stdin(), Handle::stdout());
-  let model = lio::join((
-    lio::io::copy(&stdin, &stdout),
-    api::write(&stdout, b"hi".to_vec()),
-  ));
+  let model =
+    join((lio::io::copy(&stdin, &stdout), api::write(&stdout, b"hi".to_vec())));
   let (items, _task) = collect(&lio, model);
   lio.try_run().unwrap();
   assert_eq!(backend.in_flight().len(), 2);
@@ -232,7 +230,7 @@ fn composites_nest() {
 fn cancelling_a_task_cancels_what_it_has_in_flight() {
   let (backend, lio) = scripted(4);
   let stdin = Handle::stdin();
-  let join = lio::join((
+  let join = join((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
   ));
@@ -314,7 +312,7 @@ fn a_stream_yields_until_it_is_done() {
   let read = api::read(&from, Vec::<u8>::with_capacity(4));
   let items = Rc::new(RefCell::new(Vec::new()));
   let sink = Rc::clone(&items);
-  let _task = api::run_stream(Chunks { from, read, ended: false })
+  let _task = IoStream::new(Chunks { from, read, ended: false })
     .with_lio(&lio)
     .for_each(move |item| sink.borrow_mut().push(item));
 
@@ -332,7 +330,7 @@ fn a_stream_yields_until_it_is_done() {
 fn a_step_waiting_for_a_slot_is_never_submitted_once_its_model_is_dropped() {
   let (backend, lio) = scripted(1);
   let stdin = Handle::stdin();
-  let join = lio::join((
+  let join = join((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
   ));
@@ -399,7 +397,7 @@ impl OpModel for Leaks {
   type Item = ();
 
   fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, ()> {
-    let _ = ready!(cx, lio::select((&mut self.nop, &mut self.read)));
+    let _ = ready!(cx, select((&mut self.nop, &mut self.read)));
     *self.out.borrow_mut() = self.read.take();
     Step::Done((), cx)
   }
@@ -410,7 +408,7 @@ fn an_operation_in_flight_can_move_to_another_model() {
   let (backend, lio) = scripted(4);
   let out = Rc::new(RefCell::new(None));
   let read = api::read(&Handle::stdin(), Vec::with_capacity(8));
-  let _task = api::run(Leaks {
+  let _task = Io::new(Leaks {
     nop: Some(api::nop()),
     read: Some(read),
     out: Rc::clone(&out),
@@ -442,10 +440,8 @@ impl OpModel for HandsOut {
   type Item = ();
 
   fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, ()> {
-    let _ = ready!(
-      cx,
-      lio::select((&mut self.nop, &mut self.first, &mut self.second))
-    );
+    let _ =
+      ready!(cx, select((&mut self.nop, &mut self.first, &mut self.second)));
     drop(self.first.take());
     *self.out.borrow_mut() = self.second.take();
     Step::Done((), cx)
@@ -457,7 +453,7 @@ fn an_operation_waiting_for_a_slot_can_move_to_another_model() {
   let (backend, lio) = scripted(2);
   let out = Rc::new(RefCell::new(None));
   let read = || api::read(&Handle::stdin(), Vec::with_capacity(8));
-  let _task = api::run(HandsOut {
+  let _task = Io::new(HandsOut {
     nop: Some(api::nop()),
     first: Some(read()),
     second: Some(read()),
@@ -524,7 +520,7 @@ fn io_runs_a_model_of_your_own_like_one_of_lio_s() {
 
   let done = Rc::new(RefCell::new(None));
   let sink = Rc::clone(&done);
-  api::run(TwoNops::new())
+  Io::new(TwoNops::new())
     .with_lio(&lio)
     .when_done(move |item| *sink.borrow_mut() = Some(item));
   finish_only(&backend, &lio, 0);
@@ -532,7 +528,7 @@ fn io_runs_a_model_of_your_own_like_one_of_lio_s() {
   assert_eq!(done.borrow_mut().take().unwrap().unwrap(), 2);
 
   let mut future = Box::pin(std::future::IntoFuture::into_future(
-    api::run(TwoNops::new()).with_lio(&lio),
+    Io::new(TwoNops::new()).with_lio(&lio),
   ));
   let mut cx = Context::from_waker(Waker::noop());
   assert!(future.as_mut().poll(&mut cx).is_pending());
@@ -551,7 +547,7 @@ fn io_runs_a_model_of_your_own_like_one_of_lio_s() {
 fn a_model_doing_two_things_at_once_still_fits_one_slot() {
   let (backend, lio) = scripted(1);
   let stdin = Handle::stdin();
-  let join = lio::join((
+  let join = join((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
   ));
@@ -585,7 +581,7 @@ fn run_stream_gives_a_stream_s_items_one_at_a_time() {
   let from = Handle::stdin();
   let read = api::read(&from, Vec::<u8>::with_capacity(4));
   let mut stream =
-    api::run_stream(Chunks { from, read, ended: false }).with_lio(&lio).start();
+    IoStream::new(Chunks { from, read, ended: false }).with_lio(&lio).start();
   let mut cx = Context::from_waker(Waker::noop());
 
   let mut lens = Vec::new();

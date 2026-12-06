@@ -1,7 +1,7 @@
 use crate::alloc::AllocHandle;
 #[cfg(unix)]
 use crate::backend::impls::errno::from_os_code;
-#[cfg(any(unix, windows))]
+#[cfg(all(test, unix))]
 use crate::backend::impls::errno::last_os_error;
 #[cfg(target_os = "linux")]
 use crate::backend::sys::WriteFlags;
@@ -145,54 +145,24 @@ pub(crate) const fn os_raw_close() -> RawCloseFn {
   unsafe { RawCloseFn::new(close_os_handle) }
 }
 
-pub(crate) fn duplicate_raw(raw: RawHandle) -> Result<RawHandle> {
-  #[cfg(unix)]
-  {
+#[cfg(all(test, unix))]
+impl Handle {
+  pub(crate) fn try_duplicate(&self) -> Result<Self> {
+    let raw = self.raw().ok_or_else(Error::unsupported)?;
     let fd = to_raw_fd(raw);
     // SAFETY: `dup` safely rejects invalid fds with `EBADF`.
     let duped = unsafe { libc::dup(fd) };
-    if duped < 0 { Err(last_os_error()) } else { Ok(from_raw_fd_val(duped)) }
-  }
-  #[cfg(target_os = "wasi")]
-  {
-    let _ = raw;
-    Err(Error::unsupported())
-  }
-  #[cfg(windows)]
-  {
-    use windows_sys::Win32::Foundation::{
-      DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let src = to_raw_handle(raw);
-    let mut out: HANDLE = std::ptr::null_mut();
-    // SAFETY: duplicating within the current process writes `out` on success.
-    let ok = unsafe {
-      DuplicateHandle(
-        GetCurrentProcess(),
-        src,
-        GetCurrentProcess(),
-        &mut out,
-        0,
-        0,
-        DUPLICATE_SAME_ACCESS,
+    if duped < 0 {
+      return Err(last_os_error());
+    }
+    // SAFETY: `duped` is a newly duplicated OS descriptor owned by the caller.
+    Ok(unsafe {
+      Self::from_raw_in(
+        from_raw_fd_val(duped),
+        os_raw_close(),
+        AllocHandle::global(),
       )
-    };
-    if ok == 0 { Err(last_os_error()) } else { Ok(from_raw_handle_val(out)) }
-  }
-}
-
-impl Handle {
-  pub fn try_duplicate_in(&self, alloc: AllocHandle) -> Result<Self> {
-    let raw = self.raw().ok_or_else(Error::unsupported)?;
-    let duped = duplicate_raw(raw)?;
-    // SAFETY: `duped` is a newly duplicated OS handle owned by the caller.
-    Ok(unsafe { Self::from_raw_in(duped, os_raw_close(), alloc) })
-  }
-
-  #[inline]
-  pub fn try_duplicate(&self) -> Result<Self> {
-    self.try_duplicate_in(AllocHandle::global())
+    })
   }
 }
 

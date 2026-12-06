@@ -56,14 +56,13 @@ use criterion::{
   BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
 };
 use lio::alloc::AllocHandle;
-use lio::backend::sys::{Completions, Cqe, OpId, Submission, SysOp};
-use lio::backend::{Checked, IoBackend};
-use lio::handle::{RawCloseFn, RawHandle};
-use lio::model::{Cx, Next, OpStream};
-use lio::time::Clock;
-use lio::{
-  Error, ErrorKind, Handle, Instant, Io, IoStream, Lio, api, ready_in_stream,
+use lio::backend::{
+  Checked, Completions, Cqe, IoBackend, OpId, RawCloseFn, RawHandle,
+  Submission, SysOp,
 };
+use lio::model::{Cx, Next, OpStream};
+use lio::time::{Clock, Instant};
+use lio::{Error, ErrorKind, Handle, Io, IoStream, Lio, api, ready_in_stream};
 
 const QUEUE_DEPTHS: [usize; 4] = [1, 32, 256, 1024];
 
@@ -410,7 +409,7 @@ fn resubmit(criterion: &mut Criterion) {
   for steps in [0usize, 1, 8] {
     let lio = Lio::new_with_backend(BenchBackend::default(), 1).unwrap();
     let mut stream =
-      IoStream::from_op(SteppedNop::new(steps)).with_lio(&lio).start();
+      IoStream::new(SteppedNop::new(steps)).with_lio(&lio).start();
     let ready = Arc::new(NopWaker::default());
     let waker = Waker::from(Arc::clone(&ready));
     let mut cx = Context::from_waker(&waker);

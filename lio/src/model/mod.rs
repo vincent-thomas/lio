@@ -1,20 +1,16 @@
-//! State-machine traits ([`OpModel`], [`OpStream`]), linear [`Cx`], and execution wrappers ([`Io`], [`IoStream`]).
+//! State-machine traits ([`OpModel`], [`OpStream`]), linear [`Cx`], and channel/future adapters.
 //!
 //! [`OpModel::poll`] takes a move-only [`Cx<'a>`] by value and returns either
 //! [`Step::Pending(Parked<'a>)`](Step::Pending) or [`Step::Done(item, Cx<'a>)`](Step::Done),
 //! enforcing at compile time that a model registers at most one active waiter
-//! per turn. [`Io`] and [`IoStream`] wrap any model so callers can run it via
-//! `.await`, [`.when_done(cb)`](Io::when_done), or channels without coupling the
-//! model to a specific consumption mode.
+//! per turn. [`Io`] and [`IoStream`] wrap any model
+//! so callers can run it via `.await`, [`.when_done(cb)`](Io::when_done),
+//! or channels without coupling the model to a specific consumption mode.
 
-mod io;
+pub(crate) mod io;
 
-pub use io::{
-  DefaultDriver, Io, IoFuture, IoStream, Items, LocalReceiver, NextFuture,
-  Sender, Task,
-};
-#[cfg(feature = "std")]
-pub use io::{Receiver, StreamReceiver};
+pub(crate) use io::{DefaultDriver, Io, IoStream};
+pub use io::{IoFuture, Items};
 
 use core::cell::{Cell, RefCell};
 use core::fmt;
@@ -622,6 +618,13 @@ pub(crate) mod sealed {
 
   pub struct TimedDriverState(pub(crate) TimedStateInner);
 
+  pub struct Leaf<S: 'static, Out> {
+    pub(super) phase: super::LeafPhase<S>,
+    pub(super) build: super::LeafBuildFn<S>,
+    pub(super) finish: super::LeafFinishFn<S, Out>,
+    pub(super) handle_mode: super::HandleMode,
+  }
+
   pub trait Sealed: Sized {
     fn cancel_inner(&mut self);
 
@@ -642,7 +645,7 @@ pub(crate) mod sealed {
   }
 }
 
-pub(crate) use sealed::{TimedDriverState, TimedStateInner};
+pub(crate) use sealed::{Leaf, TimedDriverState, TimedStateInner};
 
 /// Sealed marker for single-syscall operations supporting atomic cancellation
 /// and `.timeout(duration)`.
@@ -755,13 +758,6 @@ pub(crate) enum HandleMode {
 enum LeafPhase<S: 'static> {
   Idle { state: Option<S>, cancel_requested: bool },
   InFlight { ticket: Ticket<S>, fixed_handle: Option<Handle> },
-}
-
-pub struct Leaf<S: 'static, Out> {
-  phase: LeafPhase<S>,
-  build: LeafBuildFn<S>,
-  finish: LeafFinishFn<S, Out>,
-  handle_mode: HandleMode,
 }
 
 unsafe fn erased_leaf_build<S: 'static>(
@@ -1433,114 +1429,6 @@ impl<S: 'static, Out> Leaf<S, Out> {
     }
     let fctx = cx.finish_ctx();
     Step::Done((self.finish)(ocqe, s, fixed_handle.take(), &fctx), cx)
-  }
-}
-
-pub struct Sleep {
-  duration: Duration,
-  ticket: Option<TimerTicket>,
-  cancel_requested: bool,
-}
-
-impl Sleep {
-  #[inline]
-  pub const fn new(duration: Duration) -> Self {
-    Self { duration, ticket: None, cancel_requested: false }
-  }
-}
-
-impl OpModel for Sleep {
-  type Item = Result<()>;
-
-  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
-    if self.ticket.is_none() {
-      if self.cancel_requested {
-        return Step::Done(Err(Error::cancelled()), cx);
-      }
-      let Some(ticket) = cx.sleep(self.duration) else {
-        return Step::Pending(cx.park());
-      };
-      self.ticket = Some(ticket);
-    }
-    let Some(ticket) = &mut self.ticket else { unreachable!() };
-    ticket.poll(cx)
-  }
-}
-
-impl sealed::Sealed for Sleep {
-  type Out = Result<()>;
-
-  fn cancel_inner(&mut self) {
-    self.cancel_requested = true;
-    if let Some(t) = &mut self.ticket {
-      t.cancel();
-    }
-  }
-
-  fn poll_timed<'a>(
-    &mut self,
-    cx: Cx<'a>,
-    duration: Duration,
-    timed: &mut TimedDriverState,
-  ) -> Step<'a, Result<()>> {
-    if let TimedStateInner::Init { cancel_requested: true } = timed.0 {
-      self.cancel_inner();
-    }
-    if duration < self.duration {
-      if self.ticket.is_none() {
-        self.duration = duration;
-      }
-      match self.poll(cx) {
-        Step::Pending(p) => Step::Pending(p),
-        Step::Done(Ok(()), cx) => Step::Done(Err(Error::timed_out()), cx),
-        Step::Done(Err(e), cx) => Step::Done(Err(e), cx),
-      }
-    } else {
-      self.poll(cx)
-    }
-  }
-}
-
-pub struct Interval {
-  period: Duration,
-  active: Option<TimerTicket>,
-}
-
-impl Interval {
-  #[inline]
-  pub const fn new(period: Duration) -> Self {
-    Self { period, active: None }
-  }
-
-  #[inline]
-  pub const fn period(&self) -> Duration {
-    self.period
-  }
-}
-
-impl OpStream for Interval {
-  type Item = Result<Instant>;
-
-  fn poll_next<'a>(&mut self, mut cx: Cx<'a>) -> Next<'a, Self::Item> {
-    if self.active.is_none() {
-      let Some(ticket) = cx.sleep(self.period) else {
-        return Next::Pending(cx.park());
-      };
-      self.active = Some(ticket);
-    }
-    let Some(ticket) = &mut self.active else { unreachable!() };
-    match ticket.poll(cx) {
-      Step::Pending(p) => Next::Pending(p),
-      Step::Done(Ok(()), cx) => {
-        self.active = None;
-        let now = cx.now();
-        Next::Item(Ok(now), cx)
-      }
-      Step::Done(Err(_), cx) => {
-        self.active = None;
-        Next::End(cx)
-      }
-    }
   }
 }
 

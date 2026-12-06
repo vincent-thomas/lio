@@ -1,6 +1,5 @@
 use std::path::Path;
 
-pub use crate::api::UnixAddr;
 use crate::api::{
   NetAddr, ShutdownHow,
   ops::{self, Recv, Shutdown},
@@ -9,12 +8,11 @@ use crate::buf::{IoBuf, IoBufMut};
 use crate::error::{Error, ErrorKind, Reason, Result};
 use crate::handle::AsHandle;
 use crate::model::Io;
-use crate::net::ops::{BindListener, StreamConnect, UnixAccept};
+use crate::net::ops::{
+  BindListener, StreamConnect, UnixAccept, UnixBindListener, UnixStreamConnect,
+};
 
 use super::socket::Socket;
-
-pub type UnixBindListener = BindListener<UnixListener>;
-pub type UnixStreamConnect = StreamConnect<UnixStream>;
 
 pub struct UnixListener(Socket);
 
@@ -72,6 +70,7 @@ fn path_to_addr(path: &Path) -> Result<NetAddr> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::api::UnixAddr;
 
   #[test]
   fn path_to_addr_validates_nul_and_length_and_roundtrips() {

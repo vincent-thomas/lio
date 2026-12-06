@@ -57,7 +57,7 @@ mod system;
 
 use std::{path::Path, sync::Arc};
 
-use lio::api::{self, Io};
+use lio::Io;
 
 pub use config::{DNS_PORT, ResolverConfig};
 pub use error::Error;
@@ -96,7 +96,7 @@ impl Resolver {
     resolv_conf: impl AsRef<Path>,
     hosts: impl AsRef<Path>,
   ) -> Io<LoadSystem> {
-    api::run(LoadSystem::new(resolv_conf.as_ref(), hosts.as_ref()))
+    Io::new(LoadSystem::new(resolv_conf.as_ref(), hosts.as_ref()))
   }
 
   /// How this resolver looks names up.
@@ -110,11 +110,11 @@ impl Resolver {
   /// [`answers`](proto::op::Message::answers) hold the records, with any
   /// `CNAME` records that led to them.
   pub fn lookup(&self, name: &str, record_type: RecordType) -> Io<Lookup> {
-    api::run(Lookup::new(Arc::clone(&self.config), name, record_type))
+    Io::new(Lookup::new(Arc::clone(&self.config), name, record_type))
   }
 
   /// The addresses of `host`: IPv4 first, then IPv6.
   pub fn lookup_ip(&self, host: &str) -> Io<LookupIp> {
-    api::run(LookupIp::new(Arc::clone(&self.config), host))
+    Io::new(LookupIp::new(Arc::clone(&self.config), host))
   }
 }

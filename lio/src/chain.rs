@@ -1,4 +1,4 @@
-//! Linked leaf-operation chains (`lio::chain()`).
+//! Linked leaf-operation chains ([`chain()`]).
 //!
 //! A [`Chain`] submits a sequence of leaf operations that return a flat tuple
 //! of step outputs. On `io_uring`, supported steps lower to linked SQEs
@@ -26,9 +26,65 @@ use crate::model::{
 use crate::slab::SlabKey;
 use crate::sync::IntoLeaf;
 
-pub trait ChainOutcome {
-  fn is_chain_ok(&self) -> bool;
+mod sealed {
+  use super::*;
+
+  pub trait ChainOutcome {
+    fn is_chain_ok(&self) -> bool;
+  }
+
+  pub trait ChainOp: IntoLeaf<Out: ChainOutcome> {
+    const MASK: OpMask;
+
+    #[inline]
+    fn is_step_ok(out: &Self::Out) -> bool {
+      out.is_chain_ok()
+    }
+  }
+
+  pub trait ChainHandleOut: ChainOutcome {
+    fn extract_handle(&self) -> Option<Handle>;
+  }
+
+  pub struct StepSpec<L: IntoLeaf> {
+    pub(super) leaf: Option<Leaf<L::State, L::Out>>,
+    pub(super) mask: OpMask,
+    pub(super) edge: Link,
+    pub(super) timeout: Option<Duration>,
+    pub(super) deferred:
+      Option<(super::DeferredSlot, super::ExtractHandleFn<L::Out>)>,
+    pub(super) check_ok: super::CheckOkFn<L::Out>,
+  }
+
+  pub struct StepRun<S: 'static, Out> {
+    pub(super) inner: super::StepRunInner<S, Out>,
+  }
+
+  pub trait ChainSpecs {
+    type Specs;
+  }
+
+  pub trait ChainPoll {
+    type Output;
+
+    fn poll_chain<'a>(
+      &mut self,
+      mode: &mut super::ChainMode,
+      cx: Cx<'a>,
+    ) -> Step<'a, Self::Output>;
+  }
+
+  pub trait ChainSteps {
+    type Run: ChainPoll<Output = Self::Output>;
+    type Output;
+  }
 }
+
+pub(crate) use sealed::ChainOp;
+use sealed::{
+  ChainHandleOut, ChainOutcome, ChainPoll, ChainSpecs, ChainSteps, StepRun,
+  StepSpec,
+};
 
 impl<T> ChainOutcome for crate::Result<T> {
   #[inline]
@@ -51,15 +107,6 @@ impl<T, B, A> ChainOutcome for (crate::Result<T>, B, A) {
   }
 }
 
-pub trait ChainOp: IntoLeaf<Out: ChainOutcome> {
-  const MASK: OpMask;
-
-  #[inline]
-  fn is_step_ok(out: &Self::Out) -> bool {
-    out.is_chain_ok()
-  }
-}
-
 impl<C: ChainOp> ChainOp for Io<C, crate::model::DefaultDriver> {
   const MASK: OpMask = C::MASK;
 
@@ -72,29 +119,6 @@ impl<C: ChainOp> ChainOp for Io<C, crate::model::DefaultDriver> {
 type DeferredSlot = AllocRc<RefCell<Option<Handle>>>;
 type ExtractHandleFn<Out> = fn(&Out) -> Option<Handle>;
 type CheckOkFn<Out> = fn(&Out) -> bool;
-
-pub struct StepSpec<L: IntoLeaf> {
-  leaf: Option<Leaf<L::State, L::Out>>,
-  mask: OpMask,
-  edge: Link,
-  timeout: Option<Duration>,
-  deferred: Option<(DeferredSlot, ExtractHandleFn<L::Out>)>,
-  check_ok: CheckOkFn<L::Out>,
-}
-
-impl<L: IntoLeaf<Out: ChainOutcome>> StepSpec<L> {
-  #[inline]
-  pub fn new(op: L, mask: OpMask) -> Self {
-    Self {
-      leaf: Some(op.into_leaf()),
-      mask,
-      edge: Link::Soft,
-      timeout: None,
-      deferred: None,
-      check_ok: ChainOutcome::is_chain_ok,
-    }
-  }
-}
 
 impl<L: IntoLeaf> StepSpec<L> {
   #[inline]
@@ -124,12 +148,6 @@ impl<L: IntoLeaf> StepSpec<L> {
     self
   }
 }
-
-pub struct StepRun<S: 'static, Out> {
-  inner: StepRunInner<S, Out>,
-}
-
-pub type StepRunOf<L> = StepRun<<L as IntoLeaf>::State, <L as IntoLeaf>::Out>;
 
 enum StepRunInner<S: 'static, Out> {
   Unstarted {
@@ -438,10 +456,6 @@ fn can_run_native(
         && free_fds >= reqs.fds as usize))
 }
 
-pub trait ChainHandleOut: ChainOutcome {
-  fn extract_handle(&self) -> Option<Handle>;
-}
-
 impl ChainHandleOut for crate::Result<Handle> {
   #[inline]
   fn extract_handle(&self) -> Option<Handle> {
@@ -456,8 +470,12 @@ impl<A> ChainHandleOut for crate::Result<(Handle, A)> {
   }
 }
 
-pub struct ChainBuilder<Steps = ()> {
-  steps: Steps,
+impl ChainSpecs for () {
+  type Specs = ();
+}
+
+pub struct ChainBuilder<Steps: ChainSpecs = ()> {
+  steps: Steps::Specs,
 }
 
 #[inline]
@@ -467,23 +485,26 @@ pub const fn chain() -> ChainBuilder<()> {
 
 impl ChainBuilder<()> {
   #[inline]
-  pub fn push_spec<L: IntoLeaf>(
+  pub(crate) fn push_spec<L: IntoLeaf>(
     self,
     spec: StepSpec<L>,
-  ) -> ChainBuilder<(StepSpec<L>,)> {
+  ) -> ChainBuilder<(L,)>
+  where
+    (L,): ChainSpecs<Specs = (StepSpec<L>,)>,
+  {
     ChainBuilder { steps: (spec,) }
   }
 
   #[inline]
-  pub fn push<C: ChainOp>(self, op: C) -> ChainBuilder<(StepSpec<C>,)> {
+  pub fn push<C: ChainOp>(self, op: C) -> ChainBuilder<(C,)> {
     self.push_spec(StepSpec::from_chain_op(op))
   }
 
-  pub fn with_handle_in<C, R>(
+  pub(crate) fn with_handle_in<C, R>(
     self,
     alloc: AllocHandle,
     creator: C,
-    f: impl FnOnce(Handle, ChainBuilder<(StepSpec<C>,)>) -> R,
+    f: impl FnOnce(Handle, ChainBuilder<(C,)>) -> R,
   ) -> R
   where
     C: ChainOp<Out: ChainHandleOut>,
@@ -500,7 +521,7 @@ impl ChainBuilder<()> {
   pub fn with_handle<C, R>(
     self,
     creator: C,
-    f: impl FnOnce(Handle, ChainBuilder<(StepSpec<C>,)>) -> R,
+    f: impl FnOnce(Handle, ChainBuilder<(C,)>) -> R,
   ) -> R
   where
     C: ChainOp<Out: ChainHandleOut>,
@@ -515,7 +536,7 @@ macro_rules! impl_chain_arity {
     [ $(($idx:tt, $L:ident)),+ ],
     $NextL:ident
   ) => {
-    impl<$($L: IntoLeaf<Out: ChainOutcome>),+> ChainBuilder<($(StepSpec<$L>,)+)> {
+    impl<$($L: IntoLeaf<Out: ChainOutcome>),+> ChainBuilder<($($L,)+)> {
       /// Continues to the next step even if the preceding step fails
       /// (`IOSQE_IO_HARDLINK` on `io_uring`).
       #[inline]
@@ -532,10 +553,10 @@ macro_rules! impl_chain_arity {
       }
 
       #[inline]
-      pub fn push_spec<$NextL: IntoLeaf<Out: ChainOutcome>>(
+      pub(crate) fn push_spec<$NextL: IntoLeaf<Out: ChainOutcome>>(
         self,
         spec: StepSpec<$NextL>,
-      ) -> ChainBuilder<($(StepSpec<$L>,)+ StepSpec<$NextL>,)> {
+      ) -> ChainBuilder<($($L,)+ $NextL,)> {
         ChainBuilder { steps: ($(self.steps.$idx,)+ spec,) }
       }
 
@@ -543,7 +564,7 @@ macro_rules! impl_chain_arity {
       pub fn push<$NextL: ChainOp>(
         self,
         op: $NextL,
-      ) -> ChainBuilder<($(StepSpec<$L>,)+ StepSpec<$NextL>,)> {
+      ) -> ChainBuilder<($($L,)+ $NextL,)> {
         self.push_spec(StepSpec::from_chain_op(op))
       }
 
@@ -551,17 +572,17 @@ macro_rules! impl_chain_arity {
       pub fn then<$NextL: ChainOp>(
         self,
         op: $NextL,
-      ) -> ChainBuilder<($(StepSpec<$L>,)+ StepSpec<$NextL>,)> {
+      ) -> ChainBuilder<($($L,)+ $NextL,)> {
         self.push(op)
       }
 
-      pub fn with_handle_in<$NextL, R>(
+      pub(crate) fn with_handle_in<$NextL, R>(
         self,
         alloc: AllocHandle,
         creator: $NextL,
         f: impl FnOnce(
           Handle,
-          ChainBuilder<($(StepSpec<$L>,)+ StepSpec<$NextL>,)>,
+          ChainBuilder<($($L,)+ $NextL,)>,
         ) -> R,
       ) -> R
       where
@@ -580,7 +601,7 @@ macro_rules! impl_chain_arity {
         creator: $NextL,
         f: impl FnOnce(
           Handle,
-          ChainBuilder<($(StepSpec<$L>,)+ StepSpec<$NextL>,)>,
+          ChainBuilder<($($L,)+ $NextL,)>,
         ) -> R,
       ) -> R
       where
@@ -615,18 +636,34 @@ enum ChainMode {
   Sequential { aborted: bool },
 }
 
-pub struct Chain<T> {
+pub struct Chain<Steps: ChainSteps> {
   mode: ChainMode,
-  steps: T,
+  steps: Steps::Run,
+}
+
+impl<Steps: ChainSteps> OpModel for Chain<Steps> {
+  type Item = Steps::Output;
+
+  #[inline]
+  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
+    self.steps.poll_chain(&mut self.mode, cx)
+  }
 }
 
 macro_rules! impl_chain_build_and_poll {
   ($last_idx:tt, $(($idx:tt, $L:ident, $S:ident, $O:ident)),+) => {
-    impl<$($L: IntoLeaf<Out: ChainOutcome>),+> ChainBuilder<($(StepSpec<$L>,)+)> {
+    impl<$($L: IntoLeaf),+> ChainSpecs for ($($L,)+) {
+      type Specs = ($(StepSpec<$L>,)+);
+    }
+
+    impl<$($L: IntoLeaf<Out: ChainOutcome>),+> ChainSteps for ($($L,)+) {
+      type Run = ($(StepRun<$L::State, $L::Out>,)+);
+      type Output = ($($L::Out,)+);
+    }
+
+    impl<$($L: IntoLeaf<Out: ChainOutcome>),+> ChainBuilder<($($L,)+)> {
       #[inline]
-      pub fn build(
-        self,
-      ) -> Io<Chain<($(StepRun<$L::State, $L::Out>,)+)>> {
+      pub fn build(self) -> Io<Chain<($($L,)+)>> {
         Io::new(Chain {
           mode: ChainMode::Undecided,
           steps: ($(StepRun::from_spec(self.steps.$idx),)+),
@@ -634,16 +671,20 @@ macro_rules! impl_chain_build_and_poll {
       }
     }
 
-    impl<$($S: 'static, $O: ChainOutcome),+> OpModel
-      for Chain<($(StepRun<$S, $O>,)+)>
+    impl<$($S: 'static, $O: ChainOutcome),+> ChainPoll
+      for ($(StepRun<$S, $O>,)+)
     {
-      type Item = ($($O,)+);
+      type Output = ($($O,)+);
 
-      fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
-        if self.mode == ChainMode::Undecided {
+      fn poll_chain<'a>(
+        &mut self,
+        mode: &mut ChainMode,
+        mut cx: Cx<'a>,
+      ) -> Step<'a, Self::Output> {
+        if *mode == ChainMode::Undecided {
           let mut reqs = ChainReqs::default();
           $(
-            self.steps.$idx.add_reqs(&mut reqs, $idx == $last_idx);
+            self.$idx.add_reqs(&mut reqs, $idx == $last_idx);
           )+
           let caps = cx.caps();
           let (free_fds, op_cap) = {
@@ -661,7 +702,7 @@ macro_rules! impl_chain_build_and_poll {
               return Step::Pending(cx.park());
             }
             $(
-              self.steps.$idx.submit_native(
+              self.$idx.submit_native(
                 &mut d,
                 task,
                 &weak,
@@ -669,32 +710,32 @@ macro_rules! impl_chain_build_and_poll {
                 $idx == $last_idx,
               );
             )+
-            self.mode = ChainMode::Native;
+            *mode = ChainMode::Native;
           } else {
-            self.mode = ChainMode::Sequential { aborted: false };
+            *mode = ChainMode::Sequential { aborted: false };
           }
         }
-        match &mut self.mode {
+        match mode {
           ChainMode::Native => {
             let mut all_done = true;
             $(
-              if !self.steps.$idx.poll_native(&mut cx) {
+              if !self.$idx.poll_native(&mut cx) {
                 all_done = false;
               }
             )+
             if all_done {
-              Step::Done(($(self.steps.$idx.take_out(),)+), cx)
+              Step::Done(($(self.$idx.take_out(),)+), cx)
             } else {
               Step::Pending(cx.park())
             }
           }
           ChainMode::Sequential { aborted } => {
             $(
-              if !self.steps.$idx.poll_seq(&mut cx, aborted) {
+              if !self.$idx.poll_seq(&mut cx, aborted) {
                 return Step::Pending(cx.park());
               }
             )+
-            Step::Done(($(self.steps.$idx.take_out(),)+), cx)
+            Step::Done(($(self.$idx.take_out(),)+), cx)
           }
           ChainMode::Undecided => unreachable!(),
         }

@@ -6,9 +6,7 @@ mod common;
 use std::{cell::RefCell, io, rc::Rc};
 
 use lio::{
-  Lio,
-  api::{self, Io},
-  install_global,
+  Io, Lio, install_global,
   model::{Cx, OpModel, Step},
   net::TcpStream,
   ready,
@@ -109,7 +107,7 @@ fn a_model_of_ours_polls_the_tls_operations() -> io::Result<()> {
     TcpStream::connect(addr),
     TlsConnector::new(client_cfg),
   );
-  api::run(model)
+  Io::new(model)
     .with_lio(&lio)
     .when_done(move |result| *sink.borrow_mut() = Some(result));
 

@@ -12,7 +12,7 @@ fn notify_wakes_a_blocked_wait() {
   backend
     .wait(
       Some(Duration::from_secs(5)),
-      &mut lio::backend::sys::Completions::new(&mut completed),
+      &mut lio::backend::Completions::new(&mut completed),
     )
     .unwrap();
   assert!(completed.is_empty(), "a wake-up is not an op completion");
@@ -35,16 +35,16 @@ fn drop_cancels_a_blocked_pipe_read() {
   let mut done = Vec::new_in(lio::alloc::AllocHandle::global());
   backend
     .submit(
-      &[lio::backend::sys::Submission::new(
-        lio::backend::sys::OpId(1),
-        lio::backend::sys::SysOp::Read {
+      &[lio::backend::Submission::new(
+        lio::backend::OpId(1),
+        lio::backend::SysOp::Read {
           fd: reader.target(),
           bufs: &mut bufs,
           offset: None,
-          flags: lio::backend::sys::ReadFlags::empty(),
+          flags: lio::api::ReadFlags::empty(),
         },
       )],
-      &mut lio::backend::sys::Completions::new(&mut done),
+      &mut lio::backend::Completions::new(&mut done),
     )
     .unwrap();
   std::thread::sleep(Duration::from_millis(50));

@@ -26,7 +26,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use lio::buf::{IoBytes, IoBytesMut};
-use lio::{Io, Lio, OpModel, Task};
+use lio::model::OpModel;
+use lio::{Io, Lio, Task};
 
 use crate::WasiCtx;
 use crate::local::Local;

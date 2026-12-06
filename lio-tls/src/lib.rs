@@ -68,8 +68,9 @@ use std::net::SocketAddr;
 use std::ops::DerefMut;
 use std::sync::Arc;
 
+use lio::model::{Cx, OpModel, Step};
 use lio::net::TcpStream;
-use lio::{AsHandle, Cx, Io, OpModel, Step, ready};
+use lio::{AsHandle, Io, ready};
 use rustls::{
   ClientConfig, ClientConnection, ConnectionCommon, ServerConfig,
   ServerConnection, SideData,

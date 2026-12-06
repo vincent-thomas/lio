@@ -3,15 +3,15 @@
 use std::{io, path::Path};
 
 use lio::{
-  Cx, ErrorKind, Io, Join, OpModel, Step,
-  fs::{self, ReadToString},
-  sync::JoinArm,
+  ErrorKind, Io,
+  fs::{self, ops::ReadToString},
+  model::{Cx, OpModel, Step},
+  sync::{Join, join},
 };
 
 use crate::{Hosts, Resolver, ResolverConfig};
 
-type FilesJoin =
-  Io<Join<(JoinArm<Io<ReadToString>>, JoinArm<Io<ReadToString>>)>>;
+type FilesJoin = Io<Join<(Io<ReadToString>, Io<ReadToString>)>>;
 
 /// Reads a `resolv.conf(5)` and a `hosts(5)` file into a [`Resolver`],
 /// from [`Resolver::system`] or [`Resolver::load`].
@@ -22,10 +22,7 @@ pub struct LoadSystem {
 impl LoadSystem {
   pub(crate) fn new(resolv_conf: &Path, hosts: &Path) -> Self {
     Self {
-      files: lio::join((
-        fs::read_to_string(resolv_conf),
-        fs::read_to_string(hosts),
-      )),
+      files: join((fs::read_to_string(resolv_conf), fs::read_to_string(hosts))),
     }
   }
 }

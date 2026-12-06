@@ -1955,7 +1955,7 @@ mod buffer_ownership_tests {
   //! touches C memory it does not own at the wrong time.
 
   use super::*;
-  use crate::backend::checked::Checked;
+  use crate::backend::Checked;
   use crate::backend::testing::{POISON, ScriptedBackend};
   use std::sync::Mutex;
 

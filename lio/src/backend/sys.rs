@@ -82,7 +82,7 @@ macro_rules! portable_flags {
 pub const FILE_OFFSET_MAX: u64 = i64::MAX as u64;
 
 #[inline]
-pub const fn is_valid_file_offset(offset: Option<u64>) -> bool {
+pub(crate) const fn is_valid_file_offset(offset: Option<u64>) -> bool {
   match offset {
     Some(off) => off <= FILE_OFFSET_MAX,
     None => true,
@@ -500,7 +500,7 @@ impl SockProto {
   pub const UDP: Self = Self(2);
 }
 
-pub const fn is_supported_socket(
+pub(crate) const fn is_supported_socket(
   domain: SockDomain,
   ty: SockType,
   proto: SockProto,
@@ -734,7 +734,7 @@ pub enum FileTimeUpdate {
 }
 
 #[inline]
-pub const fn is_valid_file_time(update: FileTimeUpdate) -> bool {
+pub(crate) const fn is_valid_file_time(update: FileTimeUpdate) -> bool {
   match update {
     FileTimeUpdate::Omit | FileTimeUpdate::Now => true,
     FileTimeUpdate::At(time) => time.nanos < 1_000_000_000,
@@ -817,7 +817,7 @@ pub struct ReadDirResult {
 }
 
 #[derive(Debug)]
-pub struct OpaqueDrop {
+pub(crate) struct OpaqueDrop {
   call: unsafe fn(*mut ()),
 }
 
@@ -825,7 +825,8 @@ impl OpaqueDrop {
   /// # Safety
   ///
   /// `call(ptr)` must release the backend-owned state at `ptr` once.
-  pub const unsafe fn new(call: unsafe fn(*mut ())) -> Self {
+  #[cfg(all(feature = "backend_impls", any(unix, windows)))]
+  pub(crate) const unsafe fn new(call: unsafe fn(*mut ())) -> Self {
     Self { call }
   }
 
@@ -835,7 +836,7 @@ impl OpaqueDrop {
   }
 }
 
-pub type OpaqueDropFn = OpaqueDrop;
+pub(crate) type OpaqueDropFn = OpaqueDrop;
 
 #[derive(Debug)]
 pub struct ReadDirBuf {
