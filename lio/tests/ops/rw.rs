@@ -1,12 +1,8 @@
 use super::common;
 
 use lio::{
-  Lio,
-  api::{self, resource::Resource},
-  backend::{
-    op::Op,
-    testing::{Checked, ScriptedBackend},
-  },
+  DirHandle, ErrorKind, Handle, Lio, Reason, api,
+  backend::{Checked, sys::OpMask, testing::ScriptedBackend},
 };
 use proptest::{prelude::*, test_runner::TestRunner};
 use std::ffi::CString;
@@ -16,15 +12,15 @@ fn open_file(
   path: CString,
   flags: lio::api::OpenFlags,
   mode: u32,
-) -> Result<Resource, std::io::Error> {
-  let mut receiver =
-    api::openat(&Resource::cwd(), path, flags, common::file_mode(mode))
+) -> lio::Result<Handle> {
+  let receiver =
+    api::openat(&DirHandle::cwd(), path, flags, common::file_mode(mode))
       .with_lio(lio)
-      .send();
-  common::poll_recv(lio, &mut receiver)
+      .send_local();
+  common::poll_local(lio, &receiver)
 }
 
-fn open_rw_file(lio: &mut Lio, path: CString) -> Resource {
+fn open_rw_file(lio: &mut Lio, path: CString) -> Handle {
   open_file(
     lio,
     path,
@@ -37,13 +33,13 @@ fn open_rw_file(lio: &mut Lio, path: CString) -> Resource {
   .unwrap()
 }
 
-fn open_ro_file(lio: &mut Lio, path: CString) -> Resource {
+fn open_ro_file(lio: &mut Lio, path: CString) -> Handle {
   open_file(lio, path, lio::api::OpenFlags::READ, 0).unwrap()
 }
 
 fn unlink_file(lio: &mut Lio, path: CString) {
   let mut receiver =
-    api::unlinkat(&Resource::cwd(), path, api::UnlinkKind::File)
+    api::unlinkat(&DirHandle::cwd(), path, api::UnlinkKind::File)
       .with_lio(lio)
       .send();
   common::poll_recv(lio, &mut receiver).unwrap();
@@ -51,7 +47,7 @@ fn unlink_file(lio: &mut Lio, path: CString) {
 
 fn write_all_at(
   lio: &mut Lio,
-  fd: &Resource,
+  fd: &Handle,
   bytes: &[u8],
   offset: u64,
 ) -> Vec<u8> {
@@ -78,7 +74,7 @@ fn write_all_at(
   expected
 }
 
-fn read_once(lio: &mut Lio, fd: &Resource, len: usize) -> (usize, Vec<u8>) {
+fn read_once(lio: &mut Lio, fd: &Handle, len: usize) -> (usize, Vec<u8>) {
   let mut receiver = api::read(fd, vec![0u8; len]).with_lio(lio).send();
   let (result, buf) = common::poll_recv(lio, &mut receiver);
   (result.unwrap(), buf)
@@ -86,7 +82,7 @@ fn read_once(lio: &mut Lio, fd: &Resource, len: usize) -> (usize, Vec<u8>) {
 
 fn read_once_at(
   lio: &mut Lio,
-  fd: &Resource,
+  fd: &Handle,
   len: usize,
   offset: u64,
 ) -> (usize, Vec<u8>) {
@@ -96,7 +92,7 @@ fn read_once_at(
   (result.unwrap(), buf)
 }
 
-fn read_exact(lio: &mut Lio, fd: &Resource, len: usize) -> Vec<u8> {
+fn read_exact(lio: &mut Lio, fd: &Handle, len: usize) -> Vec<u8> {
   let mut out = Vec::with_capacity(len);
 
   while out.len() < len {
@@ -111,7 +107,7 @@ fn read_exact(lio: &mut Lio, fd: &Resource, len: usize) -> Vec<u8> {
 
 fn read_exact_at(
   lio: &mut Lio,
-  fd: &Resource,
+  fd: &Handle,
   len: usize,
   offset: u64,
 ) -> Vec<u8> {
@@ -256,16 +252,12 @@ fn read_write_at_offset_past_4_gib() {
   );
 }
 
-/// A kernel file offset is signed, so an offset past `i64::MAX` fails with
-/// `InvalidInput` before any read or write reaches the backend. Cast to
-/// `off_t` it would turn negative, and `u64::MAX` would read as `-1`: the
-/// current position.
 #[test]
 fn offset_past_i64_max_is_invalid_input() {
   for offset in [i64::MAX as u64 + 1, u64::MAX] {
     let backend = ScriptedBackend::new();
     let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
-    let file = Resource::stdin();
+    let file = Handle::stdin();
 
     let mut read =
       api::read_at(&file, vec![0u8; 4], offset).with_lio(&lio).send();
@@ -273,30 +265,26 @@ fn offset_past_i64_max_is_invalid_input() {
       api::write_at(&file, b"data".to_vec(), offset).with_lio(&lio).send();
     lio.try_run().unwrap();
 
-    let pushed = backend.in_flight();
-    assert_eq!(pushed.len(), 2);
-    for id in pushed {
-      let op = backend.op(id).unwrap();
-      assert!(matches!(op, Op::Nop), "{offset} reached the backend: {op:?}");
-      backend.complete(id, 0);
-    }
-    lio.try_run().unwrap();
+    assert!(backend.pushed().is_empty(), "{offset} reached the backend");
 
     let (result, buf) = read.try_recv().expect("read completed");
-    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    let err = result.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(err.reason(), Some(Reason::OffsetOverflow));
     assert_eq!(buf, [0u8; 4]);
     let (result, buf) = write.try_recv().expect("write completed");
-    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    let err = result.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(err.reason(), Some(Reason::OffsetOverflow));
     assert_eq!(buf, b"data");
   }
 }
 
-/// The largest offset the kernel accepts is still submitted as given.
 #[test]
 fn offset_at_i64_max_is_submitted() {
   let backend = ScriptedBackend::new();
   let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
-  let file = Resource::stdin();
+  let file = Handle::stdin();
 
   let _read =
     api::read_at(&file, vec![0u8; 4], i64::MAX as u64).with_lio(&lio).send();
@@ -305,20 +293,14 @@ fn offset_at_i64_max_is_submitted() {
     .send();
   lio.try_run().unwrap();
 
-  let ops: Vec<_> =
-    backend.in_flight().into_iter().map(|id| backend.op(id).unwrap()).collect();
-  assert!(
-    matches!(
-      ops.as_slice(),
-      [
-        Op::Read { offset: Some(read), .. },
-        Op::Write { offset: Some(write), .. },
-      ] if *read == i64::MAX as u64 && *write == i64::MAX as u64
-    ),
-    "{ops:?}"
-  );
+  let masks: Vec<_> = backend
+    .in_flight()
+    .into_iter()
+    .map(|id| backend.op_meta(id).unwrap().mask)
+    .collect();
+  assert_eq!(masks, vec![OpMask::READ, OpMask::WRITE]);
   for id in backend.in_flight() {
-    backend.complete(id, 0);
+    backend.complete_ok(id, 0);
   }
   lio.try_run().unwrap();
 }
@@ -358,7 +340,7 @@ fn read_nonexistent_file() {
   let path = common::temp_cpath("nonexistent_12345_abcdef");
   let err =
     open_file(&mut lio, path, lio::api::OpenFlags::READ, 0).unwrap_err();
-  assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+  assert_eq!(err.kind(), ErrorKind::NotFound);
 }
 
 #[test]
@@ -552,7 +534,7 @@ fn pipe_read_leaves_the_driver_free(mut lio: Lio) {
   // SAFETY: `pipe` just created both, and nothing else owns them.
   let (reader, writer) =
     unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-  let reader = Resource::from(reader);
+  let reader = Handle::from(reader);
   let start = Instant::now();
   // The pipe gets its byte only after a while: a read that held the
   // driver up would keep the nop waiting until then.

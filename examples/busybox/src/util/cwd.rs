@@ -11,7 +11,7 @@ pub fn current_working_directory_bytes(
 ) -> io::Result<Vec<u8>> {
   let mut capacity = INITIAL_GETCWD_CAPACITY;
   loop {
-    let rx = api::getcwd(vec![0; capacity]).with_lio(ctx.lio()).send();
+    let rx = api::getcwd(vec![0; capacity]).with_lio(ctx.lio()).send_local();
     let (result, buf) = io_util::run(ctx.lio(), rx);
     match result {
       Ok(_) => return Ok(buf),

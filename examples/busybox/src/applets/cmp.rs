@@ -54,7 +54,7 @@ impl Command for CmpCommand {
         lio::api::FileMode::empty(),
       )
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     )?;
     let right = io_util::run(
       ctx.lio(),
@@ -65,7 +65,7 @@ impl Command for CmpCommand {
         lio::api::FileMode::empty(),
       )
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     )?;
 
     if let Some(message) =
@@ -82,8 +82,8 @@ impl Command for CmpCommand {
 
 fn compare_streams(
   ctx: &AppContext,
-  left: &lio::api::resource::Resource,
-  right: &lio::api::resource::Resource,
+  left: &lio::Handle,
+  right: &lio::Handle,
   left_name: &str,
   right_name: &str,
 ) -> io::Result<Option<String>> {
@@ -93,8 +93,8 @@ fn compare_streams(
   let mut line = 1usize;
 
   loop {
-    let left_rx = api::read(left, left_buf).with_lio(ctx.lio()).send();
-    let right_rx = api::read(right, right_buf).with_lio(ctx.lio()).send();
+    let left_rx = api::read(left, left_buf).with_lio(ctx.lio()).send_local();
+    let right_rx = api::read(right, right_buf).with_lio(ctx.lio()).send_local();
     let mut results =
       io_util::run_all(ctx.lio(), vec![left_rx, right_rx]).into_iter();
     let (left_result, returned_left) =
@@ -168,7 +168,7 @@ mod tests {
         lio::api::FileMode::empty(),
       )
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     )
     .unwrap();
     let right = io_util::run(
@@ -180,7 +180,7 @@ mod tests {
         lio::api::FileMode::empty(),
       )
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     )
     .unwrap();
 

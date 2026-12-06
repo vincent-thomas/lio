@@ -5,7 +5,7 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use lio::{api, api::ops::LinkKind};
+use lio::{api, api::LinkKind};
 
 use crate::{
   app::AppContext,
@@ -204,7 +204,7 @@ fn rename_path(ctx: &AppContext, source: &Path, dest: &Path) -> io::Result<()> {
   let new_path = path_to_cstring(dest, "mv")?;
   let mut receiver = api::renameat(&ctx.cwd(), old_path, &ctx.cwd(), new_path)
     .with_lio(ctx.lio())
-    .send();
+    .send_local();
   io_util::run_recv(ctx.lio(), &mut receiver)
 }
 
@@ -265,7 +265,7 @@ fn copy_symlink_and_remove_source(
     LinkKind::Soft,
   )
   .with_lio(ctx.lio())
-  .send();
+  .send_local();
   io_util::run_recv(ctx.lio(), &mut receiver)?;
   let metadata = fs::symlink_metadata(source)?;
   preserve_file_times(dest, metadata.atime(), metadata.mtime(), true)?;
@@ -301,7 +301,7 @@ fn copy_file_lio(
       lio::api::FileMode::empty(),
     )
     .with_lio(ctx.lio())
-    .send(),
+    .send_local(),
   )?;
   let dest_fd = io_util::run(
     ctx.lio(),
@@ -314,14 +314,14 @@ fn copy_file_lio(
       lio::api::FileMode::from_octal(mode & 0o7777).unwrap(),
     )
     .with_lio(ctx.lio())
-    .send(),
+    .send_local(),
   )?;
 
   let mut buf = vec![0u8; 64 * 1024];
   loop {
     let (read_result, returned_buf) = io_util::run(
       ctx.lio(),
-      api::read(&source_fd, buf).with_lio(ctx.lio()).send(),
+      api::read(&source_fd, buf).with_lio(ctx.lio()).send_local(),
     );
     buf = returned_buf;
     let n = read_result?;
@@ -360,7 +360,7 @@ fn remove_source_dir_tree(ctx: &AppContext, path: &Path) -> io::Result<()> {
   let mut receiver =
     api::unlinkat(&ctx.cwd(), cpath, api::UnlinkKind::Directory)
       .with_lio(ctx.lio())
-      .send();
+      .send_local();
   io_util::run_recv(ctx.lio(), &mut receiver)
 }
 
@@ -368,7 +368,7 @@ fn mkdir_path(ctx: &AppContext, path: &Path, mode: u32) -> io::Result<()> {
   let cpath = path_to_cstring(path, "mv")?;
   let mut receiver = api::mkdirat(&ctx.cwd(), cpath, fs_util::file_mode(mode)?)
     .with_lio(ctx.lio())
-    .send();
+    .send_local();
   io_util::run_recv(ctx.lio(), &mut receiver)
 }
 
@@ -376,7 +376,7 @@ fn unlink_path(ctx: &AppContext, path: &Path) -> io::Result<()> {
   let cpath = path_to_cstring(path, "mv")?;
   let mut receiver = api::unlinkat(&ctx.cwd(), cpath, api::UnlinkKind::File)
     .with_lio(ctx.lio())
-    .send();
+    .send_local();
   io_util::run_recv(ctx.lio(), &mut receiver)
 }
 

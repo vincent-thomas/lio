@@ -5,8 +5,7 @@
 mod common;
 
 use common::{TempFile, poll_until_recv, setup_tcp_pair};
-use lio::api::resource::Resource;
-use lio::{Lio, api};
+use lio::{DirHandle, Lio, api};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -110,14 +109,13 @@ fn test_concurrent_nop_10000() {
 fn test_concurrent_file_writes_256() {
   let mut lio = Lio::new(512).unwrap();
 
-  let cwd = Resource::cwd();
-  let (sender_open, receiver_open) = mpsc::channel();
+  let cwd = DirHandle::cwd();
+  let (sender_open, receiver_open) = common::local_channel();
   let (sender_write, receiver_write) = mpsc::channel();
 
   let num_files = 256;
   let mut temps = Vec::new();
 
-  // Create and open all files
   for i in 0..num_files {
     let temp = TempFile::new(&format!("stress_write_{}", i));
     api::openat(
@@ -133,10 +131,9 @@ fn test_concurrent_file_writes_256() {
     temps.push(temp);
   }
 
-  // Collect all file descriptors
   let mut fds = Vec::new();
   for i in 0..num_files {
-    let fd = poll_until_recv(&mut lio, &receiver_open)
+    let fd = common::poll_until_local_recv(&mut lio, &receiver_open)
       .expect(&format!("Failed to open file {}", i));
     fds.push(fd);
   }

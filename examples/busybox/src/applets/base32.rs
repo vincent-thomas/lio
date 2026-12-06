@@ -42,7 +42,7 @@ impl Command for Base32Command {
           lio::api::FileMode::empty(),
         )
         .with_lio(ctx.lio())
-        .send(),
+        .send_local(),
       )?,
       None => ctx.stdin(),
     };
@@ -78,20 +78,20 @@ mod tests {
         lio::api::FileMode::empty(),
       )
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     )
     .unwrap();
 
     let mut pipe_fds = [0; 2];
     unsafe { assert_eq!(libc::pipe(pipe_fds.as_mut_ptr()), 0) };
-    let output = lio::api::resource::Resource::from(unsafe {
+    let output = lio::Handle::from(unsafe {
       std::os::fd::OwnedFd::from_raw_fd(pipe_fds[1])
     });
 
     stream_base32_output(ctx.lio(), &input, &output, 76).unwrap();
     drop(output);
 
-    let reader = lio::api::resource::Resource::from(unsafe {
+    let reader = lio::Handle::from(unsafe {
       std::os::fd::OwnedFd::from_raw_fd(pipe_fds[0])
     });
     let streamed = io_util::read_to_string_fd(ctx.lio(), &reader).unwrap();

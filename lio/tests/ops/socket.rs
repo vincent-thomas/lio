@@ -1,45 +1,27 @@
-use super::common::{SocketKind, as_tcp_stream, raw_id, socket_kind};
-use lio::{Lio, api};
-use std::{sync::mpsc, thread, time::Duration};
+use super::common::{
+  SocketKind, as_tcp_stream, local_channel, poll_until_local_recv, raw_id,
+  socket_kind,
+};
+use lio::{Handle, Lio, api};
 
-type SocketResult = std::io::Result<lio::api::resource::Resource>;
-
-/// Helper to poll until we receive a result
-fn poll_until_recv<T>(lio: &mut Lio, receiver: &mpsc::Receiver<T>) -> T {
-  let mut attempts = 0;
-  loop {
-    lio.try_run().unwrap();
-    match receiver.try_recv() {
-      Ok(result) => return result,
-      Err(mpsc::TryRecvError::Empty) => {
-        attempts += 1;
-        if attempts > 10 {
-          panic!("Operation did not complete after 10 attempts");
-        }
-        thread::sleep(Duration::from_micros(100));
-      }
-      Err(mpsc::TryRecvError::Disconnected) => {
-        panic!("Channel disconnected");
-      }
-    }
-  }
-}
+type SocketResult = lio::Result<Handle>;
 
 #[test]
 fn test_socket_simple() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender, receiver) = mpsc::channel::<SocketResult>();
+  let (sender, receiver) = local_channel::<SocketResult>();
 
   api::socket(
     api::SockDomain::IPV4,
     api::SockType::STREAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
   .send_with(sender.clone());
 
-  let sock = poll_until_recv(&mut lio, &receiver)
+  let sock = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create TCP IPv4 socket");
 
   assert_eq!(socket_kind(&sock), SocketKind::Stream);
@@ -53,17 +35,18 @@ fn test_socket_simple() {
 fn test_socket_tcp_ipv4() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender, receiver) = mpsc::channel::<SocketResult>();
+  let (sender, receiver) = local_channel::<SocketResult>();
 
   api::socket(
     api::SockDomain::IPV4,
     api::SockType::STREAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
   .send_with(sender);
 
-  let sock = poll_until_recv(&mut lio, &receiver)
+  let sock = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create TCP IPv4 socket");
   let _ = raw_id(&sock);
 
@@ -74,17 +57,18 @@ fn test_socket_tcp_ipv4() {
 fn test_socket_tcp_ipv6() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender, receiver) = mpsc::channel::<SocketResult>();
+  let (sender, receiver) = local_channel::<SocketResult>();
 
   api::socket(
     api::SockDomain::IPV6,
     api::SockType::STREAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
   .send_with(sender);
 
-  let sock = poll_until_recv(&mut lio, &receiver)
+  let sock = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create TCP IPv6 socket");
   let _ = raw_id(&sock);
 
@@ -95,17 +79,18 @@ fn test_socket_tcp_ipv6() {
 fn test_socket_udp_ipv4() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender, receiver) = mpsc::channel::<SocketResult>();
+  let (sender, receiver) = local_channel::<SocketResult>();
 
   api::socket(
     api::SockDomain::IPV4,
     api::SockType::DGRAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
   .send_with(sender);
 
-  let sock = poll_until_recv(&mut lio, &receiver)
+  let sock = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create UDP IPv4 socket");
   let _ = raw_id(&sock);
 
@@ -116,17 +101,18 @@ fn test_socket_udp_ipv4() {
 fn test_socket_udp_ipv6() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender, receiver) = mpsc::channel::<SocketResult>();
+  let (sender, receiver) = local_channel::<SocketResult>();
 
   api::socket(
     api::SockDomain::IPV6,
     api::SockType::DGRAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
   .send_with(sender);
 
-  let sock = poll_until_recv(&mut lio, &receiver)
+  let sock = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create UDP IPv6 socket");
   let _ = raw_id(&sock);
 
@@ -137,17 +123,18 @@ fn test_socket_udp_ipv6() {
 fn test_socket_without_protocol() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender, receiver) = mpsc::channel::<SocketResult>();
+  let (sender, receiver) = local_channel::<SocketResult>();
 
   api::socket(
     api::SockDomain::IPV4,
     api::SockType::STREAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
   .send_with(sender);
 
-  let sock = poll_until_recv(&mut lio, &receiver)
+  let sock = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create socket without explicit protocol");
   let _ = raw_id(&sock);
   // sock is automatically closed when dropped
@@ -156,13 +143,14 @@ fn test_socket_without_protocol() {
 #[test]
 fn test_socket_unix_stream() {
   let mut lio = Lio::new(64).unwrap();
-  let mut sock_recv = api::socket(
+  let sock_recv = api::socket(
     api::SockDomain::UNIX,
     api::SockType::STREAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
-  .send();
+  .send_local();
 
   lio.try_run().unwrap();
 
@@ -177,13 +165,14 @@ fn test_socket_unix_stream() {
 #[test]
 fn test_socket_unix_dgram() {
   let mut lio = Lio::new(64).unwrap();
-  let mut sock_recv = api::socket(
+  let sock_recv = api::socket(
     api::SockDomain::UNIX,
     api::SockType::DGRAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
-  .send();
+  .send_local();
 
   lio.try_run().unwrap();
 
@@ -197,7 +186,7 @@ fn test_socket_unix_dgram() {
 fn test_socket_multiple() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender, receiver) = mpsc::channel::<SocketResult>();
+  let (sender, receiver) = local_channel::<SocketResult>();
 
   // Create multiple sockets
   api::socket(
@@ -205,6 +194,7 @@ fn test_socket_multiple() {
     api::SockType::STREAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
   .send_with(sender.clone());
 
@@ -213,6 +203,7 @@ fn test_socket_multiple() {
     api::SockType::STREAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
   .send_with(sender.clone());
 
@@ -221,14 +212,15 @@ fn test_socket_multiple() {
     api::SockType::DGRAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
   .send_with(sender.clone());
 
-  let sock1 = poll_until_recv(&mut lio, &receiver)
+  let sock1 = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create first socket");
-  let sock2 = poll_until_recv(&mut lio, &receiver)
+  let sock2 = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create second socket");
-  let sock3 = poll_until_recv(&mut lio, &receiver)
+  let sock3 = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create third socket");
 
   let _ = raw_id(&sock1);
@@ -244,7 +236,7 @@ fn test_socket_multiple() {
 fn test_socket_concurrent() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender, receiver) = mpsc::channel::<SocketResult>();
+  let (sender, receiver) = local_channel::<SocketResult>();
 
   // Test creating multiple sockets
   for i in 0..20 {
@@ -255,6 +247,7 @@ fn test_socket_concurrent() {
         api::SockType::STREAM,
         api::SockProto::DEFAULT,
       )
+      .os_handle()
       .with_lio(&mut lio)
       .send_with(sender.clone()),
       1 => api::socket(
@@ -262,6 +255,7 @@ fn test_socket_concurrent() {
         api::SockType::STREAM,
         api::SockProto::DEFAULT,
       )
+      .os_handle()
       .with_lio(&mut lio)
       .send_with(sender.clone()),
       2 => api::socket(
@@ -269,6 +263,7 @@ fn test_socket_concurrent() {
         api::SockType::DGRAM,
         api::SockProto::DEFAULT,
       )
+      .os_handle()
       .with_lio(&mut lio)
       .send_with(sender.clone()),
       _ => api::socket(
@@ -276,14 +271,15 @@ fn test_socket_concurrent() {
         api::SockType::DGRAM,
         api::SockProto::DEFAULT,
       )
+      .os_handle()
       .with_lio(&mut lio)
       .send_with(sender.clone()),
     };
   }
 
   for _ in 0..20 {
-    let sock =
-      poll_until_recv(&mut lio, &receiver).expect("Failed to create socket");
+    let sock = poll_until_local_recv(&mut lio, &receiver)
+      .expect("Failed to create socket");
     let _ = raw_id(&sock);
     // sock is automatically closed when dropped at end of loop iteration
   }
@@ -293,18 +289,19 @@ fn test_socket_concurrent() {
 fn test_socket_options_after_creation() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender, receiver) = mpsc::channel::<SocketResult>();
+  let (sender, receiver) = local_channel::<SocketResult>();
 
   api::socket(
     api::SockDomain::IPV4,
     api::SockType::STREAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
   .send_with(sender);
 
-  let sock =
-    poll_until_recv(&mut lio, &receiver).expect("Failed to create socket");
+  let sock = poll_until_local_recv(&mut lio, &receiver)
+    .expect("Failed to create socket");
 
   // Options can be set on a freshly created socket.
   let stream = as_tcp_stream(&sock);
@@ -316,18 +313,19 @@ fn test_socket_options_after_creation() {
 fn test_socket_nonblocking() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender, receiver) = mpsc::channel::<SocketResult>();
+  let (sender, receiver) = local_channel::<SocketResult>();
 
   api::socket(
     api::SockDomain::IPV4,
     api::SockType::STREAM,
     api::SockProto::DEFAULT,
   )
+  .os_handle()
   .with_lio(&mut lio)
   .send_with(sender);
 
-  let sock =
-    poll_until_recv(&mut lio, &receiver).expect("Failed to create socket");
+  let sock = poll_until_local_recv(&mut lio, &receiver)
+    .expect("Failed to create socket");
 
   // Set non-blocking mode
   as_tcp_stream(&sock)

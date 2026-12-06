@@ -1,9 +1,6 @@
 use super::common;
 
-use lio::{
-  Lio,
-  api::{self, resource::Resource},
-};
+use lio::{DirHandle, ErrorKind, Handle, Lio, api};
 use std::ffi::CString;
 
 fn open_file(
@@ -11,28 +8,25 @@ fn open_file(
   path: CString,
   flags: lio::api::OpenFlags,
   mode: u32,
-) -> Resource {
-  let mut receiver =
-    api::openat(&Resource::cwd(), path, flags, common::file_mode(mode))
+) -> Handle {
+  let receiver =
+    api::openat(&DirHandle::cwd(), path, flags, common::file_mode(mode))
       .with_lio(lio)
-      .send();
-  common::poll_recv(lio, &mut receiver).unwrap()
+      .send_local();
+  common::poll_local(lio, &receiver).unwrap()
 }
 
 fn mkdir(lio: &mut Lio, path: CString) {
   let mut receiver =
-    api::mkdirat(&Resource::cwd(), path, common::file_mode(0o755))
+    api::mkdirat(&DirHandle::cwd(), path, common::file_mode(0o755))
       .with_lio(lio)
       .send();
   common::poll_recv(lio, &mut receiver).unwrap();
 }
 
-fn stat_path(
-  lio: &mut Lio,
-  path: CString,
-) -> Result<lio::api::FileStat, std::io::Error> {
+fn stat_path(lio: &mut Lio, path: CString) -> lio::Result<lio::api::FileStat> {
   let mut receiver =
-    api::statat(&Resource::cwd(), path, true).with_lio(lio).send();
+    api::statat(&DirHandle::cwd(), path, true).with_lio(lio).send();
   common::poll_recv(lio, &mut receiver)
 }
 
@@ -52,13 +46,13 @@ fn test_unlinkat_file() {
   drop(file);
 
   let mut receiver =
-    api::unlinkat(&Resource::cwd(), path.clone(), api::UnlinkKind::File)
+    api::unlinkat(&DirHandle::cwd(), path.clone(), api::UnlinkKind::File)
       .with_lio(&mut lio)
       .send();
   common::poll_recv(&mut lio, &mut receiver).expect("unlinkat should succeed");
 
   let result = stat_path(&mut lio, path);
-  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+  assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
 }
 
 #[test]
@@ -69,12 +63,12 @@ fn test_unlinkat_directory() {
   mkdir(&mut lio, path.clone());
 
   let mut receiver =
-    api::unlinkat(&Resource::cwd(), path.clone(), api::UnlinkKind::Directory)
+    api::unlinkat(&DirHandle::cwd(), path.clone(), api::UnlinkKind::Directory)
       .with_lio(&mut lio)
       .send();
   common::poll_recv(&mut lio, &mut receiver)
     .expect("unlinkat AT_REMOVEDIR should succeed");
 
   let result = stat_path(&mut lio, path);
-  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+  assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
 }

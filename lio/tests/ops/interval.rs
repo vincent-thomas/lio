@@ -1,10 +1,10 @@
 use std::time::{Duration, Instant};
 
-use lio::{Lio, api};
+use lio::{Lio, StreamReceiver, api};
 
 fn run_until_recv<T>(
   lio: &mut Lio,
-  recv: &api::StreamReceiver<T>,
+  recv: &StreamReceiver<T>,
   timeout: Duration,
 ) -> T {
   let start = Instant::now();

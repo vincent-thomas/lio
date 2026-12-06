@@ -101,6 +101,22 @@ impl<F: Future + Unpin> Future for Local<F> {
   }
 }
 
+pub(crate) type IoHandle = Local<lio::Handle>;
+
+impl<T: lio::AsHandle> lio::AsHandle for Local<T> {
+  #[inline]
+  fn as_handle(&self) -> &lio::Handle {
+    (**self).as_handle()
+  }
+}
+
+impl<T: lio::AsDirHandle> lio::AsDirHandle for Local<T> {
+  #[inline]
+  fn to_dir_handle(&self) -> lio::Result<lio::DirHandle> {
+    (**self).to_dir_handle()
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

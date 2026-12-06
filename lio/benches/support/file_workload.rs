@@ -1,4 +1,4 @@
-use lio::{Lio, api};
+use lio::{DirHandle, Handle, Lio, api};
 use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::rc::Rc;
@@ -6,7 +6,7 @@ const READ_PAYLOAD: [u8; 4096] = [7; 4096];
 
 pub(crate) struct Workload {
   lio: Lio,
-  file: api::resource::Resource,
+  file: Handle,
   buffers: Rc<RefCell<Vec<Vec<u8>>>>,
   done: Rc<Cell<usize>>,
   depth: usize,
@@ -20,14 +20,14 @@ impl Workload {
     read: bool,
     path: &std::path::Path,
   ) -> Self {
-    let mut receiver = api::openat(
-      &api::resource::Resource::cwd(),
+    let receiver = api::openat(
+      &DirHandle::cwd(),
       CString::new(path.to_str().unwrap()).unwrap(),
       api::OpenFlags::READ,
       api::FileMode::default(),
     )
     .with_lio(&lio)
-    .send();
+    .send_local();
     let file = loop {
       if let Some(result) = receiver.try_recv() {
         break result.unwrap();

@@ -1,9 +1,6 @@
 use super::common;
 
-use lio::{
-  Lio,
-  api::{self, resource::Resource},
-};
+use lio::{DirHandle, ErrorKind, Handle, Lio, api};
 use std::ffi::CString;
 
 fn open_file(
@@ -11,26 +8,23 @@ fn open_file(
   path: CString,
   flags: lio::api::OpenFlags,
   mode: u32,
-) -> Resource {
-  let mut receiver =
-    api::openat(&Resource::cwd(), path, flags, common::file_mode(mode))
+) -> Handle {
+  let receiver =
+    api::openat(&DirHandle::cwd(), path, flags, common::file_mode(mode))
       .with_lio(lio)
-      .send();
-  common::poll_recv(lio, &mut receiver).unwrap()
+      .send_local();
+  common::poll_local(lio, &receiver).unwrap()
 }
 
-fn stat_path(
-  lio: &mut Lio,
-  path: CString,
-) -> Result<lio::api::FileStat, std::io::Error> {
+fn stat_path(lio: &mut Lio, path: CString) -> lio::Result<lio::api::FileStat> {
   let mut receiver =
-    api::statat(&Resource::cwd(), path, true).with_lio(lio).send();
+    api::statat(&DirHandle::cwd(), path, true).with_lio(lio).send();
   common::poll_recv(lio, &mut receiver)
 }
 
 fn unlink_file(lio: &mut Lio, path: CString) {
   let mut receiver =
-    api::unlinkat(&Resource::cwd(), path, api::UnlinkKind::File)
+    api::unlinkat(&DirHandle::cwd(), path, api::UnlinkKind::File)
       .with_lio(lio)
       .send();
   common::poll_recv(lio, &mut receiver).unwrap();
@@ -53,9 +47,9 @@ fn test_renameat_basic() {
   drop(file);
 
   let mut receiver = api::renameat(
-    &Resource::cwd(),
+    &DirHandle::cwd(),
     old_path.clone(),
-    &Resource::cwd(),
+    &DirHandle::cwd(),
     new_path.clone(),
   )
   .with_lio(&mut lio)
@@ -63,7 +57,7 @@ fn test_renameat_basic() {
   common::poll_recv(&mut lio, &mut receiver).expect("renameat should succeed");
 
   let old_result = stat_path(&mut lio, old_path);
-  assert_eq!(old_result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+  assert_eq!(old_result.unwrap_err().kind(), ErrorKind::NotFound);
 
   let new_stat =
     stat_path(&mut lio, new_path.clone()).expect("new path should exist");
@@ -79,9 +73,9 @@ fn test_renameat_missing_source_fails() {
   let new_path = common::temp_cpath("renameat_target");
 
   let mut receiver =
-    api::renameat(&Resource::cwd(), old_path, &Resource::cwd(), new_path)
+    api::renameat(&DirHandle::cwd(), old_path, &DirHandle::cwd(), new_path)
       .with_lio(&mut lio)
       .send();
   let result = common::poll_recv(&mut lio, &mut receiver);
-  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+  assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
 }

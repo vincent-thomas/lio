@@ -35,7 +35,7 @@ pub fn spawn_command(
   })?;
   let argv = build_argv(command, args)?;
 
-  let rx = api::spawn(path, argv, None).with_lio(ctx.lio()).send();
+  let rx = api::spawn(path, argv, None).with_lio(ctx.lio()).send_local();
   io_util::run(ctx.lio(), rx)
 }
 
@@ -169,7 +169,8 @@ pub fn run_command_capture(
       break;
     }
 
-    let rx = api::sleep(Duration::from_millis(10)).with_lio(ctx.lio()).send();
+    let rx =
+      api::sleep(Duration::from_millis(10)).with_lio(ctx.lio()).send_local();
     io_util::run(ctx.lio(), rx)?;
   }
 

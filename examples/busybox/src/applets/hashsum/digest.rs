@@ -1,9 +1,6 @@
 use std::{ffi::CString, io};
 
-use lio::{
-  Lio,
-  api::{self, resource::Resource},
-};
+use lio::{Handle, Lio, api};
 
 use crate::util::io as io_util;
 
@@ -22,14 +19,14 @@ where
   if files.is_empty() {
     let digest = digest_resource_streaming(
       lio,
-      &Resource::stdin(),
+      &Handle::stdin(),
       &init,
       &update,
       &finalize,
     )?;
     return io_util::write_all(
       lio,
-      &Resource::stdout(),
+      &Handle::stdout(),
       format!("{digest}  -\n").into_bytes(),
     );
   }
@@ -38,19 +35,19 @@ where
     let fd = io_util::run(
       lio,
       api::openat(
-        &Resource::cwd(),
+        &lio::DirHandle::cwd(),
         CString::new(path.as_str())?,
         lio::api::OpenFlags::READ,
         lio::api::FileMode::empty(),
       )
       .with_lio(lio)
-      .send(),
+      .send_local(),
     )?;
     let digest =
       digest_resource_streaming(lio, &fd, &init, &update, &finalize)?;
     io_util::write_all(
       lio,
-      &Resource::stdout(),
+      &Handle::stdout(),
       format!("{digest}  {path}\n").into_bytes(),
     )?;
   }
@@ -60,7 +57,7 @@ where
 
 fn digest_resource_streaming<S, Init, Update, Finalize>(
   lio: &Lio,
-  fd: &Resource,
+  fd: &Handle,
   init: &Init,
   update: &Update,
   finalize: &Finalize,
@@ -73,7 +70,7 @@ where
   let mut state = init();
   let mut buf = vec![0u8; 8192];
   loop {
-    let rx = api::read(fd, buf).with_lio(lio).send();
+    let rx = api::read(fd, buf).with_lio(lio).send_local();
     let (result, returned_buf) = io_util::run(lio, rx);
     buf = returned_buf;
     let n = result?;

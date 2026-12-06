@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use lio::{Lio, api};
+use lio::alloc::AllocHandle;
+use lio::backend::sys::{Completions, Cqe, OpId, Submission};
+use lio::{Instant, Lio, RawCloseFn, api};
 
 /// Runs the loop until `done` is set, failing after a generous deadline.
 fn run_until(lio: &Lio, done: &Cell<bool>) {
@@ -135,16 +137,15 @@ fn panicking_callback_that_owns_an_in_flight_future_does_not_abort() {
   let lio = Lio::new(2).unwrap();
   let sleep = submitted_sleep(&lio);
 
-  // A nop is done as it is submitted, so its callback runs there.
-  let submit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     api::nop().with_lio(&lio).when_done(move |_| {
       let _ = &sleep;
       panic!("callback failure");
     });
+    lio.try_run().unwrap();
   }));
-  assert!(submit.is_err(), "the callback panic propagates");
+  assert!(run.is_err(), "the callback panic propagates");
 
-  // The next run drops the panicked registration, and with it the sleep.
   lio.try_run().unwrap();
   assert!(!lio.is_full(), "both operations were released");
 }
@@ -186,7 +187,7 @@ fn waker_schedules_work_when_woken() {
   assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(_)));
 }
 
-type NopFuture = Pin<Box<dyn Future<Output = std::io::Result<()>>>>;
+type NopFuture = Pin<Box<dyn Future<Output = lio::Result<()>>>>;
 
 /// A waker that polls its future inline when woken, as an executor running
 /// tasks from `wake` would.
@@ -242,12 +243,11 @@ fn panicking_callback_frees_its_slot() {
   // scheduled.
   let lio = Lio::new(1).unwrap();
 
-  // A nop is done as it is submitted, so its callback runs there.
-  let submit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     api::nop().with_lio(&lio).when_done(|_| panic!("callback failure"));
+    lio.try_run().unwrap();
   }));
-  assert!(submit.is_err(), "the callback panic propagates to the caller");
-  // The next run drops the panicked registration.
+  assert!(run.is_err(), "the callback panic propagates to the caller");
   lio.try_run().unwrap();
 
   let done = Rc::new(Cell::new(false));
@@ -263,52 +263,48 @@ const BLOCK_MAX: Duration = Duration::from_secs(2);
 /// like a real backend would.
 #[derive(Default)]
 struct InOrderBackend {
-  queued: Vec<lio::backend::OpKey>,
+  queued: Vec<OpId>,
 }
 
 impl lio::backend::IoBackend for InOrderBackend {
-  fn init(&mut self, _cap: usize) -> std::io::Result<()> {
+  fn init(&mut self, _cap: usize, _alloc: AllocHandle) -> lio::Result<()> {
     Ok(())
   }
 
-  fn start(
+  fn now(&self) -> Instant {
+    Instant::ZERO
+  }
+
+  fn raw_close(&self) -> RawCloseFn {
+    RawCloseFn::noop()
+  }
+
+  fn submit(
     &mut self,
-    op: lio::backend::Queued<'_>,
-    _step_arena: &mut lio::alloc::Arena,
-    _done: &mut lio::backend::Done<'_>,
-  ) -> lio::backend::Started {
-    let (started, key, _) = op.begin();
-    self.queued.push(key);
-    started
+    batch: &[Submission<'_>],
+    _done: &mut Completions<'_>,
+  ) -> lio::Result<()> {
+    for sub in batch {
+      self.queued.push(sub.id);
+    }
+    Ok(())
   }
 
   fn wait(
     &mut self,
     timeout: Option<Duration>,
-    done: &mut lio::backend::Done<'_>,
-  ) -> std::io::Result<()> {
-    if self.queued.is_empty() && done.waiting() == 0 {
+    done: &mut Completions<'_>,
+  ) -> lio::Result<()> {
+    if self.queued.is_empty() && done.is_empty() {
       std::thread::sleep(timeout.unwrap_or(Duration::MAX).min(BLOCK_MAX));
     }
-    for key in self.queued.drain(..) {
-      // SAFETY: it never copied an address, and reports only nops, for
-      // which 0 is what happened.
-      unsafe { done.complete(key, 0) };
+    for id in self.queued.drain(..) {
+      done.push(Cqe::ok(id, 0));
     }
     Ok(())
   }
 
-  fn resource_close(&self) -> lio::api::resource::ResourceClose {
-    lio::api::resource::ResourceClose::native()
-  }
-
-  // Its operations finish on their own: there is nothing to stop.
-  fn cancel(
-    &mut self,
-    _key: lio::backend::OpKey,
-    _done: &mut lio::backend::Done<'_>,
-  ) {
-  }
+  fn cancel(&mut self, _id: OpId, _done: &mut Completions<'_>) {}
 }
 
 #[test]

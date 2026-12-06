@@ -215,7 +215,8 @@ impl Params {
     self.flags |= bindings::IORING_SETUP_COOP_TASKRUN
       | bindings::IORING_SETUP_TASKRUN_FLAG
       | bindings::IORING_SETUP_SINGLE_ISSUER
-      | bindings::IORING_SETUP_DEFER_TASKRUN;
+      | bindings::IORING_SETUP_DEFER_TASKRUN
+      | bindings::IORING_SETUP_SUBMIT_ALL;
     self
   }
 
@@ -296,6 +297,11 @@ impl LioUring {
     let flags = ring_init.flags;
 
     Ok(Self { ring: ring_init, flags })
+  }
+
+  #[inline]
+  pub fn ring_fd(&self) -> i32 {
+    self.ring.ring_fd
   }
 
   // ==================== Submission methods ====================

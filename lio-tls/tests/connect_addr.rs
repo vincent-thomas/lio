@@ -10,10 +10,7 @@ use std::{
 
 use lio::{
   Lio,
-  backend::{
-    op::Op,
-    testing::{Checked, ScriptedBackend},
-  },
+  backend::{Checked, sys::OpMask, testing::ScriptedBackend},
   install_global,
 };
 use lio_tls::TlsConnector;
@@ -204,34 +201,34 @@ fn connect_addr_resumes_after_short_client_hello_send() -> io::Result<()> {
 
   lio.try_run()?;
   let sock_id = backend.in_flight()[0];
-  assert!(matches!(backend.op(sock_id), Some(Op::Socket { .. })));
-  backend.complete(sock_id, 42);
+  assert_eq!(backend.op_meta(sock_id).map(|m| m.mask), Some(OpMask::SOCKET));
+  backend.complete_ok(sock_id, 42);
   lio.try_run()?;
 
   let conn_id = backend.in_flight()[0];
-  assert!(matches!(backend.op(conn_id), Some(Op::Connect { .. })));
-  backend.complete(conn_id, 0);
+  assert_eq!(backend.op_meta(conn_id).map(|m| m.mask), Some(OpMask::CONNECT));
+  backend.complete_ok(conn_id, 0);
   lio.try_run()?;
 
   let first_send = backend.in_flight()[0];
-  assert!(matches!(backend.op(first_send), Some(Op::Send { .. })));
-  backend.complete(first_send, 1);
+  assert_eq!(backend.op_meta(first_send).map(|m| m.mask), Some(OpMask::SEND));
+  backend.complete_ok(first_send, 1);
   lio.try_run()?;
 
   let next_id = backend.in_flight()[0];
-  assert!(matches!(backend.op(next_id), Some(Op::Send { .. })));
+  assert_eq!(backend.op_meta(next_id).map(|m| m.mask), Some(OpMask::SEND));
 
   let mut saw_recv = false;
   for _ in 0..4096 {
     let id = backend.in_flight()[0];
-    match backend.op(id) {
-      Some(Op::Send { .. }) => {
-        backend.complete(id, 1);
+    match backend.op_meta(id).map(|m| m.mask) {
+      Some(OpMask::SEND) => {
+        backend.complete_ok(id, 1);
         lio.try_run()?;
       }
-      Some(Op::Recv { .. }) => {
+      Some(OpMask::RECV) => {
         saw_recv = true;
-        backend.complete(id, 0);
+        backend.complete_ok(id, 0);
         lio.try_run()?;
         break;
       }

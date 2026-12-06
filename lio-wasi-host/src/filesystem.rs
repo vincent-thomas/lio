@@ -7,11 +7,11 @@ use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use lio::api::ops::{LinkKind, OpenAt, ReadDir};
-use lio::api::resource::Resource;
+use crate::local::{IoHandle, Local};
+use lio::api::ops::{OpenAt, ReadDir};
 use lio::api::{
-  self, FileMode, FileStat, FileTime, FileTimeUpdate, FileType, ReadDirBuf,
-  UnlinkKind,
+  self, FileMode, FileStat, FileTime, FileTimeUpdate, FileType, LinkKind,
+  ReadDirBuf, UnlinkKind,
 };
 use wasmtime::StoreContextMut;
 use wasmtime::component::{
@@ -26,7 +26,7 @@ use crate::bindings::wasi::filesystem::types::{
   DirectoryEntry, ErrorCode, Filesize, MetadataHashValue, NewTimestamp,
   OpenFlags, PathFlags,
 };
-use crate::io::{Op, fs_error, op};
+use crate::io::{Op, borrowed_fd, fs_error, lio_fs_error, op};
 use crate::stream::{
   ByteReader, ByteWriter, FileSource, ReadFrom, WriteTo, copy_file,
 };
@@ -35,7 +35,7 @@ use crate::{LioWasi, WasiCtx};
 /// An open file or directory.
 #[derive(Clone)]
 pub struct Descriptor {
-  resource: Resource,
+  resource: IoHandle,
   /// Whether this is a directory, when opening it said so. Otherwise the
   /// OS is asked the first time it matters, which for a file that is only
   /// read or written is never.
@@ -44,7 +44,7 @@ pub struct Descriptor {
 }
 
 impl Descriptor {
-  pub(crate) fn preopen(resource: Resource) -> Self {
+  pub(crate) fn preopen(resource: IoHandle) -> Self {
     Self {
       resource,
       dir: Some(true),
@@ -54,7 +54,7 @@ impl Descriptor {
 
   fn is_dir(&self) -> bool {
     self.dir.unwrap_or_else(|| {
-      rustix::fs::fstat(&self.resource).is_ok_and(|stat| {
+      rustix::fs::fstat(borrowed_fd(&self.resource)).is_ok_and(|stat| {
         rustix::fs::FileType::from_raw_mode(stat.st_mode)
           == rustix::fs::FileType::Directory
       })
@@ -62,7 +62,7 @@ impl Descriptor {
   }
 
   /// The directory path operations resolve against.
-  fn dir(&self) -> Result<&Resource, ErrorCode> {
+  fn dir(&self) -> Result<&IoHandle, ErrorCode> {
     if self.is_dir() {
       Ok(&self.resource)
     } else {
@@ -71,7 +71,7 @@ impl Descriptor {
   }
 
   /// The directory, for an operation that changes its entries.
-  fn dir_mut(&self) -> Result<&Resource, ErrorCode> {
+  fn dir_mut(&self) -> Result<&IoHandle, ErrorCode> {
     let dir = self.dir()?;
     if self.flags.contains(DescriptorFlags::MUTATE_DIRECTORY) {
       Ok(dir)
@@ -220,7 +220,7 @@ fn hash(stat: &FileStat) -> MetadataHashValue {
   MetadataHashValue { lower: part(0), upper: part(1) }
 }
 
-fn nothing(_: &Resource) {}
+fn nothing(_: &IoHandle) {}
 
 // ─────────────────────────────── directories ────────────────────────────────
 
@@ -232,8 +232,8 @@ enum Listing {
   /// Opening the directory again, so that the listing has a position of its
   /// own.
   Opening(Op<OpenAt>),
-  Idle(Resource, ReadDirBuf),
-  Reading(Resource, Op<ReadDir>),
+  Idle(IoHandle, ReadDirBuf),
+  Reading(IoHandle, Op<ReadDir>),
   Ended,
 }
 
@@ -321,9 +321,9 @@ impl<D> StreamProducer<D> for DirReader {
           }
           Poll::Ready(Ok(dir)) => {
             let buf = ReadDirBuf::with_capacity(NAME_BYTES, ENTRIES);
-            me.listing = Listing::Idle(dir, buf);
+            me.listing = Listing::Idle(Local::new(dir), buf);
           }
-          Poll::Ready(Err(error)) => me.end(Err(fs_error(&error))),
+          Poll::Ready(Err(error)) => me.end(Err(lio_fs_error(error))),
         },
         Listing::Idle(dir, buf) => {
           let read = op(api::readdir(&dir, buf));
@@ -350,7 +350,7 @@ impl<D> StreamProducer<D> for DirReader {
               me.end(Err(error));
             }
           },
-          Poll::Ready(Err(error)) => me.end(Err(fs_error(&error))),
+          Poll::Ready(Err(error)) => me.end(Err(lio_fs_error(error))),
         },
       }
     }
@@ -475,7 +475,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
         &store.get().table.get(&fd)?.resource,
       )))
     })?;
-    Ok(sync.await.map_err(|e| fs_error(&e)))
+    Ok(sync.await.map_err(lio_fs_error))
   }
 
   async fn get_flags(
@@ -496,7 +496,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
         &store.get().table.get(&fd)?.resource,
       )))
     })?;
-    Ok(stat.await.map(|stat| kind(stat.file_type)).map_err(|e| fs_error(&e)))
+    Ok(stat.await.map(|stat| kind(stat.file_type)).map_err(lio_fs_error))
   }
 
   async fn set_size(
@@ -518,7 +518,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       })())
     })?;
     match trunc {
-      Ok(trunc) => Ok(trunc.await.map_err(|e| fs_error(&e))),
+      Ok(trunc) => Ok(trunc.await.map_err(lio_fs_error)),
       Err(error) => Ok(Err(error)),
     }
   }
@@ -549,7 +549,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       })())
     })?;
     match times {
-      Ok(times) => Ok(times.await.map_err(|e| fs_error(&e))),
+      Ok(times) => Ok(times.await.map_err(lio_fs_error)),
       Err(error) => Ok(Err(error)),
     }
   }
@@ -599,7 +599,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
         &store.get().table.get(&fd)?.resource,
       )))
     })?;
-    Ok(sync.await.map_err(|e| fs_error(&e)))
+    Ok(sync.await.map_err(lio_fs_error))
   }
 
   async fn create_directory_at(
@@ -616,7 +616,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       })())
     })?;
     match mkdir {
-      Ok(mkdir) => Ok(mkdir.await.map_err(|e| fs_error(&e))),
+      Ok(mkdir) => Ok(mkdir.await.map_err(lio_fs_error)),
       Err(error) => Ok(Err(error)),
     }
   }
@@ -631,7 +631,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
         &store.get().table.get(&fd)?.resource,
       )))
     })?;
-    Ok(query.await.map(stat).map_err(|e| fs_error(&e)))
+    Ok(query.await.map(stat).map_err(lio_fs_error))
   }
 
   async fn stat_at(
@@ -651,7 +651,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       })())
     })?;
     match query {
-      Ok(query) => Ok(query.await.map(stat).map_err(|e| fs_error(&e))),
+      Ok(query) => Ok(query.await.map(stat).map_err(lio_fs_error)),
       Err(error) => Ok(Err(error)),
     }
   }
@@ -677,7 +677,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       })())
     })?;
     match times {
-      Ok(times) => Ok(times.await.map_err(|e| fs_error(&e))),
+      Ok(times) => Ok(times.await.map_err(lio_fs_error)),
       Err(error) => Ok(Err(error)),
     }
   }
@@ -709,7 +709,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       })())
     })?;
     match link {
-      Ok(link) => Ok(link.await.map_err(|e| fs_error(&e))),
+      Ok(link) => Ok(link.await.map_err(lio_fs_error)),
       Err(error) => Ok(Err(error)),
     }
   }
@@ -776,7 +776,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
         if !path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
           how |= api::OpenFlags::NOFOLLOW;
         }
-        Ok(op(api::openat(dir, at, how, mode(0o666))))
+        Ok(op(api::openat(dir, at, how, mode(0o666)).os_handle()))
       })())
     })?;
     let open = match open {
@@ -785,13 +785,16 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
     };
     match open.await {
       Ok(resource) => {
-        let descriptor =
-          Descriptor { resource, dir: directory.then_some(true), flags };
+        let descriptor = Descriptor {
+          resource: Local::new(resource),
+          dir: directory.then_some(true),
+          flags,
+        };
         let handle =
           accessor.with(|mut store| store.get().table.push(descriptor))?;
         Ok(Ok(handle))
       }
-      Err(error) => Ok(Err(fs_error(&error))),
+      Err(error) => Ok(Err(lio_fs_error(error))),
     }
   }
 
@@ -813,7 +816,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       Err(error) => return Ok(Err(error)),
     };
     let (result, buf) = readlink.await;
-    Ok(result.map_err(|e| fs_error(&e)).and_then(|_| {
+    Ok(result.map_err(lio_fs_error).and_then(|_| {
       String::from_utf8(buf).map_err(|_| ErrorCode::IllegalByteSequence)
     }))
   }
@@ -832,7 +835,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       })())
     })?;
     match unlink {
-      Ok(unlink) => Ok(unlink.await.map_err(|e| fs_error(&e))),
+      Ok(unlink) => Ok(unlink.await.map_err(lio_fs_error)),
       Err(error) => Ok(Err(error)),
     }
   }
@@ -859,7 +862,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       })())
     })?;
     match rename {
-      Ok(rename) => Ok(rename.await.map_err(|e| fs_error(&e))),
+      Ok(rename) => Ok(rename.await.map_err(lio_fs_error)),
       Err(error) => Ok(Err(error)),
     }
   }
@@ -886,7 +889,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       })())
     })?;
     match link {
-      Ok(link) => Ok(link.await.map_err(|e| fs_error(&e))),
+      Ok(link) => Ok(link.await.map_err(lio_fs_error)),
       Err(error) => Ok(Err(error)),
     }
   }
@@ -905,7 +908,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       })())
     })?;
     match unlink {
-      Ok(unlink) => Ok(unlink.await.map_err(|e| fs_error(&e))),
+      Ok(unlink) => Ok(unlink.await.map_err(lio_fs_error)),
       Err(error) => Ok(Err(error)),
     }
   }
@@ -926,7 +929,8 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       )))
     })?;
     let (a, b) = both.await;
-    let (a, b) = (a?, b?);
+    let (a, b) =
+      (a.map_err(std::io::Error::from)?, b.map_err(std::io::Error::from)?);
     Ok(a.dev.is_some() && a.dev == b.dev && a.ino.is_some() && a.ino == b.ino)
   }
 
@@ -940,7 +944,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
         &store.get().table.get(&fd)?.resource,
       )))
     })?;
-    Ok(query.await.map(|s| hash(&s)).map_err(|e| fs_error(&e)))
+    Ok(query.await.map(|s| hash(&s)).map_err(lio_fs_error))
   }
 
   async fn metadata_hash_at(
@@ -960,7 +964,7 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       })())
     })?;
     match query {
-      Ok(query) => Ok(query.await.map(|s| hash(&s)).map_err(|e| fs_error(&e))),
+      Ok(query) => Ok(query.await.map(|s| hash(&s)).map_err(lio_fs_error)),
       Err(error) => Ok(Err(error)),
     }
   }
@@ -969,10 +973,10 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
 /// Pipes the guest's stream into a file.
 fn write<T: Send + 'static>(
   mut host: Access<T, LioWasi>,
-  resource: Resource,
+  resource: IoHandle,
   writable: bool,
   data: StreamReader<u8>,
-  to: impl FnOnce(Resource) -> WriteTo,
+  to: impl FnOnce(IoHandle) -> WriteTo,
 ) -> wasmtime::Result<FutureReader<Result<(), ErrorCode>>> {
   let lending = host.get().lending.clone();
   let (mut writer, status) =
@@ -1088,9 +1092,9 @@ mod tests {
     std::fs::write(&file_path, b"hello world").unwrap();
 
     let file = std::fs::File::open(&file_path).unwrap();
-    let file_res = Resource::from(OwnedFd::from(file));
+    let file_res = lio::Handle::from(OwnedFd::from(file));
     let dir_file = std::fs::File::open(dir.path()).unwrap();
-    let dir_res = Resource::from(OwnedFd::from(dir_file));
+    let dir_res = lio::Handle::from(OwnedFd::from(dir_file));
 
     let lio = lio::Lio::new(16).unwrap();
     let _guard = lio::install_global(lio.clone());

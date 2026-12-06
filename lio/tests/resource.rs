@@ -21,6 +21,24 @@ fn will_close() {
 
   drop(resource);
 
-  // Cleanup
+  std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn shared_handle_transfers_across_threads() {
+  let path = temp_path("shared_transfer.txt");
+  std::fs::write(&path, b"shared").unwrap();
+
+  let handle = file_resource(std::fs::File::open(&path).unwrap());
+  let shared =
+    handle.into_shared().expect("OS handle converts to SharedHandle");
+
+  let joined = std::thread::spawn(move || {
+    let local = shared.into_local().expect("SharedHandle converts back");
+    assert!(local.will_close());
+  })
+  .join();
+  assert!(joined.is_ok());
+
   std::fs::remove_file(&path).ok();
 }

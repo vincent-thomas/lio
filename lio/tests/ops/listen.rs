@@ -1,8 +1,6 @@
 use super::common::{self, poll_until_recv};
 use lio::Lio;
 use lio::api;
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsFd, AsRawFd};
 use std::{net::SocketAddr, sync::mpsc};
 
 #[cfg(target_os = "linux")]
@@ -10,7 +8,7 @@ use std::{net::SocketAddr, sync::mpsc};
 fn test_listen_basic() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender_unit, receiver_unit) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_unit, receiver_unit) = mpsc::channel::<lio::Result<()>>();
   let sock = common::tcp_socket();
 
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -29,7 +27,7 @@ fn test_listen_basic() {
     let mut accept_val: i32 = 0;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
     let res = libc::getsockopt(
-      sock.as_raw_fd(),
+      sock.try_as_raw_fd().unwrap(),
       libc::SOL_SOCKET,
       libc::SO_ACCEPTCONN,
       &mut accept_val as *mut _ as *mut libc::c_void,
@@ -50,7 +48,7 @@ fn test_listen_basic() {
 fn test_listen_with_backlog() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender_unit, receiver_unit) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_unit, receiver_unit) = mpsc::channel::<lio::Result<()>>();
   let sock = common::tcp_socket();
 
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -70,7 +68,7 @@ fn test_listen_with_backlog() {
     let mut accept_val: i32 = 0;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
     libc::getsockopt(
-      sock.as_fd().as_raw_fd(),
+      sock.try_as_raw_fd().unwrap(),
       libc::SOL_SOCKET,
       libc::SO_ACCEPTCONN,
       &mut accept_val as *mut _ as *mut libc::c_void,
@@ -85,7 +83,7 @@ fn test_listen_with_backlog() {
 fn test_listen_large_backlog() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender_unit, receiver_unit) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_unit, receiver_unit) = mpsc::channel::<lio::Result<()>>();
   let sock = common::tcp_socket();
 
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -105,7 +103,7 @@ fn test_listen_large_backlog() {
     let mut accept_val: i32 = 0;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
     libc::getsockopt(
-      sock.as_fd().as_raw_fd(),
+      sock.try_as_raw_fd().unwrap(),
       libc::SOL_SOCKET,
       libc::SO_ACCEPTCONN,
       &mut accept_val as *mut _ as *mut libc::c_void,
@@ -121,7 +119,7 @@ fn test_listen_without_bind() {
 
   let sock = common::tcp_socket();
 
-  let (sender_l, receiver_l) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_l, receiver_l) = mpsc::channel::<lio::Result<()>>();
 
   // Try to listen without binding first
   api::listen(&sock, 128).with_lio(&mut lio).send_with(sender_l.clone());
@@ -137,7 +135,7 @@ fn test_listen_without_bind() {
 fn test_listen_ipv6() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender_unit, receiver_unit) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_unit, receiver_unit) = mpsc::channel::<lio::Result<()>>();
   let sock = common::tcp6_socket();
 
   let addr: SocketAddr = "[::1]:0".parse().unwrap();
@@ -157,7 +155,7 @@ fn test_listen_ipv6() {
     let mut accept_val: i32 = 0;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
     libc::getsockopt(
-      sock.as_fd().as_raw_fd(),
+      sock.try_as_raw_fd().unwrap(),
       libc::SOL_SOCKET,
       libc::SO_ACCEPTCONN,
       &mut accept_val as *mut _ as *mut libc::c_void,
@@ -171,7 +169,7 @@ fn test_listen_ipv6() {
 fn test_listen_on_udp() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender_unit, receiver_unit) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_unit, receiver_unit) = mpsc::channel::<lio::Result<()>>();
   let sock = common::udp_socket();
 
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -180,7 +178,7 @@ fn test_listen_on_udp() {
 
   poll_until_recv(&mut lio, &receiver_unit).expect("Failed to bind UDP socket");
 
-  let (sender_l, receiver_l) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_l, receiver_l) = mpsc::channel::<lio::Result<()>>();
 
   // Try to listen on UDP socket (should fail)
   api::listen(&sock, 128).with_lio(&mut lio).send_with(sender_l.clone());
@@ -194,7 +192,7 @@ fn test_listen_on_udp() {
 fn test_listen_twice() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender_unit, receiver_unit) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_unit, receiver_unit) = mpsc::channel::<lio::Result<()>>();
   let sock = common::tcp_socket();
 
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -208,7 +206,7 @@ fn test_listen_twice() {
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("First listen should succeed");
 
-  let (sender_l2, receiver_l2) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_l2, receiver_l2) = mpsc::channel::<lio::Result<()>>();
 
   // Try to listen again on the same socket
   api::listen(&sock, 256).with_lio(&mut lio).send_with(sender_l2.clone());
@@ -223,7 +221,7 @@ fn test_listen_twice() {
 fn test_listen_zero_backlog() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender_unit, receiver_unit) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_unit, receiver_unit) = mpsc::channel::<lio::Result<()>>();
   let sock = common::tcp_socket();
 
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -243,7 +241,7 @@ fn test_listen_zero_backlog() {
     let mut accept_val: i32 = 0;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
     libc::getsockopt(
-      sock.as_fd().as_raw_fd(),
+      sock.try_as_raw_fd().unwrap(),
       libc::SOL_SOCKET,
       libc::SO_ACCEPTCONN,
       &mut accept_val as *mut _ as *mut libc::c_void,
@@ -288,7 +286,7 @@ fn test_listen_concurrent() {
   // Test listening on multiple sockets concurrently
   let sockets: Vec<_> = (0..10).map(|_| common::tcp_socket()).collect();
 
-  let (sender_bind, receiver_bind) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_bind, receiver_bind) = mpsc::channel::<lio::Result<()>>();
 
   for sock in &sockets {
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -299,7 +297,7 @@ fn test_listen_concurrent() {
     poll_until_recv(&mut lio, &receiver_bind).expect("Failed to bind socket");
   }
 
-  let (sender_listen, receiver_listen) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_listen, receiver_listen) = mpsc::channel::<lio::Result<()>>();
 
   for sock in &sockets {
     api::listen(sock, 128).with_lio(&mut lio).send_with(sender_listen.clone());
@@ -314,7 +312,7 @@ fn test_listen_concurrent() {
       let mut accept_val: i32 = 0;
       let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
       libc::getsockopt(
-        sock.as_raw_fd(),
+        sock.try_as_raw_fd().unwrap(),
         libc::SOL_SOCKET,
         libc::SO_ACCEPTCONN,
         &mut accept_val as *mut _ as *mut libc::c_void,
@@ -330,7 +328,7 @@ fn test_listen_concurrent() {
 fn test_listen_on_all_interfaces() {
   let mut lio = Lio::new(64).unwrap();
 
-  let (sender_unit, receiver_unit) = mpsc::channel::<std::io::Result<()>>();
+  let (sender_unit, receiver_unit) = mpsc::channel::<lio::Result<()>>();
   let sock = common::tcp_socket();
 
   // Bind to 0.0.0.0 (all interfaces)
@@ -351,7 +349,7 @@ fn test_listen_on_all_interfaces() {
     let mut accept_val: i32 = 0;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
     libc::getsockopt(
-      sock.as_fd().as_raw_fd(),
+      sock.try_as_raw_fd().unwrap(),
       libc::SOL_SOCKET,
       libc::SO_ACCEPTCONN,
       &mut accept_val as *mut _ as *mut libc::c_void,

@@ -188,7 +188,7 @@ fn unlink_path(
 ) -> io::Result<()> {
   let cpath = path_to_cstring(path)?;
   let mut result =
-    api::unlinkat(&ctx.cwd(), cpath, kind).with_lio(ctx.lio()).send();
+    api::unlinkat(&ctx.cwd(), cpath, kind).with_lio(ctx.lio()).send_local();
   let result = io_util::run_recv(ctx.lio(), &mut result);
   result
 }

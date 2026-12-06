@@ -6,7 +6,7 @@ use hickory_proto::{
   op::{Message, Query, ResponseCode},
   rr::{Name, RData, RecordType},
 };
-use lio::model::{Cx, Join, OpModel, Step};
+use lio::{Cx, Io, Join, OpModel, Step, sync::JoinArm};
 
 use crate::{Error, ResolverConfig, exchange::Exchange};
 
@@ -90,8 +90,6 @@ impl Search {
     self.config.nameservers.len() * usize::from(self.config.attempts.max(1))
   }
 
-  /// Gives up on this candidate, which ended with `outcome`. Whether
-  /// another is left.
   fn next_candidate(&mut self, outcome: Error) -> bool {
     self.last = Some(outcome);
     self.candidate += 1;
@@ -99,8 +97,6 @@ impl Search {
     self.candidate < self.candidates.len()
   }
 
-  /// Gives up on this try, which failed with `err`. Whether another try,
-  /// of this candidate or the next, is left.
   fn next_try(&mut self, err: Error) -> bool {
     self.try_index += 1;
     if self.try_index < self.tries() {
@@ -109,7 +105,6 @@ impl Search {
     self.next_candidate(err)
   }
 
-  /// Starts the exchange for the current candidate and try.
   fn start(&mut self) -> Result<(), Error> {
     let servers = &self.config.nameservers;
     let (Some(name), Some(&server)) = (
@@ -126,9 +121,9 @@ impl Search {
     Ok(())
   }
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Result<Message, Error>> {
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Result<Message, Error>> {
     loop {
-      let more = match lio::ready!(self.current.poll(cx)) {
+      let more = match lio::ready!(cx, self.current) {
         Ok(message) => match message.metadata.response_code {
           ResponseCode::NoError
             if message
@@ -136,7 +131,7 @@ impl Search {
               .iter()
               .any(|record| record.record_type() == self.record_type) =>
           {
-            return Step::Done(Ok(message));
+            return Step::Done(Ok(message), cx);
           }
           code @ (ResponseCode::NoError | ResponseCode::NXDomain) => self
             .next_candidate(Error::NoRecords {
@@ -151,31 +146,32 @@ impl Search {
         let Some(last) = self.last.take() else {
           unreachable!("Lookup: every candidate ends with an outcome")
         };
-        return Step::Done(Err(last));
+        return Step::Done(Err(last), cx);
       }
       if let Err(err) = self.start() {
-        return Step::Done(Err(err));
+        return Step::Done(Err(err), cx);
       }
     }
   }
 }
 
 impl OpModel for Lookup {
-  /// The first answer with records of the type asked for.
   type Item = Result<Message, Error>;
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
     match &mut self.state {
       LookupState::Failed(err) => {
         let Some(err) = err.take() else {
           unreachable!("Lookup: polled after it finished")
         };
-        Step::Done(Err(err))
+        Step::Done(Err(err), cx)
       }
       LookupState::Asking(search) => search.poll(cx),
     }
   }
 }
+
+type IpJoin = Io<Join<(JoinArm<Lookup>, JoinArm<Lookup>)>>;
 
 /// A lookup of a host's addresses, from
 /// [`Resolver::lookup_ip`](crate::Resolver::lookup_ip).
@@ -189,7 +185,7 @@ pub struct LookupIp {
 
 enum LookupIpState {
   Known(Option<Result<Vec<IpAddr>, Error>>),
-  Asking(Box<Join<(Lookup, Lookup)>>),
+  Asking(Box<IpJoin>),
 }
 
 impl LookupIp {
@@ -202,7 +198,7 @@ impl LookupIp {
     }
     let v4 = Lookup::new(Arc::clone(&config), host, RecordType::A);
     let v6 = Lookup::new(config, host, RecordType::AAAA);
-    Self { state: LookupIpState::Asking(Box::new(Join::new((v4, v6)))) }
+    Self { state: LookupIpState::Asking(Box::new(lio::join((v4, v6)))) }
   }
 
   fn known(result: Result<Vec<IpAddr>, Error>) -> Self {
@@ -213,17 +209,17 @@ impl LookupIp {
 impl OpModel for LookupIp {
   type Item = Result<Vec<IpAddr>, Error>;
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
     match &mut self.state {
       LookupIpState::Known(result) => {
         let Some(result) = result.take() else {
           unreachable!("LookupIp: polled after it finished")
         };
-        Step::Done(result)
+        Step::Done(result, cx)
       }
       LookupIpState::Asking(join) => {
-        let (v4, v6) = lio::ready!(join.poll(cx));
-        Step::Done(combine(v4, v6))
+        let (v4, v6) = lio::ready!(cx, **join);
+        Step::Done(combine(v4, v6), cx)
       }
     }
   }

@@ -11,7 +11,7 @@ use std::{
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as DequeWorker};
 use kanal::Sender;
-use lio::{Lio, api::resource::Resource};
+use lio::{DirHandle, Lio};
 
 use super::{
   render::{ByteSink, StreamingRenderer},
@@ -289,7 +289,7 @@ impl AdmissionStage {
   fn run(
     &mut self,
     lio: &Lio,
-    cwd: &Resource,
+    cwd: &DirHandle,
     handoff: &mut WorkerHandoff,
     file_pipeline: &mut WorkerFilePipeline,
     profile: &mut WorkerLoopProfile,
@@ -304,7 +304,7 @@ impl AdmissionStage {
   fn try_admit_next_file(
     &mut self,
     lio: &Lio,
-    cwd: &Resource,
+    cwd: &DirHandle,
     handoff: &mut WorkerHandoff,
     file_pipeline: &mut WorkerFilePipeline,
     profile: &mut WorkerLoopProfile,

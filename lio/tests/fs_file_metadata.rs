@@ -17,12 +17,12 @@ fn file_metadata_reads_open_file_metadata() {
   let temp = common::TempFile::new("fs_file_metadata_reads_open_file_metadata");
   std::fs::write(temp.path.to_str().unwrap(), b"hello metadata").unwrap();
 
-  let mut file_rx = OpenOptions::new()
+  let file_rx = OpenOptions::new()
     .read(true)
     .open(CString::new(temp.path.as_bytes()).unwrap())
     .with_lio(&lio)
-    .send();
-  let file = common::poll_recv(&mut lio, &mut file_rx).unwrap();
+    .send_local();
+  let file = common::poll_local(&mut lio, &file_rx).unwrap();
 
   let mut stat_rx = file.metadata().with_lio(&lio).send();
   let stat = common::poll_recv(&mut lio, &mut stat_rx).unwrap();
@@ -42,13 +42,13 @@ fn file_sync_data_set_len_and_set_times() {
   let temp = common::TempFile::new("fs_file_sync_len_times");
   std::fs::write(temp.path.to_str().unwrap(), b"abcdef").unwrap();
 
-  let mut file_rx = OpenOptions::new()
+  let file_rx = OpenOptions::new()
     .read(true)
     .write(true)
     .open(CString::new(temp.path.as_bytes()).unwrap())
     .with_lio(&lio)
-    .send();
-  let file = common::poll_recv(&mut lio, &mut file_rx).unwrap();
+    .send_local();
+  let file = common::poll_local(&mut lio, &file_rx).unwrap();
 
   let mut sync_rx = file.sync_data().with_lio(&lio).send();
   common::poll_recv(&mut lio, &mut sync_rx).unwrap();

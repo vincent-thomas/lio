@@ -2,11 +2,11 @@ use super::common;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use lio::{Lio, api, api::resource::Resource};
+use lio::{DirHandle, Handle, Lio, Receiver, api};
 
-fn open_rw_file(lio: &mut Lio, path: std::ffi::CString) -> Resource {
-  let mut receiver = api::openat(
-    &Resource::cwd(),
+fn open_rw_file(lio: &mut Lio, path: std::ffi::CString) -> Handle {
+  let receiver = api::openat(
+    &DirHandle::cwd(),
     path,
     lio::api::OpenFlags::READ
       | lio::api::OpenFlags::WRITE
@@ -15,11 +15,11 @@ fn open_rw_file(lio: &mut Lio, path: std::ffi::CString) -> Resource {
     common::file_mode(0o644),
   )
   .with_lio(lio)
-  .send();
-  common::poll_recv(lio, &mut receiver).unwrap()
+  .send_local();
+  common::poll_local(lio, &receiver).unwrap()
 }
 
-fn write_all_at(lio: &mut Lio, fd: &Resource, bytes: &[u8], offset: u64) {
+fn write_all_at(lio: &mut Lio, fd: &Handle, bytes: &[u8], offset: u64) {
   let mut written_total = 0usize;
   while written_total < bytes.len() {
     let chunk = bytes[written_total..].to_vec();
@@ -37,16 +37,15 @@ fn write_all_at(lio: &mut Lio, fd: &Resource, bytes: &[u8], offset: u64) {
 
 fn unlink_file(lio: &mut Lio, path: std::ffi::CString) {
   let mut receiver =
-    api::unlinkat(&Resource::cwd(), path, api::UnlinkKind::File)
+    api::unlinkat(&DirHandle::cwd(), path, api::UnlinkKind::File)
       .with_lio(lio)
       .send();
   common::poll_recv(lio, &mut receiver).unwrap();
 }
 
-/// Helper to poll until we receive a result with timeout
 fn poll_recv_timeout<T>(
   lio: &mut Lio,
-  recv: &mut api::io::Receiver<T>,
+  recv: &mut Receiver<T>,
   timeout: Duration,
 ) -> Option<T> {
   let start = Instant::now();

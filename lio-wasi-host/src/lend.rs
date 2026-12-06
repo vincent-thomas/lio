@@ -25,9 +25,7 @@ use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use lio::api::Io;
-use lio::model::{OpModel, Task};
-use lio::{Initialized, IoBuf, IoBufMut, Lio};
+use lio::{Io, IoBytes, IoBytesMut, Lio, OpModel, Task};
 
 use crate::WasiCtx;
 use crate::local::Local;
@@ -274,7 +272,7 @@ impl Lending {
     start: impl FnOnce(GuestBuf) -> Io<M>,
   ) -> Option<Lent>
   where
-    M: OpModel<Item = (io::Result<usize>, GuestBuf)> + 'static,
+    M: OpModel<Item = (lio::Result<usize>, GuestBuf)> + 'static,
   {
     bump(Stat::ReadsLent);
     self.lend(stream, room, len, 0, start)
@@ -295,11 +293,9 @@ impl Lending {
     start: impl FnOnce(GuestBuf) -> Io<M>,
   ) -> Option<Lent>
   where
-    M: OpModel<Item = (io::Result<usize>, GuestBuf)> + 'static,
+    M: OpModel<Item = (lio::Result<usize>, GuestBuf)> + 'static,
   {
     bump(Stat::WritesLent);
-    // The buffer is only ever read through this pointer: a write uses
-    // `IoBuf::as_slice`, never `IoBufMut`.
     self.lend(stream, data.cast_mut(), len, len, start)
   }
 
@@ -330,7 +326,7 @@ impl Lending {
     start: impl FnOnce(GuestBuf) -> Io<M>,
   ) -> Option<Lent>
   where
-    M: OpModel<Item = (io::Result<usize>, GuestBuf)> + 'static,
+    M: OpModel<Item = (lio::Result<usize>, GuestBuf)> + 'static,
   {
     let owned = stream.0.is_none();
     let lease = match stream.0.take() {
@@ -348,8 +344,8 @@ impl Lending {
     let buf = GuestBuf { ptr: Ptr(ptr), len, filled, lease: lease.clone() };
     // The buffer carries the lease, so the callback needs nothing else.
     let task = start(buf).with_lio(&self.lio).when_done(
-      |(result, buf): (io::Result<usize>, GuestBuf)| {
-        buf.lease.finish(result);
+      |(result, buf): (lio::Result<usize>, GuestBuf)| {
+        buf.lease.finish(result.map_err(io::Error::from));
         // Gives the range back, and wakes the stream.
         drop(buf);
       },
@@ -573,7 +569,7 @@ pub struct GuestBuf {
 // SAFETY: the range stays mapped at this address until this buffer is
 // dropped: its engine does not move memories, and its store frees them only
 // once every buffer is back.
-unsafe impl IoBuf for GuestBuf {
+unsafe impl IoBytes for GuestBuf {
   fn as_slice(&self) -> &[u8] {
     // SAFETY: the first `filled` bytes were written by a read, or are the
     // bytes of a write, within the range.
@@ -581,21 +577,22 @@ unsafe impl IoBuf for GuestBuf {
   }
 }
 
-// SAFETY: `as_uninit_mut` is the whole range, and `commit` records only the
-// length lio proves.
-unsafe impl IoBufMut for GuestBuf {
+// SAFETY: `as_uninit_mut` is the whole range, and `set_init` records only the
+// length lio initialized (`len <= self.len`).
+unsafe impl IoBytesMut for GuestBuf {
+  fn capacity(&self) -> usize {
+    self.len
+  }
+
   fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
     // SAFETY: the range is `len` bytes of mapped guest memory, lent to this
     // read alone. Any byte pattern is a valid `MaybeUninit<u8>`.
     unsafe { std::slice::from_raw_parts_mut(self.ptr.0.cast(), self.len) }
   }
 
-  fn commit(&mut self, initialized: Initialized<'_>) {
-    assert!(
-      initialized.as_ptr() == self.ptr.0 && initialized.len() <= self.len,
-      "a proof for another buffer"
-    );
-    self.filled = initialized.len();
+  unsafe fn set_init(&mut self, len: usize) {
+    assert!(len <= self.len, "GuestBuf::set_init past capacity");
+    self.filled = len;
   }
 }
 
@@ -622,8 +619,7 @@ impl Drop for GuestBuf {
 mod tests {
   use super::*;
   use crate::test_util::{TempDir, counting_waker, pipe};
-  use lio::api;
-  use lio::api::resource::Resource;
+  use lio::{Handle, api};
   use std::io::Write;
   use std::os::fd::OwnedFd;
   use std::sync::atomic::Ordering;
@@ -647,8 +643,7 @@ mod tests {
     let store = Store::new(&engine, WasiCtx::builder().build(), &lio, |c| c);
     let lending = Rc::clone(&store.lending);
 
-    let file =
-      Resource::from(OwnedFd::from(std::fs::File::open(&path).unwrap()));
+    let file = Handle::from(OwnedFd::from(std::fs::File::open(&path).unwrap()));
     let mut buf1 = vec![0u8; 32];
     let mut stream1 = StreamLease::default();
     let before = stats();
@@ -709,7 +704,7 @@ mod tests {
   #[test]
   fn blocked_pipe_read_wakes_and_lands_bytes_directly() {
     let (rd_fd, wr_fd) = pipe();
-    let rd = Resource::from(rd_fd);
+    let rd = Handle::from(rd_fd);
     let mut writer = std::fs::File::from(wr_fd);
 
     let lio = Lio::new(32).unwrap();
@@ -753,7 +748,7 @@ mod tests {
   #[test]
   fn lease_poll_finish_cancels_blocked_read() {
     let (rd_fd, _wr_fd) = pipe();
-    let rd = Resource::from(rd_fd);
+    let rd = Handle::from(rd_fd);
 
     let lio = Lio::new(32).unwrap();
     let engine = Engine::new(wasmtime::Config::new()).unwrap();
@@ -786,7 +781,7 @@ mod tests {
   #[test]
   fn store_drop_cancels_blocked_lent_pipe_read_without_hanging() {
     let (rd_fd, _wr_fd) = pipe();
-    let rd = Resource::from(rd_fd);
+    let rd = Handle::from(rd_fd);
 
     // Declare `buf` and `stream` before `store` so `buf` outlives `Store::drop`
     // (which waits until `lent == 0`).

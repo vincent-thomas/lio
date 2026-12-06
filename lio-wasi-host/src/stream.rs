@@ -20,10 +20,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use lio::api;
 use lio::api::ops::{Read, Recv, Send as SendOp, Stat as StatOp, Write};
-use lio::api::resource::Resource;
-use lio::model::{Cx, OpModel, Step};
+use lio::{Cx, Either, Handle, Io, OpModel, Step, Task, api};
 use wasmtime::component::{
   Destination, ReadBuffer, Source, StreamConsumer, StreamProducer,
   StreamResult, WriteBuffer,
@@ -32,9 +30,9 @@ use wasmtime::{AsContextMut, StoreContextMut};
 
 use crate::bindings::wasi::filesystem::types::ErrorCode as FsError;
 use crate::gather::{GATHER, Gathered, GatheredRef};
-use crate::io::{Guess, Op, fs_error, op};
+use crate::io::{Guess, Op, lio_fs_error, op};
 use crate::lend::{LendingRef, Lent, Stat, StreamLease, bump};
-use crate::local::Local;
+use crate::local::{IoHandle, Local};
 
 /// The most one operation reads or writes.
 const MAX_IO: usize = 1 << 20;
@@ -45,11 +43,11 @@ use crate::status::{Ends, Sender, channel};
 /// Where a [`ByteReader`] reads from.
 pub(crate) enum ReadFrom {
   /// A file, from this offset on.
-  File(Resource, u64),
+  File(IoHandle, u64),
   /// A pipe or terminal: wherever its cursor is.
-  Cursor(Resource),
+  Cursor(IoHandle),
   /// A connected socket.
-  Socket(Resource),
+  Socket(IoHandle),
 }
 
 enum Reading {
@@ -72,7 +70,7 @@ pub(crate) struct ByteReader<E: Ends> {
   status: Option<Sender<E>>,
   error: fn(&io::Error) -> E,
   /// Runs when the guest drops its end.
-  on_drop: fn(&Resource),
+  on_drop: fn(&IoHandle),
   /// Present on a [`crate::Store`]: guest ranges may be lent to lio.
   lending: Option<LendingRef>,
   /// The lease its reads into guest memory go through, made by the first.
@@ -87,7 +85,7 @@ impl<E: Ends> ByteReader<E> {
   pub(crate) fn new(
     from: ReadFrom,
     error: fn(&io::Error) -> E,
-    on_drop: fn(&Resource),
+    on_drop: fn(&IoHandle),
     lending: Option<LendingRef>,
   ) -> (Self, Status<E>) {
     let (status, ended) = channel();
@@ -120,7 +118,7 @@ impl<E: Ends> ByteReader<E> {
     }
   }
 
-  fn resource(&self) -> &Resource {
+  fn resource(&self) -> &IoHandle {
     match &self.from {
       ReadFrom::File(resource, _)
       | ReadFrom::Cursor(resource)
@@ -195,20 +193,18 @@ unsafe impl WriteBuffer<u8> for ByteBuf {
 /// [`StreamProducer::try_into`] so file-to-file streams copy directly through
 /// lio without copying bytes through wasmtime's pipe buffer.
 pub(crate) struct FileSource<E: Ends> {
-  pub(crate) file: Resource,
+  pub(crate) file: IoHandle,
   pub(crate) offset: u64,
   pub(crate) status: Sender<E>,
 }
 
-/// Copies directly from one file descriptor to another through lio, double-
-/// buffering with pooled 1 MiB buffers so `read_at(N+1)` overlaps `write_at(N)`.
 struct FileCopy {
-  from: Resource,
+  from: Handle,
   from_offset: u64,
-  to: Resource,
+  to: Handle,
   to_offset: u64,
-  reading: Option<lio::api::Io<Read<Vec<u8>>>>,
-  writing: Option<lio::api::Io<Write<Vec<u8>>>>,
+  reading: Option<Io<Read<Vec<u8>>>>,
+  writing: Option<Io<Write<Vec<u8>>>>,
   queued_write: Option<Vec<u8>>,
   spare: Option<Vec<u8>>,
   read_done: Option<Result<(), FsError>>,
@@ -267,19 +263,35 @@ impl Drop for FileCopy {
 impl OpModel for FileCopy {
   type Item = ();
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<()> {
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, ()> {
     if self.done {
-      return Step::Done(());
+      return Step::Done((), cx);
     }
     loop {
-      let mut progress = false;
-
-      if let Some(write) = self.writing.as_mut()
-        && let Step::Done((result, mut buf)) = write.poll(cx)
+      if self.writing.is_none()
+        && let Some(buf) = self.queued_write.take()
       {
-        self.writing = None;
-        progress = true;
-        match result {
+        self.writing = Some(api::write_at(&self.to, buf, self.to_offset));
+      }
+      if self.read_done.is_none()
+        && self.reading.is_none()
+        && self.queued_write.is_none()
+      {
+        let buf = self
+          .spare
+          .take()
+          .unwrap_or_else(|| crate::gather::take_buf_with_capacity(MAX_IO));
+        self.reading = Some(api::read_at(&self.from, buf, self.from_offset));
+      }
+      if self.reading.is_none() && self.writing.is_none() {
+        let read_res = self.read_done.take().unwrap_or(Ok(()));
+        self.finish(read_res, Ok(()));
+        return Step::Done((), cx);
+      }
+
+      match lio::ready!(cx, lio::select((&mut self.writing, &mut self.reading)))
+      {
+        Either::Left((result, mut buf)) => match result {
           Ok(n) if n > 0 && n < buf.len() => {
             self.to_offset += n as u64;
             buf.drain(..n);
@@ -292,33 +304,19 @@ impl OpModel for FileCopy {
           }
           Ok(_) => {
             crate::gather::return_buf(buf);
-            let err = fs_error(&io::Error::from(io::ErrorKind::WriteZero));
+            let err = lio_fs_error(lio::Error::write_zero());
             let read_res = self.read_done.take().unwrap_or(Ok(()));
             self.finish(read_res, Err(err));
-            return Step::Done(());
+            return Step::Done((), cx);
           }
           Err(error) => {
             crate::gather::return_buf(buf);
             let read_res = self.read_done.take().unwrap_or(Ok(()));
-            self.finish(read_res, Err(fs_error(&error)));
-            return Step::Done(());
+            self.finish(read_res, Err(lio_fs_error(error)));
+            return Step::Done((), cx);
           }
-        }
-      }
-
-      if self.writing.is_none()
-        && let Some(buf) = self.queued_write.take()
-      {
-        self.writing = Some(api::write_at(&self.to, buf, self.to_offset));
-        progress = true;
-      }
-
-      if let Some(read) = self.reading.as_mut()
-        && let Step::Done((result, buf)) = read.poll(cx)
-      {
-        self.reading = None;
-        progress = true;
-        match result {
+        },
+        Either::Right((result, buf)) => match result {
           Ok(0) => {
             crate::gather::return_buf(buf);
             self.read_done = Some(Ok(()));
@@ -334,35 +332,9 @@ impl OpModel for FileCopy {
           }
           Err(error) => {
             crate::gather::return_buf(buf);
-            self.read_done = Some(Err(fs_error(&error)));
+            self.read_done = Some(Err(lio_fs_error(error)));
           }
-        }
-      }
-
-      if self.read_done.is_none()
-        && self.reading.is_none()
-        && self.queued_write.is_none()
-      {
-        let buf = self
-          .spare
-          .take()
-          .unwrap_or_else(|| crate::gather::take_buf_with_capacity(MAX_IO));
-        self.reading = Some(api::read_at(&self.from, buf, self.from_offset));
-        progress = true;
-      }
-
-      if self.read_done.is_some()
-        && self.reading.is_none()
-        && self.writing.is_none()
-        && self.queued_write.is_none()
-      {
-        let read_res = self.read_done.take().unwrap_or(Ok(()));
-        self.finish(read_res, Ok(()));
-        return Step::Done(());
-      }
-
-      if !progress {
-        return Step::Pending;
+        },
       }
     }
   }
@@ -372,7 +344,7 @@ impl OpModel for FileCopy {
 /// copy so it cannot outlive its store.
 pub(crate) struct CopyTask {
   done: Rc<Cell<bool>>,
-  task: Option<lio::model::Task>,
+  task: Option<Task>,
 }
 
 impl CopyTask {
@@ -395,14 +367,16 @@ impl Drop for CopyTask {
 /// plus a cancellation guard if the copy did not finish synchronously.
 pub(crate) fn copy_file(
   source: FileSource<FsError>,
-  to: Resource,
+  to: IoHandle,
   to_offset: u64,
 ) -> (Status<FsError>, Option<Local<CopyTask>>) {
   let (write_status, ended) = channel();
   let buf = crate::gather::take_buf_with_capacity(MAX_IO);
-  let reading = Some(api::read_at(&source.file, buf, source.offset));
+  let from = source.file.into_inner();
+  let to = to.into_inner();
+  let reading = Some(api::read_at(&from, buf, source.offset));
   let copy = FileCopy {
-    from: source.file,
+    from,
     from_offset: source.offset,
     to,
     to_offset,
@@ -529,7 +503,8 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
         Err(error) => {
           me.buf = buf;
           me.buf.clear();
-          let error = (me.error)(&error);
+          let io_err = io::Error::from(error);
+          let error = (me.error)(&io_err);
           me.end(Err(error));
           Poll::Ready(Ok(StreamResult::Dropped))
         }
@@ -696,7 +671,8 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
         }
         Err(error) => {
           me.buf.clear();
-          let error = (me.error)(&error);
+          let io_err = io::Error::from(error);
+          let error = (me.error)(&io_err);
           me.end(Err(error));
           return Poll::Ready(Ok(StreamResult::Dropped));
         }
@@ -737,13 +713,13 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
 /// Where a [`ByteWriter`] writes to.
 pub(crate) enum WriteTo {
   /// A file, from this offset on.
-  File(Resource, u64),
+  File(IoHandle, u64),
   /// The end of a file, wherever that is when each write starts.
-  Append(Resource),
+  Append(IoHandle),
   /// A pipe or terminal: wherever its cursor is.
-  Cursor(Resource),
+  Cursor(IoHandle),
   /// A connected socket.
-  Socket(Resource),
+  Socket(IoHandle),
 }
 
 enum Writing {
@@ -810,7 +786,7 @@ pub(crate) struct ByteWriter<E: Ends> {
   status: Option<Sender<E>>,
   error: fn(&io::Error) -> E,
   /// Runs when the guest drops its end.
-  on_drop: fn(&Resource),
+  on_drop: fn(&IoHandle),
   /// Present on a [`crate::Store`]: guest ranges may be lent to lio.
   lending: Option<LendingRef>,
   /// The lease its writes from guest memory go through, made by the first.
@@ -834,7 +810,7 @@ impl<E: Ends> ByteWriter<E> {
   pub(crate) fn new(
     to: WriteTo,
     error: fn(&io::Error) -> E,
-    on_drop: fn(&Resource),
+    on_drop: fn(&IoHandle),
     lending: Option<LendingRef>,
   ) -> (Self, Status<E>) {
     let (status, ended) = channel();
@@ -863,7 +839,7 @@ impl<E: Ends> ByteWriter<E> {
     }
   }
 
-  fn resource(&self) -> &Resource {
+  fn resource(&self) -> &IoHandle {
     match &self.to {
       WriteTo::File(resource, _)
       | WriteTo::Append(resource)
@@ -1018,7 +994,7 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
         if data.len() < GATHER {
           let gathered = me
             .gathered
-            .get_or_insert_with(|| Gathered::new(file.clone(), *offset));
+            .get_or_insert_with(|| Gathered::new((**file).clone(), *offset));
           // The guest's write is over once its bytes are copied.
           if gathered.is_full(cx) {
             return if finish {
@@ -1101,7 +1077,10 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
               }
             }
           }
-          Poll::Ready(Err(error)) => return me.fail(&error),
+          Poll::Ready(Err(error)) => {
+            let io_err = io::Error::from(error);
+            return me.fail(&io_err);
+          }
           Poll::Pending => return Poll::Pending,
         },
         Some(Writing::Lent) => {
@@ -1121,7 +1100,7 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
           match write.poll_with_guess(cx, &mut me.guess) {
             Poll::Ready((result, buf)) => {
               me.buf = buf;
-              result
+              result.map_err(io::Error::from)
             }
             Poll::Pending => return Poll::Pending,
           }
@@ -1130,7 +1109,7 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
           match send.poll_with_guess(cx, &mut me.guess) {
             Poll::Ready((result, buf)) => {
               me.buf = buf;
-              result
+              result.map_err(io::Error::from)
             }
             Poll::Pending => return Poll::Pending,
           }
@@ -1233,15 +1212,16 @@ mod tests {
     let payload: Vec<u8> = (0..150_000usize).map(|i| (i % 251) as u8).collect();
     std::fs::write(&src_path, &payload).unwrap();
 
-    let src = Resource::from(OwnedFd::from(File::open(&src_path).unwrap()));
-    let dst = Resource::from(OwnedFd::from(
+    let src =
+      Local::new(Handle::from(OwnedFd::from(File::open(&src_path).unwrap())));
+    let dst = Local::new(Handle::from(OwnedFd::from(
       OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&dst_path)
         .unwrap(),
-    ));
+    )));
     let (read_tx, read_status) = channel::<FsError>();
     let (write_status, active) =
       copy_file(FileSource { file: src, offset: 0, status: read_tx }, dst, 0);
@@ -1261,10 +1241,11 @@ mod tests {
     std::fs::write(&src2_path, b"01234hello world").unwrap();
     std::fs::write(&dst2_path, b"PREFIX:").unwrap();
 
-    let src2 = Resource::from(OwnedFd::from(File::open(&src2_path).unwrap()));
-    let dst2 = Resource::from(OwnedFd::from(
+    let src2 =
+      Local::new(Handle::from(OwnedFd::from(File::open(&src2_path).unwrap())));
+    let dst2 = Local::new(Handle::from(OwnedFd::from(
       OpenOptions::new().write(true).open(&dst2_path).unwrap(),
-    ));
+    )));
     let (read_tx, read_status) = channel::<FsError>();
     let (write_status, active) =
       copy_file(FileSource { file: src2, offset: 5, status: read_tx }, dst2, 7);
@@ -1282,15 +1263,16 @@ mod tests {
     let empty_src = dir.join("empty_src.bin");
     let empty_dst = dir.join("empty_dst.bin");
     std::fs::write(&empty_src, b"").unwrap();
-    let src3 = Resource::from(OwnedFd::from(File::open(&empty_src).unwrap()));
-    let dst3 = Resource::from(OwnedFd::from(
+    let src3 =
+      Local::new(Handle::from(OwnedFd::from(File::open(&empty_src).unwrap())));
+    let dst3 = Local::new(Handle::from(OwnedFd::from(
       OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&empty_dst)
         .unwrap(),
-    ));
+    )));
     let (read_tx, read_status) = channel::<FsError>();
     let (write_status, _active) =
       copy_file(FileSource { file: src3, offset: 0, status: read_tx }, dst3, 0);
@@ -1311,15 +1293,15 @@ mod tests {
     // Read error on a directory fd.
     let dst_path = dir.join("dst.bin");
     let dir_res =
-      Resource::from(OwnedFd::from(File::open(dir.path()).unwrap()));
-    let dst = Resource::from(OwnedFd::from(
+      Local::new(Handle::from(OwnedFd::from(File::open(dir.path()).unwrap())));
+    let dst = Local::new(Handle::from(OwnedFd::from(
       OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&dst_path)
         .unwrap(),
-    ));
+    )));
     let (read_tx, read_status) = channel::<FsError>();
     let (write_status, _active) = copy_file(
       FileSource { file: dir_res, offset: 0, status: read_tx },
@@ -1337,8 +1319,10 @@ mod tests {
     let ro_path = dir.join("ro.bin");
     std::fs::write(&src_path, b"some bytes").unwrap();
     std::fs::write(&ro_path, b"").unwrap();
-    let src = Resource::from(OwnedFd::from(File::open(&src_path).unwrap()));
-    let ro_dst = Resource::from(OwnedFd::from(File::open(&ro_path).unwrap()));
+    let src =
+      Local::new(Handle::from(OwnedFd::from(File::open(&src_path).unwrap())));
+    let ro_dst =
+      Local::new(Handle::from(OwnedFd::from(File::open(&ro_path).unwrap())));
     let (read_tx, read_status) = channel::<FsError>();
     let (write_status, _active) = copy_file(
       FileSource { file: src, offset: 0, status: read_tx },
@@ -1355,7 +1339,7 @@ mod tests {
   #[test]
   fn copy_task_drop_cancels_blocked_pipe_without_hanging() {
     let (rd_fd, _wr_fd) = pipe();
-    let rd = Resource::from(rd_fd);
+    let rd = Handle::from(rd_fd);
     let lio = Lio::new(32).unwrap();
     let _installed = lio::install_global(lio.clone());
 
@@ -1389,15 +1373,19 @@ mod tests {
     let _guard = lio::install_global(lio.clone());
 
     let (read_tx, mut read_status) = channel::<FsError>();
-    let source =
-      FileSource { file: Resource::stdin(), offset: 0, status: read_tx };
-    let (mut write_status, active) = copy_file(source, Resource::stdout(), 0);
+    let source = FileSource {
+      file: Local::new(Handle::stdin()),
+      offset: 0,
+      status: read_tx,
+    };
+    let (mut write_status, active) =
+      copy_file(source, Local::new(Handle::stdout()), 0);
     assert!(active.is_some());
 
     // First read is in flight.
     let r1 = backend.in_flight();
     assert_eq!(r1.len(), 1);
-    backend.complete(r1[0], 10);
+    backend.complete_ok(r1[0], 10);
     lio.try_run().unwrap();
 
     // Both write_at(0) and overlapped read_at(10) are in flight together!
@@ -1406,20 +1394,20 @@ mod tests {
     let (w1, r2) = (both[0], both[1]);
 
     // Partial write (4 of 10 bytes): triggers remainder write while r2 stays in flight.
-    backend.complete(w1, 4);
+    backend.complete_ok(w1, 4);
     lio.try_run().unwrap();
     let in_flight = backend.in_flight();
     assert_eq!(in_flight.len(), 2);
     let w1_rest = in_flight.into_iter().find(|&id| id != r2).unwrap();
 
     // r2 hits EOF while w1_rest is still in flight.
-    backend.complete(r2, 0);
+    backend.complete_ok(r2, 0);
     lio.try_run().unwrap();
     assert!(poll_status(&mut read_status).is_pending());
     assert!(poll_status(&mut write_status).is_pending());
 
     // Finishing the remainder write completes both statuses.
-    backend.complete(w1_rest, 6);
+    backend.complete_ok(w1_rest, 6);
     lio.try_run().unwrap();
     assert!(matches!(poll_status(&mut read_status), Poll::Ready(Ok(()))));
     assert!(matches!(poll_status(&mut write_status), Poll::Ready(Ok(()))));
@@ -1440,12 +1428,16 @@ mod tests {
     let _guard = lio::install_global(lio.clone());
 
     let (read_tx, mut read_status) = channel::<FsError>();
-    let source =
-      FileSource { file: Resource::stdin(), offset: 0, status: read_tx };
-    let (mut write_status, _active) = copy_file(source, Resource::stdout(), 0);
+    let source = FileSource {
+      file: Local::new(Handle::stdin()),
+      offset: 0,
+      status: read_tx,
+    };
+    let (mut write_status, _active) =
+      copy_file(source, Local::new(Handle::stdout()), 0);
 
     let r1 = backend.in_flight()[0];
-    backend.complete(r1, 8);
+    backend.complete_ok(r1, 8);
     lio.try_run().unwrap();
 
     let both = backend.in_flight();
@@ -1453,12 +1445,12 @@ mod tests {
     let (w1, r2) = (both[0], both[1]);
 
     // Second read fails while first write is still in flight.
-    backend.complete(r2, -(libc::EIO as isize));
+    backend.complete_err(r2, io::Error::from_raw_os_error(libc::EIO).into());
     lio.try_run().unwrap();
     assert!(poll_status(&mut read_status).is_pending());
 
     // Once first write completes, read_status receives Err(Io) and write_status receives Ok.
-    backend.complete(w1, 8);
+    backend.complete_ok(w1, 8);
     lio.try_run().unwrap();
     assert!(matches!(
       poll_status(&mut read_status),
@@ -1476,12 +1468,16 @@ mod tests {
     let _guard = lio::install_global(lio.clone());
 
     let (read_tx, mut read_status) = channel::<FsError>();
-    let source =
-      FileSource { file: Resource::stdin(), offset: 0, status: read_tx };
-    let (mut write_status, _active) = copy_file(source, Resource::stdout(), 0);
+    let source = FileSource {
+      file: Local::new(Handle::stdin()),
+      offset: 0,
+      status: read_tx,
+    };
+    let (mut write_status, _active) =
+      copy_file(source, Local::new(Handle::stdout()), 0);
 
     let r1 = backend.in_flight()[0];
-    backend.complete(r1, 8);
+    backend.complete_ok(r1, 8);
     lio.try_run().unwrap();
 
     let both = backend.in_flight();
@@ -1489,7 +1485,7 @@ mod tests {
     let (w1, r2) = (both[0], both[1]);
 
     // Write fails: must fail write_status immediately and cancel r2.
-    backend.complete(w1, -(libc::ENOSPC as isize));
+    backend.complete_err(w1, io::Error::from_raw_os_error(libc::ENOSPC).into());
     lio.try_run().unwrap();
     assert!(matches!(poll_status(&mut read_status), Poll::Ready(Ok(()))));
     assert!(matches!(
@@ -1497,7 +1493,7 @@ mod tests {
       Poll::Ready(Err(FsError::InsufficientSpace))
     ));
     assert!(backend.cancelled().contains(&r2));
-    backend.complete(r2, -(libc::ECANCELED as isize));
+    backend.complete_err(r2, lio::Error::cancelled());
     lio.try_run().unwrap();
   }
 
@@ -1520,7 +1516,7 @@ mod tests {
       // Next call to `likely()` must now back off!
       assert!(!guess.likely());
       // Complete the nop so block_on finishes cleanly.
-      backend.complete_all(0);
+      backend.complete_all(Ok(0));
       fut.await
     });
     assert!(res.unwrap().is_ok());

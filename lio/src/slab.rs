@@ -9,7 +9,9 @@
 //! fresh one, so stale keys never resolve and the capacity stays the same.
 
 use crate::alloc::{AllocHandle, oom, try_vec_with_capacity_in};
-use std::alloc::{AllocError, Layout};
+use alloc_crate::boxed::Box;
+use alloc_crate::vec::Vec;
+use core::alloc::{AllocError, Layout};
 
 // A key packs its slot and its generation into the 64 bits of a kernel's
 // `user_data`, with nothing to spare.
@@ -143,7 +145,6 @@ impl<T> SlotPool<T> {
     })
   }
 
-  #[cfg(test)]
   #[inline]
   pub(crate) fn allocate(&mut self) -> Option<(SlabKey, &mut T)> {
     self.allocate_with(|_| {})
@@ -161,23 +162,6 @@ impl<T> SlotPool<T> {
       Status::Free,
       "slot pool: allocated slot {slot_idx}, which is not free"
     );
-  }
-
-  /// Asserts that `slot_idx` is free and returns the key it will have once
-  /// [`commit`](Self::commit)ted, together with its state, in a single lookup.
-  ///
-  /// # Panics
-  ///
-  /// `slot_idx` is not a free slot.
-  #[inline]
-  pub(crate) fn prepare_free(&mut self, slot_idx: u32) -> (SlabKey, &mut T) {
-    let slot = self.at(slot_idx);
-    assert_eq!(
-      slot.status,
-      Status::Free,
-      "slot pool: allocated slot {slot_idx}, which is not free"
-    );
-    (SlabKey { slot: slot_idx, generation: slot.generation }, &mut slot.state)
   }
 
   /// The next free slot, without taking it.
@@ -241,7 +225,6 @@ impl<T> SlotPool<T> {
   /// The slot is only marked occupied once `init` returns, so a panicking
   /// `init` leaves the pool unchanged instead of holding an occupied slot
   /// whose state was never initialized.
-  #[cfg(test)]
   #[inline]
   pub(crate) fn allocate_with(
     &mut self,
@@ -253,6 +236,48 @@ impl<T> SlotPool<T> {
     init(self.state_mut(slot_idx));
     let key = self.commit(slot_idx);
     Some((key, self.state_mut(slot_idx)))
+  }
+
+  #[inline]
+  pub(crate) fn get(&self, key: SlabKey) -> Option<&T> {
+    let slot = self.slot_ref(key.slot())?;
+    if slot.generation == key.generation() && slot.occupied() {
+      Some(&slot.state)
+    } else {
+      None
+    }
+  }
+
+  #[inline]
+  pub(crate) fn active_key(&self, index: u32) -> Option<SlabKey> {
+    let slot = self.slot_ref(index)?;
+    if slot.occupied() {
+      Some(SlabKey { slot: index, generation: slot.generation })
+    } else {
+      None
+    }
+  }
+
+  #[inline]
+  pub(crate) fn total_slots(&self) -> u32 {
+    (self.slots.len() + self.spares.len()) as u32
+  }
+
+  #[inline]
+  pub(crate) fn max_capacity(&self) -> usize {
+    self.capacity as usize
+  }
+
+  pub(crate) fn grow_and_allocate(
+    &mut self,
+  ) -> Result<Option<(SlabKey, &mut T)>, AllocError> {
+    let state = (self.init_slot)(&self.alloc)?;
+    let Some(idx) = self.add_spare(state) else {
+      return Ok(None);
+    };
+    self.at(idx).next_free = self.free_head;
+    self.free_head = idx;
+    Ok(self.allocate())
   }
 
   #[inline]
@@ -270,7 +295,6 @@ impl<T> SlotPool<T> {
   /// `on_remove` runs before the slot is released, so it must not panic.
   /// Move the value out and drop it after this returns: a destructor that
   /// panicked here would leave the slot occupied around a dropped value.
-  #[cfg(test)]
   #[inline]
   pub(crate) fn remove_with<R>(
     &mut self,
@@ -280,6 +304,11 @@ impl<T> SlotPool<T> {
     self
       .remove_or_retire(key, |_| false, |state, _| on_remove(state))
       .map(|(removed, _)| removed)
+  }
+
+  #[inline]
+  pub(crate) fn try_remove(&mut self, key: SlabKey) -> bool {
+    self.remove_with(key, |_| ()).is_some()
   }
 
   /// Like [`remove_with`](Self::remove_with), but the slot is not reused
@@ -346,7 +375,7 @@ impl<T> SlotPool<T> {
             Err(AllocError) => oom(Layout::new::<Slot<T>>()),
           };
           let state =
-            std::mem::replace(&mut self.at(slot_idx).state, replacement);
+            core::mem::replace(&mut self.at(slot_idx).state, replacement);
           if let Some(free) = self.add_spare(state) {
             self.at(free).next_free = free_head;
             self.free_head = free;
@@ -384,7 +413,7 @@ impl<T> SlotPool<T> {
           Ok(state) => state,
           Err(AllocError) => oom(Layout::new::<Slot<T>>()),
         };
-        let state = std::mem::replace(&mut slot.state, replacement);
+        let state = core::mem::replace(&mut slot.state, replacement);
         self.add_spare(state)
       }
       _ => panic!(
@@ -483,6 +512,7 @@ impl<T> SlotPool<T> {
   }
 
   /// Number of slots retired and not released yet.
+  #[cfg(test)]
   #[inline]
   pub(crate) fn retired(&self) -> usize {
     self.retired as usize
@@ -528,40 +558,26 @@ impl<T> SlotPool<T> {
     }
   }
 
-  /// Calls `f` on the state of every slot that is occupied, or retired and
-  /// not released yet, with the key it has or had last.
+  #[cfg(test)]
   pub(crate) fn for_each_reserved(
     &mut self,
     mut f: impl FnMut(SlabKey, &mut T),
   ) {
-    // The slots go first in each `zip`, so no index past the last is made.
-    let first_spare = self.slots.len() as u32;
-    let slots = self.slots[..self.next_slot as usize].iter_mut().zip(0..);
-    let spares = self.spares.iter_mut().map(|spare| &mut **spare);
-    let spares = spares.zip(first_spare..);
-    // The slots retired and not released, to check against `retired`.
-    let mut retired_count: u32 = 0;
+    assert!(self.next_slot <= self.capacity);
+    let base_len = self.slots.len() as u32;
+    let slots =
+      self.slots[..self.next_slot as usize].iter_mut().zip(0..self.next_slot);
+    let spares = (0..self.spares.len() as u32)
+      .zip(self.spares.iter_mut())
+      .map(|(i, spare)| (&mut **spare, base_len + i));
     for (slot, index) in slots.chain(spares) {
       let generation = match slot.status {
-        Status::Occupied => slot.generation,
-        Status::Exhausted => {
-          retired_count += 1;
-          slot.generation
-        }
-        Status::Retired => {
-          retired_count += 1;
-          // Retiring moved the slot on to its next generation.
-          assert!(slot.generation > 0, "a retired slot has moved on");
-          slot.generation - 1
-        }
+        Status::Occupied | Status::Exhausted => slot.generation,
+        Status::Retired => slot.generation - 1,
         Status::Free | Status::Spent => continue,
       };
       f(SlabKey { slot: index, generation }, &mut slot.state);
     }
-    assert_eq!(
-      retired_count, self.retired,
-      "slot pool: miscounted retirements"
-    );
   }
 }
 

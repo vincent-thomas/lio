@@ -45,8 +45,7 @@ use std::time::Duration;
 use criterion::{
   BenchmarkGroup, BenchmarkId, Criterion, Throughput, measurement::WallTime,
 };
-use lio::api::resource::Resource;
-use lio::{Lio, api};
+use lio::{Handle, Lio, api};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 
@@ -118,8 +117,8 @@ fn slot(buf: Vec<u8>) -> Slot {
 }
 
 struct LioPair {
-  sender: Resource,
-  receiver: Resource,
+  sender: Handle,
+  receiver: Handle,
   send_buf: Slot,
   recv_buf: Slot,
 }
@@ -132,7 +131,7 @@ struct LioSockets {
 }
 
 impl LioSockets {
-  fn new(lio: Lio, pairs: Vec<(Resource, Resource)>) -> Self {
+  fn new(lio: Lio, pairs: Vec<(Handle, Handle)>) -> Self {
     let pairs = pairs
       .into_iter()
       .map(|(sender, receiver)| LioPair {
@@ -182,7 +181,7 @@ impl LioSockets {
 /// `qd` 4 KiB `read_at`s of one file, posted together, run to completion.
 struct LioReads {
   lio: Lio,
-  file: Resource,
+  file: Handle,
   buffers: Rc<RefCell<Vec<Vec<u8>>>>,
   done: Rc<Cell<usize>>,
   depth: usize,
@@ -278,7 +277,7 @@ fn lio_sockets(lio: Lio, pairs: Vec<StdPair>) -> LioSockets {
 }
 
 /// Makes a driver of a given capacity on one backend.
-type MakeLio = Box<dyn Fn(usize) -> std::io::Result<Lio>>;
+type MakeLio = Box<dyn Fn(usize) -> lio::Result<Lio>>;
 
 /// Every real backend this host has that starts, by name.
 fn backends() -> Vec<(&'static str, MakeLio)> {
@@ -672,20 +671,20 @@ fn main() {
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
-fn owned_fd<T: Into<std::os::fd::OwnedFd>>(handle: T) -> Resource {
-  Resource::from(handle.into())
+fn owned_fd<T: Into<std::os::fd::OwnedFd>>(handle: T) -> Handle {
+  Handle::from(handle.into())
 }
 
 #[cfg(unix)]
-fn udp_resource(socket: UdpSocket) -> Resource {
+fn udp_resource(socket: UdpSocket) -> Handle {
   owned_fd(socket)
 }
 #[cfg(unix)]
-fn tcp_resource(stream: TcpStream) -> Resource {
+fn tcp_resource(stream: TcpStream) -> Handle {
   owned_fd(stream)
 }
 #[cfg(unix)]
-fn file_resource(file: File) -> Resource {
+fn file_resource(file: File) -> Handle {
   owned_fd(file)
 }
 #[cfg(unix)]
@@ -694,16 +693,16 @@ fn read_at(file: &File, buf: &mut [u8]) -> std::io::Result<usize> {
 }
 
 #[cfg(windows)]
-fn udp_resource(socket: UdpSocket) -> Resource {
-  Resource::from(std::os::windows::io::OwnedSocket::from(socket))
+fn udp_resource(socket: UdpSocket) -> Handle {
+  Handle::from(std::os::windows::io::OwnedSocket::from(socket))
 }
 #[cfg(windows)]
-fn tcp_resource(stream: TcpStream) -> Resource {
-  Resource::from(std::os::windows::io::OwnedSocket::from(stream))
+fn tcp_resource(stream: TcpStream) -> Handle {
+  Handle::from(std::os::windows::io::OwnedSocket::from(stream))
 }
 #[cfg(windows)]
-fn file_resource(file: File) -> Resource {
-  Resource::from(std::os::windows::io::OwnedHandle::from(file))
+fn file_resource(file: File) -> Handle {
+  Handle::from(std::os::windows::io::OwnedHandle::from(file))
 }
 #[cfg(windows)]
 fn read_at(file: &File, buf: &mut [u8]) -> std::io::Result<usize> {

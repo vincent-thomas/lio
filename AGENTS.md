@@ -6,30 +6,28 @@
 completions, and provide type-safe abstractions — nothing more.
 
 - **All actual I/O** (syscalls, kernel submissions, polling) belongs in `IoBackend`
-  implementations (`backend/impls/`). The `IoBackend` trait and `Op` data types in
-  `backend/op.rs` define the contract surface; they hold data, not platform code.
-- **No `libc`**, no `windows-sys`, no `cfg(target_os)` conditional code shall appear
-  outside of a backend implementation crate. The main `lio` crate must be
-  platform-independent.
-- **Allocation** (future goal) should follow the same pattern — outsourced to a
-  pluggable allocator interface.
+  implementations (`backend/impls/`). The `IoBackend` trait and `SysOp` data types in
+  `backend/sys.rs` define the contract surface; they hold data, not platform code.
+- **No `libc`**, no `windows-sys`, no `cfg(target_os)` or `cfg(unix)` conditional code
+  shall appear outside `backend/impls/` (and `ffi.rs` under `unstable_ffi`). The core
+  `lio` crate compiles under `#![no_std]` with `alloc`.
+- **Allocation** routes through `lio::alloc` (`AllocHandle`, `Arena`, `AllocRc`),
+  allowing custom `core::alloc::Allocator` backends for drivers and operations.
 
-### Remaining platform-specific code in the main crate
+### Platform-specific code boundary
 
-No `libc`/`windows-sys` calls remain outside `backend/` (the backend
-implementations plus `backend::native` and `backend::sockaddr`, the OS
-primitives they share) and the `unstable_ffi` C interface. What is left is
-inherent or confined:
+Zero `libc`, `windows-sys`, `std::os::fd`, `cfg(unix)`, or `cfg(target_os)` items
+appear outside `backend/impls/` and the `unstable_ffi` C interface:
 
-- `Resource` implements the std raw descriptor/handle traits per platform
-  (`AsRawFd`/`FromRawFd`, `AsRawHandle`/`FromRawHandle`). On WASI the raw
-  value is an id in the WASI backend's resource table, not a descriptor.
-- Lossless `OsString` <-> byte conversions use `std::os::unix::ffi` under
-  `cfg(unix)`.
-- Unit-test fixtures may create real descriptors with `libc`.
+- `Handle`, `DirHandle`, and `SharedHandle` store opaque `RawHandle` / `FixedSlot`
+  values and trait-free close hooks (`RawCloseFn`), implementing std descriptor/handle
+  conversions inside `backend/impls/native.rs`. On WASI the raw value is an id in the
+  WASI backend's resource table, not an OS descriptor.
+- Lossless `OsString` <-> byte conversions live in `backend/impls/`.
+- Unit-test fixtures for OS backends live inside `backend/impls/` or `tests/`.
 
-New code must keep it that way: OS primitives belong in `backend/`, and the
-contract (`backend::op`) stays pure data.
+New code must keep it that way: OS primitives belong in `backend/impls/`, and the
+contract (`backend::sys`) stays pure `#![no_std]` data.
 
 ## Panics
 
@@ -106,23 +104,21 @@ known gaps are listed at the end.
 ### Known gaps in existing code
 
 - `rustfmt.toml` is still 2 spaces and 80 columns.
-- Assertions: the core (slot pool, op table, store, registration, timer
-  wheel, driver, api layer) has had an assertion pass; the rest of the
-  crate is well under two per function.
-- `usize` is used for counts and lengths throughout.
-- lio still allocates after startup.
-- `bumpalo` is a dependency.
+- Assertions: the core (`slab`, `alloc`, `driver`, `model`, `sync`, `chain`,
+  timer wheel, `backend::checked`) has had an assertion pass; parts of the
+  higher layers remain under two per function.
+- `usize` is still used for some counts and lengths.
 - The scripts in `scripts/` are shell.
 - Not yet audited: options structs for arguments that can be mixed up,
-  callbacks last, `index`/`count`/`size` naming, comment style, and
-  splitting compound conditions outside assertions.
+  callbacks last, `index`/`count`/`size` naming, and splitting compound
+  conditions outside assertions.
 
 ## Testing contract
 
-- When changing `lio::backend::op::Op` fields or semantic wrapper types, update the
-  `lio-test` backend contract macro as well as `lio` unit/integration tests.
+- When changing `lio::backend::sys::SysOp` variants or semantic wrapper types, update
+  the `lio-test` backend contract macro as well as `lio` unit/integration tests.
   `cargo test -p lio --lib` is not sufficient; run `mise run test` to compile
-  integration tests and doctests that instantiate raw `Op` values.
+  integration tests and doctests that instantiate raw `SysOp` values.
 - Core bookkeeping is tested without I/O through `lio::backend::testing`
   (`ScriptedBackend`, `Checked`). Tests that need a real backend are marked
   `#[cfg_attr(miri, ignore = "needs a real backend")]`; `mise run miri`

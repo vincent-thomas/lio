@@ -4,9 +4,7 @@ use super::common::{
   TcpPair, as_tcp_stream, poll_recv, poll_until_recv, setup_tcp_pair,
   socket_resource,
 };
-use lio::Lio;
-use lio::api;
-use lio::api::resource::Resource;
+use lio::{Handle, Lio, api};
 use std::io::Read;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc;
@@ -18,7 +16,7 @@ const EISCONN: i32 = libc::EISCONN;
 const EISCONN: i32 = 10056;
 
 struct UdpPair {
-  sender: Resource,
+  sender: Handle,
   receiver: UdpSocket,
   receiver_addr: SocketAddr,
 }
@@ -42,7 +40,7 @@ fn recv_once(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
   (buf, addr)
 }
 
-fn recv_all(fd: &Resource, len: usize) -> Vec<u8> {
+fn recv_all(fd: &Handle, len: usize) -> Vec<u8> {
   let mut out = vec![0u8; len];
   let mut read = 0usize;
   let mut stream = as_tcp_stream(fd);
@@ -59,7 +57,7 @@ fn recv_all(fd: &Resource, len: usize) -> Vec<u8> {
   out
 }
 
-fn get_peer_addr(sock: &Resource) -> SocketAddr {
+fn get_peer_addr(sock: &Handle) -> SocketAddr {
   as_tcp_stream(sock).peer_addr().expect("getpeername failed")
 }
 

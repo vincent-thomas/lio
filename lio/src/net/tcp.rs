@@ -1,325 +1,66 @@
-use std::{io, net::SocketAddr};
+use core::net::SocketAddr;
 
-use crate::{
-  api::{
-    ShutdownHow,
-    io::Io,
-    ops::{self, Recv, Shutdown},
-    resource::AsResource,
-  },
-  buf,
-  net::ops::{TcpAccept, TcpBindListener, TcpStreamConnect},
+use crate::api::{
+  ShutdownHow,
+  ops::{self, Recv, Shutdown},
+};
+use crate::buf::{IoBuf, IoBufMut};
+use crate::error::Result;
+use crate::handle::AsHandle;
+use crate::model::{Io, IoStream};
+use crate::net::ops::{
+  TcpAccept, TcpAcceptMulti, TcpBindListener, TcpStreamConnect,
 };
 
 use super::socket::Socket;
 
-/// A TCP socket server, listening for connections.
-///
-/// `TcpListener` provides a high-level interface for creating TCP servers. After being
-/// created by binding to a socket address, it listens for and accepts incoming TCP
-/// connections.
-///
-/// # Examples
-///
-/// ## Basic server
-///
-/// ```rust,no_run
-/// use lio::net::TcpListener;
-/// use std::net::SocketAddr;
-///
-/// async fn example() -> std::io::Result<()> {
-///     // Bind to an address and start listening
-///     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-///     let listener = TcpListener::bind(addr).await?;
-///
-///     // Accept incoming connections
-///     loop {
-///         let (socket, addr) = listener.accept().await?;
-///         println!("New connection from: {}", addr);
-///
-///         // Handle the connection...
-///     }
-/// }
-/// ```
-///
 pub struct TcpListener(Socket);
 
-resource_newtype!(TcpListener(Socket));
+handle_newtype!(TcpListener(Socket));
 
 impl TcpListener {
-  /// Creates a new `TcpListener` bound to the specified address.
-  ///
-  /// The returned listener is ready for accepting connections. This method creates a TCP
-  /// socket, binds it to the provided address, and starts listening for incoming connections.
-  ///
-  /// Binding with a port number of 0 will request that the OS assign a port to this listener.
-  /// The port allocated can be queried via the underlying socket's methods.
-  ///
-  /// # Examples
-  ///
-  /// ```rust,no_run
-  /// use lio::net::TcpListener;
-  /// use std::net::SocketAddr;
-  ///
-  /// async fn example() -> std::io::Result<()> {
-  ///     // Bind using a SocketAddr
-  ///     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-  ///     let listener = TcpListener::bind(addr).await?;
-  ///
-  ///     // Bind to any available port
-  ///     let addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
-  ///     let listener = TcpListener::bind(addr).await?;
-  ///
-  ///     Ok(())
-  /// }
-  /// ```
+  #[inline]
   pub fn bind(addr: SocketAddr) -> Io<TcpBindListener> {
-    Io::from_op(TcpBindListener::new(addr))
+    Io::new(TcpBindListener::new(addr))
   }
 
-  /// Accepts a new incoming connection from this listener.
-  ///
-  /// This function will await until a new TCP connection is established. When a connection
-  /// is established, the corresponding [`TcpStream`] and the remote peer's address will be
-  /// returned.
-  ///
-  /// # Returns
-  ///
-  /// A tuple containing:
-  /// - A [`TcpStream`] representing the accepted client connection
-  /// - The [`SocketAddr`] of the connected client
-  ///
-  /// # Examples
-  ///
-  /// ```rust,no_run
-  /// use lio::net::TcpListener;
-  /// use std::net::SocketAddr;
-  ///
-  /// async fn example() -> std::io::Result<()> {
-  ///     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-  ///     let listener = TcpListener::bind(addr).await?;
-  ///
-  ///     loop {
-  ///         let (socket, addr) = listener.accept().await?;
-  ///         println!("Accepted connection from: {}", addr);
-  ///
-  ///         // Handle the socket...
-  ///     }
-  /// }
-  /// ```
+  #[inline]
   pub fn accept(&self) -> Io<TcpAccept> {
-    Io::from_op(TcpAccept::new(self.0.as_resource().clone()))
+    Io::new(TcpAccept::new(self.as_handle().clone()))
   }
 
-  /// Returns the local address this listener is bound to.
-  pub fn local_addr(&self) -> io::Result<SocketAddr> {
+  #[inline]
+  pub fn accept_multi(&self) -> IoStream<TcpAcceptMulti> {
+    IoStream::new(TcpAcceptMulti::new(self.as_handle().clone()))
+  }
+
+  #[inline]
+  pub fn local_addr(&self) -> Result<SocketAddr> {
     self.0.local_addr()
   }
 }
 
-/// A TCP socket connection.
-///
-/// `TcpStream` represents an established TCP connection between a local and a remote socket.
-/// It can be created by connecting to a remote address or by accepting a connection from a
-/// [`TcpListener`].
-///
-/// `TcpStream` provides methods for reading and writing data over the connection, as well
-/// as shutting down the connection gracefully.
-///
-/// # Examples
-///
-/// ## Creating a client connection
-///
-/// ```rust,no_run
-/// use std::net::SocketAddr;
-/// use lio::net::TcpStream;
-///
-/// async fn example() -> std::io::Result<()> {
-///     // Connect to a server
-///     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-///     let socket = TcpStream::connect(addr).await?;
-///
-///     // Send data
-///     let data = b"Hello, server!".to_vec();
-///     let (result, data) = socket.send(data).await;
-///     let bytes_sent = result?;
-///
-///     // Receive response
-///     let buffer = vec![0u8; 1024];
-///     let (result, buffer) = socket.recv(buffer).await;
-///     let bytes_read = result?;
-///
-///     Ok(())
-/// }
-/// ```
-///
-/// ## Handling an accepted connection
-///
-/// ```rust,no_run
-/// use lio::net::TcpListener;
-/// use std::net::SocketAddr;
-///
-/// async fn example() -> std::io::Result<()> {
-///     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-///     let listener = TcpListener::bind(addr).await?;
-///
-///     let (socket, addr) = listener.accept().await?;
-///     println!("Connection from: {}", addr);
-///
-///     // Use the socket...
-///     let buffer = vec![0u8; 1024];
-///     let (result, buffer) = socket.recv(buffer).await;
-///     let bytes_read = result?;
-///
-///     Ok(())
-/// }
-/// ```
 pub struct TcpStream(Socket);
 
-resource_newtype!(TcpStream(Socket));
+handle_newtype!(TcpStream(Socket));
 
 impl TcpStream {
-  /// Opens a TCP connection to a remote host.
-  ///
-  /// This method creates a new TCP socket and connects it to the specified remote address.
-  /// The connection is established asynchronously, and the method returns once the
-  /// connection is ready to use.
-  ///
-  /// # Examples
-  ///
-  /// ```rust,no_run
-  /// use std::net::SocketAddr;
-  /// use lio::net::TcpStream;
-  ///
-  /// async fn example() -> std::io::Result<()> {
-  ///     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-  ///     let socket = TcpStream::connect(addr).await?;
-  ///
-  ///     println!("Connected to server");
-  ///
-  ///     Ok(())
-  /// }
-  /// ```
+  #[inline]
   pub fn connect(addr: SocketAddr) -> Io<TcpStreamConnect> {
-    Io::from_op(TcpStreamConnect::new(addr))
+    Io::new(TcpStreamConnect::new(addr))
   }
 
-  /// Receives data from the socket into the provided buffer.
-  ///
-  /// This operation reads data from the socket and returns both the buffer and the
-  /// number of bytes read. The buffer is passed by value and returned, allowing for
-  /// efficient async buffer management.
-  ///
-  /// # Returns
-  ///
-  /// A tuple containing:
-  /// - The buffer (returned for reuse)
-  /// - The number of bytes read
-  ///
-  /// # Examples
-  ///
-  /// ```rust,no_run
-  /// use lio::net::TcpStream;
-  /// use std::net::SocketAddr;
-  ///
-  /// async fn example() -> std::io::Result<()> {
-  ///     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-  ///     let socket = TcpStream::connect(addr).await?;
-  ///
-  ///     let buffer = vec![0u8; 1024];
-  ///     let (result, buffer) = socket.recv(buffer).await;
-  ///     let bytes_read = result?;
-  ///
-  ///     println!("Received {} bytes", bytes_read);
-  ///     println!("Data: {:?}", &buffer[..bytes_read]);
-  ///
-  ///     Ok(())
-  /// }
-  /// ```
-  pub fn recv<V>(&self, vec: V) -> Io<Recv<V>>
-  where
-    V: buf::IoBufMutVec + std::marker::Send + Sync + 'static,
-  {
-    self.0.recv(vec)
+  #[inline]
+  pub fn recv<B: IoBufMut + 'static>(&self, buf: B) -> Io<Recv<B>> {
+    self.0.recv(buf)
   }
 
-  /// Sends data through the socket.
-  ///
-  /// This operation writes data to the socket and returns both the buffer and the
-  /// number of bytes sent. The buffer is passed by value and returned, allowing for
-  /// efficient async buffer management.
-  ///
-  /// # Returns
-  ///
-  /// A tuple containing:
-  /// - The buffer (returned for reuse)
-  /// - The number of bytes sent
-  ///
-  /// # Examples
-  ///
-  /// ```rust,no_run
-  /// use lio::net::TcpStream;
-  /// use std::net::SocketAddr;
-  ///
-  /// async fn example() -> std::io::Result<()> {
-  ///     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-  ///     let socket = TcpStream::connect(addr).await?;
-  ///
-  ///     let data = b"Hello, server!".to_vec();
-  ///     let (result, data) = socket.send(data).await;
-  ///     let bytes_sent = result?;
-  ///
-  ///     println!("Sent {} bytes", bytes_sent);
-  ///
-  ///     Ok(())
-  /// }
-  /// ```
-  pub fn send<V>(&self, vec: V) -> Io<ops::Send<V>>
-  where
-    V: buf::IoBufVec + std::marker::Send + Sync + 'static,
-  {
-    self.0.send(vec)
+  #[inline]
+  pub fn send<B: IoBuf + 'static>(&self, buf: B) -> Io<ops::Send<B>> {
+    self.0.send(buf)
   }
 
-  /// Shuts down the read, write, or both halves of this connection.
-  ///
-  /// This operation disables further send and/or receive operations on the socket.
-  /// This is useful for implementing graceful shutdowns where you want to signal
-  /// to the peer that no more data will be sent while still being able to receive data.
-  ///
-  /// # Parameters
-  ///
-  /// - `how`: Specifies which operations to shut down:
-  ///   - `SHUT_RD` (0): Further receives are disallowed
-  ///   - `SHUT_WR` (1): Further sends are disallowed
-  ///   - `SHUT_RDWR` (2): Further sends and receives are disallowed
-  ///
-  /// # Examples
-  ///
-  /// ```rust,no_run
-  /// use lio::net::TcpStream;
-  /// use std::net::SocketAddr;
-  ///
-  /// async fn example() -> std::io::Result<()> {
-  ///     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-  ///     let socket = TcpStream::connect(addr).await?;
-  ///
-  ///     // Send request
-  ///     let data = b"GET / HTTP/1.1\r\n\r\n".to_vec();
-  ///     let (result, _) = socket.send(data).await;
-  ///     result?;
-  ///
-  ///     // Shutdown write side to signal end of request
-  ///     socket.shutdown(lio::api::ShutdownHow::Write).await?;
-  ///
-  ///     // Can still receive the response
-  ///     let buffer = vec![0u8; 4096];
-  ///     let (result, buffer) = socket.recv(buffer).await;
-  ///     let bytes_read = result?;
-  ///
-  ///     Ok(())
-  /// }
-  /// ```
+  #[inline]
   pub fn shutdown(&self, how: ShutdownHow) -> Io<Shutdown> {
     self.0.shutdown(how)
   }

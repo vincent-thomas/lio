@@ -6,113 +6,129 @@
 #![allow(dead_code)]
 
 use std::{
+  cell::RefCell,
+  collections::VecDeque,
   ffi::CString,
   fs::File,
   mem::ManuallyDrop,
   net::{SocketAddr, TcpListener, TcpStream},
   path::PathBuf,
+  rc::Rc,
   sync::mpsc,
   time::Duration,
 };
 
-use lio::{Lio, api::io::Receiver, api::resource::Resource};
+use lio::{DirHandle, Handle, Lio, LocalReceiver, Receiver, Sender};
 
-// ============================================================================
-// Ownership transfer between std types and `Resource`
-// ============================================================================
+#[derive(Clone)]
+pub struct LocalTx<T>(Rc<RefCell<VecDeque<T>>>);
 
-/// Transfers ownership of a std socket to a `Resource`.
-#[cfg(unix)]
-pub fn socket_resource(socket: impl std::os::fd::IntoRawFd) -> Resource {
-  use std::os::fd::{FromRawFd, OwnedFd};
-  // SAFETY: the socket hands its owned descriptor to exactly one Resource.
-  Resource::from(unsafe { OwnedFd::from_raw_fd(socket.into_raw_fd()) })
+pub struct LocalRx<T>(Rc<RefCell<VecDeque<T>>>);
+
+pub fn local_channel<T>() -> (LocalTx<T>, LocalRx<T>) {
+  let q = Rc::new(RefCell::new(VecDeque::new()));
+  (LocalTx(Rc::clone(&q)), LocalRx(q))
 }
 
-/// Transfers ownership of a std socket to a `Resource`.
+impl<T> Sender<T> for LocalTx<T> {
+  fn send(self, item: T) {
+    self.0.borrow_mut().push_back(item);
+  }
+}
+
+pub fn poll_until_local_recv<T>(lio: &mut Lio, receiver: &LocalRx<T>) -> T {
+  for _ in 0..1_000 {
+    if let Some(result) = receiver.0.borrow_mut().pop_front() {
+      return result;
+    }
+    let _ = lio.run_timeout(Duration::from_millis(5));
+  }
+  panic!("poll_until_local_recv exceeded 1000 waits");
+}
+
+#[cfg(unix)]
+pub fn socket_resource(socket: impl std::os::fd::IntoRawFd) -> Handle {
+  use std::os::fd::{FromRawFd, OwnedFd};
+  // SAFETY: the socket hands its owned descriptor to `Handle` once.
+  Handle::from(unsafe { OwnedFd::from_raw_fd(socket.into_raw_fd()) })
+}
+
 #[cfg(windows)]
 pub fn socket_resource(
   socket: impl std::os::windows::io::IntoRawSocket,
-) -> Resource {
+) -> Handle {
   use std::os::windows::io::{FromRawHandle, OwnedHandle};
-  // SAFETY: the socket hands its owned handle to exactly one Resource.
-  Resource::from(unsafe {
+  // SAFETY: the socket hands its owned handle to `Handle` once.
+  Handle::from(unsafe {
     OwnedHandle::from_raw_handle(socket.into_raw_socket() as _)
   })
 }
 
-/// Transfers ownership of a file to a `Resource`.
-pub fn file_resource(file: File) -> Resource {
+pub fn file_resource(file: File) -> Handle {
   #[cfg(unix)]
   {
     use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-    // SAFETY: the file hands its owned descriptor to exactly one Resource.
-    Resource::from(unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) })
+    // SAFETY: the file hands its owned descriptor to `Handle` once.
+    Handle::from(unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) })
   }
   #[cfg(windows)]
   {
     use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
-    // SAFETY: the file hands its owned handle to exactly one Resource.
-    Resource::from(unsafe {
+    // SAFETY: the file hands its owned handle to `Handle` once.
+    Handle::from(unsafe {
       OwnedHandle::from_raw_handle(file.into_raw_handle())
     })
   }
 }
 
-/// A [`FileMode`](lio::api::FileMode) written in octal, such as `0o644`.
 pub fn file_mode(octal: u32) -> lio::api::FileMode {
   lio::api::FileMode::from_octal(octal).expect("mode sets only permission bits")
 }
 
-/// Opens a directory as a `Resource` (for `readdir` and `*at` operations).
-pub fn open_dir(path: &std::path::Path) -> Resource {
+pub fn open_dir(path: &std::path::Path) -> DirHandle {
   #[cfg(unix)]
   let dir = File::open(path);
   #[cfg(windows)]
   let dir = {
     use std::os::windows::fs::OpenOptionsExt;
-    // Directories can only be opened with FILE_FLAG_BACKUP_SEMANTICS.
     std::fs::OpenOptions::new().read(true).custom_flags(0x0200_0000).open(path)
   };
-  file_resource(dir.expect("failed to open directory"))
+  let h = file_resource(dir.expect("failed to open directory"));
+  DirHandle::try_from_handle(&h).expect("directory handle")
 }
 
-/// A resource that is never a valid descriptor/handle. It is borrowed, so
-/// dropping it never closes anything.
-pub fn invalid_resource() -> Resource {
-  Resource::invalid()
+pub fn invalid_resource() -> Handle {
+  Handle::invalid()
 }
 
-/// Borrows a socket `Resource` as a std `TcpStream`, for inspecting it or for
-/// synchronous I/O in tests. The resource stays owned by `res`.
-pub fn as_tcp_stream(res: &Resource) -> ManuallyDrop<TcpStream> {
+pub fn as_tcp_stream(res: &Handle) -> ManuallyDrop<TcpStream> {
   #[cfg(unix)]
   {
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::FromRawFd;
+    let fd = res.try_as_raw_fd().expect("expected OS fd");
     // SAFETY: `ManuallyDrop` never closes the borrowed descriptor.
-    ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(res.as_raw_fd()) })
+    ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(fd) })
   }
   #[cfg(windows)]
   {
-    use std::os::windows::io::{AsRawHandle, FromRawSocket};
+    use std::os::windows::io::FromRawSocket;
+    let h = res.try_as_raw_handle().expect("expected OS handle");
     // SAFETY: `ManuallyDrop` never closes the borrowed socket.
-    ManuallyDrop::new(unsafe {
-      TcpStream::from_raw_socket(res.as_raw_handle() as u64)
-    })
+    ManuallyDrop::new(unsafe { TcpStream::from_raw_socket(h as u64) })
   }
 }
 
-/// The raw descriptor/handle value, for identity comparisons.
-pub fn raw_id(res: &Resource) -> u64 {
+pub fn raw_id(res: &Handle) -> u64 {
+  if let Some(slot) = res.fixed_slot() {
+    return (1u64 << 63) | u64::from(slot.as_raw());
+  }
   #[cfg(unix)]
   {
-    use std::os::fd::AsRawFd;
-    res.as_raw_fd() as u64
+    res.try_as_raw_fd().expect("expected OS fd") as u64
   }
   #[cfg(windows)]
   {
-    use std::os::windows::io::AsRawHandle;
-    res.as_raw_handle() as u64
+    res.try_as_raw_handle().expect("expected OS handle") as u64
   }
 }
 
@@ -134,7 +150,7 @@ enum Family {
 }
 
 #[cfg(unix)]
-fn create_socket(family: Family, kind: SocketKind) -> Resource {
+fn create_socket(family: Family, kind: SocketKind) -> Handle {
   use std::os::fd::{FromRawFd, OwnedFd};
   let domain = match family {
     Family::Ipv4 => libc::AF_INET,
@@ -148,15 +164,14 @@ fn create_socket(family: Family, kind: SocketKind) -> Resource {
   // SAFETY: plain socket creation.
   let fd = unsafe { libc::socket(domain, ty, 0) };
   assert!(fd >= 0, "socket() failed: {}", std::io::Error::last_os_error());
-  // SAFETY: `fd` is a fresh descriptor owned by the returned Resource.
-  Resource::from(unsafe { OwnedFd::from_raw_fd(fd) })
+  // SAFETY: `fd` is a fresh descriptor owned by the returned Handle.
+  Handle::from(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 #[cfg(windows)]
-fn create_socket(family: Family, kind: SocketKind) -> Resource {
+fn create_socket(family: Family, kind: SocketKind) -> Handle {
   use std::os::windows::io::{FromRawHandle, OwnedHandle};
   use windows_sys::Win32::Networking::WinSock as ws;
-  // std initializes Winsock on first use.
   drop(std::net::UdpSocket::bind("127.0.0.1:0"));
   let domain = match family {
     Family::Ipv4 => ws::AF_INET,
@@ -184,41 +199,36 @@ fn create_socket(family: Family, kind: SocketKind) -> Resource {
     "WSASocketW failed: {}",
     std::io::Error::last_os_error()
   );
-  // SAFETY: `socket` is fresh and owned by the returned Resource.
-  Resource::from(unsafe { OwnedHandle::from_raw_handle(socket as _) })
+  // SAFETY: `socket` is fresh and owned by the returned Handle.
+  Handle::from(unsafe { OwnedHandle::from_raw_handle(socket as _) })
 }
 
-/// Creates a Unix stream socket resource.
-pub fn unix_stream_socket() -> Resource {
+pub fn unix_stream_socket() -> Handle {
   create_socket(Family::Unix, SocketKind::Stream)
 }
 
-/// Creates a TCP IPv4 socket resource.
-pub fn tcp_socket() -> Resource {
+pub fn tcp_socket() -> Handle {
   create_socket(Family::Ipv4, SocketKind::Stream)
 }
 
-/// Creates a TCP IPv6 socket resource.
-pub fn tcp6_socket() -> Resource {
+pub fn tcp6_socket() -> Handle {
   create_socket(Family::Ipv6, SocketKind::Stream)
 }
 
-/// Creates a UDP IPv4 socket resource.
-pub fn udp_socket() -> Resource {
+pub fn udp_socket() -> Handle {
   create_socket(Family::Ipv4, SocketKind::Datagram)
 }
 
-/// Reports whether a socket is a stream or datagram socket (`SO_TYPE`).
-pub fn socket_kind(res: &Resource) -> SocketKind {
+pub fn socket_kind(res: &Handle) -> SocketKind {
   let mut ty: i32 = 0;
   #[cfg(unix)]
   {
-    use std::os::fd::AsRawFd;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+    let fd = res.try_as_raw_fd().expect("expected OS fd");
     // SAFETY: `ty`/`len` are valid output storage for `SO_TYPE`.
     let rc = unsafe {
       libc::getsockopt(
-        res.as_raw_fd(),
+        fd,
         libc::SOL_SOCKET,
         libc::SO_TYPE,
         (&mut ty as *mut i32).cast(),
@@ -234,13 +244,13 @@ pub fn socket_kind(res: &Resource) -> SocketKind {
   }
   #[cfg(windows)]
   {
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Networking::WinSock as ws;
     let mut len = std::mem::size_of::<i32>() as i32;
+    let h = res.try_as_raw_handle().expect("expected OS handle");
     // SAFETY: `ty`/`len` are valid output storage for `SO_TYPE`.
     let rc = unsafe {
       ws::getsockopt(
-        res.as_raw_handle() as ws::SOCKET,
+        h as ws::SOCKET,
         ws::SOL_SOCKET,
         ws::SO_TYPE,
         (&mut ty as *mut i32).cast(),
@@ -256,15 +266,14 @@ pub fn socket_kind(res: &Resource) -> SocketKind {
   }
 }
 
-/// Sets `SO_REUSEADDR` on a socket.
-pub fn set_reuse_addr(res: &Resource) {
+pub fn set_reuse_addr(res: &Handle) {
   let on: i32 = 1;
   #[cfg(unix)]
   // SAFETY: `on` is a valid `int` option value.
   let rc = unsafe {
-    use std::os::fd::AsRawFd;
+    let fd = res.try_as_raw_fd().expect("expected OS fd");
     libc::setsockopt(
-      res.as_raw_fd(),
+      fd,
       libc::SOL_SOCKET,
       libc::SO_REUSEADDR,
       (&on as *const i32).cast(),
@@ -274,10 +283,10 @@ pub fn set_reuse_addr(res: &Resource) {
   #[cfg(windows)]
   // SAFETY: `on` is a valid `int` option value.
   let rc = unsafe {
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Networking::WinSock as ws;
+    let h = res.try_as_raw_handle().expect("expected OS handle");
     ws::setsockopt(
-      res.as_raw_handle() as ws::SOCKET,
+      h as ws::SOCKET,
       ws::SOL_SOCKET,
       ws::SO_REUSEADDR,
       (&on as *const i32).cast(),
@@ -321,16 +330,12 @@ pub fn path_to_cstring(path: &std::path::Path) -> CString {
     .expect("test paths have no NUL bytes")
 }
 
-/// A connected TCP client-server pair.
 pub struct TcpPair {
-  pub server_sock: Resource,
-  pub client_sock: Resource,
-  pub accepted_fd: Resource,
+  pub server_sock: Handle,
+  pub client_sock: Handle,
+  pub accepted_fd: Handle,
 }
 
-/// Setup a connected TCP client-server pair.
-/// Returns a `TcpPair` with the listening socket, the connected client socket,
-/// and the accepted server-side connection.
 pub fn setup_tcp_pair(_lio: &mut Lio) -> TcpPair {
   let listener =
     TcpListener::bind("127.0.0.1:0").expect("Failed to bind server socket");
@@ -348,8 +353,7 @@ pub fn setup_tcp_pair(_lio: &mut Lio) -> TcpPair {
   }
 }
 
-/// Get the bound address of a socket.
-pub fn get_bound_addr(sock: &Resource) -> SocketAddr {
+pub fn get_bound_addr(sock: &Handle) -> SocketAddr {
   as_tcp_stream(sock).local_addr().expect("getsockname failed")
 }
 
@@ -404,6 +408,38 @@ pub fn poll_until_recv<T>(lio: &mut Lio, receiver: &mpsc::Receiver<T>) -> T {
 ///
 /// - Panics if the operation doesn't complete within 5 seconds.
 /// - Panics if the sender is dropped without sending (internal lio error).
+pub fn poll_local<T>(lio: &mut Lio, receiver: &LocalReceiver<T>) -> T {
+  #[cfg(miri)]
+  {
+    for _ in 0..1_000 {
+      if let Some(result) = receiver.try_recv() {
+        return result;
+      }
+      let _ = lio.run().unwrap();
+    }
+    panic!("poll_local exceeded 1000 waits under Miri");
+  }
+
+  #[cfg(not(miri))]
+  let start = std::time::Instant::now();
+  #[cfg(not(miri))]
+  let timeout = Duration::from_secs(5);
+
+  #[cfg(not(miri))]
+  loop {
+    if let Some(result) = receiver.try_recv() {
+      return result;
+    }
+    if start.elapsed() > timeout {
+      panic!(
+        "poll_local timed out after {:?} waiting for operation to complete",
+        timeout
+      );
+    }
+    lio.run_timeout(Duration::from_millis(5)).unwrap();
+  }
+}
+
 pub fn poll_recv<T>(lio: &mut Lio, receiver: &mut Receiver<T>) -> T {
   #[cfg(miri)]
   {

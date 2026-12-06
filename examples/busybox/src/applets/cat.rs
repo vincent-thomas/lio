@@ -58,7 +58,7 @@ impl Command for CatCommand {
           lio::api::FileMode::empty(),
         )
         .with_lio(ctx.lio())
-        .send(),
+        .send_local(),
       );
     }
 
@@ -133,7 +133,7 @@ fn parse_cat_command(args: &[String]) -> io::Result<CatCommand> {
 
 fn cat_fd(
   ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
+  fd: &lio::Handle,
   args: &CatCommand,
 ) -> io::Result<()> {
   if !args.number_lines
@@ -144,7 +144,7 @@ fn cat_fd(
   {
     let mut buf = vec![0u8; 8192];
     loop {
-      let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+      let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
       let (result, returned_buf) = io_util::run(ctx.lio(), rx);
       buf = returned_buf;
 
@@ -167,7 +167,7 @@ fn cat_fd(
   let mut previous_blank = false;
 
   loop {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 
@@ -205,7 +205,7 @@ fn cat_fd(
 
 fn flush_cat_line(
   ctx: &AppContext,
-  stdout: &lio::api::resource::Resource,
+  stdout: &lio::Handle,
   line: &mut Vec<u8>,
   args: &CatCommand,
   line_no: &mut usize,
@@ -350,9 +350,10 @@ mod tests {
       assert_eq!(written, payload.len() as isize);
       libc::close(fd);
 
-      let file = lio::api::resource::Resource::from(OwnedFd::from_raw_fd(
-        libc::open(path.as_ptr(), libc::O_RDONLY),
-      ));
+      let file = lio::Handle::from(OwnedFd::from_raw_fd(libc::open(
+        path.as_ptr(),
+        libc::O_RDONLY,
+      )));
       let command = CatCommand { show_all: true, ..CatCommand::default() };
       let output = read_rendered_cat_output(&ctx, &file, &command).unwrap();
       assert_eq!(output, "hello");
@@ -376,9 +377,10 @@ mod tests {
       assert_eq!(written, payload.len() as isize);
       libc::close(fd);
 
-      let file = lio::api::resource::Resource::from(OwnedFd::from_raw_fd(
-        libc::open(path.as_ptr(), libc::O_RDONLY),
-      ));
+      let file = lio::Handle::from(OwnedFd::from_raw_fd(libc::open(
+        path.as_ptr(),
+        libc::O_RDONLY,
+      )));
       let text = io_util::read_to_string_fd(ctx.lio(), &file).unwrap();
       assert_eq!(text, "hello\n");
       libc::unlink(path.as_ptr());
@@ -387,7 +389,7 @@ mod tests {
 
   fn read_rendered_cat_output(
     ctx: &AppContext,
-    file: &lio::api::resource::Resource,
+    file: &lio::Handle,
     command: &CatCommand,
   ) -> io::Result<String> {
     let input = io_util::read_to_string_fd(ctx.lio(), file)?;

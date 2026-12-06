@@ -1,6 +1,6 @@
 use std::{ffi::CString, io};
 
-use lio::{api, api::resource::Resource};
+use lio::{Handle, api};
 
 use crate::{
   app::AppContext,
@@ -52,7 +52,7 @@ impl Command for TeeCommand {
         libc::signal(libc::SIGINT, libc::SIG_IGN);
       }
     }
-    let mut outputs: Vec<Resource> = Vec::new();
+    let mut outputs: Vec<Handle> = Vec::new();
     let mut open_receivers = Vec::with_capacity(self.files.len());
     for path in &self.files {
       let cpath = CString::new(path.as_str())?;
@@ -71,7 +71,7 @@ impl Command for TeeCommand {
           lio::api::FileMode::from_octal(0o666).unwrap(),
         )
         .with_lio(ctx.lio())
-        .send(),
+        .send_local(),
       );
     }
     for result in io_util::run_all(ctx.lio(), open_receivers) {
@@ -84,7 +84,7 @@ impl Command for TeeCommand {
     sinks.extend(outputs);
     let mut buf = vec![0u8; 8192];
     loop {
-      let rx = api::read(&stdin, buf).with_lio(ctx.lio()).send();
+      let rx = api::read(&stdin, buf).with_lio(ctx.lio()).send_local();
       let (result, returned_buf) = io_util::run(ctx.lio(), rx);
       buf = returned_buf;
       let n = result?;

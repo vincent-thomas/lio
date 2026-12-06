@@ -2,12 +2,12 @@
 
 use std::future::{Future, IntoFuture};
 use std::io;
+use std::os::fd::BorrowedFd;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::local::Local;
-use lio::api::Io;
-use lio::model::OpModel;
+use lio::{Handle, Io, OpModel};
 
 use crate::bindings::wasi::filesystem::types::ErrorCode as FsError;
 use crate::bindings::wasi::sockets::types::ErrorCode as SocketError;
@@ -135,6 +135,25 @@ impl Guess {
       self.skip = (1u8 << self.misses) - 1;
     }
   }
+}
+
+#[inline]
+pub(crate) fn borrowed_fd(handle: &Handle) -> BorrowedFd<'_> {
+  let Ok(raw) = handle.try_as_raw_fd() else {
+    panic!("expected OS file descriptor");
+  };
+  // SAFETY: `raw` remains open for the borrow lifetime of `handle`.
+  unsafe { BorrowedFd::borrow_raw(raw) }
+}
+
+#[inline]
+pub(crate) fn lio_fs_error(error: lio::Error) -> FsError {
+  fs_error(&error.into())
+}
+
+#[inline]
+pub(crate) fn lio_socket_error(error: lio::Error) -> SocketError {
+  socket_error(&error.into())
 }
 
 /// The WASI filesystem error closest to an OS error.

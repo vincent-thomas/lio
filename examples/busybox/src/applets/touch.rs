@@ -64,8 +64,9 @@ impl Command for TouchCommand {
       } else {
         lio::api::FileMode::from_octal(0o666).unwrap()
       };
-      open_receivers
-        .push(api::openat(&cwd, cpath, flags, mode).with_lio(ctx.lio()).send());
+      open_receivers.push(
+        api::openat(&cwd, cpath, flags, mode).with_lio(ctx.lio()).send_local(),
+      );
     }
 
     for result in io_util::run_all(ctx.lio(), open_receivers) {

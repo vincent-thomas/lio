@@ -7,7 +7,7 @@ use lio::api;
 use std::io::Read;
 use std::sync::mpsc;
 
-fn recv_all(fd: &lio::api::resource::Resource, len: usize) -> Vec<u8> {
+fn recv_all(fd: &lio::Handle, len: usize) -> Vec<u8> {
   let mut out = vec![0u8; len];
   let mut read = 0usize;
 

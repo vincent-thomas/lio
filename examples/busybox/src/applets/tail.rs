@@ -1,6 +1,6 @@
 use std::{
-  collections::VecDeque, ffi::CString, io, os::fd::AsRawFd,
-  os::unix::fs::MetadataExt, time::Duration,
+  collections::VecDeque, ffi::CString, io, os::unix::fs::MetadataExt,
+  time::Duration,
 };
 
 use lio::api;
@@ -30,7 +30,7 @@ struct FileIdentity {
 #[derive(Debug, Clone)]
 struct FollowTarget {
   path: String,
-  fd: Option<lio::api::resource::Resource>,
+  fd: Option<lio::Handle>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -100,8 +100,9 @@ impl Command for TailCommand {
             lio::api::OpenFlags::READ,
             lio::api::FileMode::empty(),
           )
+          .os_handle()
           .with_lio(ctx.lio())
-          .send(),
+          .send_local(),
         );
       }
 
@@ -148,7 +149,7 @@ fn should_print_headers(file_count: usize, quiet: bool, verbose: bool) -> bool {
 
 fn tail_fd(
   ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
+  fd: &lio::Handle,
   mode: TailMode,
   follow: bool,
 ) -> io::Result<()> {
@@ -179,7 +180,7 @@ fn tail_fd(
 
 fn follow_descriptor_stream(
   ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
+  fd: &lio::Handle,
 ) -> io::Result<()> {
   let stdout = ctx.stdout();
   let mut buf = vec![0u8; 8192];
@@ -267,10 +268,7 @@ fn refresh_follow_target(
   Ok(())
 }
 
-fn open_follow_file(
-  ctx: &AppContext,
-  path: &str,
-) -> io::Result<lio::api::resource::Resource> {
+fn open_follow_file(ctx: &AppContext, path: &str) -> io::Result<lio::Handle> {
   let cpath = CString::new(path)?;
   io_util::run(
     ctx.lio(),
@@ -280,17 +278,18 @@ fn open_follow_file(
       lio::api::OpenFlags::READ,
       lio::api::FileMode::empty(),
     )
+    .os_handle()
     .with_lio(ctx.lio())
-    .send(),
+    .send_local(),
   )
 }
 
 fn read_chunk(
   ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
+  fd: &lio::Handle,
   buf: &mut Vec<u8>,
 ) -> io::Result<usize> {
-  let rx = api::read(fd, std::mem::take(buf)).with_lio(ctx.lio()).send();
+  let rx = api::read(fd, std::mem::take(buf)).with_lio(ctx.lio()).send_local();
   let (result, returned_buf) = io_util::run(ctx.lio(), rx);
   *buf = returned_buf;
 
@@ -304,7 +303,7 @@ fn read_chunk(
 
 fn write_chunk(
   ctx: &AppContext,
-  stdout: &lio::api::resource::Resource,
+  stdout: &lio::Handle,
   buf: &mut Vec<u8>,
   n: usize,
 ) -> io::Result<()> {
@@ -323,22 +322,25 @@ fn write_chunk(
 }
 
 fn sleep_for_follow(ctx: &AppContext) -> io::Result<()> {
-  let rx = api::sleep(Duration::from_millis(100)).with_lio(ctx.lio()).send();
+  let rx =
+    api::sleep(Duration::from_millis(100)).with_lio(ctx.lio()).send_local();
   io_util::run(ctx.lio(), rx)?;
   Ok(())
 }
 
-fn rewind_if_truncated(fd: &lio::api::resource::Resource) -> io::Result<()> {
+fn rewind_if_truncated(fd: &lio::Handle) -> io::Result<()> {
   let Some(identity) = file_identity(fd)? else {
     return Ok(());
   };
-  let offset = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_CUR) };
+  let offset =
+    unsafe { libc::lseek(fd.try_as_raw_fd().unwrap(), 0, libc::SEEK_CUR) };
   if offset < 0 {
     return Err(io::Error::last_os_error());
   }
   let size = file_size(fd)?;
   if size < offset as u64 {
-    let result = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) };
+    let result =
+      unsafe { libc::lseek(fd.try_as_raw_fd().unwrap(), 0, libc::SEEK_SET) };
     if result < 0 {
       return Err(io::Error::last_os_error());
     }
@@ -347,20 +349,18 @@ fn rewind_if_truncated(fd: &lio::api::resource::Resource) -> io::Result<()> {
   Ok(())
 }
 
-fn file_identity(
-  fd: &lio::api::resource::Resource,
-) -> io::Result<Option<FileIdentity>> {
+fn file_identity(fd: &lio::Handle) -> io::Result<Option<FileIdentity>> {
   let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
-  let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) };
+  let rc = unsafe { libc::fstat(fd.try_as_raw_fd().unwrap(), &mut stat) };
   if rc != 0 {
     return Err(io::Error::last_os_error());
   }
   Ok(Some(FileIdentity { dev: stat.st_dev as u64, ino: stat.st_ino as u64 }))
 }
 
-fn file_size(fd: &lio::api::resource::Resource) -> io::Result<u64> {
+fn file_size(fd: &lio::Handle) -> io::Result<u64> {
   let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
-  let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) };
+  let rc = unsafe { libc::fstat(fd.try_as_raw_fd().unwrap(), &mut stat) };
   if rc != 0 {
     return Err(io::Error::last_os_error());
   }
@@ -432,7 +432,7 @@ fn parse_usize_arg(value: &str, applet: &str) -> io::Result<usize> {
 
 fn tail_last_lines_fd(
   ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
+  fd: &lio::Handle,
   num_lines: usize,
 ) -> io::Result<Vec<u8>> {
   if num_lines == 0 {
@@ -445,7 +445,7 @@ fn tail_last_lines_fd(
   let mut buf = vec![0u8; 8192];
 
   loop {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 
@@ -477,7 +477,7 @@ fn tail_last_lines_fd(
 
 fn tail_last_bytes_fd(
   ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
+  fd: &lio::Handle,
   num_bytes: usize,
 ) -> io::Result<Vec<u8>> {
   if num_bytes == 0 {
@@ -489,7 +489,7 @@ fn tail_last_bytes_fd(
   let mut buf = vec![0u8; 8192];
 
   loop {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 
@@ -512,7 +512,7 @@ fn tail_last_bytes_fd(
 #[cfg(test)]
 fn tail_lines_from_start_fd(
   ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
+  fd: &lio::Handle,
   start_line: usize,
 ) -> io::Result<Vec<u8>> {
   if start_line <= 1 {
@@ -525,7 +525,7 @@ fn tail_lines_from_start_fd(
   let mut started = false;
 
   loop {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 
@@ -552,8 +552,8 @@ fn tail_lines_from_start_fd(
 
 fn tail_lines_from_start_stream(
   ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
-  stdout: &lio::api::resource::Resource,
+  fd: &lio::Handle,
+  stdout: &lio::Handle,
   start_line: usize,
 ) -> io::Result<()> {
   if start_line <= 1 {
@@ -566,7 +566,7 @@ fn tail_lines_from_start_stream(
   let mut out = Vec::with_capacity(8192);
 
   loop {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 
@@ -599,8 +599,8 @@ fn tail_lines_from_start_stream(
 
 fn tail_bytes_from_start_stream(
   ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
-  stdout: &lio::api::resource::Resource,
+  fd: &lio::Handle,
+  stdout: &lio::Handle,
   start_byte: usize,
 ) -> io::Result<()> {
   if start_byte <= 1 {
@@ -612,7 +612,7 @@ fn tail_bytes_from_start_stream(
   let mut out = Vec::with_capacity(8192);
 
   loop {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 
@@ -639,15 +639,12 @@ fn tail_bytes_from_start_stream(
 }
 
 #[cfg(test)]
-fn read_all_fd(
-  ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
-) -> io::Result<Vec<u8>> {
+fn read_all_fd(ctx: &AppContext, fd: &lio::Handle) -> io::Result<Vec<u8>> {
   let mut out = Vec::new();
   let mut buf = vec![0u8; 8192];
 
   loop {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 
@@ -663,13 +660,13 @@ fn read_all_fd(
 
 fn stream_all_fd(
   ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
-  stdout: &lio::api::resource::Resource,
+  fd: &lio::Handle,
+  stdout: &lio::Handle,
 ) -> io::Result<()> {
   let mut buf = vec![0u8; 8192];
 
   loop {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 
@@ -686,13 +683,10 @@ fn stream_all_fd(
   Ok(())
 }
 
-fn drain_fd(
-  ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
-) -> io::Result<()> {
+fn drain_fd(ctx: &AppContext, fd: &lio::Handle) -> io::Result<()> {
   let mut buf = vec![0u8; 8192];
   loop {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
     if result? == 0 {
@@ -772,8 +766,9 @@ mod tests {
         lio::api::OpenFlags::READ,
         lio::api::FileMode::empty(),
       )
+      .os_handle()
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     )
     .unwrap();
 
@@ -795,8 +790,9 @@ mod tests {
         lio::api::OpenFlags::READ,
         lio::api::FileMode::empty(),
       )
+      .os_handle()
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     )
     .unwrap();
 
@@ -818,8 +814,9 @@ mod tests {
         lio::api::OpenFlags::READ,
         lio::api::FileMode::empty(),
       )
+      .os_handle()
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     )
     .unwrap();
 
@@ -841,19 +838,21 @@ mod tests {
         lio::api::OpenFlags::READ,
         lio::api::FileMode::empty(),
       )
+      .os_handle()
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     )
     .unwrap();
 
     unsafe {
-      libc::lseek(fd.as_raw_fd(), 6, libc::SEEK_SET);
+      libc::lseek(fd.try_as_raw_fd().unwrap(), 6, libc::SEEK_SET);
     }
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.set_len(2).unwrap();
 
     rewind_if_truncated(&fd).unwrap();
-    let offset = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_CUR) };
+    let offset =
+      unsafe { libc::lseek(fd.try_as_raw_fd().unwrap(), 0, libc::SEEK_CUR) };
     assert_eq!(offset, 0);
 
     std::fs::remove_file(path).unwrap();

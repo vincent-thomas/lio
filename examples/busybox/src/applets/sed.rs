@@ -2076,7 +2076,7 @@ fn append_to_path(
       lio::api::FileMode::from_octal(0o666).unwrap(),
     )
     .with_lio(ctx.lio())
-    .send(),
+    .send_local(),
   )?;
   io_util::write_all(ctx.lio(), &fd, contents.as_bytes().to_vec())
 }

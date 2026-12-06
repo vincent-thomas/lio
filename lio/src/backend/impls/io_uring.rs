@@ -1,303 +1,350 @@
-#![allow(clippy::undocumented_unsafe_blocks)]
-
-//! `lio`-provided [`IoBackend`] impl for `io_uring`.
-
 use std::io;
 use std::mem;
-use std::os::fd::AsRawFd;
-use std::ptr::NonNull;
-use std::time::{Duration, Instant};
+use std::os::fd::RawFd;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{Duration, Instant as StdInstant};
 
-use crate::alloc::Arena;
 use lio_uring::{
-  Entry, Errno, KernelTimespec, LioUring, SqeFlags,
+  Completion, Entry, KernelTimespec, LioUring, Params, SqeFlags,
   operation::{
     Accept, AcceptMulti, AsyncCancel, Bind, Close, Connect, Fsync, FsyncFlags,
-    Ftruncate, LinkTimeout, Listen, MkDirAt, Nop, OpenAt, Read, Readv, Recv,
-    RecvMsg, RenameAt, Send, SendMsg, Shutdown, Socket, Statx, UnlinkAt, Write,
-    Writev,
+    Ftruncate, LinkAt, LinkTimeout, Listen, MkDirAt, Nop, OpenAt, Read, Readv,
+    Recv, RecvMsg, RecvMulti, RenameAt, Send, SendMsg, Shutdown, Socket, Statx,
+    SymlinkAt, UnlinkAt, Write, Writev,
   },
 };
 
-use crate::backend::{
-  Attempted, ChainOpKind, Done, IoBackend, LinkFlag, Offered, OpKey, PerOp,
-  Queued, Started, SubmitHints,
-  impls::{
-    iovec::{NativeIovecs, fill_iovecs},
-    unix_ops,
-    unix_stat::{file_type_from_dirent_dtype, file_type_from_mode},
-  },
-  op::{
-    DirEntryRef, FileStat, FileTime, Op, ReadDirResult, StatTarget, UnlinkKind,
-    is_valid_file_offset, is_valid_file_time,
-  },
+use crate::alloc::AllocHandle;
+use crate::backend::IoBackend;
+use crate::backend::impls::errno::{
+  decode_raw_result, from_os_code, last_os_error, monotonic_now,
 };
+use crate::backend::impls::native::{
+  file_mode, from_raw_fd_val, open_flags, os_raw_close, recv_flags, send_flags,
+  to_raw_fd, write_flags,
+};
+use crate::backend::impls::sockaddr::{
+  self, SockLen, Storage, net_addr_from_storage, net_addr_to_storage,
+};
+use crate::backend::impls::unix_ops;
+use crate::backend::impls::unix_stat::{
+  file_type_from_dirent_dtype, file_type_from_mode,
+};
+use crate::backend::sys::{
+  BufRings, CapFlags, Caps, Completions, Cqe, CqeFlags, DirEntryRef, FileStat,
+  FileTime, Link, LinkKind, NetAddr, OpId, OpMask, OpaqueDrop, OpaqueDropFn,
+  PathOrFd, ReadDirResult, SendFlags, ShutdownHow, Submission, SysOp,
+  UnlinkKind, is_valid_file_offset, is_valid_file_time,
+};
+use crate::buf::{BufSlice, BufSliceMut};
+use crate::error::{Error, Result};
+use crate::handle::{OpTarget, RawCloseFn};
+use crate::time::Instant;
 
 const STATX_ATIME: u32 = 0x0000_0020;
 const STATX_MTIME: u32 = 0x0000_0040;
 const STATX_CTIME: u32 = 0x0000_0080;
 const STATX_INO: u32 = 0x0000_0100;
 const STATX_BASIC_STATS: u32 = 0x0000_07ff;
-/// `user_data` of cancellation requests. Their completions are not
-/// operations, and no operation's key is this value: its slot would be
-/// `u32::MAX - 1`.
 const CANCEL_USER_DATA: u64 = u64::MAX - 1;
-const DIRECT_CLOSE_SLOT_SENTINEL: u32 = u32::MAX - 2;
-const _: () = assert!((CANCEL_USER_DATA as u32) != DIRECT_CLOSE_SLOT_SENTINEL);
-
-#[inline]
-const fn direct_close_user_data(slot: u32) -> u64 {
-  ((slot as u64) << 32) | (DIRECT_CLOSE_SLOT_SENTINEL as u64)
-}
-
-#[inline]
-const fn decode_direct_close_user_data(user_data: u64) -> Option<u32> {
-  if (user_data as u32) == DIRECT_CLOSE_SLOT_SENTINEL {
-    Some((user_data >> 32) as u32)
-  } else {
-    None
-  }
-}
-
-#[inline]
-fn assert_op_user_data(key: OpKey) {
-  let raw = key.as_u64();
-  assert_ne!(raw, CANCEL_USER_DATA);
-  assert!(decode_direct_close_user_data(raw).is_none());
-}
-/// How long dropping the backend waits for cancelled operations to finish.
-/// Requests parked on readiness (accept, socket reads) are cancelled at
-/// once; this only bounds I/O a kernel worker is still busy with.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 const LINUX_DIRENT64_NAME_OFFSET: usize = 19;
+const IORING_REGISTER_PBUF_RING: libc::c_uint = 22;
+const IORING_UNREGISTER_PBUF_RING: libc::c_uint = 23;
+
 type CurrentDirent<'a> = (u64, u8, usize, &'a [u8]);
 
-#[cfg(test)]
-mod deferred_tests;
-#[cfg(test)]
-mod single_socket_tests;
-#[cfg(test)]
-mod try_tests;
-
-/// Owned resources an in-flight ring request must keep alive until completion.
-#[derive(Debug)]
-enum PendingKeep {
-  /// No owned resources (e.g. `Socket`, `Nop`).
-  None,
-  /// A linked timeout (`IORING_OP_LINK_TIMEOUT`), whose `-ETIME` expiry is
-  /// normalized to `0` (`Ok(())`).
-  LinkTimeout,
-  /// An explicit `CloseDirect` request (never cancelled so slots do not leak).
-  CloseDirect,
-  /// Keeps a file or socket descriptor open until the kernel reports completion.
-  Resource {
-    _resource: crate::api::resource::Resource,
-  },
-  AcceptMulti {
-    _resource: crate::api::resource::Resource,
-  },
-  /// Keeps the directory descriptor and path buffer alive for `OpenAt`.
-  OpenAt {
-    _dir_fd: crate::api::resource::Resource,
-    _path: std::ffi::CString,
-    direct: bool,
-    sync_direct: bool,
-  },
-  /// Keeps directory descriptor and path buffer alive for `UnlinkAt`/`MkdirAt`.
-  Path {
-    _dir_fd: crate::api::resource::Resource,
-    _path: std::ffi::CString,
-  },
-  /// Keeps descriptors and path buffers alive for `RenameAt`.
-  Rename {
-    _old_dir: crate::api::resource::Resource,
-    _old_path: std::ffi::CString,
-    _new_dir: crate::api::resource::Resource,
-    _new_path: std::ffi::CString,
-  },
-  /// Keeps target resources alive for ring-submitted `Statx`.
-  Stat {
-    _target: StatTarget,
-  },
+#[repr(C)]
+struct IoUringBuf {
+  addr: u64,
+  len: u32,
+  bid: u16,
+  resv: u16,
 }
 
-impl PendingKeep {
-  fn take(op: &mut Op, direct: bool, sync_direct: bool) -> Self {
-    match mem::replace(op, Op::Nop) {
-      Op::Read { fd, .. }
-      | Op::Write { fd, .. }
-      | Op::Recv { fd, .. }
-      | Op::Send { fd, .. }
-      | Op::Accept { fd, .. }
-      | Op::Connect { fd, .. }
-      | Op::Bind { fd, .. }
-      | Op::Listen { fd, .. }
-      | Op::Shutdown { fd, .. }
-      | Op::Fsync { fd, .. }
-      | Op::Ftruncate { fd, .. } => Self::Resource { _resource: fd },
-      Op::AcceptMulti { fd, .. } => Self::AcceptMulti { _resource: fd },
-      Op::OpenAt { dir_fd, path, .. } => {
-        Self::OpenAt { _dir_fd: dir_fd, _path: path, direct, sync_direct }
-      }
-      Op::UnlinkAt { dir_fd, path, .. } | Op::MkdirAt { dir_fd, path, .. } => {
-        Self::Path { _dir_fd: dir_fd, _path: path }
-      }
-      Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path } => {
-        Self::Rename {
-          _old_dir: old_dir_fd,
-          _old_path: old_path,
-          _new_dir: new_dir_fd,
-          _new_path: new_path,
-        }
-      }
-      Op::Stat { target, .. } => Self::Stat { _target: target },
-      Op::CloseDirect { .. } => Self::CloseDirect,
-      Op::LinkTimeout { .. } => Self::LinkTimeout,
-      Op::Nop | Op::Socket { .. } => Self::None,
-      other => {
-        unreachable!("unexpected op reached io_uring pending table: {other:?}")
-      }
+#[repr(C)]
+struct IoUringBufReg {
+  ring_addr: u64,
+  ring_entries: u32,
+  bgid: u16,
+  flags: u16,
+  resv: [u64; 3],
+}
+
+struct BufRingEntry {
+  group: u16,
+  ptr: NonNull<IoUringBuf>,
+  mmap_len: usize,
+  mask: u16,
+  tail: u16,
+}
+
+impl BufRingEntry {
+  unsafe fn write_slot(&mut self, buf_id: u16, addr: *mut u8, len: u32) {
+    let idx = usize::from(self.tail & self.mask);
+    // SAFETY: `idx <= mask < ring_entries` is within the `mmap`ped buffer ring.
+    let slot = unsafe { self.ptr.as_ptr().add(idx) };
+    // SAFETY: writing `addr`, `len`, `bid` leaves `bufs[0].resv` (`tail`) intact.
+    unsafe {
+      (*slot).addr = addr as usize as u64;
+      (*slot).len = len;
+      (*slot).bid = buf_id;
     }
+    self.tail = self.tail.wrapping_add(1);
+  }
+
+  fn publish_tail(&self) {
+    // SAFETY: `bufs[0].resv` is the shared-memory `io_uring_buf_ring.tail` field.
+    let tail_atom =
+      unsafe { AtomicU16::from_ptr(&raw mut (*self.ptr.as_ptr()).resv) };
+    tail_atom.store(self.tail, Ordering::Release);
   }
 }
 
-/// One request the ring has: what the kernel's completion is matched to.
-#[derive(Debug)]
-struct PendingOp {
-  /// Holds the operation's resources until the kernel reports the request.
-  keep: PendingKeep,
-  lowered: LoweredState,
-}
-
-#[derive(Debug)]
-struct NativeMsgState {
-  iovecs: NativeIovecs,
-  iov_count: usize,
-  addr: Option<(libc::sockaddr_storage, libc::socklen_t)>,
-  from_out: Option<std::ptr::NonNull<crate::backend::op::SocketAddrBuf>>,
+struct MsgScratch {
+  inline_iov: libc::iovec,
+  extra_iovs: Vec<libc::iovec>,
+  storage: Storage,
+  addr_len: SockLen,
+  from_out: Option<*mut Option<NetAddr>>,
   hdr: libc::msghdr,
 }
 
-impl NativeMsgState {
-  fn from_recv(msg: &crate::backend::op::MsgRecv) -> Option<Self> {
-    // SAFETY: `MsgRecv` points at `buf_count` live `MsgBufMut` entries for
-    // the duration of lowering.
-    let iovecs = unsafe { fill_iovecs(msg.bufs, msg.buf_count.get()) }?;
-    let mut state = Self {
-      iovecs,
-      iov_count: msg.buf_count.get(),
-      addr: None,
-      from_out: msg.from,
-      // SAFETY: `libc::msghdr` is a plain C struct and zero is a valid
-      // sentinel initialization before we fill its pointer fields.
-      hdr: unsafe { mem::zeroed() },
-    };
-
-    if msg.from.is_some() {
-      state.addr = Some((
-        // SAFETY: zeroed `sockaddr_storage` is valid scratch storage before a
-        // socket syscall writes an address into it.
-        unsafe { mem::zeroed::<libc::sockaddr_storage>() },
-        mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t,
-      ));
-    }
-
-    Some(state)
-  }
-
-  fn from_send(msg: &crate::backend::op::MsgSend) -> Option<Self> {
-    // SAFETY: `MsgSend` points at `buf_count` live `MsgBuf` entries for the
-    // duration of lowering.
-    let iovecs = unsafe { fill_iovecs(msg.bufs, msg.buf_count.get()) }?;
-    Some(Self {
-      iovecs,
-      iov_count: msg.buf_count.get(),
-      addr: msg.to.map(crate::backend::impls::sockaddr::socket_addr_to_storage),
+impl MsgScratch {
+  fn new_boxed() -> Box<Self> {
+    Box::new(Self {
+      inline_iov: libc::iovec { iov_base: ptr::null_mut(), iov_len: 0 },
+      extra_iovs: Vec::new(),
+      storage: sockaddr::zeroed_storage(),
+      addr_len: 0,
       from_out: None,
-      // SAFETY: `libc::msghdr` is a plain C struct and zero is a valid
-      // sentinel initialization before we fill its pointer fields.
+      // SAFETY: `msghdr` is a plain C struct valid when zeroed.
       hdr: unsafe { mem::zeroed() },
     })
   }
 
-  fn refresh_pointers(&mut self) {
-    self.hdr.msg_iov = self.iovecs.as_mut_ptr();
-    self.hdr.msg_iovlen = self.iov_count as _;
-
-    if let Some((storage, len)) = self.addr.as_mut() {
-      self.hdr.msg_name = (storage as *mut libc::sockaddr_storage).cast();
-      self.hdr.msg_namelen = *len;
+  fn set_iovs<I>(&mut self, iter: I)
+  where
+    I: ExactSizeIterator<Item = libc::iovec>,
+  {
+    let count = iter.len();
+    // SAFETY: `msghdr` is a plain C struct valid when zeroed.
+    self.hdr = unsafe { mem::zeroed() };
+    if count == 0 {
+      return;
+    }
+    if count == 1 {
+      let mut it = iter;
+      if let Some(first) = it.next() {
+        self.inline_iov = first;
+      }
+      self.hdr.msg_iov = &raw mut self.inline_iov;
+      self.hdr.msg_iovlen = 1;
     } else {
-      self.hdr.msg_name = std::ptr::null_mut();
-      self.hdr.msg_namelen = 0;
+      self.extra_iovs.clear();
+      self.extra_iovs.extend(iter);
+      self.hdr.msg_iov = self.extra_iovs.as_mut_ptr();
+      self.hdr.msg_iovlen = count as _;
     }
   }
 }
 
-#[derive(Debug)]
-struct NativeRwState {
-  iovecs: NativeIovecs,
+struct AcceptScratch {
+  storage: Storage,
+  len: SockLen,
+  peer_out: Option<*mut Option<NetAddr>>,
 }
 
-#[derive(Debug)]
-struct ReadDirState {
-  buf: Vec<u8>,
-  filled: usize,
-  cursor: usize,
-  eof: bool,
+struct AddrScratch {
+  storage: Storage,
+  len: SockLen,
 }
 
-impl ReadDirState {
-  fn with_capacity(cap: usize) -> Self {
-    Self { buf: vec![0; cap], filled: 0, cursor: 0, eof: false }
+struct StatxScratch {
+  statx: lio_uring::statx,
+  out: *mut FileStat,
+}
+
+#[allow(dead_code, reason = "pins SQE pointees on the heap until CQE")]
+enum Scratch {
+  None,
+  Iovecs(Box<[libc::iovec]>),
+  Msg(Box<MsgScratch>),
+  Accept(Box<AcceptScratch>),
+  Addr(Box<AddrScratch>),
+  Statx(Box<StatxScratch>),
+  Timespec(Box<KernelTimespec>),
+}
+
+#[allow(clippy::vec_box)]
+#[derive(Default)]
+struct ScratchPool {
+  msg: Vec<Box<MsgScratch>>,
+  accept: Vec<Box<AcceptScratch>>,
+  addr: Vec<Box<AddrScratch>>,
+  statx: Vec<Box<StatxScratch>>,
+  ts: Vec<Box<KernelTimespec>>,
+}
+
+impl ScratchPool {
+  fn take_msg(&mut self) -> Box<MsgScratch> {
+    self.msg.pop().unwrap_or_else(MsgScratch::new_boxed)
   }
 
-  fn ensure_capacity(&mut self, cap: usize) {
-    if self.buf.len() != cap {
-      self.buf.resize(cap, 0);
-      self.filled = 0;
-      self.cursor = 0;
+  fn take_accept(
+    &mut self,
+    peer_out: Option<*mut Option<NetAddr>>,
+  ) -> Box<AcceptScratch> {
+    let mut b = self.accept.pop().unwrap_or_else(|| {
+      Box::new(AcceptScratch {
+        storage: sockaddr::zeroed_storage(),
+        len: 0,
+        peer_out: None,
+      })
+    });
+    b.storage = sockaddr::zeroed_storage();
+    b.len = mem::size_of::<Storage>() as SockLen;
+    b.peer_out = peer_out;
+    b
+  }
+
+  fn take_addr(&mut self, storage: Storage, len: SockLen) -> Box<AddrScratch> {
+    let mut b = self.addr.pop().unwrap_or_else(|| {
+      Box::new(AddrScratch { storage: sockaddr::zeroed_storage(), len: 0 })
+    });
+    b.storage = storage;
+    b.len = len;
+    b
+  }
+
+  fn take_statx(&mut self, out: *mut FileStat) -> Box<StatxScratch> {
+    let mut b = self.statx.pop().unwrap_or_else(|| {
+      Box::new(StatxScratch {
+        // SAFETY: `statx` is plain old data valid when zeroed.
+        statx: unsafe { mem::zeroed() },
+        out: ptr::null_mut(),
+      })
+    });
+    // SAFETY: `statx` is plain old data valid when zeroed.
+    b.statx = unsafe { mem::zeroed() };
+    b.out = out;
+    b
+  }
+
+  fn take_ts(&mut self, duration: Duration) -> Box<KernelTimespec> {
+    let mut b = self
+      .ts
+      .pop()
+      .unwrap_or_else(|| Box::new(KernelTimespec { tv_sec: 0, tv_nsec: 0 }));
+    b.tv_sec = duration.as_secs().min(i64::MAX as u64) as i64;
+    b.tv_nsec = i64::from(duration.subsec_nanos());
+    b
+  }
+
+  fn recycle(&mut self, scratch: Scratch) {
+    const MAX_POOLED: usize = 512;
+    match scratch {
+      Scratch::None | Scratch::Iovecs(_) => {}
+      Scratch::Msg(b) => {
+        if self.msg.len() < MAX_POOLED {
+          self.msg.push(b);
+        }
+      }
+      Scratch::Accept(b) => {
+        if self.accept.len() < MAX_POOLED {
+          self.accept.push(b);
+        }
+      }
+      Scratch::Addr(b) => {
+        if self.addr.len() < MAX_POOLED {
+          self.addr.push(b);
+        }
+      }
+      Scratch::Statx(b) => {
+        if self.statx.len() < MAX_POOLED {
+          self.statx.push(b);
+        }
+      }
+      Scratch::Timespec(b) => {
+        if self.ts.len() < MAX_POOLED {
+          self.ts.push(b);
+        }
+      }
     }
   }
 }
 
-impl NativeRwState {
-  fn from_raws<B: crate::backend::op::ByteSpan>(
-    iovecs: std::ptr::NonNull<B>,
-    iov_count: usize,
-  ) -> Option<Self> {
-    // SAFETY: the op's descriptor array stays live through lowering.
-    let iovecs = unsafe { fill_iovecs(iovecs, iov_count) }?;
-    Some(Self { iovecs })
+struct PendingEntry {
+  creates_os_fd: bool,
+  is_link_timeout: bool,
+  is_multishot: bool,
+  scratch: Scratch,
+}
+
+impl PendingEntry {
+  const fn plain() -> Self {
+    Self {
+      creates_os_fd: false,
+      is_link_timeout: false,
+      is_multishot: false,
+      scratch: Scratch::None,
+    }
+  }
+
+  const fn os_fd(creates_os_fd: bool, scratch: Scratch) -> Self {
+    Self { creates_os_fd, is_link_timeout: false, is_multishot: false, scratch }
+  }
+
+  const fn with_scratch(scratch: Scratch) -> Self {
+    Self {
+      creates_os_fd: false,
+      is_link_timeout: false,
+      is_multishot: false,
+      scratch,
+    }
+  }
+
+  fn finalize(&mut self, res: i32) {
+    if res < 0 {
+      return;
+    }
+    match &self.scratch {
+      Scratch::Statx(st) => {
+        // SAFETY: `st.out` points to live operation-owned `FileStat` storage.
+        unsafe { *st.out = file_stat_from_statx(&st.statx) };
+      }
+      Scratch::Accept(acc) => {
+        if let Some(out) = acc.peer_out
+          && acc.len > 0
+          && let Ok(addr) = net_addr_from_storage(&acc.storage, acc.len)
+        {
+          // SAFETY: `out` points to live operation-owned peer address storage.
+          unsafe { *out = Some(addr) };
+        }
+      }
+      Scratch::Msg(msg) => {
+        if let Some(out) = msg.from_out
+          && msg.hdr.msg_namelen > 0
+          && let Ok(addr) =
+            net_addr_from_storage(&msg.storage, msg.hdr.msg_namelen)
+        {
+          // SAFETY: `out` points to live operation-owned sender address storage.
+          unsafe { *out = Some(addr) };
+        }
+      }
+      _ => {}
+    }
   }
 }
 
-#[derive(Debug)]
-enum NativeSocketKind {
-  Accept {
-    out: std::ptr::NonNull<crate::backend::op::SocketAddrBuf>,
-  },
-  /// Address input for `bind`/`connect`; nothing to write back.
-  Addr,
-}
-
-#[derive(Debug)]
-struct NativeSocketState {
-  storage: libc::sockaddr_storage,
-  len: libc::socklen_t,
-  kind: NativeSocketKind,
-}
-
-/// What `statx` reported, as a [`FileStat`](crate::backend::op::FileStat).
 #[allow(
   clippy::unnecessary_cast,
-  reason = "dev_t from libc::makedev is u64 on 64-bit Linux and may differ on other ABIs"
+  reason = "dev_t from libc::makedev varies across Linux ABIs"
 )]
-fn file_stat_from_statx(
-  statx: &lio_uring::statx,
-) -> crate::backend::op::FileStat {
+fn file_stat_from_statx(statx: &lio_uring::statx) -> FileStat {
   let mask = statx.stx_mask;
-  crate::backend::op::FileStat {
+  FileStat {
     file_type: file_type_from_mode(statx.stx_mode as u32),
     size: statx.stx_size,
     permissions: (statx.stx_mode as u32) & 0o7777,
@@ -319,888 +366,1129 @@ fn file_stat_from_statx(
   }
 }
 
-impl NativeSocketState {
-  fn from_accept(
-    out: std::ptr::NonNull<crate::backend::op::SocketAddrBuf>,
-  ) -> Self {
-    Self {
-      // SAFETY: zeroed `sockaddr_storage` is valid scratch storage before
-      // `accept` writes the peer address into it.
-      storage: unsafe { mem::zeroed() },
-      len: mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t,
-      kind: NativeSocketKind::Accept { out },
-    }
-  }
-
-  fn from_addr(addr: &crate::backend::op::SocketAddrBuf) -> io::Result<Self> {
-    let (storage, len) =
-      crate::backend::impls::sockaddr::socket_addr_buf_to_storage(addr)?;
-    Ok(Self { storage, len, kind: NativeSocketKind::Addr })
-  }
+struct ReadDirState {
+  buf: Vec<u8>,
+  filled: usize,
+  cursor: usize,
+  eof: bool,
 }
 
-#[derive(Debug)]
-struct NativeStatxState {
-  statx: lio_uring::statx,
-  out: NonNull<FileStat>,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum LoweredState {
-  Plain,
-  SingleRw {
-    ptr: *mut u8,
-    len: u32,
-  },
-  SingleMsg {
-    ptr: NonNull<u8>,
-    len: u32,
-  },
-  Rw(NonNull<NativeRwState>),
-  Msg(NonNull<NativeMsgState>),
-  Socket(NonNull<NativeSocketState>),
-  /// Performed on this thread: see `stat_here`.
-  Stat,
-  /// Ring-submitted `IORING_OP_STATX` (for fixed fds or linked chains).
-  Statx(NonNull<NativeStatxState>),
-  /// Ring-submitted `IORING_OP_LINK_TIMEOUT` timespec in the step arena.
-  LinkTimeout(NonNull<KernelTimespec>),
-  /// Read in place: a `CString` keeps its bytes where they are when it
-  /// moves, and the operation that holds it is kept until the kernel
-  /// reports the request.
-  Path,
-}
-
-impl LoweredState {
-  fn lower_rw_in<B: crate::backend::op::ByteSpan>(
-    iovecs: NonNull<B>,
-    iov_count: usize,
-    arena: &mut Arena,
-    single_rw: bool,
-  ) -> io::Result<Self> {
-    if single_rw && iov_count == 1 {
-      // SAFETY: validated single buffer descriptor stays live until completion.
-      let buf = unsafe { iovecs.as_ref() };
-      if buf.bytes_len() <= u32::MAX as usize {
-        return Ok(Self::SingleRw {
-          ptr: buf.bytes_ptr(),
-          len: buf.bytes_len() as u32,
-        });
-      }
-    }
-    let state = NativeRwState::from_raws(iovecs, iov_count)
-      .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    Ok(Self::Rw(NonNull::from(arena.alloc(state))))
+impl ReadDirState {
+  fn with_capacity(cap: usize) -> Self {
+    Self { buf: vec![0; cap.max(256)], filled: 0, cursor: 0, eof: false }
   }
 
-  fn lower_in(
-    op: &Op,
-    hints: SubmitHints,
-    arena: &mut Arena,
-    single_socket: bool,
-    single_rw: bool,
-  ) -> io::Result<Self> {
-    Ok(match op {
-      Op::Read { iovecs, iov_count, .. } => {
-        Self::lower_rw_in(*iovecs, *iov_count, arena, single_rw)?
-      }
-      Op::Write { iovecs, iov_count, .. } => {
-        Self::lower_rw_in(*iovecs, *iov_count, arena, single_rw)?
-      }
-      Op::Recv { msg, .. } => {
-        // The non-vectored opcode needs no native msghdr or iovec storage.
-        // SAFETY: validated message descriptors remain live until completion.
-        if single_socket
-          && msg.buf_count.get() == 1
-          && msg.from.is_none()
-          && unsafe { msg.bufs.as_ref() }.len <= u32::MAX as usize
-        {
-          let buf = unsafe { msg.bufs.as_ref() };
-          return Ok(Self::SingleMsg { ptr: buf.ptr, len: buf.len as u32 });
-        }
-        let state = NativeMsgState::from_recv(msg)
-          .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-        Self::Msg(NonNull::from(arena.alloc(state)))
-      }
-      Op::Send { msg, .. } => {
-        // Keep addressed and oversized messages on the general sendmsg path.
-        // SAFETY: validated message descriptors remain live until completion.
-        if single_socket
-          && msg.buf_count.get() == 1
-          && msg.to.is_none()
-          && unsafe { msg.bufs.as_ref() }.len <= u32::MAX as usize
-        {
-          let buf = unsafe { msg.bufs.as_ref() };
-          return Ok(Self::SingleMsg { ptr: buf.ptr, len: buf.len as u32 });
-        }
-        let state = NativeMsgState::from_send(msg)
-          .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-        Self::Msg(NonNull::from(arena.alloc(state)))
-      }
-      Op::Accept { addr, .. } => Self::Socket(NonNull::from(
-        arena.alloc(NativeSocketState::from_accept(*addr)),
-      )),
-      // The kernel copies the address at submission time, so it has to live
-      // in the arena rather than on the stack of `create_entry`.
-      Op::Connect { addr, .. } | Op::Bind { addr, .. } => Self::Socket(
-        NonNull::from(arena.alloc(NativeSocketState::from_addr(addr)?)),
-      ),
-      Op::Stat { out, .. } => {
-        if hints.is_plain() {
-          Self::Stat
-        } else {
-          // SAFETY: zeroed `statx` is valid scratch storage before kernel writes it.
-          let state =
-            NativeStatxState { statx: unsafe { mem::zeroed() }, out: *out };
-          Self::Statx(NonNull::from(arena.alloc(state)))
-        }
-      }
-      Op::LinkTimeout { duration } => {
-        let ts = KernelTimespec {
-          tv_sec: duration.as_secs().min(i64::MAX as u64) as i64,
-          tv_nsec: i64::from(duration.subsec_nanos()),
-        };
-        Self::LinkTimeout(NonNull::from(arena.alloc(ts)))
-      }
-      Op::OpenAt { .. }
-      | Op::UnlinkAt { .. }
-      | Op::MkdirAt { .. }
-      | Op::RenameAt { .. }
-      | Op::LinkAt { .. } => Self::Path,
-      _ => Self::Plain,
-    })
-  }
-
-  fn create_entry(self, op: &Op, hints: SubmitHints) -> Entry {
-    match self {
-      Self::Plain => IoUring::create_plain_entry(op, hints),
-      Self::SingleRw { ptr, len } => match op {
-        // `ReadFlags` has no flags yet, so there are none to apply.
-        Op::Read { fd, offset, .. } => {
-          Read::new(IoUring::sqe_fd(fd, hints), ptr, len)
-            .offset(IoUring::io_offset(*offset))
-            .build()
-        }
-        Op::Write { fd, offset, flags, .. } => {
-          Write::new(IoUring::sqe_fd(fd, hints), ptr.cast_const(), len)
-            .offset(IoUring::io_offset(*offset))
-            .rw_flags(crate::backend::native::write_flags(*flags))
-            .build()
-        }
-        _ => unreachable!("single rw requires read/write op"),
-      },
-      Self::SingleMsg { ptr, len } => match op {
-        Op::Recv { fd, flags, .. } => {
-          Recv::new(IoUring::sqe_fd(fd, hints), ptr.as_ptr(), len)
-            .flags(crate::backend::native::recv_flags(*flags))
-            .build()
-        }
-        Op::Send { fd, flags, .. } => {
-          Send::new(IoUring::sqe_fd(fd, hints), ptr.as_ptr(), len)
-            .flags(IoUring::send_sqe_flags(*flags, hints))
-            .build()
-        }
-        _ => unreachable!("single message requires send/recv op"),
-      },
-      Self::Rw(state) => {
-        // SAFETY: `state` points into the bump arena backing this lowered op
-        // and remains valid until submission finishes.
-        IoUring::create_rw_entry(op, hints, unsafe { state.as_ref() })
-      }
-      Self::Msg(state) => {
-        // SAFETY: `state` points into the bump arena backing this lowered op
-        // and remains valid until submission finishes.
-        IoUring::create_msg_entry(op, hints, unsafe { state.as_ref() })
-      }
-      Self::Socket(state) => {
-        // SAFETY: `state` points into the bump arena backing this lowered op
-        // and remains valid until submission finishes.
-        IoUring::create_socket_entry(op, hints, unsafe { state.as_ref() })
-      }
-      Self::Stat => {
-        unreachable!(
-          "a plain stat is performed on this thread, not on the ring"
-        )
-      }
-      Self::Statx(mut state) => {
-        let Op::Stat { target, .. } = op else {
-          unreachable!("statx requires stat op");
-        };
-        let (dir_fd, path, flags) = match target {
-          StatTarget::Path { dir_fd, path, follow_symlinks } => {
-            let flags =
-              if *follow_symlinks { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-            (IoUring::sqe_fd(dir_fd, hints), path.as_ptr(), flags)
-          }
-          StatTarget::Fd { fd } => {
-            (IoUring::sqe_fd(fd, hints), c"".as_ptr(), libc::AT_EMPTY_PATH)
-          }
-        };
-        // SAFETY: `state` lives in the step arena until the op completes.
-        let statx_ptr = unsafe { &raw mut state.as_mut().statx };
-        Statx::new(dir_fd, path, statx_ptr)
-          .flags(flags)
-          .mask(STATX_BASIC_STATS)
-          .build()
-      }
-      Self::LinkTimeout(ts) => LinkTimeout::new(ts.as_ptr()).build(),
-      Self::Path => IoUring::create_path_entry(op, hints),
-    }
-  }
-
-  fn finalize(self, result: i32) {
-    if result < 0 {
-      return;
-    }
-    match self {
-      Self::Statx(state) => {
-        // SAFETY: `state` points to the completed `statx` buffer in the arena,
-        // and `state.out` is caller-provided writable storage.
-        let state = unsafe { state.as_ref() };
-        unsafe { *state.out.as_ptr() = file_stat_from_statx(&state.statx) };
-      }
-      Self::Socket(state) => {
-        // SAFETY: `state` points to the still-live lowered socket state for
-        // this completion.
-        let state = unsafe { state.as_ref() };
-        let NativeSocketKind::Accept { out } = state.kind else {
-          return;
-        };
-        if let Ok(addr) =
-          crate::backend::impls::sockaddr::socket_addr_buf_from_storage(
-            &state.storage,
-            state.len,
-          )
-        {
-          // SAFETY: `out` is caller-provided writable output storage that
-          // remains valid until completion processing.
-          unsafe {
-            *out.as_ptr() = addr;
-          }
-        }
-      }
-      Self::Msg(state) => {
-        let state = unsafe { state.as_ref() };
-        if let (Some(out), Some((storage, len))) =
-          (state.from_out, state.addr.as_ref())
-          && let Ok(addr) =
-            crate::backend::impls::sockaddr::socket_addr_buf_from_storage(
-              storage, *len,
-            )
-        {
-          unsafe {
-            *out.as_ptr() = addr;
-          }
-        }
-      }
-      _ => {}
-    }
-  }
-
-  fn prepare(self) {
-    if let Self::Msg(mut state) = self {
-      // SAFETY: `state` points into the bump arena backing this lowered op and
-      // is uniquely borrowed during preparation.
-      unsafe { state.as_mut() }.refresh_pointers();
+  fn ensure_capacity(&mut self, cap: usize) {
+    let want = cap.max(256);
+    if self.buf.len() < want {
+      self.buf.resize(want, 0);
     }
   }
 }
 
-/// Ring-local registered fixed-file table partitioned into:
-/// - `[0 .. alloc_count)`: kernel-managed `IORING_FILE_INDEX_ALLOC` range
-///   (`AcceptMulti`).
-/// - `[alloc_count .. total)`: caller-managed pool (`DirectResource`,
-///   `cx.chain()`).
-///
-/// Keeping the kernel-allocated range at the bottom prevents Linux's
-/// `io_file_bitmap_set` `alloc_hint = slot + 1` update (on explicit installs
-/// in `[alloc_count .. total)`) from colliding with caller-managed slots:
-/// `alloc_hint >= file_alloc_end` wraps cleanly back to `0`.
-#[derive(Default)]
-struct FixedFiles {
-  enabled: bool,
-  alloc_range_enabled: bool,
-  alloc_count: u32,
-  total: u32,
-  free_slots: Vec<u32>,
-  pending_closes: Vec<u32>,
+struct RingProbe {
+  single_rw: bool,
+  single_socket: bool,
+  ftruncate_ok: bool,
+  socket_ok: bool,
+  bind_listen_ok: bool,
+  link_timeout_ok: bool,
+  accept_multi_ok: bool,
+  recv_multi_ok: bool,
+  fixed_files: u32,
+  alloc_range_ok: bool,
 }
 
-impl FixedFiles {
-  fn init(&mut self, ring: &mut LioUring, cap: usize) {
-    self.enabled = false;
-    self.alloc_range_enabled = false;
-    self.alloc_count = 0;
-    self.total = 0;
-    self.free_slots.clear();
-    self.pending_closes.clear();
-
-    let half = cap.clamp(256, 16_384);
-    let total = half * 2;
-    let empty = vec![-1i32; total];
-    if ring.register_files(&empty).is_ok() {
-      self.enabled = true;
-      self.alloc_count = half as u32;
-      self.total = total as u32;
-      self.free_slots = (self.alloc_count..self.total).rev().collect();
-      self.pending_closes = Vec::with_capacity(total);
-      self.alloc_range_enabled =
-        ring.register_file_alloc_range(0, self.alloc_count).is_ok();
-    }
-  }
-
-  #[inline]
-  fn alloc(&mut self) -> Option<u32> {
-    self.free_slots.pop()
-  }
-
-  #[inline]
-  fn release(&mut self, slot: u32) {
-    if self.enabled {
-      assert!(slot < self.total);
-      if slot >= self.alloc_count {
-        self.free_slots.push(slot);
-      }
-    }
-  }
-
-  fn push_close(
-    &self,
-    ring: &mut LioUring,
-    needs_submit: &mut bool,
-    slot: u32,
-  ) -> bool {
-    assert!(self.enabled);
-    assert!(slot < self.total);
-    if ring.sq_space_left() == 0 {
-      if ring.submit().is_err() {
-        return false;
-      }
-      *needs_submit = false;
-    }
-    let entry = Close::new(0).file_index(Some(slot)).build();
-    let user_data = direct_close_user_data(slot);
-    // SAFETY: a direct close references no user memory.
-    if unsafe { ring.push(entry, user_data) }.is_ok() {
-      *needs_submit = true;
-      true
-    } else {
-      false
-    }
-  }
-
-  fn flush_closes(&mut self, ring: &mut LioUring, needs_submit: &mut bool) {
-    if !self.enabled || self.pending_closes.is_empty() {
-      return;
-    }
-    let limit = self.pending_closes.len();
-    for _ in 0..limit {
-      let Some(slot) = self.pending_closes.pop() else {
-        break;
-      };
-      if !self.push_close(ring, needs_submit, slot) {
-        self.pending_closes.push(slot);
-        break;
-      }
-    }
-  }
-
-  fn schedule_close(
-    &mut self,
-    ring: &mut LioUring,
-    needs_submit: &mut bool,
-    slot: u32,
-  ) {
-    if !self.enabled {
-      return;
-    }
-    assert!(slot < self.total);
-    self.flush_closes(ring, needs_submit);
-    if !self.pending_closes.is_empty()
-      || !self.push_close(ring, needs_submit, slot)
-    {
-      assert!(self.pending_closes.len() < self.total as usize);
-      self.pending_closes.push(slot);
-    }
-  }
-}
+type BuiltEntry = (OpId, (Entry, SqeFlags, PendingEntry));
 
 #[derive(Default)]
 pub struct IoUring {
   ring: Option<LioUring>,
-  needs_submit: bool,
-  single_socket: bool,
-  single_rw: bool,
-  ftruncate_supported: bool,
-  send_waitall_supported: bool,
+  caps: Caps,
   deferred_completions: bool,
-  /// Ring-local fixed-file slot allocator and kernel alloc range.
-  fixed: FixedFiles,
-  /// The requests the ring has, by the key that is their `user_data`.
-  pending: PerOp<PendingOp>,
-  /// Which operations are worth trying on this thread: see `try_here`.
-  tries: Tries,
-}
-
-/// The longest run of operations of one kind that `TryGate` sends straight
-/// to the ring: 1 in 65 is still tried while the tries keep failing.
-const TRY_BACKOFF_MAX: u16 = 64;
-
-/// Whether the next direct try of one kind is worth making.
-///
-/// A try that fails is not free. Besides its system call, a read that finds
-/// none of its data cached starts the kernel's readahead for it, one file at
-/// a time, and the read the ring makes next finds part of that data already
-/// on its way. Reading many files the page cache does not hold, nearly every
-/// try fails, and the files reach the disk in more, smaller requests: a
-/// search through a cold source tree took about 30% longer, with 45% more
-/// disk requests for the same bytes, than with no tries at all.
-///
-/// So tries back off as they fail. After the n-th failure in a row the next
-/// 2^(n-1) operations of the kind, up to `TRY_BACKOFF_MAX`, go straight to
-/// the ring; then one is tried again. A try that succeeds ends the backoff.
-#[derive(Debug, Default)]
-struct TryGate {
-  /// How many more operations go straight to the ring.
-  skip: u16,
-  /// How many went at the last failure.
-  backoff: u16,
-}
-
-impl TryGate {
-  /// Whether to try the next operation, or send it straight to the ring.
-  fn admit(&mut self) -> bool {
-    let Some(skip) = self.skip.checked_sub(1) else {
-      return true;
-    };
-    self.skip = skip;
-    false
-  }
-
-  /// How the try that was admitted went.
-  fn record(&mut self, succeeded: bool) {
-    if succeeded {
-      self.backoff = 0;
-    } else {
-      self.backoff = self.backoff.saturating_mul(2).clamp(1, TRY_BACKOFF_MAX);
-      self.skip = self.backoff;
-    }
-  }
-}
-
-/// Which reads are worth trying on this thread.
-///
-/// A file whose open the kernel's path cache could not serve was not looked
-/// at lately, so its data is almost never cached either: its first read is
-/// not tried (`ColdFiles`). That says nothing about the files around it,
-/// which a backoff over all reads would hold back too when cached and cold
-/// files are mixed. Opens are always tried, so that each one says which it
-/// is: a failed open costs a system call, and starts no I/O.
-///
-/// What the opens do not tell, a `TryGate` learns: a file whose path is
-/// cached and whose data is not, as after the kernel drops only page cache.
-/// The read that starts a file is kept apart from the reads that go on from
-/// within it. When files are cold the first fails and the rest mostly do
-/// not, as the first one's readahead brought them in: sharing a gate, the
-/// reads that succeed would keep ending the backoff of those that fail.
-/// Writes and sends are always tried: they rarely fail.
-#[derive(Debug, Default)]
-struct Tries {
-  /// Reads at offset 0.
-  file_starts: TryGate,
-  /// Reads at any other offset. A read at the file position is not tried.
-  reads: TryGate,
-  /// Positional writes. A write at the file position is not tried.
-  writes: TryGate,
-  direct_opens: TryGate,
-  pending_sync_direct_opens: u32,
-  submitted_sync_direct_open: bool,
-  /// Files opened through the ring, until their first read.
-  cold: ColdFiles,
-}
-
-impl Tries {
-  /// Makes `attempt`, the try of `op`, if it is worth making, and returns
-  /// its result. `None` when it was not made, or failed.
-  fn make(
-    &mut self,
-    op: &Op,
-    attempt: impl FnOnce() -> Option<isize>,
-  ) -> Option<isize> {
-    let gate = match op {
-      Op::Read { fd, offset: Some(offset), .. } => {
-        if self.cold.take(fd.as_raw_fd()) {
-          return None;
-        }
-        if *offset == 0 { &mut self.file_starts } else { &mut self.reads }
-      }
-      Op::Write { offset: Some(_), .. } => &mut self.writes,
-      Op::OpenAt { .. } => {
-        let opened = attempt();
-        if let Some(fd) = opened {
-          self.opened(fd, false);
-        }
-        return opened;
-      }
-      _ => return attempt(),
-    };
-    if !gate.admit() {
-      return None;
-    }
-    let result = attempt();
-    gate.record(result.is_some());
-    result
-  }
-
-  /// An open finished with `result`: through the ring when `cold`, which
-  /// is when the kernel's path cache could not serve its try.
-  fn opened(&mut self, result: isize, cold: bool) {
-    self.cold.set(result, cold);
-  }
-
-  fn open_async_flag(&mut self, op: &Op, hints: SubmitHints) -> (bool, bool) {
-    if !matches!(op, Op::OpenAt { .. }) {
-      return (false, false);
-    }
-    if hints.is_plain() {
-      return (true, false);
-    }
-    if self.direct_opens.backoff > 0 && self.pending_sync_direct_opens > 0 {
-      return (true, false);
-    }
-    if self.direct_opens.admit() { (false, true) } else { (true, false) }
-  }
-
-  fn start_sync_direct_open(&mut self) {
-    self.pending_sync_direct_opens += 1;
-    self.submitted_sync_direct_open = true;
-  }
-
-  fn finish_sync_direct_open(&mut self) {
-    assert!(self.pending_sync_direct_opens > 0);
-    self.pending_sync_direct_opens -= 1;
-  }
-
-  fn record_direct_open_batch(&mut self) {
-    if self.submitted_sync_direct_open {
-      self.submitted_sync_direct_open = false;
-      self.direct_opens.record(self.pending_sync_direct_opens == 0);
-    }
-  }
-}
-
-/// The descriptors of files opened through the ring that have not been read
-/// since, one bit for each descriptor number.
-///
-/// Every open the backend makes sets or clears the bit of the number it
-/// returns, so a number the kernel hands out again is not taken for the file
-/// that had it before. A descriptor made some other way (a socket, one taken
-/// from outside lio) may find a bit left from a file that was closed without
-/// being read: its first positional read then goes to the ring untried,
-/// which is slower but no less correct.
-#[derive(Debug, Default)]
-struct ColdFiles {
-  words: Vec<u64>,
-}
-
-impl ColdFiles {
-  /// Where `fd`'s bit is: a word and the bit in it. `None` for a value that
-  /// is no descriptor.
-  fn place(fd: impl TryInto<usize>) -> Option<(usize, u64)> {
-    let fd = fd.try_into().ok()?;
-    Some((fd / 64, 1 << (fd % 64)))
-  }
-
-  /// Marks `fd` cold, or not.
-  fn set(&mut self, fd: isize, cold: bool) {
-    let Some((word, bit)) = Self::place(fd) else {
-      return;
-    };
-    if cold && word >= self.words.len() {
-      self.words.resize(word + 1, 0);
-    }
-    let Some(word) = self.words.get_mut(word) else {
-      return;
-    };
-    if cold {
-      *word |= bit;
-    } else {
-      *word &= !bit;
-    }
-  }
-
-  /// Whether `fd` was marked cold; it no longer is.
-  fn take(&mut self, fd: std::os::fd::RawFd) -> bool {
-    let Some((word, bit)) = Self::place(fd) else {
-      return false;
-    };
-    let Some(word) = self.words.get_mut(word) else {
-      return false;
-    };
-    let cold = *word & bit != 0;
-    *word &= !bit;
-    cold
-  }
-}
-
-impl Drop for IoUring {
-  fn drop(&mut self) {
-    self.drain_in_flight();
-  }
+  single_rw: bool,
+  single_socket: bool,
+  ftruncate_supported: bool,
+  socket_supported: bool,
+  bind_listen_supported: bool,
+  alloc_range_enabled: bool,
+  needs_submit: bool,
+  immediate_ready: bool,
+  pending: Vec<Option<PendingEntry>>,
+  pending_count: usize,
+  scratch_pool: ScratchPool,
+  built_run: Vec<BuiltEntry>,
+  buf_rings: Vec<BufRingEntry>,
 }
 
 impl IoUring {
-  /// Create a backend optimized for batches of asynchronous completions.
-  ///
-  /// Completion work runs when the thread-local driver checks the ring rather
-  /// than interrupting submissions. This can help high-depth file I/O, but
-  /// may hurt small socket batches; [`Self::new`] retains the kernel default.
-  /// Nonblocking waits still make progress. Kernels older than Linux 6.1 fall
-  /// back to the default behavior. No polling thread or busy-wait is enabled.
-  ///
-  /// ```
-  /// use lio::{Lio, backend::impls::IoUring};
-  /// let lio = Lio::new_with_backend(IoUring::with_deferred_completions(), 256)?;
-  /// # Ok::<(), std::io::Error>(())
-  /// ```
-  ///
-  /// The backend cannot be transferred to another thread:
-  /// ```compile_fail
-  /// use lio::backend::impls::IoUring;
-  /// let backend = IoUring::with_deferred_completions();
-  /// std::thread::spawn(move || drop(backend));
-  /// ```
+  pub fn new() -> Self {
+    Self::default()
+  }
+
   pub fn with_deferred_completions() -> Self {
     let mut backend = Self::default();
     backend.deferred_completions = true;
     backend
   }
 
-  fn create_ring_with_params(
-    params: lio_uring::Params,
-    mut initialize: impl FnMut(lio_uring::Params) -> Result<LioUring, Errno>,
-  ) -> io::Result<LioUring> {
-    let fallback =
-      lio_uring::Params { sq_entries: params.sq_entries, ..Default::default() };
-    let ring = initialize(params).or_else(|err| {
-      // Old kernels reject unsupported setup flags. Preserve their original
-      // behavior, but do not mask resource/permission failures with retries.
-      if err.raw() == libc::EINVAL { initialize(fallback) } else { Err(err) }
-    })?;
-    Ok(ring)
+  fn ring_mut(&mut self) -> &mut LioUring {
+    self.ring.as_mut().unwrap_or_else(|| {
+      panic!("IoUring::init must be called before operations")
+    })
   }
 
-  #[cfg(test)]
-  fn create_ring_with(
-    cap: u32,
-    initialize: impl FnMut(lio_uring::Params) -> Result<LioUring, Errno>,
-  ) -> io::Result<LioUring> {
-    let params = lio_uring::Params { sq_entries: cap, ..Default::default() }
-      .deferred_taskrun();
-    Self::create_ring_with_params(params, initialize)
-  }
-
-  unsafe fn drop_read_dir_state(state: *mut ()) {
-    if !state.is_null() {
-      // SAFETY: `state` was allocated with `Box::into_raw` for `ReadDirState`
-      // and is owned by the corresponding `ReadDirBuf` opaque slot.
-      unsafe {
-        drop(Box::from_raw(state.cast::<ReadDirState>()));
-      }
+  fn set_pending(&mut self, id: OpId, entry: PendingEntry) {
+    let idx = id.0 as usize;
+    if idx >= self.pending.len() {
+      self.pending.resize_with(idx + 1, || None);
     }
-  }
-
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  /// Cancels every operation still in the kernel and waits for their
-  /// completions. Closing the ring alone does not wait: a request running on
-  /// an io-wq worker (blocking file or pipe I/O) could still write into op
-  /// memory after its owner freed it.
-  ///
-  /// The driver has done this already, through `cancel` and `wait`, before
-  /// it drops a backend. This is for a backend dropped on its own.
-  fn drain_in_flight(&mut self) {
-    if self.ring.is_none() || self.pending.is_empty() {
-      return;
+    if self.pending[idx].replace(entry).is_none() {
+      self.pending_count += 1;
     }
-    let keys: Vec<OpKey> = self.pending.keys().collect();
-    for key in keys {
-      let ring = self.ring();
-      if ring.sq_space_left() == 0 && ring.submit().is_err() {
-        break;
-      }
-      let entry = AsyncCancel::new(key.as_u64()).build();
-      // SAFETY: a cancellation request references no memory.
-      if unsafe { ring.push(entry, CANCEL_USER_DATA) }.is_err() {
-        break;
-      }
-    }
-
-    let deadline = Instant::now() + DRAIN_GRACE;
-    // Bounded by `DRAIN_GRACE`: no pass waits past the deadline, and the
-    // first pass after it stops.
-    while !self.pending.is_empty() {
-      let remaining = deadline.saturating_duration_since(Instant::now());
-      if remaining.is_zero() || self.ring().submit().is_err() {
-        break;
-      }
-      match self.ring().wait_timeout(remaining.min(Duration::from_millis(100)))
-      {
-        Ok(Some(completion)) => self.reap(
-          completion.user_data(),
-          completion.result(),
-          completion.has_more(),
-          None,
-        ),
-        Ok(None) => continue,
-        Err(_) => break,
-      }
-      // Bounded by the requests in flight: each pass takes one completion,
-      // and nothing is submitted until it stops.
-      while let Ok(Some(completion)) = self.ring().try_wait() {
-        self.reap(
-          completion.user_data(),
-          completion.result(),
-          completion.has_more(),
-          None,
-        );
-      }
-    }
-
-    if !self.pending.is_empty() {
-      // Some request outlived the grace period. Keep the state it points
-      // into alive rather than free it under the kernel.
-      mem::forget(mem::take(&mut self.pending));
-    }
-  }
-
-  /// Takes one completion of the ring. `done` is `None` when the backend is
-  /// being dropped: nobody is left to report to.
-  #[inline]
-  fn reap(
-    &mut self,
-    user_data: u64,
-    result: i32,
-    has_more: bool,
-    done: Option<&mut Done<'_>>,
-  ) {
-    Self::reap_in(
-      &mut self.pending,
-      &mut self.tries,
-      &mut self.fixed,
-      user_data,
-      result,
-      has_more,
-      done,
-    );
-  }
-
-  /// [`reap`](Self::reap), with the ring borrowed elsewhere.
-  #[inline]
-  fn reap_in(
-    pending: &mut PerOp<PendingOp>,
-    tries: &mut Tries,
-    fixed: &mut FixedFiles,
-    user_data: u64,
-    result: i32,
-    has_more: bool,
-    done: Option<&mut Done<'_>>,
-  ) {
-    if user_data == CANCEL_USER_DATA {
-      // The cancelled operation reports through its own completion.
-      return;
-    }
-    if let Some(slot) = decode_direct_close_user_data(user_data) {
-      fixed.release(slot);
-      return;
-    }
-    let key = OpKey::from_u64(user_data);
-    if has_more {
-      if !pending.contains(key) {
-        return;
-      }
-      if let Some(done) = done {
-        // SAFETY: multishot operation stays in flight; `result` is the
-        // kernel's intermediate completion value.
-        unsafe { done.more(key, result as isize) };
-      }
-      return;
-    }
-    let Some(pending) = pending.take(key) else {
-      return;
-    };
-    pending.lowered.finalize(result);
-    if let PendingKeep::OpenAt { direct, sync_direct, .. } = &pending.keep {
-      if !*direct {
-        tries.opened(result as isize, true);
-      }
-      if *sync_direct {
-        tries.finish_sync_direct_open();
-      }
-    }
-    let Some(done) = done else {
-      return;
-    };
-    // SAFETY: this is the request's own completion, so the kernel is done
-    // with its memory, and the result is the kernel's. The kernel reports
-    // a request it stopped with `ECANCELED`, and nothing else that way.
-    // For `IORING_OP_LINK_TIMEOUT`, `-ETIME` means the timeout expired, which
-    // normalizes to `0` (`Ok(())`) so upper layers never inspect Linux errnos.
-    unsafe {
-      if matches!(pending.keep, PendingKeep::LinkTimeout)
-        && result == -libc::ETIME
-      {
-        done.complete(key, 0)
-      } else if result == -libc::ECANCELED
-        || (matches!(pending.keep, PendingKeep::AcceptMulti { .. })
-          && result == -libc::ENOBUFS)
-      {
-        done.cancelled(key, result as isize)
-      } else {
-        done.complete(key, result as isize)
-      }
-    }
-  }
-
-  /// Reports an operation that never reached the ring: it was performed on
-  /// this thread. `result` is that syscall's, or the error that kept the
-  /// request off the ring.
-  fn finish_here(done: &mut Done<'_>, key: OpKey, result: isize) {
-    // SAFETY: the kernel never saw this request, so nothing but this thread
-    // has its addresses, and this thread is done with them. The result is
-    // the immediate syscall's own, or an error, which claims nothing.
-    unsafe { done.complete(key, result) }
   }
 
   #[inline]
-  fn ring(&mut self) -> &mut LioUring {
-    let Some(ring) = self.ring.as_mut() else {
-      panic!("IoUring not initialized: the driver calls init first");
-    };
-    ring
-  }
-
-  #[inline]
-  /// The SQE offset for a read or write: io_uring takes `-1` (all bits set)
-  /// as the current file position. `validate_op` has rejected offsets past
-  /// `FILE_OFFSET_MAX`, so an absolute offset never reaches that value.
   fn io_offset(offset: Option<u64>) -> u64 {
     offset.unwrap_or(u64::MAX)
   }
 
+  #[inline]
+  fn sqe_target(target: OpTarget) -> (RawFd, SqeFlags) {
+    match target {
+      OpTarget::Os(raw) => (to_raw_fd(raw), SqeFlags::NONE),
+      OpTarget::Fixed(slot) => (slot.as_raw() as RawFd, SqeFlags::FIXED_FILE),
+    }
+  }
+
+  #[inline]
+  fn link_flags(link: Link) -> SqeFlags {
+    match link {
+      Link::None => SqeFlags::NONE,
+      Link::Soft => SqeFlags::IO_LINK,
+      Link::Hard => SqeFlags::IO_LINK | SqeFlags::IO_HARDLINK,
+    }
+  }
+
+  // `IORING_OP_STATX` rejects `IOSQE_FIXED_FILE` (`EBADF`), so `STAT` stays out.
+  fn base_chain_mask() -> OpMask {
+    OpMask::NOP
+      | OpMask::READ
+      | OpMask::WRITE
+      | OpMask::FSYNC
+      | OpMask::CONNECT
+      | OpMask::ACCEPT
+      | OpMask::RECV
+      | OpMask::SEND
+      | OpMask::SHUTDOWN
+      | OpMask::OPEN_AT
+      | OpMask::MKDIR_AT
+      | OpMask::UNLINK_AT
+      | OpMask::RENAME_AT
+      | OpMask::LINK_AT
+  }
+
+  // Linux `io_uring/fs.c` omits `REQ_F_FAIL` on failed path ops, breaking `IO_LINK`.
+  fn hard_only_chain_mask() -> OpMask {
+    OpMask::MKDIR_AT | OpMask::UNLINK_AT | OpMask::RENAME_AT | OpMask::LINK_AT
+  }
+
+  fn probe_and_register(&mut self, cap: usize) {
+    let sq_cap = cap.clamp(16, 4096);
+    let mut flags = CapFlags::empty();
+    let mut chain_ops = Self::base_chain_mask();
+    let fixed_half = cap.clamp(256, 16_384) as u32;
+    let empty_fds = vec![-1i32; (fixed_half * 2) as usize];
+    let p = Self::probe_ring(self.ring_mut(), &empty_fds, fixed_half);
+    self.single_rw = p.single_rw;
+    self.single_socket = p.single_socket;
+    self.ftruncate_supported = p.ftruncate_ok;
+    self.socket_supported = p.socket_ok;
+    self.bind_listen_supported = p.bind_listen_ok;
+    self.alloc_range_enabled = p.alloc_range_ok;
+    if p.fixed_files > 0 {
+      flags |= CapFlags::FIXED_FILES;
+      chain_ops |= OpMask::CLOSE_FIXED;
+    }
+    if p.link_timeout_ok {
+      flags |= CapFlags::LINKED_SQES;
+      chain_ops |= OpMask::LINK_TIMEOUT;
+    }
+    if p.ftruncate_ok {
+      chain_ops |= OpMask::FTRUNCATE;
+    }
+    if p.socket_ok {
+      chain_ops |= OpMask::SOCKET;
+    }
+    if p.bind_listen_ok {
+      chain_ops |= OpMask::BIND | OpMask::LISTEN;
+    }
+    if p.accept_multi_ok {
+      flags |= CapFlags::ACCEPT_MULTI;
+      chain_ops |= OpMask::ACCEPT_MULTI;
+    }
+    if p.recv_multi_ok {
+      flags |= CapFlags::RECV_MULTI;
+      chain_ops |= OpMask::RECV_MULTI;
+    }
+    self.caps = Caps {
+      flags,
+      max_chain_len: (sq_cap / 2).min(16) as u16,
+      chain_ops,
+      hard_only_chain_ops: Self::hard_only_chain_mask(),
+      fixed_base: if p.fixed_files > 0 { fixed_half } else { 0 },
+      fixed_files: p.fixed_files,
+    };
+  }
+
+  fn probe_ring(
+    ring: &mut LioUring,
+    empty_fds: &[i32],
+    fixed_half: u32,
+  ) -> RingProbe {
+    let mut fixed_files = 0u32;
+    let mut alloc_range_ok = false;
+    if ring.supports_opcodes(&[Close::CODE])
+      && ring.register_files(empty_fds).is_ok()
+    {
+      fixed_files = fixed_half;
+      // Linux `io_file_bitmap_set` sets `alloc_hint = slot + 1`, so `[0..fixed_half)` avoids clobbering caller slots.
+      alloc_range_ok = ring.register_file_alloc_range(0, fixed_half).is_ok();
+    }
+    RingProbe {
+      single_rw: ring.supports_opcodes(&[Read::CODE, Write::CODE]),
+      single_socket: ring.supports_opcodes(&[Send::CODE, Recv::CODE]),
+      ftruncate_ok: ring.supports_opcodes(&[Ftruncate::CODE]),
+      socket_ok: ring.supports_opcodes(&[Socket::CODE]),
+      bind_listen_ok: ring.supports_opcodes(&[Bind::CODE, Listen::CODE]),
+      link_timeout_ok: ring.supports_opcodes(&[LinkTimeout::CODE]),
+      accept_multi_ok: ring.supports_opcodes(&[AcceptMulti::CODE]),
+      recv_multi_ok: ring.supports_opcodes(&[RecvMulti::CODE]),
+      fixed_files,
+      alloc_range_ok,
+    }
+  }
+
+  fn reap_cqe(
+    pending: &mut [Option<PendingEntry>],
+    pending_count: &mut usize,
+    scratch_pool: &mut ScratchPool,
+    c: Completion,
+    done: Option<&mut Completions<'_>>,
+  ) {
+    let ud = c.user_data();
+    if ud == CANCEL_USER_DATA {
+      return;
+    }
+    let id = OpId(ud as u32);
+    let res = c.result();
+    let has_more = c.has_more();
+
+    let Some(slot) = pending.get_mut(id.0 as usize) else {
+      return;
+    };
+    let Some(entry) = slot.as_mut() else {
+      return;
+    };
+
+    entry.finalize(res);
+    let creates_os_fd = entry.creates_os_fd;
+    let is_link_timeout = entry.is_link_timeout;
+    let is_multishot = entry.is_multishot;
+    if !(is_multishot && has_more)
+      && let Some(removed) = slot.take()
+    {
+      *pending_count -= 1;
+      scratch_pool.recycle(removed.scratch);
+    }
+
+    let Some(out) = done else {
+      return;
+    };
+    let result = if is_link_timeout && res == -libc::ETIME {
+      Ok(0)
+    } else if res >= 0 && creates_os_fd {
+      Ok(from_raw_fd_val(res as RawFd).0 as usize)
+    } else if res >= 0 {
+      Ok(res as usize)
+    } else {
+      Err(from_os_code(-res))
+    };
+
+    let mut flags = CqeFlags::empty();
+    let mut aux = 0u32;
+    if has_more {
+      flags |= CqeFlags::MORE;
+    }
+    if let Some(bid) = c.buffer_id() {
+      flags |= CqeFlags::HAS_BUF_ID;
+      aux = u32::from(bid);
+    }
+    out.push(Cqe { id, result, flags, aux });
+  }
+
+  fn reap_completion(
+    &mut self,
+    c: Completion,
+    done: Option<&mut Completions<'_>>,
+  ) {
+    Self::reap_cqe(
+      &mut self.pending,
+      &mut self.pending_count,
+      &mut self.scratch_pool,
+      c,
+      done,
+    );
+  }
+
+  fn drain_cq(
+    &mut self,
+    mut done: Option<&mut Completions<'_>>,
+  ) -> Result<usize> {
+    let mut total = 0usize;
+    loop {
+      let Self {
+        ring: Some(ring), pending, pending_count, scratch_pool, ..
+      } = self
+      else {
+        panic!("IoUring::init must be called before operations");
+      };
+      total += ring.drain_ready(|c| {
+        Self::reap_cqe(
+          pending,
+          pending_count,
+          scratch_pool,
+          c,
+          done.as_deref_mut(),
+        );
+      });
+      if !ring.cq_needs_enter() {
+        break;
+      }
+      let Some(c) = ring.try_wait().map_err(|e| from_os_code(e.raw()))? else {
+        break;
+      };
+      total += 1;
+      Self::reap_cqe(
+        pending,
+        pending_count,
+        scratch_pool,
+        c,
+        done.as_deref_mut(),
+      );
+    }
+    Ok(total)
+  }
+
+  fn ensure_sq_space(
+    &mut self,
+    needed: usize,
+    done: &mut Completions<'_>,
+  ) -> Result<()> {
+    if self.ring_mut().sq_space_left() >= needed {
+      return Ok(());
+    }
+    self.ring_mut().submit().map_err(|e| from_os_code(e.raw()))?;
+    self.needs_submit = false;
+    let _ = self.drain_cq(Some(done))?;
+    if self.ring_mut().sq_space_left() < needed {
+      return Err(from_os_code(libc::EBUSY));
+    }
+    Ok(())
+  }
+
+  fn is_immediate_only(&self, sub: &Submission<'_>) -> bool {
+    if sub.link != Link::None {
+      return false;
+    }
+    match &sub.op {
+      SysOp::ReadlinkAt { .. }
+      | SysOp::ReadDir { .. }
+      | SysOp::GetCwd { .. }
+      | SysOp::SetTimes { .. }
+      | SysOp::Spawn { .. } => true,
+      SysOp::Ftruncate { fd: OpTarget::Os(_), .. } => !self.ftruncate_supported,
+      SysOp::Socket { .. } if sub.target_slot.is_none() => {
+        !self.socket_supported
+      }
+      SysOp::Bind { fd: OpTarget::Os(_), .. }
+      | SysOp::Listen { fd: OpTarget::Os(_), .. } => {
+        !self.bind_listen_supported
+      }
+      _ => false,
+    }
+  }
+
+  fn exec_immediate(
+    &mut self,
+    sub: &Submission<'_>,
+    done: &mut Completions<'_>,
+  ) {
+    let (raw_res, creates_fd) = Self::run_immediate_op(&sub.op);
+    self.immediate_ready = true;
+    let result = if creates_fd && raw_res >= 0 {
+      Ok(from_raw_fd_val(raw_res as RawFd).0 as usize)
+    } else {
+      decode_raw_result(raw_res)
+    };
+    done.push(Cqe { id: sub.id, result, flags: CqeFlags::empty(), aux: 0 });
+  }
+
+  fn run_immediate_op(op: &SysOp<'_>) -> (isize, bool) {
+    match op {
+      SysOp::ReadlinkAt { dir, path, buf } => {
+        (unix_ops::readlinkat(*dir, path, buf), false)
+      }
+      SysOp::ReadDir { fd, buf } => match unix_ops::resolve_fd(*fd) {
+        Ok(raw_fd) => {
+          // SAFETY: `buf` is uniquely owned by this submission until CQE.
+          let buf_mut = unsafe { &mut *buf.as_mut_ptr() };
+          (unix_ops::read_dir(raw_fd, buf_mut, Self::read_dir_entries), false)
+        }
+        Err(code) => (code, false),
+      },
+      SysOp::GetCwd { buf } => (unix_ops::getcwd(buf), false),
+      SysOp::SetTimes { target, accessed, modified } => {
+        if !is_valid_file_time(*accessed) || !is_valid_file_time(*modified) {
+          (-(libc::EINVAL as isize), false)
+        } else {
+          (unix_ops::set_times(*target, *accessed, *modified), false)
+        }
+      }
+      SysOp::Spawn { program, args, env } => {
+        (unix_ops::spawn(program, args, *env), false)
+      }
+      other => Self::run_fallback_op(other),
+    }
+  }
+
+  fn run_fallback_op(op: &SysOp<'_>) -> (isize, bool) {
+    match op {
+      SysOp::Ftruncate { fd, len } => match unix_ops::resolve_fd(*fd) {
+        Ok(raw_fd) => (unix_ops::ftruncate(raw_fd, *len), false),
+        Err(code) => (code, false),
+      },
+      SysOp::Socket { domain, ty, proto } => {
+        match sockaddr::socket_to_raw(*domain, *ty, *proto) {
+          Ok((d, t, p)) => {
+            (syscall!(raw socket(d, t | libc::SOCK_CLOEXEC, p)), true)
+          }
+          Err(err) => {
+            (-(err.raw_os_error().unwrap_or(libc::EINVAL) as isize), false)
+          }
+        }
+      }
+      SysOp::Bind { fd, addr } => {
+        match (unix_ops::resolve_fd(*fd), net_addr_to_storage(*addr)) {
+          (Ok(raw_fd), Ok((st, len))) => (
+            syscall!(raw bind(raw_fd, (&st as *const Storage).cast(), len)),
+            false,
+          ),
+          (Err(code), _) => (code, false),
+          (_, Err(err)) => {
+            (-(err.raw_os_error().unwrap_or(libc::EINVAL) as isize), false)
+          }
+        }
+      }
+      SysOp::Listen { fd, backlog } => match unix_ops::resolve_fd(*fd) {
+        Ok(raw_fd) => (syscall!(raw listen(raw_fd, *backlog)), false),
+        Err(code) => (code, false),
+      },
+      _ => (-(libc::ENOTSUP as isize), false),
+    }
+  }
+
+  fn lower_rw_slices(bufs: &[BufSlice<'_>]) -> Box<[libc::iovec]> {
+    bufs
+      .iter()
+      .map(|b| libc::iovec {
+        iov_base: b.as_ptr().cast_mut().cast(),
+        iov_len: b.len(),
+      })
+      .collect::<Vec<_>>()
+      .into_boxed_slice()
+  }
+
+  fn lower_rw_slices_mut(bufs: &[BufSliceMut<'_>]) -> Box<[libc::iovec]> {
+    bufs
+      .iter()
+      .map(|b| libc::iovec {
+        iov_base: b.as_mut_ptr().cast(),
+        iov_len: b.len(),
+      })
+      .collect::<Vec<_>>()
+      .into_boxed_slice()
+  }
+
+  fn build_entry(
+    &mut self,
+    sub: &Submission<'_>,
+  ) -> core::result::Result<(Entry, SqeFlags, PendingEntry), Error> {
+    let link_sqe = Self::link_flags(sub.link);
+    let target_slot = sub.target_slot.map(|s| s.as_raw());
+    match &sub.op {
+      SysOp::Nop => Ok((
+        Nop::new().build(),
+        link_sqe,
+        PendingEntry {
+          creates_os_fd: false,
+          is_link_timeout: false,
+          is_multishot: false,
+          scratch: Scratch::None,
+        },
+      )),
+      SysOp::Read { fd, bufs, offset, .. } => {
+        self.build_read(*fd, bufs, *offset, link_sqe)
+      }
+      SysOp::Write { fd, bufs, offset, flags } => {
+        self.build_write(*fd, bufs, *offset, *flags, link_sqe)
+      }
+      SysOp::Recv { fd, bufs, from, flags } => {
+        let from_out = from.as_ref().map(|r| r.as_mut_ptr());
+        self.build_recv(*fd, bufs, from_out, *flags, link_sqe)
+      }
+      SysOp::Send { fd, bufs, to, flags } => {
+        self.build_send(*fd, bufs, *to, *flags, sub.link, link_sqe)
+      }
+      other => self.build_misc_entry(other, target_slot, link_sqe),
+    }
+  }
+
+  fn build_read(
+    &self,
+    fd: OpTarget,
+    bufs: &[BufSliceMut<'_>],
+    offset: Option<u64>,
+    link_sqe: SqeFlags,
+  ) -> core::result::Result<(Entry, SqeFlags, PendingEntry), Error> {
+    if !is_valid_file_offset(offset) {
+      return Err(from_os_code(libc::EINVAL));
+    }
+    let (raw_fd, fd_flag) = Self::sqe_target(fd);
+    if self.single_rw
+      && bufs.len() == 1
+      && let Ok(len) = u32::try_from(bufs[0].len())
+    {
+      let entry = Read::new(raw_fd, bufs[0].as_mut_ptr(), len)
+        .offset(Self::io_offset(offset))
+        .build();
+      return Ok((
+        entry,
+        fd_flag | link_sqe,
+        PendingEntry {
+          creates_os_fd: false,
+          is_link_timeout: false,
+          is_multishot: false,
+          scratch: Scratch::None,
+        },
+      ));
+    }
+    let count =
+      u32::try_from(bufs.len()).map_err(|_| from_os_code(libc::EINVAL))?;
+    let iov = Self::lower_rw_slices_mut(bufs);
+    let entry = Readv::new(raw_fd, iov.as_ptr(), count)
+      .offset(Self::io_offset(offset))
+      .build();
+    Ok((
+      entry,
+      fd_flag | link_sqe,
+      PendingEntry {
+        creates_os_fd: false,
+        is_link_timeout: false,
+        is_multishot: false,
+        scratch: Scratch::Iovecs(iov),
+      },
+    ))
+  }
+
+  fn build_write(
+    &self,
+    fd: OpTarget,
+    bufs: &[BufSlice<'_>],
+    offset: Option<u64>,
+    flags: crate::backend::sys::WriteFlags,
+    link_sqe: SqeFlags,
+  ) -> core::result::Result<(Entry, SqeFlags, PendingEntry), Error> {
+    if !is_valid_file_offset(offset) {
+      return Err(from_os_code(libc::EINVAL));
+    }
+    let (raw_fd, fd_flag) = Self::sqe_target(fd);
+    let rw_fl = write_flags(flags);
+    if self.single_rw
+      && bufs.len() == 1
+      && let Ok(len) = u32::try_from(bufs[0].len())
+    {
+      let entry = Write::new(raw_fd, bufs[0].as_ptr(), len)
+        .offset(Self::io_offset(offset))
+        .rw_flags(rw_fl)
+        .build();
+      return Ok((
+        entry,
+        fd_flag | link_sqe,
+        PendingEntry {
+          creates_os_fd: false,
+          is_link_timeout: false,
+          is_multishot: false,
+          scratch: Scratch::None,
+        },
+      ));
+    }
+    let count =
+      u32::try_from(bufs.len()).map_err(|_| from_os_code(libc::EINVAL))?;
+    let iov = Self::lower_rw_slices(bufs);
+    let entry = Writev::new(raw_fd, iov.as_ptr(), count)
+      .offset(Self::io_offset(offset))
+      .rw_flags(rw_fl)
+      .build();
+    Ok((
+      entry,
+      fd_flag | link_sqe,
+      PendingEntry {
+        creates_os_fd: false,
+        is_link_timeout: false,
+        is_multishot: false,
+        scratch: Scratch::Iovecs(iov),
+      },
+    ))
+  }
+
+  fn build_recv(
+    &mut self,
+    fd: OpTarget,
+    bufs: &[BufSliceMut<'_>],
+    from_out: Option<*mut Option<NetAddr>>,
+    flags: crate::backend::sys::RecvFlags,
+    link_sqe: SqeFlags,
+  ) -> core::result::Result<(Entry, SqeFlags, PendingEntry), Error> {
+    let (raw_fd, fd_flag) = Self::sqe_target(fd);
+    let os_fl = recv_flags(flags);
+    if self.single_socket
+      && bufs.len() == 1
+      && from_out.is_none()
+      && let Ok(len) = u32::try_from(bufs[0].len())
+    {
+      let entry =
+        Recv::new(raw_fd, bufs[0].as_mut_ptr(), len).flags(os_fl).build();
+      return Ok((
+        entry,
+        fd_flag | link_sqe,
+        PendingEntry {
+          creates_os_fd: false,
+          is_link_timeout: false,
+          is_multishot: false,
+          scratch: Scratch::None,
+        },
+      ));
+    }
+    let mut box_msg = self.scratch_pool.take_msg();
+    box_msg.set_iovs(bufs.iter().map(|b| libc::iovec {
+      iov_base: b.as_mut_ptr().cast(),
+      iov_len: b.len(),
+    }));
+    box_msg.storage = sockaddr::zeroed_storage();
+    box_msg.addr_len = mem::size_of::<Storage>() as SockLen;
+    box_msg.from_out = from_out;
+    if from_out.is_some() {
+      box_msg.hdr.msg_name = (&mut box_msg.storage as *mut Storage).cast();
+      box_msg.hdr.msg_namelen = box_msg.addr_len;
+    }
+    let entry =
+      RecvMsg::new(raw_fd, &mut box_msg.hdr).flags(os_fl as u32).build();
+    Ok((
+      entry,
+      fd_flag | link_sqe,
+      PendingEntry {
+        creates_os_fd: false,
+        is_link_timeout: false,
+        is_multishot: false,
+        scratch: Scratch::Msg(box_msg),
+      },
+    ))
+  }
+
+  fn build_send(
+    &mut self,
+    fd: OpTarget,
+    bufs: &[BufSlice<'_>],
+    to: Option<NetAddr>,
+    flags: SendFlags,
+    link: Link,
+    link_sqe: SqeFlags,
+  ) -> core::result::Result<(Entry, SqeFlags, PendingEntry), Error> {
+    let (raw_fd, fd_flag) = Self::sqe_target(fd);
+    let mut os_fl = send_flags(flags);
+    if link == Link::Soft {
+      os_fl |= libc::MSG_WAITALL;
+    }
+    if self.single_socket
+      && bufs.len() == 1
+      && to.is_none()
+      && let Ok(len) = u32::try_from(bufs[0].len())
+    {
+      let entry = Send::new(raw_fd, bufs[0].as_ptr(), len).flags(os_fl).build();
+      return Ok((
+        entry,
+        fd_flag | link_sqe,
+        PendingEntry {
+          creates_os_fd: false,
+          is_link_timeout: false,
+          is_multishot: false,
+          scratch: Scratch::None,
+        },
+      ));
+    }
+    let (storage, addr_len) = match to {
+      Some(addr) => net_addr_to_storage(addr)?,
+      None => (sockaddr::zeroed_storage(), 0),
+    };
+    let mut box_msg = self.scratch_pool.take_msg();
+    box_msg.set_iovs(bufs.iter().map(|b| libc::iovec {
+      iov_base: b.as_ptr().cast_mut().cast(),
+      iov_len: b.len(),
+    }));
+    box_msg.storage = storage;
+    box_msg.addr_len = addr_len;
+    box_msg.from_out = None;
+    if to.is_some() {
+      box_msg.hdr.msg_name = (&mut box_msg.storage as *mut Storage).cast();
+      box_msg.hdr.msg_namelen = box_msg.addr_len;
+    }
+    let entry = SendMsg::new(raw_fd, &box_msg.hdr).flags(os_fl as u32).build();
+    Ok((
+      entry,
+      fd_flag | link_sqe,
+      PendingEntry {
+        creates_os_fd: false,
+        is_link_timeout: false,
+        is_multishot: false,
+        scratch: Scratch::Msg(box_msg),
+      },
+    ))
+  }
+
+  fn build_misc_entry(
+    &mut self,
+    op: &SysOp<'_>,
+    target_slot: Option<u32>,
+    link_sqe: SqeFlags,
+  ) -> core::result::Result<(Entry, SqeFlags, PendingEntry), Error> {
+    match op {
+      SysOp::Fsync { fd, data_only } => {
+        let (raw_fd, fd_flag) = Self::sqe_target(*fd);
+        let mut e = Fsync::new(raw_fd);
+        if *data_only {
+          e = e.flags(FsyncFlags::DATASYNC);
+        }
+        Ok((e.build(), fd_flag | link_sqe, PendingEntry::plain()))
+      }
+      SysOp::Ftruncate { fd, len } => {
+        if !is_valid_file_offset(Some(*len)) {
+          return Err(from_os_code(libc::EINVAL));
+        }
+        if !self.ftruncate_supported {
+          return Err(Error::unsupported());
+        }
+        let (raw_fd, fd_flag) = Self::sqe_target(*fd);
+        Ok((
+          Ftruncate::new(raw_fd, *len).build(),
+          fd_flag | link_sqe,
+          PendingEntry::plain(),
+        ))
+      }
+      SysOp::Socket { domain, ty, proto } => {
+        if !self.socket_supported {
+          return Err(Error::unsupported());
+        }
+        let (d, t, p) = sockaddr::socket_to_raw(*domain, *ty, *proto)?;
+        let sock_ty =
+          if target_slot.is_some() { t } else { t | libc::SOCK_CLOEXEC };
+        let entry = Socket::new(d, sock_ty, p).file_index(target_slot).build();
+        Ok((
+          entry,
+          link_sqe,
+          PendingEntry::os_fd(target_slot.is_none(), Scratch::None),
+        ))
+      }
+      SysOp::Bind { fd, addr } => {
+        if !self.bind_listen_supported {
+          return Err(Error::unsupported());
+        }
+        let (raw_fd, fd_flag) = Self::sqe_target(*fd);
+        let (storage, len) = net_addr_to_storage(*addr)?;
+        let box_addr = self.scratch_pool.take_addr(storage, len);
+        let entry = Bind::new(
+          raw_fd,
+          (&box_addr.storage as *const Storage).cast(),
+          box_addr.len,
+        )
+        .build();
+        Ok((
+          entry,
+          fd_flag | link_sqe,
+          PendingEntry::with_scratch(Scratch::Addr(box_addr)),
+        ))
+      }
+      other => self.build_path_or_net_entry(other, target_slot, link_sqe),
+    }
+  }
+
+  fn build_path_or_net_entry(
+    &mut self,
+    op: &SysOp<'_>,
+    target_slot: Option<u32>,
+    link_sqe: SqeFlags,
+  ) -> core::result::Result<(Entry, SqeFlags, PendingEntry), Error> {
+    match op {
+      SysOp::Listen { fd, backlog } => {
+        if !self.bind_listen_supported {
+          return Err(Error::unsupported());
+        }
+        let (raw_fd, fd_flag) = Self::sqe_target(*fd);
+        Ok((
+          Listen::new(raw_fd, *backlog).build(),
+          fd_flag | link_sqe,
+          PendingEntry::plain(),
+        ))
+      }
+      SysOp::Connect { fd, addr } => {
+        let (raw_fd, fd_flag) = Self::sqe_target(*fd);
+        let (storage, len) = net_addr_to_storage(*addr)?;
+        let box_addr = self.scratch_pool.take_addr(storage, len);
+        let entry = Connect::new(
+          raw_fd,
+          (&box_addr.storage as *const Storage).cast(),
+          box_addr.len,
+        )
+        .build();
+        Ok((
+          entry,
+          fd_flag | link_sqe,
+          PendingEntry::with_scratch(Scratch::Addr(box_addr)),
+        ))
+      }
+      SysOp::Accept { fd, peer } => {
+        let (raw_fd, fd_flag) = Self::sqe_target(*fd);
+        let peer_out = peer.as_ref().map(|r| r.as_mut_ptr());
+        let mut box_acc = self.scratch_pool.take_accept(peer_out);
+        let acc_fl = if target_slot.is_some() { 0 } else { libc::SOCK_CLOEXEC };
+        let entry = Accept::new(
+          raw_fd,
+          (&mut box_acc.storage as *mut Storage).cast(),
+          &mut box_acc.len,
+        )
+        .flags(acc_fl)
+        .file_index(target_slot)
+        .build();
+        Ok((
+          entry,
+          fd_flag | link_sqe,
+          PendingEntry::os_fd(target_slot.is_none(), Scratch::Accept(box_acc)),
+        ))
+      }
+      SysOp::Shutdown { fd, how } => {
+        let (raw_fd, fd_flag) = Self::sqe_target(*fd);
+        let h = match how {
+          ShutdownHow::Read => libc::SHUT_RD,
+          ShutdownHow::Write => libc::SHUT_WR,
+          ShutdownHow::Both => libc::SHUT_RDWR,
+        };
+        Ok((
+          Shutdown::new(raw_fd, h).build(),
+          fd_flag | link_sqe,
+          PendingEntry::plain(),
+        ))
+      }
+      other => self.build_fs_or_multi_entry(other, target_slot, link_sqe),
+    }
+  }
+
+  fn build_fs_or_multi_entry(
+    &mut self,
+    op: &SysOp<'_>,
+    target_slot: Option<u32>,
+    link_sqe: SqeFlags,
+  ) -> core::result::Result<(Entry, SqeFlags, PendingEntry), Error> {
+    match op {
+      SysOp::OpenAt { dir, path, flags, mode } => {
+        let mut bits = open_flags(*flags)?;
+        if target_slot.is_some() {
+          bits &= !libc::O_CLOEXEC;
+        }
+        let entry = OpenAt::new(to_raw_fd(*dir), path.as_ptr())
+          .flags(bits)
+          .mode(file_mode(*mode))
+          .file_index(target_slot)
+          .build();
+        Ok((
+          entry,
+          link_sqe,
+          PendingEntry::os_fd(target_slot.is_none(), Scratch::None),
+        ))
+      }
+      SysOp::Stat { target, out } => {
+        let (dir_fd, fd_flag, path_ptr, fl) = match target {
+          PathOrFd::Path { dir, path, follow_symlinks } => (
+            to_raw_fd(*dir),
+            SqeFlags::NONE,
+            path.as_ptr(),
+            if *follow_symlinks { 0 } else { libc::AT_SYMLINK_NOFOLLOW },
+          ),
+          PathOrFd::Fd(OpTarget::Fixed(_)) => {
+            return Err(Error::unsupported());
+          }
+          PathOrFd::Fd(OpTarget::Os(raw)) => {
+            (to_raw_fd(*raw), SqeFlags::NONE, c"".as_ptr(), libc::AT_EMPTY_PATH)
+          }
+        };
+        let mut box_st = self.scratch_pool.take_statx(out.as_mut_ptr());
+        let entry = Statx::new(dir_fd, path_ptr, &raw mut box_st.statx)
+          .flags(fl)
+          .mask(STATX_BASIC_STATS)
+          .build();
+        Ok((
+          entry,
+          fd_flag | link_sqe,
+          PendingEntry::with_scratch(Scratch::Statx(box_st)),
+        ))
+      }
+      SysOp::MkdirAt { dir, path, mode } => Ok((
+        MkDirAt::new(to_raw_fd(*dir), path.as_ptr())
+          .mode(file_mode(*mode))
+          .build(),
+        link_sqe,
+        PendingEntry::plain(),
+      )),
+      SysOp::UnlinkAt { dir, path, kind } => {
+        let fl = match kind {
+          UnlinkKind::File => 0,
+          UnlinkKind::Directory => libc::AT_REMOVEDIR,
+        };
+        Ok((
+          UnlinkAt::new(to_raw_fd(*dir), path.as_ptr()).flags(fl).build(),
+          link_sqe,
+          PendingEntry::plain(),
+        ))
+      }
+      other => self.build_link_or_special_entry(other, link_sqe),
+    }
+  }
+
+  fn build_link_or_special_entry(
+    &mut self,
+    op: &SysOp<'_>,
+    link_sqe: SqeFlags,
+  ) -> core::result::Result<(Entry, SqeFlags, PendingEntry), Error> {
+    match op {
+      SysOp::RenameAt { old_dir, old_path, new_dir, new_path } => Ok((
+        RenameAt::new(
+          to_raw_fd(*old_dir),
+          old_path.as_ptr(),
+          to_raw_fd(*new_dir),
+          new_path.as_ptr(),
+        )
+        .build(),
+        link_sqe,
+        PendingEntry::plain(),
+      )),
+      SysOp::LinkAt { kind, source_dir, source_path, new_dir, new_path } => {
+        let entry = match kind {
+          LinkKind::Hard => LinkAt::new(
+            to_raw_fd(*source_dir),
+            source_path.as_ptr(),
+            to_raw_fd(*new_dir),
+            new_path.as_ptr(),
+          )
+          .build(),
+          LinkKind::Soft => SymlinkAt::new(
+            to_raw_fd(*new_dir),
+            source_path.as_ptr(),
+            new_path.as_ptr(),
+          )
+          .build(),
+        };
+        Ok((entry, link_sqe, PendingEntry::plain()))
+      }
+      SysOp::CloseFixed { slot } => Ok((
+        Close::new(0).file_index(Some(slot.as_raw())).build(),
+        link_sqe,
+        PendingEntry::plain(),
+      )),
+      SysOp::LinkTimeout { duration } => {
+        let ts = self.scratch_pool.take_ts(*duration);
+        Ok((
+          LinkTimeout::new(&*ts).build(),
+          link_sqe,
+          PendingEntry {
+            creates_os_fd: false,
+            is_link_timeout: true,
+            is_multishot: false,
+            scratch: Scratch::Timespec(ts),
+          },
+        ))
+      }
+      other => self.build_multishot_entry(other, link_sqe),
+    }
+  }
+
+  fn build_multishot_entry(
+    &self,
+    op: &SysOp<'_>,
+    link_sqe: SqeFlags,
+  ) -> core::result::Result<(Entry, SqeFlags, PendingEntry), Error> {
+    match op {
+      SysOp::AcceptMulti { fd, allocate_fixed } => {
+        if *allocate_fixed && !self.alloc_range_enabled {
+          return Err(Error::unsupported());
+        }
+        let (raw_fd, fd_flag) = Self::sqe_target(*fd);
+        let acc_fl = if *allocate_fixed { 0 } else { libc::SOCK_CLOEXEC };
+        let entry = AcceptMulti::new(raw_fd)
+          .allocate_file_index(*allocate_fixed)
+          .flags(acc_fl)
+          .build();
+        Ok((
+          entry,
+          fd_flag | link_sqe,
+          PendingEntry {
+            creates_os_fd: !*allocate_fixed,
+            is_link_timeout: false,
+            is_multishot: true,
+            scratch: Scratch::None,
+          },
+        ))
+      }
+      SysOp::RecvMulti { fd, buf_group, flags } => {
+        let (raw_fd, fd_flag) = Self::sqe_target(*fd);
+        let entry =
+          RecvMulti::new(raw_fd, *buf_group).flags(recv_flags(*flags)).build();
+        Ok((
+          entry,
+          fd_flag | link_sqe,
+          PendingEntry {
+            creates_os_fd: false,
+            is_link_timeout: false,
+            is_multishot: true,
+            scratch: Scratch::None,
+          },
+        ))
+      }
+      _ => Err(Error::unsupported()),
+    }
+  }
+
+  fn push_built_sqe(
+    &mut self,
+    id: OpId,
+    entry: Entry,
+    sqe_flags: SqeFlags,
+    pending: PendingEntry,
+    done: &mut Completions<'_>,
+  ) {
+    let ud = u64::from(id.0);
+    assert_ne!(ud, CANCEL_USER_DATA);
+    // SAFETY: `pending` keeps scratch memory pinned on the heap until CQE,
+    // and caller keeps DMA payload buffers pinned until CQE.
+    let res = unsafe { self.ring_mut().push_with_flags(entry, ud, sqe_flags) };
+    match res {
+      Ok(()) => {
+        self.set_pending(id, pending);
+        self.needs_submit = true;
+      }
+      Err(e) => {
+        self.scratch_pool.recycle(pending.scratch);
+        self.immediate_ready = true;
+        done.push(Cqe::err(id, from_os_code(e.raw())));
+      }
+    }
+  }
+
+  fn submit_single(
+    &mut self,
+    sub: &Submission<'_>,
+    done: &mut Completions<'_>,
+  ) -> Result<()> {
+    if self.is_immediate_only(sub) {
+      self.exec_immediate(sub, done);
+      return Ok(());
+    }
+    let (entry, sqe_flags, pending) = match self.build_entry(sub) {
+      Ok(triple) => triple,
+      Err(err) => {
+        self.immediate_ready = true;
+        done.push(Cqe::err(sub.id, err));
+        return Ok(());
+      }
+    };
+    self.ensure_sq_space(1, done)?;
+    self.push_built_sqe(sub.id, entry, sqe_flags, pending, done);
+    Ok(())
+  }
+
+  fn submit_run(
+    &mut self,
+    run: &[Submission<'_>],
+    done: &mut Completions<'_>,
+  ) -> Result<()> {
+    let mut built = mem::take(&mut self.built_run);
+    built.clear();
+    for (idx, sub) in run.iter().enumerate() {
+      match self.build_entry(sub) {
+        Ok(triple) => built.push((sub.id, triple)),
+        Err(err) => {
+          self.fail_unpushed_run(run, idx, err, &mut built, done);
+          self.built_run = built;
+          return Ok(());
+        }
+      }
+    }
+    if let Err(err) = self.ensure_sq_space(built.len(), done) {
+      for (_, (_, _, pending)) in built.drain(..) {
+        self.scratch_pool.recycle(pending.scratch);
+      }
+      self.built_run = built;
+      return Err(err);
+    }
+    for (id, (entry, sqe_flags, pending)) in built.drain(..) {
+      self.push_built_sqe(id, entry, sqe_flags, pending, done);
+    }
+    self.built_run = built;
+    Ok(())
+  }
+
+  fn fail_unpushed_run(
+    &mut self,
+    run: &[Submission<'_>],
+    failed_idx: usize,
+    err: Error,
+    built: &mut Vec<BuiltEntry>,
+    done: &mut Completions<'_>,
+  ) {
+    for (_, (_, _, pending)) in built.drain(..) {
+      self.scratch_pool.recycle(pending.scratch);
+    }
+    for (i, sub) in run.iter().enumerate() {
+      self.immediate_ready = true;
+      let e = if i == failed_idx { err } else { from_os_code(libc::ECANCELED) };
+      done.push(Cqe::err(sub.id, e));
+    }
+  }
+
+  unsafe fn drop_read_dir_state(state: *mut ()) {
+    if !state.is_null() {
+      // SAFETY: `state` was allocated via `Box::into_raw(Box::<ReadDirState>::new(..))`.
+      unsafe { drop(Box::from_raw(state.cast::<ReadDirState>())) };
+    }
+  }
+
   fn refill_read_dir_state(
-    fd: std::os::fd::RawFd,
+    fd: RawFd,
     state: &mut ReadDirState,
   ) -> io::Result<()> {
     if state.eof || state.buf.is_empty() {
       return Ok(());
     }
-
     state.cursor = 0;
-    // SAFETY: `state.buf` is a valid writable buffer and `fd` is a live
-    // directory file descriptor supplied by the caller.
+    // SAFETY: `state.buf` is valid writable storage for `SYS_getdents64`.
     let nread = unsafe {
       libc::syscall(
         libc::SYS_getdents64,
@@ -1209,11 +1497,9 @@ impl IoUring {
         state.buf.len(),
       )
     };
-
     if nread < 0 {
       return Err(io::Error::last_os_error());
     }
-
     state.filled = nread as usize;
     state.eof = state.filled == 0;
     Ok(())
@@ -1225,177 +1511,111 @@ impl IoUring {
     if state.cursor == state.filled {
       return Ok(None);
     }
-
-    let remaining = &state.buf[state.cursor..state.filled];
-    if remaining.len() < LINUX_DIRENT64_NAME_OFFSET {
+    let rem = &state.buf[state.cursor..state.filled];
+    if rem.len() < LINUX_DIRENT64_NAME_OFFSET {
       return Err(io::Error::new(
         io::ErrorKind::InvalidData,
         "short linux_dirent64 record",
       ));
     }
-
-    // SAFETY: `remaining.len() >= LINUX_DIRENT64_NAME_OFFSET` above guarantees
-    // these unaligned field loads are within bounds of the current dirent.
-    let ino =
-      unsafe { std::ptr::read_unaligned(remaining.as_ptr().cast::<u64>()) };
-    // SAFETY: `remaining` still points at the current dirent and byte 16 is
-    // within bounds for a valid `linux_dirent64` header.
-    let reclen = unsafe {
-      std::ptr::read_unaligned(remaining.as_ptr().add(16).cast::<u16>())
-    } as usize;
-    let dtype = remaining[18];
-
-    if reclen < LINUX_DIRENT64_NAME_OFFSET || reclen > remaining.len() {
+    // SAFETY: `rem.len() >= 19` guarantees bytes `0..8` and `16..18` are in bounds.
+    let ino = unsafe { ptr::read_unaligned(rem.as_ptr().cast::<u64>()) };
+    // SAFETY: as above.
+    let reclen =
+      unsafe { ptr::read_unaligned(rem.as_ptr().add(16).cast::<u16>()) }
+        as usize;
+    let dtype = rem[18];
+    if reclen < LINUX_DIRENT64_NAME_OFFSET || reclen > rem.len() {
       return Err(io::Error::new(
         io::ErrorKind::InvalidData,
         "invalid linux_dirent64 reclen",
       ));
     }
-
-    let name_field = &remaining[LINUX_DIRENT64_NAME_OFFSET..reclen];
-    // SAFETY: `name_field` is a valid byte slice; `memchr` reads at most its
-    // length and returns either null or a pointer inside the slice.
-    let name_len = unsafe {
-      let nul = libc::memchr(name_field.as_ptr().cast(), 0, name_field.len());
-      if nul.is_null() {
-        name_field.len()
-      } else {
-        nul.cast::<u8>().offset_from(name_field.as_ptr()) as usize
-      }
-    };
+    let name_field = &rem[LINUX_DIRENT64_NAME_OFFSET..reclen];
+    let name_len =
+      name_field.iter().position(|&b| b == 0).unwrap_or(name_field.len());
     Ok(Some((ino, dtype, reclen, &name_field[..name_len])))
   }
 
-  #[inline]
-  fn is_dot_entry(name: &[u8]) -> bool {
-    match name.len() {
-      1 => name[0] == b'.',
-      2 => name[0] == b'.' && name[1] == b'.',
-      _ => false,
-    }
-  }
-
   fn read_dir_entries(
-    fd: std::os::fd::RawFd,
+    fd: RawFd,
     opaque: &mut *mut (),
-    opaque_drop: &mut Option<crate::backend::op::OpaqueDropFn>,
+    opaque_drop: &mut Option<OpaqueDropFn>,
     raw: &mut [u8],
     out: &mut [DirEntryRef],
   ) -> io::Result<ReadDirResult> {
-    let had_persistent_state = !opaque.is_null();
-    let mut local_state =
-      (!had_persistent_state).then(|| ReadDirState::with_capacity(raw.len()));
-
-    let state = if let Some(state) = local_state.as_mut() {
-      state
-    } else {
-      // SAFETY: `opaque` and `opaque_drop` are managed together and point to a
-      // previously allocated `ReadDirState`.
-      unsafe { &mut *opaque.cast::<ReadDirState>() }
+    let had_state = !opaque.is_null();
+    let mut local =
+      (!had_state).then(|| ReadDirState::with_capacity(raw.len()));
+    let state = match local.as_mut() {
+      Some(s) => s,
+      // SAFETY: `opaque` points to a live `ReadDirState` owned by `ReadDirBuf`.
+      None => unsafe { &mut *opaque.cast::<ReadDirState>() },
     };
     state.ensure_capacity(raw.len());
-    let result = Self::read_dir_fill(fd, state, raw, out);
-
-    match result {
+    match Self::read_dir_fill(fd, state, raw, out) {
       Ok(entries) => {
         if entries.eof {
-          if had_persistent_state {
-            *opaque = std::ptr::null_mut();
+          if had_state {
+            let ptr = mem::replace(opaque, ptr::null_mut());
             *opaque_drop = None;
-            // SAFETY: `opaque` points to a `ReadDirState` allocated with
-            // `Box::into_raw`; clearing it here prevents double-drop.
-            unsafe {
-              drop(Box::from_raw(state));
-            }
+            // SAFETY: `ptr` was created via `Box::into_raw`.
+            unsafe { drop(Box::from_raw(ptr.cast::<ReadDirState>())) };
           }
-          Ok(entries)
-        } else {
-          if let Some(state) = local_state.take() {
-            let ptr = Box::into_raw(Box::new(state));
-            *opaque = ptr.cast();
-            // SAFETY: `drop_read_dir_state` frees the state this backend allocated.
-            *opaque_drop = Some(unsafe {
-              crate::backend::op::OpaqueDrop::new(Self::drop_read_dir_state)
-            });
-          }
-          Ok(entries)
+        } else if let Some(s) = local.take() {
+          *opaque = Box::into_raw(Box::new(s)).cast();
+          // SAFETY: `drop_read_dir_state` frees `ReadDirState` once on drop.
+          *opaque_drop =
+            Some(unsafe { OpaqueDrop::new(Self::drop_read_dir_state) });
         }
+        Ok(entries)
       }
       Err(err) => {
-        if had_persistent_state && !(*opaque).is_null() {
-          // SAFETY: `opaque` points to a `ReadDirState` allocated with
-          // `Box::into_raw`; clearing it here prevents double-drop.
-          unsafe {
-            drop(Box::from_raw((*opaque).cast::<ReadDirState>()));
-          }
-          *opaque = std::ptr::null_mut();
+        if had_state && !(*opaque).is_null() {
+          let ptr = mem::replace(opaque, ptr::null_mut());
           *opaque_drop = None;
+          // SAFETY: `ptr` was created via `Box::into_raw`.
+          unsafe { drop(Box::from_raw(ptr.cast::<ReadDirState>())) };
         }
         Err(err)
       }
     }
   }
 
-  /// Copies the directory's next entries into `out` and their names into
-  /// `raw`, refilling `state` from the kernel as it runs dry. It only reads
-  /// and advances `state`: whether `state` is kept or freed afterwards is
-  /// `read_dir_entries`'s to decide.
   fn read_dir_fill(
-    fd: std::os::fd::RawFd,
+    fd: RawFd,
     state: &mut ReadDirState,
     raw: &mut [u8],
     out: &mut [DirEntryRef],
   ) -> io::Result<ReadDirResult> {
-    assert!(state.cursor <= state.filled, "cursor past the records read");
     let mut written = 0usize;
     let mut raw_written = 0usize;
-    // Bounded by the directory: every pass that does not stop consumes one
-    // record, and the kernel hands out each record once.
-    loop {
-      if written == out.len() || raw_written == raw.len() {
-        break;
-      }
-
+    while written < out.len() && raw_written < raw.len() {
       if state.cursor == state.filled {
         Self::refill_read_dir_state(fd, state)?;
         if state.cursor == state.filled {
           break;
         }
       }
-
       let Some((ino, dtype, reclen, name)) = Self::current_dirent(state)?
       else {
         break;
       };
-      // `current_dirent` refuses a shorter record: each one moves the
-      // cursor forward.
-      assert!(reclen >= LINUX_DIRENT64_NAME_OFFSET);
-      let name_len = name.len();
-
-      if Self::is_dot_entry(name) {
+      if name == b"." || name == b".." {
         state.cursor += reclen;
         continue;
       }
-
-      if raw_written + name_len > raw.len() {
+      if raw_written + name.len() > raw.len() {
         break;
       }
-      // SAFETY: bounds were checked above and source/destination do not
-      // overlap because `name` points into `state.buf`, not `raw`.
-      unsafe {
-        std::ptr::copy_nonoverlapping(
-          name.as_ptr(),
-          raw.as_mut_ptr().add(raw_written),
-          name_len,
-        );
-      }
+      raw[raw_written..raw_written + name.len()].copy_from_slice(name);
       out[written] = DirEntryRef {
         name_offset: raw_written as u32,
-        name_len: name_len as u16,
+        name_len: name.len() as u16,
         file_type: file_type_from_dirent_dtype(dtype),
         ino: Some(ino),
       };
-      raw_written += name_len;
+      raw_written += name.len();
       written += 1;
       state.cursor += reclen;
     }
@@ -1405,1074 +1625,333 @@ impl IoUring {
       eof: state.eof && state.cursor == state.filled,
     })
   }
-
-  fn validate_op(op: &Op) -> Option<isize> {
-    match op {
-      Op::Read { offset, .. } | Op::Write { offset, .. }
-        if !is_valid_file_offset(*offset) =>
-      {
-        Some(-(libc::EINVAL as isize))
-      }
-      Op::Ftruncate { len, .. } if !is_valid_file_offset(Some(*len)) => {
-        Some(-(libc::EINVAL as isize))
-      }
-      Op::SetTimes { accessed, modified, .. }
-        if !is_valid_file_time(*accessed) || !is_valid_file_time(*modified) =>
-      {
-        Some(-(libc::EINVAL as isize))
-      }
-      Op::Connect { addr, .. } | Op::Bind { addr, .. } => {
-        crate::backend::impls::sockaddr::socket_addr_buf_to_storage(addr)
-          .err()
-          .and_then(|err| err.raw_os_error())
-          .map(|errno| -(errno as isize))
-      }
-      Op::Socket { domain, ty, proto } => {
-        crate::backend::impls::sockaddr::socket_to_raw(*domain, *ty, *proto)
-          .err()
-          .map(|errno| -(errno as isize))
-      }
-      Op::OpenAt { flags, .. } => crate::backend::native::open_flags(*flags)
-        .err()
-        .map(|errno| -(errno as isize)),
-      _ => None,
-    }
-  }
-
-  #[inline]
-  fn sqe_fd(
-    fd: &crate::api::resource::Resource,
-    hints: SubmitHints,
-  ) -> std::os::fd::RawFd {
-    hints
-      .fixed_fd
-      .map_or_else(|| fd.as_raw_fd(), |slot| slot as std::os::fd::RawFd)
-  }
-
-  fn sqe_flags_for(op: &Op, hints: SubmitHints, async_flag: bool) -> SqeFlags {
-    if matches!(
-      op,
-      Op::OpenAt { .. }
-        | Op::UnlinkAt { .. }
-        | Op::MkdirAt { .. }
-        | Op::RenameAt { .. }
-    ) {
-      assert!(hints.fixed_fd.is_none());
-    }
-    let mut flags = SqeFlags::NONE;
-    if hints.fixed_fd.is_some()
-      && !matches!(
-        op,
-        Op::CloseDirect { .. } | Op::Socket { .. } | Op::LinkTimeout { .. }
-      )
-    {
-      flags = flags | SqeFlags::FIXED_FILE;
-    }
-    match hints.link {
-      LinkFlag::None => {}
-      LinkFlag::Soft => flags = flags | SqeFlags::IO_LINK,
-      LinkFlag::Hard => flags = flags | SqeFlags::IO_HARDLINK,
-    }
-    if async_flag {
-      flags = flags | SqeFlags::ASYNC;
-    }
-    flags
-  }
-
-  fn create_path_entry(op: &Op, hints: SubmitHints) -> Entry {
-    assert!(hints.fixed_fd.is_none());
-    match op {
-      Op::OpenAt { dir_fd, path, flags, mode } => {
-        // Invalid flags were rejected by `validate_op`. Direct fixed files
-        // have no process fd table entry, so the kernel rejects `O_CLOEXEC`
-        // with `EINVAL` when `file_index` is set.
-        let mut raw_flags =
-          crate::backend::native::open_flags(*flags).unwrap_or(0);
-        let mut open = OpenAt::new(dir_fd.as_raw_fd(), path.as_ptr());
-        if let Some(slot) = hints.target_slot {
-          raw_flags &= !libc::O_CLOEXEC;
-          open = open.file_index(Some(slot));
-        }
-        open
-          .flags(raw_flags)
-          .mode(crate::backend::native::file_mode(*mode))
-          .build()
-      }
-      Op::UnlinkAt { dir_fd, path, kind } => {
-        let flags = match kind {
-          UnlinkKind::File => 0,
-          UnlinkKind::Directory => libc::AT_REMOVEDIR,
-        };
-        UnlinkAt::new(dir_fd.as_raw_fd(), path.as_ptr()).flags(flags).build()
-      }
-      Op::MkdirAt { dir_fd, path, mode } => {
-        MkDirAt::new(dir_fd.as_raw_fd(), path.as_ptr())
-          .mode(crate::backend::native::file_mode(*mode))
-          .build()
-      }
-      Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path } => {
-        RenameAt::new(
-          old_dir_fd.as_raw_fd(),
-          old_path.as_ptr(),
-          new_dir_fd.as_raw_fd(),
-          new_path.as_ptr(),
-        )
-        .build()
-      }
-      _ => unreachable!("unexpected path op reached io_uring ring"),
-    }
-  }
-
-  fn create_plain_entry(op: &Op, hints: SubmitHints) -> Entry {
-    match op {
-      Op::Nop => Nop::new().build(),
-      Op::Socket { domain, ty, proto } => {
-        let Ok((domain, ty, proto)) =
-          crate::backend::impls::sockaddr::socket_to_raw(*domain, *ty, *proto)
-        else {
-          unreachable!("socket op must be validated before entry creation");
-        };
-        let mut sock = Socket::new(domain, ty, proto);
-        if let Some(slot) = hints.target_slot {
-          sock = sock.file_index(Some(slot));
-        }
-        sock.build()
-      }
-      Op::CloseDirect { slot } => Close::new(0).file_index(Some(*slot)).build(),
-      Op::AcceptMulti { fd, direct } => {
-        AcceptMulti::new(Self::sqe_fd(fd, hints))
-          .allocate_file_index(*direct)
-          .build()
-      }
-      Op::Listen { fd, backlog } => {
-        Listen::new(Self::sqe_fd(fd, hints), *backlog).build()
-      }
-      Op::Shutdown { fd, how } => {
-        let how = match how {
-          crate::backend::op::ShutdownHow::Read => libc::SHUT_RD,
-          crate::backend::op::ShutdownHow::Write => libc::SHUT_WR,
-          crate::backend::op::ShutdownHow::Both => libc::SHUT_RDWR,
-        };
-        Shutdown::new(Self::sqe_fd(fd, hints), how).build()
-      }
-      Op::Fsync { fd, data_only } => {
-        let mut entry = Fsync::new(Self::sqe_fd(fd, hints));
-        if *data_only {
-          entry = entry.flags(FsyncFlags::DATASYNC);
-        }
-        entry.build()
-      }
-      Op::Ftruncate { fd, len } => {
-        Ftruncate::new(Self::sqe_fd(fd, hints), *len).build()
-      }
-      Op::OpenAt { .. }
-      | Op::UnlinkAt { .. }
-      | Op::RenameAt { .. }
-      | Op::MkdirAt { .. }
-      | Op::LinkAt { .. }
-      | Op::LinkTimeout { .. }
-      | Op::Stat { .. }
-      | Op::ReadlinkAt { .. }
-      | Op::GetCwd { .. }
-      | Op::ReadDir { .. }
-      | Op::Bind { .. }
-      | Op::SetTimes { .. }
-      | Op::Read { .. }
-      | Op::Write { .. }
-      | Op::Recv { .. }
-      | Op::Send { .. }
-      | Op::Accept { .. }
-      | Op::Connect { .. } => {
-        unreachable!("non-plain op must not use plain entry creation")
-      }
-      #[cfg(unix)]
-      Op::Spawn { .. } => {
-        unreachable!("immediate-only op must not build an io_uring entry")
-      }
-    }
-  }
-
-  fn create_rw_entry(
-    op: &Op,
-    hints: SubmitHints,
-    native_rw: &NativeRwState,
-  ) -> Entry {
-    match op {
-      // `ReadFlags` has no flags yet, so there are none to apply.
-      Op::Read { fd, iov_count, offset, .. } => Readv::new(
-        Self::sqe_fd(fd, hints),
-        native_rw.iovecs.as_ptr(),
-        *iov_count as u32,
-      )
-      .offset(Self::io_offset(*offset))
-      .build(),
-      Op::Write { fd, iov_count, offset, flags, .. } => Writev::new(
-        Self::sqe_fd(fd, hints),
-        native_rw.iovecs.as_ptr(),
-        *iov_count as u32,
-      )
-      .offset(Self::io_offset(*offset))
-      .rw_flags(crate::backend::native::write_flags(*flags))
-      .build(),
-      _ => unreachable!("rw entry requires read/write op"),
-    }
-  }
-
-  #[inline]
-  fn send_sqe_flags(
-    flags: crate::backend::op::SendFlags,
-    hints: SubmitHints,
-  ) -> i32 {
-    let mut os_flags = crate::backend::native::send_flags(flags);
-    // Soft-linked sends use MSG_WAITALL so io_uring completes the full write
-    // or fails the link on a short send, matching SeqRunner's breaks_soft_link.
-    if matches!(hints.link, LinkFlag::Soft) {
-      os_flags |= libc::MSG_WAITALL;
-    }
-    os_flags
-  }
-
-  fn create_msg_entry(
-    op: &Op,
-    hints: SubmitHints,
-    native_msg: &NativeMsgState,
-  ) -> Entry {
-    match op {
-      Op::Recv { fd, flags, .. } => RecvMsg::new(
-        Self::sqe_fd(fd, hints),
-        (&native_msg.hdr as *const libc::msghdr).cast_mut(),
-      )
-      .flags(crate::backend::native::recv_flags(*flags) as u32)
-      .build(),
-      Op::Send { fd, flags, .. } => {
-        SendMsg::new(Self::sqe_fd(fd, hints), &native_msg.hdr)
-          .flags(Self::send_sqe_flags(*flags, hints) as u32)
-          .build()
-      }
-      _ => unreachable!("msg entry requires recv/send op"),
-    }
-  }
-
-  fn create_socket_entry(
-    op: &Op,
-    hints: SubmitHints,
-    native_socket: &NativeSocketState,
-  ) -> Entry {
-    match op {
-      Op::Accept { fd, .. } => {
-        let mut accept = Accept::new(
-          Self::sqe_fd(fd, hints),
-          (&native_socket.storage as *const libc::sockaddr_storage)
-            .cast_mut()
-            .cast(),
-          (&native_socket.len as *const libc::socklen_t).cast_mut(),
-        );
-        if let Some(slot) = hints.target_slot {
-          accept = accept.file_index(Some(slot));
-        }
-        accept.build()
-      }
-      Op::Connect { fd, .. } => Connect::new(
-        Self::sqe_fd(fd, hints),
-        (&native_socket.storage as *const libc::sockaddr_storage).cast(),
-        native_socket.len,
-      )
-      .build(),
-      Op::Bind { fd, .. } => Bind::new(
-        Self::sqe_fd(fd, hints),
-        (&native_socket.storage as *const libc::sockaddr_storage).cast(),
-        native_socket.len,
-      )
-      .build(),
-      _ => unreachable!("socket entry requires accept/connect/bind op"),
-    }
-  }
-
-  /// Performs a stat on this thread, into `state`, and returns the
-  /// operation's result.
-  ///
-  /// The kernel never completes a `statx` request as it is submitted: it
-  /// hands every one to a worker thread, which costs tens of microseconds
-  /// where the system call itself takes well under one. So a stat is made
-  /// here, like the other path operations that are. A lookup of something
-  /// the kernel has not cached waits on this thread.
-  fn stat_here(op: &Op) -> isize {
-    let Op::Stat { target, out } = op else {
-      unreachable!("stat_here is given a stat op")
-    };
-    let (dir, path, flags) = match target {
-      crate::backend::op::StatTarget::Path {
-        dir_fd,
-        path,
-        follow_symlinks,
-      } => {
-        let flags =
-          if *follow_symlinks { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-        (dir_fd.as_raw_fd(), path.as_ptr(), flags)
-      }
-      crate::backend::op::StatTarget::Fd { fd } => {
-        (fd.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH)
-      }
-    };
-    let mut statx = mem::MaybeUninit::<lio_uring::statx>::uninit();
-    // SAFETY: `path` is a NUL-terminated string that outlives the call, and
-    // `statx` is writable storage of the size the kernel fills.
-    let result = unsafe {
-      libc::syscall(
-        libc::SYS_statx,
-        dir,
-        path,
-        flags,
-        STATX_BASIC_STATS,
-        statx.as_mut_ptr(),
+  fn mmap_buf_ring(ring_entries: u32) -> Result<(NonNull<IoUringBuf>, usize)> {
+    let mmap_len = (ring_entries as usize) * mem::size_of::<IoUringBuf>();
+    // SAFETY: anonymous private `mmap` allocates zeroed page-aligned memory.
+    let raw_ptr = unsafe {
+      libc::mmap(
+        ptr::null_mut(),
+        mmap_len,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+        -1,
+        0,
       )
     };
-    if result < 0 {
-      return -(crate::backend::impls::syscall::last_os_error_code() as isize);
+    if raw_ptr == libc::MAP_FAILED {
+      return Err(last_os_error());
     }
-    // SAFETY: a successful `statx` filled `statx`, and `out` is the
-    // operation's output storage, valid until it is reported.
-    unsafe { *out.as_ptr() = file_stat_from_statx(statx.assume_init_ref()) };
-    0
-  }
-
-  /// Makes a path operation's system call on this thread, if it is one the
-  /// kernel never completes as it is submitted, and returns its result.
-  ///
-  /// Like `statx`, the ring hands every unlink, mkdir, rename and link to a
-  /// worker thread, and so every open that may create or truncate. Each is
-  /// made here instead, as `stat_here` makes a stat, and waits on this
-  /// thread when the file system has to. `None` is an open of something
-  /// that exists, which `try_here` asks for without waiting.
-  fn path_here(op: &Op) -> Option<isize> {
-    Some(match op {
-      Op::OpenAt { dir_fd, path, flags, mode } => {
-        // Invalid flags were rejected by `validate_op`.
-        let flags = crate::backend::native::open_flags(*flags).ok()?;
-        if flags & (libc::O_CREAT | libc::O_TRUNC) == 0 {
-          return None;
-        }
-        let mode = libc::c_uint::from(crate::backend::native::file_mode(*mode));
-        syscall!(raw openat(dir_fd.as_raw_fd(), path.as_ptr(), flags, mode))
-      }
-      Op::UnlinkAt { dir_fd, path, kind } => {
-        unix_ops::unlinkat(dir_fd, path, *kind)
-      }
-      Op::MkdirAt { dir_fd, path, mode } => {
-        unix_ops::mkdirat(dir_fd, path, *mode)
-      }
-      Op::RenameAt { old_dir_fd, old_path, new_dir_fd, new_path } => {
-        unix_ops::renameat(old_dir_fd, old_path, new_dir_fd, new_path)
-      }
-      Op::LinkAt { kind, source_dir_fd, source_path, new_dir_fd, new_path } => {
-        unix_ops::linkat(
-          *kind,
-          source_dir_fd,
-          source_path,
-          new_dir_fd,
-          new_path,
-        )
-      }
-      _ => return None,
-    })
-  }
-
-  /// Makes the operation's system call on this thread, in a form that
-  /// cannot wait, and returns its result if it had one.
-  ///
-  /// A request on the ring that the kernel can finish at once is finished
-  /// as it is submitted, on this thread too, but only after the ring's own
-  /// bookkeeping on both sides. Asking directly for only what needs no
-  /// waiting does the same work without it: a read of cached file data
-  /// (`RWF_NOWAIT`), a write the page cache can take, a send a socket has
-  /// room for (`MSG_DONTWAIT`), an open of a path the kernel has cached
-  /// (`RESOLVE_CACHED`).
-  ///
-  /// A receive is not tried here. It is usually submitted before its data
-  /// arrives, and then the direct call is one more system call that fails
-  /// before the request goes on the ring anyway; the kernel tries the
-  /// receive itself in the `io_uring_enter` that submits it. Measured on
-  /// loopback (`benches/vs_runtimes.rs`), trying receives here made a batch
-  /// of 32 TCP transfers 10% slower, and UDP 15%. A send that is tried here
-  /// usually succeeds, and is faster than taking a slot on the ring.
-  ///
-  /// A read that fails because its data is not cached costs more than it
-  /// saves, so reads are tried only as `tries` admits.
-  ///
-  /// `None` means the kernel would have had to wait, cannot promise not to,
-  /// or failed, or the try was not made: the request then goes on the ring,
-  /// which reports whatever there is to report.
-  fn try_here(
-    tries: &mut Tries,
-    op: &Op,
-    lowered: LoweredState,
-  ) -> Option<isize> {
-    tries.make(op, || Self::try_now(op, lowered))
-  }
-
-  /// The try `try_here` makes when it is admitted.
-  fn try_now(op: &Op, lowered: LoweredState) -> Option<isize> {
-    match (op, lowered) {
-      (
-        Op::Read { fd, offset: Some(offset), .. },
-        LoweredState::SingleRw { ptr, len },
-      ) => {
-        let one = libc::iovec { iov_base: ptr.cast(), iov_len: len as usize };
-        Self::read_here(fd.as_raw_fd(), &[one], *offset)
-      }
-      (Op::Read { fd, offset: Some(offset), .. }, LoweredState::Rw(state)) => {
-        // SAFETY: `state` points into the step arena, which outlives this
-        // call.
-        let iovecs = unsafe { state.as_ref().iovecs.as_slice() };
-        Self::read_here(fd.as_raw_fd(), iovecs, *offset)
-      }
-      (
-        Op::Write { fd, offset: Some(offset), flags, .. },
-        LoweredState::SingleRw { ptr, len },
-      ) => {
-        let one = libc::iovec { iov_base: ptr.cast(), iov_len: len as usize };
-        Self::write_here(fd.as_raw_fd(), &[one], *offset, *flags)
-      }
-      (
-        Op::Write { fd, offset: Some(offset), flags, .. },
-        LoweredState::Rw(state),
-      ) => {
-        // SAFETY: as above.
-        let iovecs = unsafe { state.as_ref().iovecs.as_slice() };
-        Self::write_here(fd.as_raw_fd(), iovecs, *offset, *flags)
-      }
-      (Op::Send { fd, flags, .. }, LoweredState::SingleMsg { ptr, len }) => {
-        let flags =
-          crate::backend::native::send_flags(*flags) | libc::MSG_DONTWAIT;
-        // SAFETY: `ptr` is the operation's buffer of `len` bytes, valid
-        // until the operation is reported.
-        let sent = unsafe {
-          libc::send(fd.as_raw_fd(), ptr.as_ptr().cast(), len as usize, flags)
-        };
-        (sent >= 0).then_some(sent)
-      }
-      (Op::OpenAt { dir_fd, path, flags, .. }, LoweredState::Path) => {
-        // Invalid flags were rejected by `validate_op`.
-        let flags = crate::backend::native::open_flags(*flags).ok()?;
-        // SAFETY: `open_how` is plain data, valid when zeroed.
-        let mut how: libc::open_how = unsafe { mem::zeroed() };
-        how.flags = flags as u64;
-        how.resolve = libc::RESOLVE_CACHED;
-        // SAFETY: the path is a NUL-terminated string, and `how` is the
-        // size passed.
-        let opened = unsafe {
-          libc::syscall(
-            libc::SYS_openat2,
-            dir_fd.as_raw_fd(),
-            path.as_ptr(),
-            &raw const how,
-            mem::size_of::<libc::open_how>(),
-          )
-        };
-        (opened >= 0).then_some(opened as isize)
-      }
-      _ => None,
-    }
-  }
-
-  /// What this thread can do for the operation itself: `path_here`, then
-  /// `try_here`.
-  fn here(tries: &mut Tries, op: &Op, lowered: LoweredState) -> Option<isize> {
-    if let LoweredState::Path = lowered
-      && let Some(result) = Self::path_here(op)
-    {
-      if let Op::OpenAt { .. } = op {
-        tries.opened(result, false);
-      }
-      return Some(result);
-    }
-    Self::try_here(tries, op, lowered)
-  }
-
-  /// A positional read of what the page cache holds. `None` when the rest
-  /// would have had to wait.
-  fn read_here(
-    fd: std::os::fd::RawFd,
-    iovecs: &[libc::iovec],
-    offset: u64,
-  ) -> Option<isize> {
-    let wanted: usize = iovecs.iter().map(|region| region.iov_len).sum();
-    let read = Self::rw_nowait(
-      libc::SYS_preadv2,
-      fd,
-      iovecs.as_ptr(),
-      iovecs.len(),
-      offset,
-      0,
-    )?;
-    if read == wanted || read == 0 {
-      return Some(read as isize);
-    }
-    // Short of what was asked: either the file ends here, or the rest is
-    // not cached. One more byte tells which. A read that stops before the
-    // end of a file is left to the ring, which does not.
-    let mut byte = 0u8;
-    let probe = libc::iovec { iov_base: (&raw mut byte).cast(), iov_len: 1 };
-    let rest = Self::rw_nowait(
-      libc::SYS_preadv2,
-      fd,
-      &probe,
-      1,
-      offset + read as u64,
-      0,
-    );
-    (rest == Some(0)).then_some(read as isize)
-  }
-
-  /// A positional write the kernel can take without waiting.
-  fn write_here(
-    fd: std::os::fd::RawFd,
-    iovecs: &[libc::iovec],
-    offset: u64,
-    flags: crate::backend::op::WriteFlags,
-  ) -> Option<isize> {
-    Self::rw_nowait(
-      libc::SYS_pwritev2,
-      fd,
-      iovecs.as_ptr(),
-      iovecs.len(),
-      offset,
-      crate::backend::native::write_flags(flags),
-    )
-    .map(|written| written as isize)
-  }
-
-  /// `preadv2` or `pwritev2` with `RWF_NOWAIT`. `None` when the call failed,
-  /// which includes when it would have had to wait.
-  fn rw_nowait(
-    call: libc::c_long,
-    fd: std::os::fd::RawFd,
-    iovecs: *const libc::iovec,
-    count: usize,
-    offset: u64,
-    flags: libc::c_int,
-  ) -> Option<usize> {
-    // The kernel takes the offset as two words. On a 64-bit target the
-    // first holds all of it.
-    let low = offset as libc::c_long;
-    let high =
-      offset.checked_shr(libc::c_long::BITS).unwrap_or(0) as libc::c_long;
-    // SAFETY: `iovecs` points to `count` regions that stay valid for this
-    // call, which reads or writes only within them.
-    let moved = unsafe {
-      libc::syscall(
-        call,
-        fd,
-        iovecs,
-        count as libc::c_int,
-        low,
-        high,
-        flags | libc::RWF_NOWAIT,
-      )
-    };
-    usize::try_from(moved).ok()
-  }
-
-  /// Drains all completions currently visible in the CQ ring, then enters
-  /// via `try_wait` only while `sq.kflags` signals CQ overflow or pending
-  /// task work (or when the ring uses `IOPOLL` without `SQPOLL`).
-  fn drain_ring(&mut self, done: &mut Done<'_>) -> io::Result<usize> {
-    let mut total = 0;
-    loop {
-      let Self { ring, pending, tries, fixed, .. } = self;
-      let Some(ring) = ring.as_mut() else {
-        unreachable!("IoUring: draining with no ring");
-      };
-      let drained = ring.drain_ready(|completion| {
-        Self::reap_in(
-          pending,
-          tries,
-          fixed,
-          completion.user_data(),
-          completion.result(),
-          completion.has_more(),
-          Some(&mut *done),
-        );
-      });
-      total += drained;
-      if !ring.cq_needs_enter() {
-        break;
-      }
-      let Some(completion) = ring.try_wait()? else {
-        break;
-      };
-      total += 1;
-      self.reap(
-        completion.user_data(),
-        completion.result(),
-        completion.has_more(),
-        Some(&mut *done),
-      );
-    }
-    self.tries.record_direct_open_batch();
-    Ok(total)
-  }
-
-  /// Makes the system call of an operation that never goes on the ring.
-  fn execute_immediate(op: &Op, ftruncate_supported: bool) -> Option<isize> {
-    Some(match op {
-      Op::ReadlinkAt { dir_fd, path, buf, buf_len } => {
-        unix_ops::readlinkat(dir_fd, path, *buf, *buf_len)
-      }
-      Op::GetCwd { out } => unix_ops::getcwd(*out),
-      Op::ReadDir { .. } => unix_ops::read_dir(op, Self::read_dir_entries),
-      Op::Spawn { spec } => unix_ops::spawn(spec),
-      Op::Ftruncate { fd, len } if !ftruncate_supported => {
-        unix_ops::ftruncate(fd, *len)
-      }
-      Op::SetTimes { target, accessed, modified } => {
-        unix_ops::set_times(target, *accessed, *modified)
-      }
-      _ => return None,
-    })
-  }
-
-  /// The `iovec` of an operation's one region, which `attempt` lowers on
-  /// the stack rather than into the operation's native state.
-  ///
-  /// # Safety
-  ///
-  /// `region` points to a live region for as long as the returned `iovec`
-  /// is used.
-  #[inline]
-  unsafe fn attempt_iovec<B: crate::backend::op::ByteSpan>(
-    region: NonNull<B>,
-  ) -> libc::iovec {
-    // SAFETY: the caller keeps the region live.
-    let region = unsafe { region.as_ref() };
-    libc::iovec {
-      iov_base: region.bytes_ptr().cast(),
-      iov_len: region.bytes_len(),
-    }
-  }
-
-  /// `attempt`'s try of a read or write over more than one region: the
-  /// `iovec`s are lowered on the stack, no arena, and live only for the try.
-  #[inline]
-  fn attempt_rw<B: crate::backend::op::ByteSpan>(
-    tries: &mut Tries,
-    op: &Op,
-    iovecs: NonNull<B>,
-    iov_count: usize,
-  ) -> Option<isize> {
-    assert!(matches!(op, Op::Read { .. } | Op::Write { .. }));
-    NativeRwState::from_raws(iovecs, iov_count).and_then(|mut state| {
-      Self::try_here(tries, op, LoweredState::Rw(NonNull::from(&mut state)))
-    })
-  }
-
-  /// Tries a single-buffer send with `MSG_DONTWAIT`, avoiding `NativeMsgState`.
-  #[inline]
-  fn attempt_send_one(
-    fd: &crate::api::resource::Resource,
-    msg: &crate::backend::op::MsgSend,
-    flags: crate::backend::op::SendFlags,
-  ) -> Option<isize> {
-    assert_eq!(msg.buf_count.get(), 1);
-    // SAFETY: the message's one buffer stays live until this call returns.
-    let buf = unsafe { msg.bufs.as_ref() };
-    let os_flags =
-      crate::backend::native::send_flags(flags) | libc::MSG_DONTWAIT;
-    let sent = match msg.to {
+    match NonNull::new(raw_ptr.cast::<IoUringBuf>()) {
+      Some(ptr) => Ok((ptr, mmap_len)),
       None => {
-        // SAFETY: `buf.ptr` is valid for reads of `buf.len` bytes.
-        unsafe {
-          libc::send(fd.as_raw_fd(), buf.ptr.as_ptr().cast(), buf.len, os_flags)
-        }
+        // SAFETY: `raw_ptr` came from `mmap`.
+        unsafe { libc::munmap(raw_ptr, mmap_len) };
+        Err(from_os_code(libc::ENOMEM))
       }
-      Some(addr) => {
-        let (storage, addr_len) =
-          crate::backend::impls::sockaddr::socket_addr_to_storage(addr);
-        // SAFETY: `buf.ptr` is valid for reads of `buf.len` bytes and
-        // `storage` holds a valid socket address of length `addr_len`.
-        unsafe {
-          libc::sendto(
-            fd.as_raw_fd(),
-            buf.ptr.as_ptr().cast(),
-            buf.len,
-            os_flags,
-            (&raw const storage).cast(),
-            addr_len,
-          )
-        }
-      }
-    };
-    (sent >= 0).then_some(sent)
-  }
-  fn flush_pending_closes(&mut self) {
-    let Self { ring, fixed, needs_submit, .. } = self;
-    if let Some(ring) = ring.as_mut() {
-      fixed.flush_closes(ring, needs_submit);
     }
   }
 
-  fn wait_indefinite(&mut self, done: &mut Done<'_>) -> io::Result<()> {
-    loop {
-      self.flush_pending_closes();
-      if self.needs_submit {
-        loop {
-          match self.ring().submit_and_wait(1) {
-            Ok(_) => break,
-            Err(err) if err.raw() == libc::EINTR => continue,
-            Err(err) => return Err(err.into()),
-          }
+  fn wait_indefinite(&mut self, done: &mut Completions<'_>) -> Result<()> {
+    if self.pending_count == 0 && !self.needs_submit {
+      return Ok(());
+    }
+    if self.needs_submit {
+      loop {
+        match self.ring_mut().submit_and_wait(1) {
+          Ok(_) => break,
+          Err(e) if e.raw() == libc::EINTR => continue,
+          Err(e) => return Err(from_os_code(e.raw())),
         }
-        self.needs_submit = false;
-        self.flush_pending_closes();
       }
-      if self.drain_ring(done)? == 0 {
-        let completion = self.ring().wait()?;
-        self.reap(
-          completion.user_data(),
-          completion.result(),
-          completion.has_more(),
-          Some(&mut *done),
-        );
-        self.drain_ring(done)?;
-      }
-      if done.waiting() > 0 || self.pending.is_empty() {
-        break;
-      }
+      self.needs_submit = false;
+      let _ = self.drain_cq(Some(done))?;
+    } else {
+      let c = self.ring_mut().wait().map_err(|e| from_os_code(e.raw()))?;
+      self.reap_completion(c, Some(done));
+      let _ = self.drain_cq(Some(done))?;
     }
     Ok(())
   }
+}
 
-  fn push_ring_op(
+impl BufRings for IoUring {
+  unsafe fn register_buf_ring(
     &mut self,
-    key: OpKey,
-    op: &mut Op,
-    lowered: LoweredState,
-    hints: SubmitHints,
-    done: &mut Done<'_>,
-  ) {
-    lowered.prepare();
-    assert_op_user_data(key);
-    let (async_flag, sync_direct_open) = self.tries.open_async_flag(op, hints);
-    let flags = Self::sqe_flags_for(op, hints, async_flag);
-    let ring = self.ring();
-    // SAFETY: the entry points into the operation's memory and into its
-    // step arena. Both stay in place until the key is reported, which
-    // happens when the kernel's completion for it is reaped.
-    let push = |ring: &mut LioUring| unsafe {
-      ring.push_with_flags(lowered.create_entry(op, hints), key.as_u64(), flags)
+    group: u16,
+    base: *mut u8,
+    buf_size: u32,
+    count: u16,
+  ) -> Result<()> {
+    if count == 0 || count > 32_768 {
+      return Err(from_os_code(libc::EINVAL));
+    }
+    let ring_entries = u32::from(count).next_power_of_two();
+    if ring_entries > 32_768 {
+      return Err(from_os_code(libc::EINVAL));
+    }
+    let (ring_ptr, mmap_len) = Self::mmap_buf_ring(ring_entries)?;
+    let reg = IoUringBufReg {
+      ring_addr: ring_ptr.as_ptr() as usize as u64,
+      ring_entries,
+      bgid: group,
+      flags: 0,
+      resv: [0; 3],
     };
-    let pushed = push(ring).or_else(|_| ring.submit().and_then(|_| push(ring)));
-    if let Err(err) = pushed {
-      Self::finish_here(done, key, -(err.raw() as isize));
-      return;
+    let ring_fd = self.ring_mut().ring_fd();
+    // SAFETY: `reg` points to page-aligned `mmap`ped ring memory of `ring_entries` slots.
+    let rc = unsafe {
+      libc::syscall(
+        libc::SYS_io_uring_register,
+        ring_fd,
+        IORING_REGISTER_PBUF_RING,
+        &raw const reg,
+        1u32,
+      )
+    };
+    if rc < 0 {
+      let err = last_os_error();
+      // SAFETY: `ring_ptr` was allocated with `mmap` of size `mmap_len`.
+      unsafe { libc::munmap(ring_ptr.as_ptr().cast(), mmap_len) };
+      return Err(err);
     }
-    if sync_direct_open {
-      self.tries.start_sync_direct_open();
+    let mut entry = BufRingEntry {
+      group,
+      ptr: ring_ptr,
+      mmap_len,
+      mask: (ring_entries - 1) as u16,
+      tail: 0,
+    };
+    for bid in 0..count {
+      // SAFETY: `base` points to `count * buf_size` live bytes per trait contract.
+      let buf_ptr = unsafe { base.add(usize::from(bid) * (buf_size as usize)) };
+      // SAFETY: `entry` has `ring_entries >= count` slots.
+      unsafe { entry.write_slot(bid, buf_ptr, buf_size) };
     }
-    let keep =
-      PendingKeep::take(op, hints.target_slot.is_some(), sync_direct_open);
-    self.pending.insert(key, PendingOp { keep, lowered });
-    self.needs_submit = true;
+    entry.publish_tail();
+    self.buf_rings.push(entry);
+    Ok(())
+  }
+
+  unsafe fn replenish_buf(
+    &mut self,
+    group: u16,
+    buf_id: u16,
+    ptr: *mut u8,
+    len: u32,
+  ) {
+    if let Some(entry) = self.buf_rings.iter_mut().find(|e| e.group == group) {
+      // SAFETY: `ptr` and `buf_id` belong to `group`'s slab per trait contract.
+      unsafe { entry.write_slot(buf_id, ptr, len) };
+      entry.publish_tail();
+    }
+  }
+
+  fn unregister_buf_ring(&mut self, group: u16) -> Result<()> {
+    let Some(pos) = self.buf_rings.iter().position(|e| e.group == group) else {
+      return Err(from_os_code(libc::ENOENT));
+    };
+    let entry = self.buf_rings.remove(pos);
+    let reg = IoUringBufReg {
+      ring_addr: 0,
+      ring_entries: 0,
+      bgid: group,
+      flags: 0,
+      resv: [0; 3],
+    };
+    let ring_fd = self.ring_mut().ring_fd();
+    // SAFETY: unregisters `group` before unmapping its ring header.
+    let rc = unsafe {
+      libc::syscall(
+        libc::SYS_io_uring_register,
+        ring_fd,
+        IORING_UNREGISTER_PBUF_RING,
+        &raw const reg,
+        1u32,
+      )
+    };
+    // SAFETY: kernel unregistration finished, so unmapping `entry.ptr` is safe.
+    unsafe { libc::munmap(entry.ptr.as_ptr().cast(), entry.mmap_len) };
+    if rc < 0 { Err(last_os_error()) } else { Ok(()) }
   }
 }
 
 impl IoBackend for IoUring {
-  fn attempt(&mut self, offered: Offered<'_>) -> Attempted {
-    let op = offered.as_op();
-    let result = match op {
-      Op::Nop => Some(0),
-      // What `try_here` and `stat_here` perform. An operation that is not
-      // valid is left for `start` to refuse.
-      // One region, the common case, is lowered to one `iovec` on the
-      // stack.
-      Op::Read { fd, iovecs, iov_count: 1, offset: Some(offset), .. }
-        if Self::validate_op(op).is_none() =>
-      {
-        // SAFETY: the op's one region stays live until this call returns.
-        let one = unsafe { Self::attempt_iovec(*iovecs) };
-        self.tries.make(op, || Self::read_here(fd.as_raw_fd(), &[one], *offset))
-      }
-      Op::Write { fd, iovecs, iov_count: 1, offset: Some(offset), flags }
-        if Self::validate_op(op).is_none() =>
-      {
-        // SAFETY: as above.
-        let one = unsafe { Self::attempt_iovec(*iovecs) };
-        self.tries.make(op, || {
-          Self::write_here(fd.as_raw_fd(), &[one], *offset, *flags)
-        })
-      }
-      // More are lowered on the stack too: no arena.
-      Op::Read { iovecs, iov_count, offset: Some(_), .. }
-        if Self::validate_op(op).is_none() =>
-      {
-        Self::attempt_rw(&mut self.tries, op, *iovecs, *iov_count)
-      }
-      Op::Write { iovecs, iov_count, offset: Some(_), .. }
-        if Self::validate_op(op).is_none() =>
-      {
-        Self::attempt_rw(&mut self.tries, op, *iovecs, *iov_count)
-      }
-      Op::Send { fd, msg, flags } if msg.buf_count.get() == 1 => {
-        Self::attempt_send_one(fd, msg, *flags)
-      }
-      // A receive is not tried here: see `try_here`.
-      Op::Stat { .. } => Some(Self::stat_here(op)),
-      Op::OpenAt { .. } if Self::validate_op(op).is_none() => {
-        Self::here(&mut self.tries, op, LoweredState::Path)
-      }
-      Op::UnlinkAt { .. }
-      | Op::MkdirAt { .. }
-      | Op::RenameAt { .. }
-      | Op::LinkAt { .. } => {
-        Self::here(&mut self.tries, op, LoweredState::Path)
-      }
-      // What `start` performs with a system call of its own, which never
-      // goes on the ring.
-      Op::ReadDir { .. } | Op::ReadlinkAt { .. } | Op::GetCwd { .. } => {
-        Self::execute_immediate(op, self.ftruncate_supported)
-      }
-      Op::Ftruncate { .. }
-        if !self.ftruncate_supported && Self::validate_op(op).is_none() =>
-      {
-        Self::execute_immediate(op, false)
-      }
-      Op::SetTimes { .. } if Self::validate_op(op).is_none() => {
-        Self::execute_immediate(op, self.ftruncate_supported)
-      }
-      _ => None,
-    };
-    match result {
-      // SAFETY: the kernel never saw a request, so nothing but this thread
-      // had the operation's addresses, and this thread is done with them.
-      // The result is the system call's own.
-      Some(result) => unsafe { offered.finish(result) },
-      None => offered.decline(),
-    }
-  }
-
-  fn init(&mut self, cap: usize) -> io::Result<()> {
-    let base =
-      lio_uring::Params { sq_entries: cap as u32, ..Default::default() };
-    let params = if self.deferred_completions {
-      base.deferred_taskrun()
+  fn init(&mut self, cap: usize, _alloc: AllocHandle) -> Result<()> {
+    let sq_entries = (cap.clamp(16, 4096) as u32).next_power_of_two();
+    let base = Params { sq_entries, ..Params::default() };
+    let preferred = if self.deferred_completions {
+      base.clone().deferred_taskrun()
     } else {
-      base.coop_taskrun()
+      base.clone().coop_taskrun()
     };
-    let mut ring =
-      Self::create_ring_with_params(params, LioUring::with_params)?;
-    self.single_socket = ring.supports_opcodes(&[Send::CODE, Recv::CODE]);
-    self.single_rw = ring.supports_opcodes(&[Read::CODE, Write::CODE]);
-    self.ftruncate_supported = ring.supports_opcodes(&[Ftruncate::CODE]);
-    // MSG_WAITALL short-send link failure landed in Linux 5.18; IORING_OP_SOCKET
-    // landed in 5.19 and serves as a probeable floor.
-    self.send_waitall_supported = ring.supports_opcodes(&[Socket::CODE]);
-    self.fixed.init(&mut ring, cap);
+    let ring = LioUring::with_params(preferred)
+      .or_else(|_| LioUring::with_params(base.clone().coop_taskrun()))
+      .or_else(|_| LioUring::with_params(base))
+      .map_err(|e| from_os_code(e.raw()))?;
     self.ring = Some(ring);
+    self.pending.clear();
+    self.pending.resize_with(cap, || None);
+    self.pending_count = 0;
+    self.built_run.reserve(16);
     self.needs_submit = false;
-    self.pending = PerOp::new(cap);
+    self.immediate_ready = false;
+    self.probe_and_register(cap);
     Ok(())
   }
 
-  fn start(
-    &mut self,
-    queued: Queued<'_>,
-    step_arena: &mut Arena,
-    done: &mut Done<'_>,
-  ) -> Started {
-    self.start_hinted(queued, SubmitHints::default(), step_arena, done)
+  #[inline]
+  fn now(&self) -> Instant {
+    monotonic_now()
   }
 
-  fn start_hinted(
-    &mut self,
-    queued: Queued<'_>,
-    hints: SubmitHints,
-    step_arena: &mut Arena,
-    done: &mut Done<'_>,
-  ) -> Started {
-    let lowered = LoweredState::lower_in(
-      queued.as_op(),
-      hints,
-      step_arena,
-      self.single_socket,
-      self.single_rw,
-    );
-    let refused = match &lowered {
-      Err(err) => Some(crate::backend::impls::syscall::neg_errno(err)),
-      Ok(_) => Self::validate_op(queued.as_op()),
-    };
-    let (Ok(lowered), None) = (lowered, refused) else {
-      return queued.refuse(refused.unwrap_or(-(libc::EIO as isize)));
-    };
-
-    let plain = hints.is_plain();
-    let attempted = queued.was_attempted();
-    let (started, key, op) = queued.begin();
-    if plain && matches!(op, Op::Nop) {
-      Self::finish_here(done, key, 0);
-      return started;
-    }
-    if plain && matches!(lowered, LoweredState::Stat) {
-      Self::finish_here(done, key, Self::stat_here(op));
-      return started;
-    }
-    if plain
-      && !attempted
-      && let Some(result) = Self::here(&mut self.tries, op, lowered)
-    {
-      Self::finish_here(done, key, result);
-      return started;
-    }
-    if plain
-      && let Some(result) =
-        Self::execute_immediate(op, self.ftruncate_supported)
-    {
-      Self::finish_here(done, key, result);
-      return started;
-    }
-
-    self.push_ring_op(key, op, lowered, hints, done);
-    started
+  #[inline]
+  fn raw_close(&self) -> RawCloseFn {
+    os_raw_close()
   }
 
-  fn cancel(&mut self, key: OpKey, _done: &mut Done<'_>) {
-    let Some(entry) = self.pending.get(key) else {
-      return;
-    };
-    // Never cancel a direct close: letting it finish guarantees the fixed
-    // file slot is closed and never leaked.
-    if matches!(entry.keep, PendingKeep::CloseDirect) {
-      return;
+  #[inline]
+  fn capabilities(&self) -> Caps {
+    self.caps
+  }
+
+  #[inline]
+  fn buf_rings(&mut self) -> Option<&mut dyn BufRings> {
+    Some(self)
+  }
+
+  fn submit(
+    &mut self,
+    batch: &[Submission<'_>],
+    done: &mut Completions<'_>,
+  ) -> Result<()> {
+    let mut i = 0;
+    while i < batch.len() {
+      if batch[i].link == Link::None {
+        self.submit_single(&batch[i], done)?;
+        i += 1;
+      } else {
+        let start = i;
+        while i < batch.len() && batch[i].link != Link::None {
+          i += 1;
+        }
+        if i < batch.len() {
+          i += 1;
+        }
+        self.submit_run(&batch[start..i], done)?;
+      }
     }
-    // The kernel may be using the op's buffers: it stays pending, and its
-    // own completion (`-ECANCELED`, or its result if it won the race)
-    // finishes it as usual.
-    let ring = self.ring();
-    if ring.sq_space_left() == 0 && ring.submit().is_err() {
-      return; // The operation completes on its own instead.
-    }
-    let entry = AsyncCancel::new(key.as_u64()).build();
-    // SAFETY: a cancellation request references no memory.
-    if unsafe { ring.push(entry, CANCEL_USER_DATA) }.is_ok() {
-      self.needs_submit = true;
-    }
+    Ok(())
   }
 
   fn wait(
     &mut self,
     timeout: Option<Duration>,
-    done: &mut Done<'_>,
-  ) -> io::Result<()> {
-    self.flush_pending_closes();
-    // What was performed at `start` is ready already: the ring is not
-    // looked at until the driver has taken that.
-    if done.waiting() > 0 {
+    done: &mut Completions<'_>,
+  ) -> Result<()> {
+    let had_immediate = mem::replace(&mut self.immediate_ready, false);
+    let before = done.len();
+    let _ = self.drain_cq(Some(done))?;
+    if (had_immediate || done.len() > before) && !self.needs_submit {
       return Ok(());
     }
 
-    match timeout {
-      None => self.wait_indefinite(done)?,
-      Some(d) if d.is_zero() => {
-        if self.needs_submit {
-          self.ring().submit()?;
-          self.needs_submit = false;
-          self.flush_pending_closes();
-        }
-        self.drain_ring(done)?;
-      }
-      Some(d) => {
-        // One system call for both, where submitting and then waiting
-        // would be two. Without anything to submit it is a timed wait.
-        let first = self.ring().submit_and_wait_timeout(d)?;
-        self.needs_submit = false;
-        self.flush_pending_closes();
-        if let Some(completion) = first {
-          self.reap(
-            completion.user_data(),
-            completion.result(),
-            completion.has_more(),
-            Some(&mut *done),
-          );
-          self.drain_ring(done)?;
-        } else {
-          self.tries.record_direct_open_batch();
-        }
-      }
-    }
+    let effective_timeout = if had_immediate || done.len() > before {
+      Some(Duration::ZERO)
+    } else {
+      timeout
+    };
 
+    match effective_timeout {
+      Some(dur) if dur.is_zero() => {
+        if self.needs_submit {
+          self.ring_mut().submit().map_err(|e| from_os_code(e.raw()))?;
+          self.needs_submit = false;
+        }
+        let _ = self.drain_cq(Some(done))?;
+      }
+      Some(dur) => {
+        let first = if self.needs_submit {
+          self.needs_submit = false;
+          self
+            .ring_mut()
+            .submit_and_wait_timeout(dur)
+            .map_err(|e| from_os_code(e.raw()))?
+        } else {
+          self
+            .ring_mut()
+            .wait_timeout(dur)
+            .map_err(|e| from_os_code(e.raw()))?
+        };
+        if let Some(c) = first {
+          self.reap_completion(c, Some(done));
+          let _ = self.drain_cq(Some(done))?;
+        }
+      }
+      None => self.wait_indefinite(done)?,
+    }
     Ok(())
   }
 
-  fn resource_close(&self) -> crate::api::resource::ResourceClose {
-    crate::api::resource::ResourceClose::native()
+  fn cancel(&mut self, id: OpId, done: &mut Completions<'_>) {
+    let has_pending =
+      self.pending.get(id.0 as usize).is_some_and(Option::is_some);
+    if !has_pending {
+      return;
+    }
+    if self.ensure_sq_space(1, done).is_err() {
+      return;
+    }
+    let entry = AsyncCancel::new(u64::from(id.0)).build();
+    // SAFETY: `AsyncCancel` references no user pointers.
+    if unsafe { self.ring_mut().push(entry, CANCEL_USER_DATA) }.is_ok() {
+      self.needs_submit = true;
+    }
   }
+}
 
-  fn supports_direct_fds(&self) -> bool {
-    self.fixed.enabled
-  }
-
-  fn supports_chains(&self) -> bool {
-    self.ring.is_some()
-  }
-
-  fn can_link_op(
-    &self,
-    kind: ChainOpKind,
-    link: LinkFlag,
-    has_next: bool,
-    uses_direct: bool,
-  ) -> bool {
+impl Drop for IoUring {
+  fn drop(&mut self) {
     if self.ring.is_none() {
-      return false;
+      return;
     }
-    match kind {
-      ChainOpKind::Io => true,
-      ChainOpKind::Send => {
-        !(has_next && matches!(link, LinkFlag::Soft))
-          || self.send_waitall_supported
+    let ids: Vec<u32> = self
+      .pending
+      .iter()
+      .enumerate()
+      .filter_map(|(idx, slot)| slot.as_ref().map(|_| idx as u32))
+      .collect();
+    for raw_id in ids {
+      if self.ring_mut().sq_space_left() == 0 {
+        let _ = self.ring_mut().submit();
+        let _ = self.drain_cq(None);
       }
-      // Linux 6.12's `io_uring/fs.c` (`io_unlinkat`, `io_mkdirat`,
-      // `io_renameat`) does not set `REQ_F_FAIL` on error, so an outgoing
-      // soft link (`IOSQE_IO_LINK`) would fail to cancel the successor.
-      ChainOpKind::FsPath => !(has_next && matches!(link, LinkFlag::Soft)),
-      // `IORING_OP_STATX` rejects `IOSQE_FIXED_FILE` with `EBADF` and does
-      // not set `REQ_F_FAIL` on soft links on Linux 6.12.
-      ChainOpKind::Stat => {
-        !uses_direct && !(has_next && matches!(link, LinkFlag::Soft))
+      let entry = AsyncCancel::new(u64::from(raw_id)).build();
+      // SAFETY: `AsyncCancel` references no user pointers.
+      if unsafe { self.ring_mut().push(entry, CANCEL_USER_DATA) }.is_ok() {
+        self.needs_submit = true;
       }
     }
-  }
-
-  fn supports_multishot_accept(&self) -> bool {
-    self.fixed.enabled && self.fixed.alloc_range_enabled
-  }
-
-  fn alloc_fixed_slot(&mut self) -> Option<u32> {
-    self.fixed.alloc()
-  }
-
-  fn release_fixed_slot(&mut self, slot: u32) {
-    self.fixed.release(slot);
-  }
-
-  fn close_fixed_slot(&mut self, slot: u32) {
-    let Self { ring, fixed, needs_submit, .. } = self;
-    if let Some(ring) = ring.as_mut() {
-      fixed.schedule_close(ring, needs_submit, slot);
+    if self.needs_submit {
+      let _ = self.ring_mut().submit();
+      self.needs_submit = false;
     }
-  }
-
-  fn reserve_chain(&mut self, len: usize) -> bool {
-    self.flush_pending_closes();
-    let Some(ring) = self.ring.as_mut() else {
-      return false;
-    };
-    if ring.sq_space_left() >= len {
-      return true;
+    let deadline = StdInstant::now() + DRAIN_GRACE;
+    while self.pending_count > 0 {
+      let _ = self.drain_cq(None);
+      if self.pending_count == 0 {
+        break;
+      }
+      let Some(rem) = deadline.checked_duration_since(StdInstant::now()) else {
+        break;
+      };
+      match self.ring_mut().wait_timeout(rem) {
+        Ok(Some(c)) => self.reap_completion(c, None),
+        _ => break,
+      }
     }
-    if ring.submit().is_err() {
-      return false;
+    let groups: Vec<u16> = self.buf_rings.iter().map(|e| e.group).collect();
+    for g in groups {
+      let _ = self.unregister_buf_ring(g);
     }
-    self.needs_submit = false;
-    ring.sq_space_left() >= len
   }
 }

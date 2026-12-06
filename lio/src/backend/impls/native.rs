@@ -1,89 +1,176 @@
-//! The host OS's own resource primitives.
-//!
-//! Closing a native descriptor/handle and naming the process-wide standard
-//! handles is OS-specific, so it lives with the backends rather than in
-//! [`Resource`](crate::api::resource::Resource). This is the close used for
-//! resources that are real OS objects: those created by the native backends
-//! and those adopted through `FromRawFd`/`FromRawHandle`.
-
-use crate::api::resource::RawResource;
-#[cfg(target_os = "linux")]
-use crate::backend::op::WriteFlags;
+use crate::alloc::AllocHandle;
 #[cfg(unix)]
-use crate::backend::op::{FileMode, OpenFlags, RecvFlags, SendFlags};
+use crate::backend::impls::errno::from_os_code;
+#[cfg(any(unix, windows))]
+use crate::backend::impls::errno::last_os_error;
+#[cfg(target_os = "linux")]
+use crate::backend::sys::WriteFlags;
+#[cfg(unix)]
+use crate::backend::sys::{FileMode, OpenFlags, RecvFlags, SendFlags};
+use crate::error::{Error, Result};
+#[cfg(any(unix, windows))]
+use crate::handle::OpTarget;
+use crate::handle::{Handle, RawCloseFn, RawHandle, SharedHandle};
 
-/// Handle value standing in for "the current working directory" on Windows,
-/// mirroring `AT_FDCWD`. It is never a valid kernel handle (those are
-/// multiples of four) nor one of the documented pseudo-handles.
 #[cfg(windows)]
-pub(crate) const CWD: RawResource = -100isize as RawResource;
+pub(crate) const WINDOWS_CWD: windows_sys::Win32::Foundation::HANDLE =
+  -100isize as windows_sys::Win32::Foundation::HANDLE;
 
-/// Value meaning "the current working directory" for `*at` operations.
 #[cfg(any(unix, target_os = "wasi"))]
-pub(crate) const CWD: RawResource = libc::AT_FDCWD;
-
-/// Error code for "the caller's buffer is too small" (as `getcwd(3)`
-/// reports it).
-#[cfg(any(unix, target_os = "wasi"))]
-pub(crate) const BUFFER_TOO_SMALL: i32 = libc::ERANGE;
-
-/// Error code for "the caller's buffer is too small".
-#[cfg(windows)]
-pub(crate) const BUFFER_TOO_SMALL: i32 =
-  windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER as i32;
-
-/// A descriptor/handle that is never open. Borrowing it does not close
-/// anything; submitting I/O on it fails with a bad-handle error.
-#[cfg(any(unix, target_os = "wasi"))]
-pub(crate) const INVALID: RawResource = -1;
-
-/// A descriptor/handle that is never open. Borrowing it does not close
-/// anything; submitting I/O on it fails with a bad-handle error.
-#[cfg(windows)]
-pub(crate) const INVALID: RawResource = std::ptr::null_mut();
-
-/// Whether `raw` can be a real OS descriptor/handle rather than a sentinel
-/// (`AT_FDCWD`, the invalid placeholder, or a Windows pseudo-handle stand-in).
-#[cfg(any(unix, target_os = "wasi"))]
-pub(crate) const fn is_os_descriptor(raw: RawResource) -> bool {
-  raw >= 0
+#[inline]
+pub(crate) fn to_raw_fd(raw: RawHandle) -> std::os::fd::RawFd {
+  match raw {
+    RawHandle::CWD => libc::AT_FDCWD,
+    RawHandle::INVALID => -1,
+    RawHandle::STDIN => libc::STDIN_FILENO,
+    RawHandle::STDOUT => libc::STDOUT_FILENO,
+    RawHandle::STDERR => libc::STDERR_FILENO,
+    RawHandle(v) => v as std::os::fd::RawFd,
+  }
 }
 
-/// Whether `raw` can be a real OS descriptor/handle rather than a sentinel.
-#[cfg(windows)]
-pub(crate) fn is_os_descriptor(raw: RawResource) -> bool {
-  !raw.is_null() && raw != CWD
+#[cfg(unix)]
+fn next_fd_tag() -> u64 {
+  use std::sync::atomic::{AtomicU32, Ordering};
+  static NEXT: AtomicU32 = AtomicU32::new(1);
+  loop {
+    let t = NEXT.fetch_add(1, Ordering::Relaxed);
+    if t != 0 && t != u32::MAX {
+      return u64::from(t);
+    }
+  }
 }
 
-/// Duplicates an open descriptor/handle. The caller owns the result.
-pub(crate) fn duplicate(raw: RawResource) -> std::io::Result<RawResource> {
+#[cfg(any(unix, target_os = "wasi"))]
+#[inline]
+pub(crate) fn from_raw_fd_val(fd: std::os::fd::RawFd) -> RawHandle {
+  if fd == -1 {
+    return RawHandle::INVALID;
+  }
   #[cfg(unix)]
   {
-    // SAFETY: `dup` only requires a descriptor number; a bad one returns
-    // `EBADF` and does not touch other descriptors.
-    let fd = unsafe { libc::dup(raw) };
-    if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(fd) }
+    let tag = if size_of::<usize>() >= 8 { next_fd_tag() << 32 } else { 0 };
+    RawHandle(tag | u64::from(fd as u32))
   }
-  // WASI has no `dup`: a handle names one resource and cannot be copied.
   #[cfg(target_os = "wasi")]
   {
-    let _ = raw;
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    RawHandle(u64::from(fd as u32))
+  }
+}
+
+#[cfg(unix)]
+#[inline]
+pub(crate) fn target_fd(target: OpTarget) -> Result<std::os::fd::RawFd> {
+  match target {
+    OpTarget::Os(raw) => Ok(to_raw_fd(raw)),
+    OpTarget::Fixed(_) => Err(Error::unsupported()),
+  }
+}
+
+#[cfg(windows)]
+pub(crate) fn to_raw_handle(
+  raw: RawHandle,
+) -> windows_sys::Win32::Foundation::HANDLE {
+  use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+  use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+  };
+  match raw {
+    RawHandle::CWD => WINDOWS_CWD,
+    RawHandle::INVALID => INVALID_HANDLE_VALUE,
+    // SAFETY: querying process standard handles has no preconditions.
+    RawHandle::STDIN => unsafe { GetStdHandle(STD_INPUT_HANDLE) },
+    // SAFETY: querying process standard handles has no preconditions.
+    RawHandle::STDOUT => unsafe { GetStdHandle(STD_OUTPUT_HANDLE) },
+    // SAFETY: querying process standard handles has no preconditions.
+    RawHandle::STDERR => unsafe { GetStdHandle(STD_ERROR_HANDLE) },
+    RawHandle(v) => v as usize as windows_sys::Win32::Foundation::HANDLE,
+  }
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn from_raw_handle_val(
+  handle: windows_sys::Win32::Foundation::HANDLE,
+) -> RawHandle {
+  use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+  if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+    RawHandle::INVALID
+  } else {
+    RawHandle(handle as usize as u64)
+  }
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn target_handle(
+  target: OpTarget,
+) -> Result<windows_sys::Win32::Foundation::HANDLE> {
+  match target {
+    OpTarget::Os(raw) => Ok(to_raw_handle(raw)),
+    OpTarget::Fixed(_) => Err(Error::unsupported()),
+  }
+}
+
+pub(crate) unsafe fn close_os_handle(raw: RawHandle) {
+  #[cfg(any(unix, target_os = "wasi"))]
+  {
+    let fd = to_raw_fd(raw);
+    if fd >= 0 {
+      // SAFETY: caller owns `raw` and invokes `close_os_handle` once.
+      drop(unsafe {
+        <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd)
+      });
+    }
   }
   #[cfg(windows)]
   {
-    use std::io;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Networking::WinSock::{SOCKET, closesocket};
+    let h = to_raw_handle(raw);
+    if !h.is_null() && h != INVALID_HANDLE_VALUE && h != WINDOWS_CWD {
+      // SAFETY: caller owns `raw` and invokes `close_os_handle` once.
+      unsafe {
+        if closesocket(h as SOCKET) != 0 {
+          CloseHandle(h);
+        }
+      }
+    }
+  }
+}
+
+#[inline]
+pub(crate) const fn os_raw_close() -> RawCloseFn {
+  // SAFETY: `close_os_handle` releases owned native OS descriptors/handles once.
+  unsafe { RawCloseFn::new(close_os_handle) }
+}
+
+pub(crate) fn duplicate_raw(raw: RawHandle) -> Result<RawHandle> {
+  #[cfg(unix)]
+  {
+    let fd = to_raw_fd(raw);
+    // SAFETY: `dup` safely rejects invalid fds with `EBADF`.
+    let duped = unsafe { libc::dup(fd) };
+    if duped < 0 { Err(last_os_error()) } else { Ok(from_raw_fd_val(duped)) }
+  }
+  #[cfg(target_os = "wasi")]
+  {
+    let _ = raw;
+    Err(Error::unsupported())
+  }
+  #[cfg(windows)]
+  {
     use windows_sys::Win32::Foundation::{
       DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let src = to_raw_handle(raw);
     let mut out: HANDLE = std::ptr::null_mut();
-    // SAFETY: duplicating the process's own handle. Failure leaves `out`
-    // untouched and is reported as an error; success transfers one new handle.
+    // SAFETY: duplicating within the current process writes `out` on success.
     let ok = unsafe {
       DuplicateHandle(
         GetCurrentProcess(),
-        raw,
+        src,
         GetCurrentProcess(),
         &mut out,
         0,
@@ -91,84 +178,212 @@ pub(crate) fn duplicate(raw: RawResource) -> std::io::Result<RawResource> {
         DUPLICATE_SAME_ACCESS,
       )
     };
-    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(out) }
+    if ok == 0 { Err(last_os_error()) } else { Ok(from_raw_handle_val(out)) }
   }
 }
 
-/// Closes a native descriptor/handle.
-///
-/// # Safety
-///
-/// The caller must own `raw` and must not use it afterwards.
-pub(crate) unsafe fn close(raw: RawResource) {
-  // `OwnedFd` follows std's I/O-safety rules: debug builds abort on a double
-  // close (EBADF) instead of silently closing someone else's descriptor.
-  #[cfg(any(unix, target_os = "wasi"))]
-  // SAFETY: guaranteed by the caller.
-  drop(unsafe {
-    <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw)
-  });
+impl Handle {
+  pub fn try_duplicate_in(&self, alloc: AllocHandle) -> Result<Self> {
+    let raw = self.raw().ok_or_else(Error::unsupported)?;
+    let duped = duplicate_raw(raw)?;
+    // SAFETY: `duped` is a newly duplicated OS handle owned by the caller.
+    Ok(unsafe { Self::from_raw_in(duped, os_raw_close(), alloc) })
+  }
 
-  #[cfg(windows)]
-  {
-    use windows_sys::Win32::{
-      Foundation::CloseHandle,
-      Networking::WinSock::{SOCKET, closesocket},
-    };
-    // Sockets must be released with `closesocket`; anything else (or a
-    // socket when Winsock is not initialized) falls back to `CloseHandle`.
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-      if closesocket(raw as SOCKET) != 0 {
-        CloseHandle(raw);
+  #[inline]
+  pub fn try_duplicate(&self) -> Result<Self> {
+    self.try_duplicate_in(AllocHandle::global())
+  }
+}
+
+#[cfg(any(unix, target_os = "wasi"))]
+mod unix_conv {
+  use super::*;
+  use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
+
+  impl Handle {
+    #[inline]
+    pub fn try_as_raw_fd(&self) -> Result<RawFd> {
+      self.raw().map(to_raw_fd).ok_or_else(Error::unsupported)
+    }
+  }
+
+  impl FromRawFd for Handle {
+    unsafe fn from_raw_fd(fd: RawFd) -> Self {
+      // SAFETY: caller transfers ownership of `fd`.
+      unsafe {
+        Self::from_raw_in(
+          from_raw_fd_val(fd),
+          os_raw_close(),
+          AllocHandle::global(),
+        )
       }
+    }
+  }
+
+  impl FromRawFd for SharedHandle {
+    unsafe fn from_raw_fd(fd: RawFd) -> Self {
+      // SAFETY: caller transfers ownership of `fd`.
+      unsafe { Self::from_raw(from_raw_fd_val(fd), os_raw_close()) }
+    }
+  }
+
+  impl From<OwnedFd> for Handle {
+    fn from(fd: OwnedFd) -> Self {
+      // SAFETY: `into_raw_fd` transfers ownership.
+      unsafe { Self::from_raw_fd(fd.into_raw_fd()) }
+    }
+  }
+
+  impl From<OwnedFd> for SharedHandle {
+    fn from(fd: OwnedFd) -> Self {
+      // SAFETY: `into_raw_fd` transfers ownership.
+      unsafe { Self::from_raw_fd(fd.into_raw_fd()) }
+    }
+  }
+
+  impl From<std::fs::File> for Handle {
+    fn from(f: std::fs::File) -> Self {
+      OwnedFd::from(f).into()
+    }
+  }
+
+  impl From<std::net::TcpStream> for Handle {
+    fn from(s: std::net::TcpStream) -> Self {
+      OwnedFd::from(s).into()
+    }
+  }
+
+  impl From<std::net::TcpListener> for Handle {
+    fn from(s: std::net::TcpListener) -> Self {
+      OwnedFd::from(s).into()
+    }
+  }
+
+  impl From<std::net::UdpSocket> for Handle {
+    fn from(s: std::net::UdpSocket) -> Self {
+      OwnedFd::from(s).into()
     }
   }
 }
 
-/// The process's standard input.
-pub(crate) fn stdin() -> RawResource {
-  #[cfg(any(unix, target_os = "wasi"))]
-  return libc::STDIN_FILENO;
-  #[cfg(windows)]
-  return std_handle(windows_sys::Win32::System::Console::STD_INPUT_HANDLE);
-}
-
-/// The process's standard output.
-pub(crate) fn stdout() -> RawResource {
-  #[cfg(any(unix, target_os = "wasi"))]
-  return libc::STDOUT_FILENO;
-  #[cfg(windows)]
-  return std_handle(windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE);
-}
-
-/// The process's standard error.
-pub(crate) fn stderr() -> RawResource {
-  #[cfg(any(unix, target_os = "wasi"))]
-  return libc::STDERR_FILENO;
-  #[cfg(windows)]
-  return std_handle(windows_sys::Win32::System::Console::STD_ERROR_HANDLE);
-}
-
 #[cfg(windows)]
-fn std_handle(
-  which: windows_sys::Win32::System::Console::STD_HANDLE,
-) -> RawResource {
-  // SAFETY: querying the process std handles has no preconditions.
-  unsafe { windows_sys::Win32::System::Console::GetStdHandle(which) }
+mod windows_conv {
+  use super::*;
+  use std::os::windows::io::{
+    FromRawHandle, FromRawSocket, IntoRawHandle, IntoRawSocket, OwnedHandle,
+    OwnedSocket, RawHandle as WinRawHandle, RawSocket,
+  };
+
+  impl Handle {
+    #[inline]
+    pub fn try_as_raw_handle(&self) -> Result<WinRawHandle> {
+      self.raw().map(|r| to_raw_handle(r).cast()).ok_or_else(Error::unsupported)
+    }
+  }
+
+  impl FromRawHandle for Handle {
+    unsafe fn from_raw_handle(h: WinRawHandle) -> Self {
+      // SAFETY: caller transfers ownership of `h`.
+      unsafe {
+        Self::from_raw_in(
+          from_raw_handle_val(h.cast()),
+          os_raw_close(),
+          AllocHandle::global(),
+        )
+      }
+    }
+  }
+
+  impl FromRawSocket for Handle {
+    unsafe fn from_raw_socket(s: RawSocket) -> Self {
+      // SAFETY: caller transfers ownership of `s`.
+      unsafe {
+        Self::from_raw_in(
+          from_raw_handle_val(s as usize as _),
+          os_raw_close(),
+          AllocHandle::global(),
+        )
+      }
+    }
+  }
+
+  impl FromRawHandle for SharedHandle {
+    unsafe fn from_raw_handle(h: WinRawHandle) -> Self {
+      // SAFETY: caller transfers ownership of `h`.
+      unsafe { Self::from_raw(from_raw_handle_val(h.cast()), os_raw_close()) }
+    }
+  }
+
+  impl FromRawSocket for SharedHandle {
+    unsafe fn from_raw_socket(s: RawSocket) -> Self {
+      // SAFETY: caller transfers ownership of `s`.
+      unsafe {
+        Self::from_raw(from_raw_handle_val(s as usize as _), os_raw_close())
+      }
+    }
+  }
+
+  impl From<OwnedHandle> for Handle {
+    fn from(h: OwnedHandle) -> Self {
+      // SAFETY: `into_raw_handle` transfers ownership.
+      unsafe { Self::from_raw_handle(h.into_raw_handle()) }
+    }
+  }
+
+  impl From<OwnedSocket> for Handle {
+    fn from(s: OwnedSocket) -> Self {
+      // SAFETY: `into_raw_socket` transfers ownership.
+      unsafe { Self::from_raw_socket(s.into_raw_socket()) }
+    }
+  }
+
+  impl From<OwnedHandle> for SharedHandle {
+    fn from(h: OwnedHandle) -> Self {
+      // SAFETY: `into_raw_handle` transfers ownership.
+      unsafe { Self::from_raw_handle(h.into_raw_handle()) }
+    }
+  }
+
+  impl From<OwnedSocket> for SharedHandle {
+    fn from(s: OwnedSocket) -> Self {
+      // SAFETY: `into_raw_socket` transfers ownership.
+      unsafe { Self::from_raw_socket(s.into_raw_socket()) }
+    }
+  }
+
+  impl From<std::fs::File> for Handle {
+    fn from(f: std::fs::File) -> Self {
+      OwnedHandle::from(f).into()
+    }
+  }
+
+  impl From<std::net::TcpStream> for Handle {
+    fn from(s: std::net::TcpStream) -> Self {
+      OwnedSocket::from(s).into()
+    }
+  }
+
+  impl From<std::net::TcpListener> for Handle {
+    fn from(s: std::net::TcpListener) -> Self {
+      OwnedSocket::from(s).into()
+    }
+  }
+
+  impl From<std::net::UdpSocket> for Handle {
+    fn from(s: std::net::UdpSocket) -> Self {
+      OwnedSocket::from(s).into()
+    }
+  }
 }
 
-/// Translates [`OpenFlags`] to `open(2)` flags, always adding `O_CLOEXEC`.
-///
-/// Returns `EINVAL` when no access mode is requested.
 #[cfg(unix)]
-#[cfg_attr(not(feature = "backend_impls"), allow(dead_code))]
-pub(crate) fn open_flags(flags: OpenFlags) -> Result<i32, i32> {
+pub(crate) fn open_flags(flags: OpenFlags) -> Result<i32> {
   let mut bits = match (flags.reads(), flags.writes()) {
     (true, false) => libc::O_RDONLY,
     (false, true) => libc::O_WRONLY,
     (true, true) => libc::O_RDWR,
-    (false, false) => return Err(libc::EINVAL),
+    (false, false) => return Err(from_os_code(libc::EINVAL)),
   } | libc::O_CLOEXEC;
   for (flag, native) in [
     (OpenFlags::APPEND, libc::O_APPEND),
@@ -185,9 +400,7 @@ pub(crate) fn open_flags(flags: OpenFlags) -> Result<i32, i32> {
   Ok(bits)
 }
 
-/// Translates [`FileMode`] to a `mode_t`.
 #[cfg(unix)]
-#[cfg_attr(not(feature = "backend_impls"), allow(dead_code))]
 pub(crate) fn file_mode(mode: FileMode) -> libc::mode_t {
   let mut bits = 0;
   for (flag, native) in [
@@ -211,9 +424,7 @@ pub(crate) fn file_mode(mode: FileMode) -> libc::mode_t {
   bits
 }
 
-/// Translates [`RecvFlags`] to `recv(2)` flags.
 #[cfg(unix)]
-#[cfg_attr(not(feature = "backend_impls"), allow(dead_code))]
 pub(crate) fn recv_flags(flags: RecvFlags) -> i32 {
   let mut bits = 0;
   for (flag, native) in
@@ -226,11 +437,7 @@ pub(crate) fn recv_flags(flags: RecvFlags) -> i32 {
   bits
 }
 
-/// Translates [`SendFlags`] to `send(2)` flags, always adding
-/// `MSG_NOSIGNAL` so a send to a closed peer fails with `EPIPE` instead of
-/// raising `SIGPIPE`.
 #[cfg(unix)]
-#[cfg_attr(not(feature = "backend_impls"), allow(dead_code))]
 pub(crate) fn send_flags(flags: SendFlags) -> i32 {
   let mut bits = libc::MSG_NOSIGNAL;
   for (flag, native) in [
@@ -244,9 +451,7 @@ pub(crate) fn send_flags(flags: SendFlags) -> i32 {
   bits
 }
 
-/// Translates [`WriteFlags`] to `pwritev2(2)` flags.
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(feature = "backend_impls"), allow(dead_code))]
 pub(crate) fn write_flags(flags: WriteFlags) -> i32 {
   let mut bits = 0;
   for (flag, native) in [

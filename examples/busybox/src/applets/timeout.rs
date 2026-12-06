@@ -65,7 +65,7 @@ impl Command for TimeoutCommand {
       }
       let remaining = deadline.saturating_duration_since(Instant::now());
       let sleep_for = remaining.min(Duration::from_millis(50));
-      let rx = lio::api::sleep(sleep_for).with_lio(ctx.lio()).send();
+      let rx = lio::api::sleep(sleep_for).with_lio(ctx.lio()).send_local();
       crate::util::io::run(ctx.lio(), rx)?;
     }
   }

@@ -334,7 +334,7 @@ fn copy_file_lio(
       lio::api::FileMode::empty(),
     )
     .with_lio(ctx.lio())
-    .send(),
+    .send_local(),
   )?;
   let dest_fd = io_util::run(
     ctx.lio(),
@@ -347,14 +347,14 @@ fn copy_file_lio(
       lio::api::FileMode::from_octal(mode & 0o7777).unwrap(),
     )
     .with_lio(ctx.lio())
-    .send(),
+    .send_local(),
   )?;
 
   let mut buf = vec![0u8; 64 * 1024];
   loop {
     let (read_result, returned_buf) = io_util::run(
       ctx.lio(),
-      lio::api::read(&source_fd, buf).with_lio(ctx.lio()).send(),
+      lio::api::read(&source_fd, buf).with_lio(ctx.lio()).send_local(),
     );
     buf = returned_buf;
     let n = read_result?;

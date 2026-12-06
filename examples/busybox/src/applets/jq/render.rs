@@ -1,8 +1,5 @@
 use std::{collections::BTreeMap, io};
 
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-
 use indexmap::IndexMap;
 
 #[cfg(test)]
@@ -211,7 +208,7 @@ pub(super) fn stdout_is_tty(ctx: &AppContext) -> bool {
   #[cfg(unix)]
   {
     let stdout = ctx.stdout();
-    unsafe { libc::isatty(stdout.as_raw_fd()) == 1 }
+    unsafe { libc::isatty(stdout.try_as_raw_fd().unwrap()) == 1 }
   }
 
   #[cfg(not(unix))]

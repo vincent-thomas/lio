@@ -11,16 +11,18 @@ mod arena;
 mod collections;
 
 pub use arena::Arena;
+#[allow(unused_imports)]
 pub(crate) use collections::{
   AllocDeque, AllocRc, AllocWeak, try_box_in, try_vec_resize_with,
   try_vec_with_capacity_in,
 };
 
-use std::alloc::{AllocError, Allocator, Global, Layout};
-use std::any::TypeId;
-use std::cell::Cell;
-use std::fmt;
-use std::ptr::{self, NonNull};
+use alloc_crate::alloc::Global;
+use core::alloc::{AllocError, Allocator, Layout};
+use core::any::TypeId;
+use core::cell::Cell;
+use core::fmt;
+use core::ptr::{self, NonNull};
 
 #[inline]
 pub(crate) fn dangling_ptr(align: usize) -> NonNull<u8> {
@@ -137,7 +139,7 @@ fn vtable_for<A: Allocator>() -> &'static AllocVTable {
 /// `None` is the [`Global`] fast path (zero allocation, zero indirection).
 /// `Some(ptr)` points to a refcounted [`ErasedAllocBox`] allocated inside `A`
 /// itself.
-pub(crate) struct AllocHandle(Option<NonNull<AllocHeader>>);
+pub struct AllocHandle(Option<NonNull<AllocHeader>>);
 
 const _: () = assert!(
   size_of::<AllocHandle>() == size_of::<*const ()>(),
@@ -145,18 +147,12 @@ const _: () = assert!(
 );
 
 impl AllocHandle {
-  /// Returns the zero-cost handle for [`Global`].
   #[inline]
-  pub(crate) const fn global() -> Self {
+  pub const fn global() -> Self {
     Self(None)
   }
 
-  /// Wraps `alloc` in a refcounted handle.
-  ///
-  /// When `A` is [`Global`], returns [`AllocHandle::global`] without allocating.
-  pub(crate) fn new<A: Allocator + 'static>(
-    alloc: A,
-  ) -> Result<Self, AllocError> {
+  pub fn new<A: Allocator + 'static>(alloc: A) -> Result<Self, AllocError> {
     if TypeId::of::<A>() == TypeId::of::<Global>() {
       return Ok(Self::global());
     }

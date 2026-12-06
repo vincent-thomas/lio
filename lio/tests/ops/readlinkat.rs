@@ -1,7 +1,6 @@
 use super::common;
 
-use lio::api::resource::Resource;
-use lio::{Lio, api};
+use lio::{DirHandle, Lio, api};
 use std::fs;
 use std::sync::mpsc;
 
@@ -10,7 +9,7 @@ use common::{path_to_cstring, poll_until_recv, symlink_file, temp_path};
 #[test]
 fn test_readlinkat_basic() {
   let mut lio = Lio::new(64).unwrap();
-  let cwd = Resource::cwd();
+  let cwd = DirHandle::cwd();
   let target = temp_path("readlinkat_target");
   let link = temp_path("readlinkat_link");
 
@@ -35,7 +34,7 @@ fn test_readlinkat_basic() {
 #[test]
 fn test_readlinkat_missing_path_fails() {
   let mut lio = Lio::new(64).unwrap();
-  let cwd = Resource::cwd();
+  let cwd = DirHandle::cwd();
   let link = temp_path("readlinkat_missing");
   fs::remove_file(&link).ok();
 

@@ -172,7 +172,7 @@ fn network_and_name_lookup_denied() {
     })
     .unwrap();
     assert!(
-      res.is_err() || matches!(res, Ok(Err(()))),
+      !matches!(res, Ok(Ok(()))),
       "expected guest tcp to fail when allow_network(false), got {res:?}"
     );
   }

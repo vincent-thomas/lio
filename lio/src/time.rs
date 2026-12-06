@@ -1,123 +1,191 @@
-//! Time management for lio.
-//!
-//! This module provides efficient timer management using a hashed hierarchical
-//! timing wheel. The pure wheel logic lives in the internal `clock` module, while
-//! the runtime uses an internal time manager to adapt it to wall-clock time.
-
 mod clock;
 
-#[cfg(test)]
-mod tests;
+use core::alloc::AllocError;
+use core::marker::PhantomData;
+use core::ops::{Add, Sub};
+use core::time::Duration;
 
-use std::alloc::AllocError;
-use std::marker::PhantomData;
-use std::time::{Duration, Instant};
-
-use crate::Lio;
 use crate::alloc::AllocHandle;
-use crate::api::op::{Completion, CompletionFlags};
 pub use clock::{Clock, TimerId};
 use clock::{TICK_MS, ticks_duration};
 
-/// Runtime-facing time manager that adapts [`Clock`] to wall-clock time.
+#[inline]
+pub fn pause(lio: &crate::Lio) {
+  lio.pause_time();
+}
+
+#[inline]
+pub fn resume(lio: &crate::Lio) {
+  lio.resume_time();
+}
+
+#[inline]
+pub fn advance(lio: &crate::Lio, duration: Duration) {
+  lio.advance_time(duration);
+}
+
+const NANOS_PER_MS: u64 = 1_000_000;
+const NANOS_PER_SEC: u64 = 1_000_000_000;
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Instant(u64);
+
+impl Instant {
+  pub const ZERO: Self = Self(0);
+
+  #[inline]
+  pub const fn from_nanos(nanos: u64) -> Self {
+    Self(nanos)
+  }
+
+  #[inline]
+  pub const fn as_nanos(self) -> u64 {
+    self.0
+  }
+
+  #[inline]
+  pub const fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
+    match self.0.checked_sub(earlier.0) {
+      Some(ns) => Some(Duration::from_nanos(ns)),
+      None => None,
+    }
+  }
+
+  #[inline]
+  pub const fn saturating_duration_since(self, earlier: Self) -> Duration {
+    Duration::from_nanos(self.0.saturating_sub(earlier.0))
+  }
+
+  #[inline]
+  pub const fn checked_add(self, duration: Duration) -> Option<Self> {
+    let add_ns = duration.as_nanos();
+    if add_ns > u64::MAX as u128 {
+      return None;
+    }
+    match self.0.checked_add(add_ns as u64) {
+      Some(ns) => Some(Self(ns)),
+      None => None,
+    }
+  }
+
+  #[inline]
+  pub const fn saturating_add(self, duration: Duration) -> Self {
+    let add_ns = duration.as_nanos();
+    let add_u64 =
+      if add_ns > u64::MAX as u128 { u64::MAX } else { add_ns as u64 };
+    Self(self.0.saturating_add(add_u64))
+  }
+
+  #[inline]
+  pub const fn remaining(self, now: Self) -> Duration {
+    self.saturating_duration_since(now)
+  }
+
+  #[inline]
+  pub fn from_duration(duration: Duration) -> Self {
+    let secs = duration.as_secs().saturating_mul(NANOS_PER_SEC);
+    Self(secs.saturating_add(u64::from(duration.subsec_nanos())))
+  }
+}
+
+impl Add<Duration> for Instant {
+  type Output = Self;
+
+  #[inline]
+  fn add(self, rhs: Duration) -> Self::Output {
+    self.saturating_add(rhs)
+  }
+}
+
+impl Sub<Instant> for Instant {
+  type Output = Duration;
+
+  #[inline]
+  fn sub(self, rhs: Instant) -> Self::Output {
+    self.saturating_duration_since(rhs)
+  }
+}
+
 #[derive(Debug)]
 pub(crate) struct TimeManager {
   clock: Clock,
   state: TimeState,
-  /// Marker to make this type `!Send`
+  cached_now: Instant,
   _not_send: PhantomData<*const ()>,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum TimeState {
-  Running { epoch: Instant },
-  Paused,
+  Running { base_raw_ns: u64, base_logical_ns: u64 },
+  Paused { logical_ns: u64 },
 }
 
 impl TimeManager {
-  /// Creates a new time manager.
-  #[cfg(test)]
-  pub fn new() -> Self {
-    Self::with_capacity(64)
-  }
-
-  /// Creates a time manager with pre-allocated capacity.
-  #[cfg(test)]
-  pub fn with_capacity(capacity: usize) -> Self {
-    Self {
-      clock: Clock::with_capacity(capacity),
-      state: TimeState::Running { epoch: Instant::now() },
-      _not_send: PhantomData,
-    }
-  }
-
-  /// Creates a time manager backed by `alloc` with pre-allocated capacity.
   pub(crate) fn with_capacity_in(
     capacity: usize,
+    origin: Instant,
     alloc: AllocHandle,
   ) -> Result<Self, AllocError> {
     Ok(Self {
       clock: Clock::with_capacity_in(capacity, alloc)?,
-      state: TimeState::Running { epoch: Instant::now() },
+      state: TimeState::Running {
+        base_raw_ns: origin.as_nanos(),
+        base_logical_ns: 0,
+      },
+      cached_now: Instant::ZERO,
       _not_send: PhantomData,
     })
   }
 
   #[inline]
-  fn elapsed_to_ticks(elapsed: Duration) -> u64 {
+  pub(crate) fn cached_now(&self) -> Instant {
+    self.cached_now
+  }
+
+  #[inline]
+  pub(crate) fn sample(&mut self, raw_now: Instant) -> Instant {
     const { assert!(TICK_MS == 1) };
-    elapsed
-      .as_secs()
-      .saturating_mul(1_000)
-      .saturating_add(u64::from(elapsed.subsec_millis()))
+    let logical_ns = match self.state {
+      TimeState::Running { base_raw_ns, base_logical_ns } => base_logical_ns
+        .saturating_add(raw_now.as_nanos().saturating_sub(base_raw_ns)),
+      TimeState::Paused { logical_ns } => logical_ns,
+    };
+    self.cached_now = Instant::from_nanos(logical_ns);
+    self.clock.advance_to(logical_ns / NANOS_PER_MS);
+    self.cached_now
   }
 
-  fn now_ticks(&self) -> u64 {
-    match self.state {
-      TimeState::Running { epoch } => Self::elapsed_to_ticks(epoch.elapsed()),
-      TimeState::Paused => self.clock.current_tick(),
-    }
-  }
-
-  fn sync_to_now(&mut self) {
-    self.clock.advance_to(self.now_ticks());
-  }
-
-  /// Schedules a timer with the given ID and duration.
-  pub fn schedule(&mut self, id: TimerId, duration: Duration) {
-    match self.state {
-      TimeState::Running { epoch } => {
-        let elapsed = epoch.elapsed();
-        self.clock.advance_to(Self::elapsed_to_ticks(elapsed));
-        let deadline_ticks =
-          Clock::duration_to_ticks(elapsed.saturating_add(duration));
-        self.clock.schedule_at(id, deadline_ticks);
-      }
-      TimeState::Paused => {
-        self.clock.schedule(id, duration);
-      }
-    }
+  pub(crate) fn schedule(
+    &mut self,
+    id: TimerId,
+    raw_now: Instant,
+    duration: Duration,
+  ) {
+    let now = self.sample(raw_now);
+    let target_ns = now.saturating_add(duration).as_nanos();
+    let target_ticks = if duration.is_zero() {
+      self.clock.current_tick().saturating_add(1)
+    } else {
+      target_ns
+        .div_ceil(NANOS_PER_MS)
+        .max(self.clock.current_tick().saturating_add(1))
+    };
+    self.clock.schedule_at(id, target_ticks);
     assert!(self.clock.contains(id), "time: timer {id} was not scheduled");
   }
 
-  /// Returns whether no active or pending timers are tracked.
-  pub fn is_empty(&self) -> bool {
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
     self.clock.is_empty()
   }
 
-  /// Returns the duration until the next timer fires, if any.
-  ///
-  /// Timers that already expired (moved out of the wheel by an earlier
-  /// [`schedule`](Self::schedule)) but were not polled yet are due now.
-  ///
-  /// While paused, time only moves when advanced explicitly, so no wait
-  /// makes a future deadline due: only timers already due count.
-  pub fn next_deadline(&self) -> Option<Duration> {
+  pub(crate) fn next_deadline(&mut self, raw_now: Instant) -> Option<Duration> {
     if self.clock.has_expired() {
       return Some(Duration::ZERO);
     }
     let deadline_ticks = self.clock.earliest_active_deadline()?;
-    let now_ticks = self.now_ticks();
+    self.sample(raw_now);
+    let now_ticks = self.clock.current_tick();
     if deadline_ticks <= now_ticks {
       Some(Duration::ZERO)
     } else if self.is_paused() {
@@ -127,91 +195,109 @@ impl TimeManager {
     }
   }
 
-  /// How long the driver may block for I/O without missing a timer: the
-  /// caller's `timeout` (`None` for no limit), shortened to the next timer
-  /// deadline.
-  ///
-  /// Doesn't read the clock when no timer is tracked, the common pure-I/O
-  /// case.
-  pub fn wait_timeout(&self, timeout: Option<Duration>) -> Option<Duration> {
+  pub(crate) fn wait_timeout(
+    &mut self,
+    raw_now: Instant,
+    timeout: Option<Duration>,
+  ) -> Option<Duration> {
     if self.is_empty() {
       return timeout;
     }
-    match (timeout, self.next_deadline()) {
+    match (timeout, self.next_deadline(raw_now)) {
       (Some(user), Some(timer)) => Some(user.min(timer)),
       (user, timer) => user.or(timer),
     }
   }
 
-  /// Polls for expired timers.
-  ///
-  /// Doesn't read the clock when no timer is tracked, including fired ones
-  /// waiting to be drained.
-  pub fn poll_expired(&mut self) -> impl Iterator<Item = TimerId> + '_ {
+  pub(crate) fn poll_expired(
+    &mut self,
+    raw_now: Instant,
+  ) -> impl Iterator<Item = TimerId> + '_ {
     if !self.is_empty() {
-      self.sync_to_now();
+      self.sample(raw_now);
     }
     self.clock.poll_expired()
   }
 
-  /// The completion a fired timer is delivered with.
-  ///
-  /// Its result is always `0`: expiry is normalized here so op models never
-  /// interpret OS-specific values for it.
-  pub fn fired_completion() -> Completion {
-    Completion::with_flags(0, CompletionFlags::TIMER)
-  }
-
-  /// Whether timer `id` is still tracked: scheduled, or fired and not
-  /// removed yet.
-  pub fn contains(&self, id: TimerId) -> bool {
-    self.clock.contains(id)
-  }
-
-  /// Removes a timer from tracking.
-  pub fn remove(&mut self, id: TimerId) -> bool {
+  #[inline]
+  pub(crate) fn remove(&mut self, id: TimerId) -> bool {
     self.clock.remove(id)
   }
 
-  #[cfg(test)]
-  pub fn advance_by_ticks(&mut self, ticks: u64) {
-    if ticks == 0 {
-      return;
+  pub(crate) fn pause(&mut self, raw_now: Instant) {
+    let now = self.sample(raw_now);
+    self.state = TimeState::Paused { logical_ns: now.as_nanos() };
+  }
+
+  pub(crate) fn resume(&mut self, raw_now: Instant) {
+    if let TimeState::Paused { logical_ns } = self.state {
+      self.state = TimeState::Running {
+        base_raw_ns: raw_now.as_nanos(),
+        base_logical_ns: logical_ns,
+      };
     }
-    match self.state {
-      TimeState::Paused => self.clock.advance_by(ticks),
-      TimeState::Running { .. } => {
-        self.sync_to_now();
-        self.clock.advance_by(ticks);
-        let elapsed = ticks_duration(self.clock.current_tick());
-        self.state = TimeState::Running { epoch: Instant::now() - elapsed };
+  }
+
+  #[inline]
+  pub(crate) fn is_paused(&self) -> bool {
+    matches!(self.state, TimeState::Paused { .. })
+  }
+
+  pub(crate) fn advance(&mut self, raw_now: Instant, duration: Duration) {
+    let current = self.sample(raw_now);
+    let next = current.saturating_add(duration);
+    self.cached_now = next;
+    self.clock.advance_to(next.as_nanos() / NANOS_PER_MS);
+    match &mut self.state {
+      TimeState::Paused { logical_ns } => *logical_ns = next.as_nanos(),
+      TimeState::Running { base_raw_ns, base_logical_ns } => {
+        *base_raw_ns = raw_now.as_nanos();
+        *base_logical_ns = next.as_nanos();
       }
     }
   }
-
-  pub fn pause(&mut self) {
-    self.sync_to_now();
-    self.state = TimeState::Paused;
-  }
-
-  pub fn resume(&mut self) {
-    if matches!(self.state, TimeState::Paused) {
-      let elapsed = ticks_duration(self.clock.current_tick());
-      self.state = TimeState::Running { epoch: Instant::now() - elapsed };
-    }
-  }
-
-  pub fn is_paused(&self) -> bool {
-    matches!(self.state, TimeState::Paused)
-  }
 }
 
-/// Pause wall-clock advancement for the given [`Lio`] instance.
-pub fn pause(lio: &Lio) {
-  lio.pause_time();
-}
+#[cfg(test)]
+mod unit_tests {
+  use super::*;
 
-/// Resume wall-clock advancement for the given [`Lio`] instance.
-pub fn resume(lio: &Lio) {
-  lio.resume_time();
+  #[test]
+  fn instant_and_time_manager_track_running_and_paused_time() {
+    let mut tm = TimeManager::with_capacity_in(
+      16,
+      Instant::from_nanos(1_000),
+      AllocHandle::global(),
+    )
+    .unwrap();
+    assert_eq!(
+      tm.sample(Instant::from_nanos(5_000_000 + 1_000)).as_nanos(),
+      5_000_000
+    );
+
+    tm.schedule(
+      1,
+      Instant::from_nanos(5_000_000 + 1_000),
+      Duration::from_millis(10),
+    );
+    assert!(
+      tm.poll_expired(Instant::from_nanos(10_000_000 + 1_000)).next().is_none()
+    );
+
+    tm.pause(Instant::from_nanos(10_000_000 + 1_000));
+    assert!(tm.is_paused());
+    assert!(tm.poll_expired(Instant::from_nanos(99_000_000)).next().is_none());
+
+    tm.advance(Instant::from_nanos(99_000_000), Duration::from_millis(5));
+    let fired: alloc_crate::vec::Vec<_> =
+      tm.poll_expired(Instant::from_nanos(99_000_000)).collect();
+    assert_eq!(fired, alloc_crate::vec![1]);
+
+    tm.resume(Instant::from_nanos(100_000_000));
+    assert!(!tm.is_paused());
+    assert_eq!(
+      tm.sample(Instant::from_nanos(102_000_000)).as_nanos(),
+      17_000_000
+    );
+  }
 }

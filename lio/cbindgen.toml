@@ -23,10 +23,16 @@ typedef struct sockaddr_storage sockaddr_storage;
 # `ffi::header_tests` fails when anything else slips in.
 exclude = [
   "FILE_OFFSET_MAX",
+  "UNIX_PATH_MAX",
   "IOV_COUNT_MAX",
   "POISON",
   "CANCELLED",
   "CANCELLED_BEFORE_START",
+  "BufSlice",
+  "BufSliceMut",
+  "RawSlice",
+  "Instant",
+  "RawHandle",
   "CompletionFlags",
   "FileTime",
   "FileTimeUpdate",

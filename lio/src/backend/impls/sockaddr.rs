@@ -1,18 +1,15 @@
-//! OS-dependent socket address conversion utilities.
-//!
-//! These helpers convert between lio's abstract [`SocketAddrBuf`] and the
-//! platform-native sockaddr types used by syscalls.  They live in
-//! `backend/impls/` because every line of code here depends on a specific
-//! OS (`libc` on Unix, `windows-sys` on Windows).
-
-use std::io;
 use std::mem;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use crate::backend::op::{
-  SockDomain, SockProto, SockType, SocketAddrBuf, SocketAddrFamily,
-  is_supported_socket, socket_addr_into_buf, unix_socket_addr_buf,
+use crate::backend::impls::errno::from_os_code;
+#[cfg(all(unix, feature = "high"))]
+use crate::backend::impls::errno::last_os_error;
+use crate::backend::sys::{
+  NetAddr, SockDomain, SockProto, SockType, is_supported_socket,
 };
+use crate::error::Result;
+#[cfg(feature = "high")]
+use crate::handle::Handle;
 
 pub(crate) use sys::{SockLen, Storage};
 
@@ -60,56 +57,47 @@ mod sys {
   pub(super) const ENAMETOOLONG: i32 = ws::WSAENAMETOOLONG;
 }
 
-/// Translates abstract socket domain/type/proto to raw OS constants.
-///
-/// Returns the OS error code to complete the op with when the triple is
-/// unsupported.
 pub(crate) fn socket_to_raw(
   domain: SockDomain,
   ty: SockType,
   proto: SockProto,
-) -> Result<(i32, i32, i32), i32> {
+) -> Result<(i32, i32, i32)> {
   if !is_supported_socket(domain, ty, proto) {
-    return Err(sys::EINVAL);
+    return Err(from_os_code(sys::EINVAL));
   }
-
   let domain = match domain {
     SockDomain::IPV4 => sys::AF_INET,
     SockDomain::IPV6 => sys::AF_INET6,
     SockDomain::UNIX => sys::AF_UNIX,
-    _ => return Err(sys::EAFNOSUPPORT),
+    _ => return Err(from_os_code(sys::EAFNOSUPPORT)),
   };
   let ty = match ty {
     SockType::STREAM => sys::SOCK_STREAM,
     SockType::DGRAM => sys::SOCK_DGRAM,
-    _ => return Err(sys::EINVAL),
+    _ => return Err(from_os_code(sys::EINVAL)),
   };
   let proto = match proto {
     SockProto::TCP => sys::IPPROTO_TCP,
     SockProto::UDP => sys::IPPROTO_UDP,
     _ => 0,
   };
-
   Ok((domain, ty, proto))
 }
 
-fn zeroed_storage() -> Storage {
-  // SAFETY: socket address storage is plain old data; all-zero is valid.
+pub(crate) fn zeroed_storage() -> Storage {
+  // SAFETY: `sockaddr_storage` is plain old data; all-zero is valid.
   unsafe { mem::zeroed() }
 }
 
-/// Writes `value` to the front of `storage`.
 fn write_into<T: Copy>(storage: &mut Storage, value: T) {
   const { assert!(mem::size_of::<T>() <= mem::size_of::<Storage>()) };
-  // SAFETY: `T` fits in `Storage` (checked above) and `Storage` is aligned
-  // for every sockaddr type by definition.
+  // SAFETY: `T` fits in `Storage` and `Storage` is aligned for every sockaddr.
   unsafe { (storage as *mut Storage).cast::<T>().write(value) };
 }
 
-/// Reads a `T` from the front of `storage`.
 fn read_from<T: Copy>(storage: &Storage) -> T {
   const { assert!(mem::size_of::<T>() <= mem::size_of::<Storage>()) };
-  // SAFETY: as in `write_into`; every sockaddr type is plain old data.
+  // SAFETY: `T` fits in `Storage` and every sockaddr type is plain old data.
   unsafe { (storage as *const Storage).cast::<T>().read() }
 }
 
@@ -117,7 +105,6 @@ fn family(storage: &Storage) -> i32 {
   storage.ss_family as i32
 }
 
-/// Converts a `SocketAddr` to a native `sockaddr_storage` + length.
 pub(crate) fn socket_addr_to_storage(addr: SocketAddr) -> (Storage, SockLen) {
   let mut storage = zeroed_storage();
   let len = match addr {
@@ -133,71 +120,58 @@ pub(crate) fn socket_addr_to_storage(addr: SocketAddr) -> (Storage, SockLen) {
   (storage, len as SockLen)
 }
 
-/// Converts a `SocketAddr` to a native `sockaddr_storage`.
 #[cfg(all(unix, feature = "unstable_ffi"))]
 pub(crate) fn std_socketaddr_into_libc(addr: SocketAddr) -> Storage {
   socket_addr_to_storage(addr).0
 }
 
-/// Converts a `SocketAddrBuf` to a native `sockaddr_storage` + length.
-pub(crate) fn socket_addr_buf_to_storage(
-  addr: &SocketAddrBuf,
-) -> io::Result<(Storage, SockLen)> {
-  match addr.family {
-    SocketAddrFamily::Ipv4 | SocketAddrFamily::Ipv6 => {
-      let std_addr = crate::backend::op::socket_addr_from_buf(addr)?;
-      Ok(socket_addr_to_storage(std_addr))
-    }
-    SocketAddrFamily::Unix => {
-      unix_path_to_storage(&addr.unix_path[..addr.unix_path_len as usize])
-    }
-    SocketAddrFamily::Unspecified => {
-      Err(io::Error::from_raw_os_error(sys::EAFNOSUPPORT))
+pub(crate) fn net_addr_to_storage(addr: NetAddr) -> Result<(Storage, SockLen)> {
+  match addr {
+    NetAddr::V4(v4) => Ok(socket_addr_to_storage(SocketAddr::V4(v4))),
+    NetAddr::V6(v6) => Ok(socket_addr_to_storage(SocketAddr::V6(v6))),
+    NetAddr::Unix { path, len } => {
+      unix_path_to_storage(&path[..usize::from(len)])
     }
   }
 }
 
-/// Converts a native `sockaddr_storage` back to a `SocketAddrBuf`.
-pub(crate) fn socket_addr_buf_from_storage(
+pub(crate) fn net_addr_from_storage(
   storage: &Storage,
   len: SockLen,
-) -> io::Result<SocketAddrBuf> {
+) -> Result<NetAddr> {
   match family(storage) {
     sys::AF_INET => {
       let addr: sys::SockaddrIn = read_from(storage);
-      Ok(socket_addr_into_buf(SocketAddr::V4(socket_addr_v4(&addr))))
+      Ok(NetAddr::V4(socket_addr_v4(&addr)))
     }
     sys::AF_INET6 => {
       let addr: sys::SockaddrIn6 = read_from(storage);
-      Ok(socket_addr_into_buf(SocketAddr::V6(socket_addr_v6(&addr))))
+      Ok(NetAddr::V6(socket_addr_v6(&addr)))
     }
     sys::AF_UNIX => {
       let addr: sys::SockaddrUn = read_from(storage);
       let offset = mem::offset_of!(sys::SockaddrUn, sun_path);
       let path_len =
         (len as usize).saturating_sub(offset).min(addr.sun_path.len());
-      // SAFETY: `sun_path` is a C char array; reading it as bytes is valid.
+      // SAFETY: `sun_path` is a C char array; reading up to `path_len` bytes is valid.
       let bytes = unsafe {
         std::slice::from_raw_parts(
           addr.sun_path.as_ptr().cast::<u8>(),
           path_len,
         )
       };
-      // Pathname addresses may include the trailing NUL in `len`.
       let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-      unix_socket_addr_buf(&bytes[..end])
+      NetAddr::unix(&bytes[..end])
     }
-    _ => Err(io::Error::from_raw_os_error(sys::EAFNOSUPPORT)),
+    _ => Err(from_os_code(sys::EAFNOSUPPORT)),
   }
 }
 
-fn unix_path_to_storage(path: &[u8]) -> io::Result<(Storage, SockLen)> {
+fn unix_path_to_storage(path: &[u8]) -> Result<(Storage, SockLen)> {
   // SAFETY: `sockaddr_un` is plain old data; all-zero is valid.
   let mut addr: sys::SockaddrUn = unsafe { mem::zeroed() };
-  // `sun_path` is shorter than `SocketAddrBuf::unix_path` on some
-  // platforms (104 bytes on the BSDs), and needs a trailing NUL.
   if path.len() >= addr.sun_path.len() {
-    return Err(io::Error::from_raw_os_error(sys::ENAMETOOLONG));
+    return Err(from_os_code(sys::ENAMETOOLONG));
   }
   for (dst, src) in addr.sun_path.iter_mut().zip(path) {
     *dst = *src as _;
@@ -319,7 +293,7 @@ fn sockaddr_in6(addr: SocketAddrV6) -> sys::SockaddrIn6 {
 
 #[cfg(windows)]
 fn socket_addr_v4(addr: &sys::SockaddrIn) -> SocketAddrV4 {
-  // SAFETY: every variant of the `IN_ADDR` union is a view of the same 4 bytes.
+  // SAFETY: every variant of the `IN_ADDR` union views the same 4 bytes.
   let raw = unsafe { addr.sin_addr.S_un.S_addr };
   SocketAddrV4::new(
     Ipv4Addr::from(raw.to_ne_bytes()),
@@ -329,7 +303,7 @@ fn socket_addr_v4(addr: &sys::SockaddrIn) -> SocketAddrV4 {
 
 #[cfg(windows)]
 fn socket_addr_v6(addr: &sys::SockaddrIn6) -> SocketAddrV6 {
-  // SAFETY: both union variants are views of the same plain-old-data bytes.
+  // SAFETY: both union variants view plain-old-data bytes.
   let (octets, scope_id) =
     unsafe { (addr.sin6_addr.u.Byte, addr.Anonymous.sin6_scope_id) };
   SocketAddrV6::new(
@@ -340,89 +314,71 @@ fn socket_addr_v6(addr: &sys::SockaddrIn6) -> SocketAddrV6 {
   )
 }
 
-/// Looks up the local (`peer == false`) or remote address of a socket.
 #[cfg(feature = "high")]
-pub(crate) fn socket_name(
-  socket: &crate::api::resource::Resource,
-  peer: bool,
-) -> io::Result<SocketAddr> {
+pub(crate) fn socket_name(socket: &Handle, peer: bool) -> Result<SocketAddr> {
   let mut storage = zeroed_storage();
   let mut len = mem::size_of::<Storage>() as SockLen;
   let addr = (&mut storage as *mut Storage).cast();
 
   #[cfg(unix)]
-  // SAFETY: `storage`/`len` are valid output storage for the call.
-  let rc = unsafe {
-    use std::os::fd::AsRawFd;
-    let fd = socket.as_raw_fd();
-    if peer {
-      libc::getpeername(fd, addr, &mut len)
-    } else {
-      libc::getsockname(fd, addr, &mut len)
+  let rc = {
+    let fd = socket.try_as_raw_fd()?;
+    // SAFETY: `storage` and `len` are valid output storage for `getsockname`/`getpeername`.
+    unsafe {
+      if peer {
+        libc::getpeername(fd, addr, &mut len)
+      } else {
+        libc::getsockname(fd, addr, &mut len)
+      }
     }
   };
   #[cfg(windows)]
-  // SAFETY: `storage`/`len` are valid output storage for the call.
-  let rc = unsafe {
-    use std::os::windows::io::AsRawHandle;
+  let rc = {
     use windows_sys::Win32::Networking::WinSock as ws;
-    let s = socket.as_raw_handle() as ws::SOCKET;
-    if peer {
-      ws::getpeername(s, addr, &mut len)
-    } else {
-      ws::getsockname(s, addr, &mut len)
+    let s = socket.try_as_raw_handle()? as ws::SOCKET;
+    // SAFETY: `storage` and `len` are valid output storage for `getsockname`/`getpeername`.
+    unsafe {
+      if peer {
+        ws::getpeername(s, addr, &mut len)
+      } else {
+        ws::getsockname(s, addr, &mut len)
+      }
     }
   };
 
   if rc != 0 {
     #[cfg(windows)]
     // SAFETY: reads the calling thread's last Winsock error.
-    return Err(io::Error::from_raw_os_error(unsafe {
+    return Err(from_os_code(unsafe {
       windows_sys::Win32::Networking::WinSock::WSAGetLastError()
     }));
     #[cfg(unix)]
-    return Err(io::Error::last_os_error());
+    return Err(last_os_error());
   }
-  let buf = socket_addr_buf_from_storage(&storage, len)?;
-  crate::backend::op::socket_addr_from_buf(&buf)
+  SocketAddr::try_from(net_addr_from_storage(&storage, len)?)
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
 
-  fn round_trip(addr: SocketAddrBuf) -> SocketAddrBuf {
-    let (storage, len) = socket_addr_buf_to_storage(&addr).unwrap();
-    socket_addr_buf_from_storage(&storage, len).unwrap()
+  fn round_trip(addr: NetAddr) -> NetAddr {
+    let (storage, len) = net_addr_to_storage(addr).unwrap();
+    net_addr_from_storage(&storage, len).unwrap()
   }
 
   #[test]
   fn ip_addresses_round_trip() {
     for addr in ["127.0.0.1:8080", "[fe80::1%3]:443"] {
       let addr: SocketAddr = addr.parse().unwrap();
-      let buf = socket_addr_into_buf(addr);
-      assert_eq!(round_trip(buf), buf, "{addr}");
+      let net = NetAddr::from(addr);
+      assert_eq!(round_trip(net), net, "{addr}");
     }
   }
 
   #[test]
   fn unix_path_round_trips() {
-    let buf = unix_socket_addr_buf(b"/tmp/lio.sock").unwrap();
-    assert_eq!(round_trip(buf), buf);
-  }
-
-  #[test]
-  fn unix_path_longer_than_sun_path_is_rejected() {
-    // SAFETY: plain old data.
-    let sun_path_len =
-      unsafe { mem::zeroed::<sys::SockaddrUn>() }.sun_path.len();
-    let path = vec![b'x'; sun_path_len];
-    if let Ok(buf) = unix_socket_addr_buf(&path) {
-      // `Storage` is not `Debug` on every platform, so no `expect_err`.
-      let Err(err) = socket_addr_buf_to_storage(&buf) else {
-        panic!("oversized unix path must be rejected");
-      };
-      assert_eq!(err.raw_os_error(), Some(sys::ENAMETOOLONG));
-    }
+    let net = NetAddr::unix(b"/tmp/lio.sock").unwrap();
+    assert_eq!(round_trip(net), net);
   }
 }

@@ -2,7 +2,6 @@
 //! and `when_done` / `send` / `send_with` queue the operation.
 #![cfg(feature = "backend_impls")]
 
-use lio::ready;
 use std::cell::RefCell;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
@@ -12,13 +11,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use lio::api::IoStream;
-use lio::backend::testing::{Checked, ScriptedBackend};
-use lio::model::{Cx, Next, OpModel, OpStream};
-use lio::{Lio, api};
+use lio::backend::Checked;
+use lio::backend::testing::ScriptedBackend;
+use lio::model::{Cx, Next, OpStream};
+use lio::{
+  ErrorKind, Full, Io, IoStream, Lio, LioConfig, api, ready_in_stream,
+};
 
-fn lio(cap: usize) -> Lio {
-  Lio::new_with_backend(Checked::new(ScriptedBackend::auto(0)), cap).unwrap()
+fn lio_growable(cap: usize) -> Lio {
+  Lio::new_with_config(
+    Checked::new(ScriptedBackend::auto(Ok(0))),
+    LioConfig::with_capacity(cap).growable_tasks(true),
+    lio::alloc::AllocHandle::global(),
+  )
+  .unwrap()
+}
+
+fn lio_bounded(cap: usize) -> Lio {
+  Lio::new_with_backend(Checked::new(ScriptedBackend::auto(Ok(0))), cap)
+    .unwrap()
 }
 
 #[derive(Default)]
@@ -31,8 +42,20 @@ impl Wake for Flag {
 }
 
 #[test]
+fn bounded_tasks_reject_past_capacity_without_panicking() {
+  let lio = lio_bounded(2);
+  api::nop().with_lio(&lio).try_when_done(|_| {}).expect("slot 0 fits");
+  api::nop().with_lio(&lio).try_when_done(|_| {}).expect("slot 1 fits");
+  assert!(lio.is_full());
+  let third = api::nop().with_lio(&lio).try_when_done(|_| {});
+  assert!(matches!(third, Err(Full(_))));
+  lio.try_run().unwrap();
+  assert!(!lio.is_full());
+}
+
+#[test]
 fn callbacks_beyond_capacity_queue_and_complete_in_order() {
-  let lio = lio(2);
+  let lio = lio_growable(2);
   let order = Rc::new(RefCell::new(Vec::new()));
 
   for i in 0..5 {
@@ -50,7 +73,7 @@ fn callbacks_beyond_capacity_queue_and_complete_in_order() {
 
 #[test]
 fn channel_sends_beyond_capacity_all_arrive() {
-  let lio = lio(1);
+  let lio = lio_growable(1);
   let receivers: Vec<_> =
     (0..4).map(|_| api::nop().with_lio(&lio).send()).collect();
 
@@ -64,7 +87,7 @@ fn channel_sends_beyond_capacity_all_arrive() {
 
 #[test]
 fn future_over_capacity_waits_for_a_slot() {
-  let lio = lio(1);
+  let lio = lio_growable(1);
   let woken = Arc::new(Flag::default());
   let waker = Waker::from(woken.clone());
   let mut cx = Context::from_waker(&waker);
@@ -91,7 +114,8 @@ fn future_over_capacity_waits_for_a_slot() {
 #[test]
 #[cfg_attr(miri, ignore = "needs a real backend")]
 fn cancelling_a_future_frees_its_slot_for_a_waiter() {
-  let lio = Lio::new(1).unwrap();
+  let lio =
+    Lio::with_config(LioConfig::with_capacity(1).growable_tasks(true)).unwrap();
   let woken = Arc::new(Flag::default());
   let waker = Waker::from(woken.clone());
   let mut cx = Context::from_waker(&waker);
@@ -114,10 +138,9 @@ fn cancelling_a_future_frees_its_slot_for_a_waiter() {
   panic!("the waiting future never completed");
 }
 
-/// Yields 1, then 2, with one nop before each.
 struct OneShotStream {
   sent: u32,
-  nop: lio::api::Io<lio::api::ops::Nop>,
+  nop: Io<lio::api::ops::Nop>,
 }
 
 impl OneShotStream {
@@ -129,22 +152,22 @@ impl OneShotStream {
 impl OpStream for OneShotStream {
   type Item = u32;
 
-  fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<u32> {
+  fn poll_next<'a>(&mut self, mut cx: Cx<'a>) -> Next<'a, u32> {
     if self.sent == 2 {
-      return Next::End;
+      return Next::End(cx);
     }
-    let _ = ready!(self.nop.poll(cx));
+    let _ = ready_in_stream!(cx, self.nop);
     self.sent += 1;
     if self.sent < 2 {
       self.nop = api::nop();
     }
-    Next::Item(self.sent)
+    Next::Item(self.sent, cx)
   }
 }
 
 #[test]
 fn stream_over_capacity_waits_instead_of_ending() {
-  let lio = lio(1);
+  let lio = lio_growable(1);
   let woken = Arc::new(Flag::default());
   let waker = Waker::from(woken.clone());
   let mut cx = Context::from_waker(&waker);
@@ -179,6 +202,6 @@ fn stream_over_capacity_waits_instead_of_ending() {
 #[test]
 fn zero_capacity_is_rejected() {
   let err =
-    Lio::new_with_backend(Checked::new(ScriptedBackend::auto(0)), 0).err();
-  assert_eq!(err.map(|e| e.kind()), Some(std::io::ErrorKind::InvalidInput));
+    Lio::new_with_backend(Checked::new(ScriptedBackend::auto(Ok(0))), 0).err();
+  assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::InvalidInput));
 }

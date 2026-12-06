@@ -3,7 +3,7 @@
 //! Usage:
 //! - `cargo run --release --example sleep_accuracy -- 1.0`
 
-use lio::{Lio, api};
+use lio::{Lio, Receiver, api};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -45,7 +45,7 @@ fn main() -> io::Result<()> {
   Ok(())
 }
 
-fn run<T>(lio: &Lio, mut rx: api::Receiver<T>) -> T {
+fn run<T>(lio: &Lio, mut rx: Receiver<T>) -> T {
   loop {
     if let Some(result) = rx.try_recv() {
       return result;

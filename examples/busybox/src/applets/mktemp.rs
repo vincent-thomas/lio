@@ -224,7 +224,7 @@ fn create_candidate(
       lio::api::FileMode::from_octal(0o700).unwrap(),
     )
     .with_lio(ctx.lio())
-    .send();
+    .send_local();
     io_util::run_recv(ctx.lio(), &mut receiver)
   } else {
     let mut receiver = api::openat(
@@ -237,7 +237,7 @@ fn create_candidate(
       lio::api::FileMode::from_octal(0o600).unwrap(),
     )
     .with_lio(ctx.lio())
-    .send();
+    .send_local();
     let _ = io_util::run_recv(ctx.lio(), &mut receiver)?;
     Ok(())
   }

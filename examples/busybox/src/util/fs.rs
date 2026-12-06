@@ -21,9 +21,9 @@ pub fn stat_path(
   follow_symlinks: bool,
 ) -> io::Result<Option<FileStat>> {
   let mut rx = if follow_symlinks {
-    lio::fs::metadata(path).with_lio(ctx.lio()).send()
+    lio::fs::metadata(path).with_lio(ctx.lio()).send_local()
   } else {
-    lio::fs::symlink_metadata(path).with_lio(ctx.lio()).send()
+    lio::fs::symlink_metadata(path).with_lio(ctx.lio()).send_local()
   };
   match io_util::run_recv(ctx.lio(), &mut rx) {
     Ok(stat) => Ok(Some(stat)),
@@ -38,7 +38,7 @@ pub fn read_dir_path(
 ) -> io::Result<Vec<DirEntry>> {
   let read_dir = io_util::run(
     ctx.lio(),
-    lio::fs::read_dir(path).with_lio(ctx.lio()).send(),
+    lio::fs::read_dir(path).with_lio(ctx.lio()).send_local(),
   )?;
   read_dir
     .map(|entry| {
@@ -56,8 +56,8 @@ pub fn read_dir_paths(
   paths: &[std::path::PathBuf],
 ) -> io::Result<Vec<Vec<DirEntry>>> {
   struct PendingDirRead {
-    dir: lio::api::resource::Resource,
-    rx: lio::api::io::Receiver<io::Result<ReadDirBuf>>,
+    dir: lio::Handle,
+    rx: lio::LocalReceiver<lio::Result<ReadDirBuf>>,
     entries: Vec<DirEntry>,
   }
 
@@ -72,7 +72,7 @@ pub fn read_dir_paths(
           lio::api::FileMode::empty(),
         )
         .with_lio(ctx.lio())
-        .send(),
+        .send_local(),
       )
     })
     .collect();
@@ -86,7 +86,7 @@ pub fn read_dir_paths(
           READ_DIR_SCRATCH_BYTES,
           READ_DIR_ENTRIES_CAP,
         );
-        let rx = api::readdir(&dir, buf).with_lio(ctx.lio()).send();
+        let rx = api::readdir(&dir, buf).with_lio(ctx.lio()).send_local();
         PendingDirRead { dir, rx, entries: Vec::new() }
       })
     })
@@ -118,7 +118,8 @@ pub fn read_dir_paths(
           *slot = None;
           remaining -= 1;
         } else {
-          state.rx = api::readdir(&state.dir, buf).with_lio(ctx.lio()).send();
+          state.rx =
+            api::readdir(&state.dir, buf).with_lio(ctx.lio()).send_local();
         }
       }
     }

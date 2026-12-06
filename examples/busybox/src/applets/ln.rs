@@ -4,7 +4,7 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use lio::{api, api::ops::LinkKind};
+use lio::{api, api::LinkKind};
 
 use crate::{
   app::AppContext,
@@ -273,7 +273,7 @@ fn create_link(
     if command.symbolic { LinkKind::Soft } else { LinkKind::Hard },
   )
   .with_lio(ctx.lio())
-  .send();
+  .send_local();
   io_util::run_recv(ctx.lio(), &mut receiver)?;
 
   if command.verbose {
@@ -324,7 +324,7 @@ fn remove_path(ctx: &AppContext, path: &Path) -> io::Result<()> {
   };
   let cpath = path_to_cstring(path, "ln")?;
   let mut receiver =
-    api::unlinkat(&ctx.cwd(), cpath, kind).with_lio(ctx.lio()).send();
+    api::unlinkat(&ctx.cwd(), cpath, kind).with_lio(ctx.lio()).send_local();
   io_util::run_recv(ctx.lio(), &mut receiver)
 }
 
@@ -334,7 +334,7 @@ fn rename_path(ctx: &AppContext, source: &Path, dest: &Path) -> io::Result<()> {
   let mut receiver =
     api::renameat(&ctx.cwd(), source_cpath, &ctx.cwd(), dest_cpath)
       .with_lio(ctx.lio())
-      .send();
+      .send_local();
   io_util::run_recv(ctx.lio(), &mut receiver)
 }
 

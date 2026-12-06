@@ -1,19 +1,18 @@
 use super::common::{self, as_tcp_stream, poll_until_recv};
-use lio::api::resource::Resource;
-use lio::{Lio, api};
+use lio::{Handle, Lio, api};
 use std::net::TcpListener;
 use std::sync::mpsc;
 
-fn nonblocking(sock: Resource) -> Resource {
+fn nonblocking(sock: Handle) -> Handle {
   as_tcp_stream(&sock).set_nonblocking(true).expect("failed to set O_NONBLOCK");
   sock
 }
 
-fn tcp_socket_v4() -> Resource {
+fn tcp_socket_v4() -> Handle {
   nonblocking(common::tcp_socket())
 }
 
-fn tcp_socket_v6() -> Resource {
+fn tcp_socket_v6() -> Handle {
   nonblocking(common::tcp6_socket())
 }
 
@@ -69,7 +68,7 @@ fn ipv6() {
 fn to_nonexistent() {
   let mut lio = Lio::new(64).unwrap();
   let client_sock = tcp_socket_v4();
-  let addr = "127.0.0.1:1".parse().unwrap();
+  let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
 
   let (sender, receiver) = mpsc::channel();
   api::connect(&client_sock, addr).with_lio(&mut lio).send_with(sender);

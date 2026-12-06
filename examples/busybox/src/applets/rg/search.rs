@@ -14,7 +14,7 @@ use std::{
 
 use crossbeam_deque::{Injector, Stealer, Worker as DequeWorker};
 use kanal::unbounded;
-use lio::{Lio, api, api::resource::Resource};
+use lio::{DirHandle, Lio, api};
 use memchr::{memchr, memchr_iter, memrchr};
 
 use super::render::{AppByteSink, ByteSink, StreamingRenderer};
@@ -58,7 +58,7 @@ pub(super) struct SearchFile {
 #[derive(Debug)]
 struct PendingStreamFileRead {
   display_path: String,
-  fd: lio::api::resource::Resource,
+  fd: lio::Handle,
   buf: Vec<u8>,
   carry: Vec<u8>,
   before_context: VecDeque<BufferedContextLine>,
@@ -97,21 +97,21 @@ struct BufferedContextLine {
 }
 
 enum StreamFileEvent {
-  Open { id: usize, result: io::Result<lio::api::resource::Resource> },
+  Open { id: usize, result: io::Result<lio::Handle> },
   Read { id: usize, result: io::Result<usize>, returned_buf: Vec<u8> },
 }
 
 #[derive(Debug)]
 struct PendingBatchFileRead {
   display_path: String,
-  fd: lio::api::resource::Resource,
+  fd: lio::Handle,
   buf: Vec<u8>,
   bytes: Vec<u8>,
   skipped: bool,
 }
 
 enum BatchFileEvent {
-  Open { index: usize, result: io::Result<lio::api::resource::Resource> },
+  Open { index: usize, result: io::Result<lio::Handle> },
   Read { index: usize, result: io::Result<usize>, returned_buf: Vec<u8> },
 }
 
@@ -155,7 +155,7 @@ impl WorkerFilePipeline {
   pub(super) fn submit_file(
     &mut self,
     lio: &Lio,
-    cwd: &Resource,
+    cwd: &DirHandle,
     file: SearchFile,
   ) -> io::Result<()> {
     let id = self.next_id;
@@ -178,7 +178,10 @@ impl WorkerFilePipeline {
     )
     .with_lio(lio)
     .when_done(move |result| {
-      events.borrow_mut().push_back(StreamFileEvent::Open { id, result });
+      events.borrow_mut().push_back(StreamFileEvent::Open {
+        id,
+        result: result.map_err(io::Error::from),
+      });
     });
     self.inflight += 1;
     Ok(())
@@ -218,7 +221,7 @@ struct FileSearchResult {
 
 fn schedule_batch_file_open(
   lio: &Lio,
-  cwd: &Resource,
+  cwd: &DirHandle,
   tx: &kanal::Sender<BatchFileEvent>,
   index: usize,
   file: &SearchFile,
@@ -233,7 +236,10 @@ fn schedule_batch_file_open(
   )
   .with_lio(lio)
   .when_done(move |result| {
-    let _ = sender.send(BatchFileEvent::Open { index, result });
+    let _ = sender.send(BatchFileEvent::Open {
+      index,
+      result: result.map_err(io::Error::from),
+    });
   });
   Ok(())
 }
@@ -242,12 +248,16 @@ fn schedule_batch_file_read(
   lio: &Lio,
   tx: &kanal::Sender<BatchFileEvent>,
   index: usize,
-  fd: &lio::api::resource::Resource,
+  fd: &lio::Handle,
   buf: Vec<u8>,
 ) {
   let sender = tx.clone();
   api::read(fd, buf).with_lio(lio).when_done(move |(result, returned_buf)| {
-    let _ = sender.send(BatchFileEvent::Read { index, result, returned_buf });
+    let _ = sender.send(BatchFileEvent::Read {
+      index,
+      result: result.map_err(io::Error::from),
+      returned_buf,
+    });
   });
 }
 
@@ -377,7 +387,7 @@ impl SearchFile {
 
   fn read_batch_with_driver(
     lio: &Lio,
-    cwd: &Resource,
+    cwd: &DirHandle,
     files: &[Self],
     binary_mode: SearchBinaryMode,
   ) -> io::Result<Vec<Option<SearchInput>>> {
@@ -1150,7 +1160,7 @@ impl SearchEngine {
         let lio = match Lio::new(256) {
           Ok(lio) => lio,
           Err(err) => {
-            let _ = tx.send(Err(err));
+            let _ = tx.send(Err(err.into()));
             return;
           }
         };
@@ -1245,7 +1255,7 @@ impl SearchEngine {
   fn stream_search_file_batch_with_driver(
     &self,
     lio: &Lio,
-    cwd: &Resource,
+    cwd: &DirHandle,
     files: &[SearchFile],
     plan: &SearchPlan,
     include_path: bool,
@@ -1256,7 +1266,7 @@ impl SearchEngine {
     stats: &mut SearchStats,
   ) -> io::Result<bool> {
     enum FileEvent {
-      Open { index: usize, result: io::Result<lio::api::resource::Resource> },
+      Open { index: usize, result: io::Result<lio::Handle> },
       Read { index: usize, result: io::Result<usize>, returned_buf: Vec<u8> },
     }
 
@@ -1282,7 +1292,10 @@ impl SearchEngine {
       )
       .with_lio(lio)
       .when_done(move |result| {
-        let _ = sender.send(FileEvent::Open { index, result });
+        let _ = sender.send(FileEvent::Open {
+          index,
+          result: result.map_err(io::Error::from),
+        });
       });
       inflight += 1;
     }
@@ -1330,8 +1343,11 @@ impl SearchEngine {
             let sender = tx.clone();
             api::read(&fd, buf).with_lio(lio).when_done(
               move |(result, returned_buf)| {
-                let _ =
-                  sender.send(FileEvent::Read { index, result, returned_buf });
+                let _ = sender.send(FileEvent::Read {
+                  index,
+                  result: result.map_err(io::Error::from),
+                  returned_buf,
+                });
               },
             );
             inflight += 1;
@@ -1440,7 +1456,7 @@ impl SearchEngine {
                 move |(result, returned_buf)| {
                   let _ = sender.send(FileEvent::Read {
                     index,
-                    result,
+                    result: result.map_err(io::Error::from),
                     returned_buf,
                   });
                 },
@@ -1547,7 +1563,7 @@ impl SearchEngine {
             move |(result, returned_buf)| {
               events.borrow_mut().push_back(StreamFileEvent::Read {
                 id,
-                result,
+                result: result.map_err(io::Error::from),
                 returned_buf,
               });
             },
@@ -1675,7 +1691,7 @@ impl SearchEngine {
               move |(result, returned_buf)| {
                 events.borrow_mut().push_back(StreamFileEvent::Read {
                   id,
-                  result,
+                  result: result.map_err(io::Error::from),
                   returned_buf,
                 });
               },

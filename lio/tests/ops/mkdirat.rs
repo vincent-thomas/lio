@@ -1,23 +1,17 @@
 use super::common;
 
-use lio::{
-  Lio,
-  api::{self, resource::Resource},
-};
+use lio::{DirHandle, ErrorKind, Lio, api};
 use std::ffi::CString;
 
-fn stat_path(
-  lio: &mut Lio,
-  path: CString,
-) -> Result<lio::api::FileStat, std::io::Error> {
+fn stat_path(lio: &mut Lio, path: CString) -> lio::Result<lio::api::FileStat> {
   let mut receiver =
-    api::statat(&Resource::cwd(), path, true).with_lio(lio).send();
+    api::statat(&DirHandle::cwd(), path, true).with_lio(lio).send();
   common::poll_recv(lio, &mut receiver)
 }
 
-fn mkdir(lio: &mut Lio, path: CString) -> Result<(), std::io::Error> {
+fn mkdir(lio: &mut Lio, path: CString) -> lio::Result<()> {
   let mut receiver =
-    api::mkdirat(&Resource::cwd(), path, common::file_mode(0o755))
+    api::mkdirat(&DirHandle::cwd(), path, common::file_mode(0o755))
       .with_lio(lio)
       .send();
   common::poll_recv(lio, &mut receiver)
@@ -25,7 +19,7 @@ fn mkdir(lio: &mut Lio, path: CString) -> Result<(), std::io::Error> {
 
 fn unlink_dir(lio: &mut Lio, path: CString) {
   let mut receiver =
-    api::unlinkat(&Resource::cwd(), path, api::UnlinkKind::Directory)
+    api::unlinkat(&DirHandle::cwd(), path, api::UnlinkKind::Directory)
       .with_lio(lio)
       .send();
   common::poll_recv(lio, &mut receiver).unwrap();
@@ -52,7 +46,7 @@ fn test_mkdirat_existing_path_fails() {
   mkdir(&mut lio, path.clone()).unwrap();
 
   let result = mkdir(&mut lio, path.clone());
-  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+  assert_eq!(result.unwrap_err().kind(), ErrorKind::AlreadyExists);
 
   unlink_dir(&mut lio, path);
 }

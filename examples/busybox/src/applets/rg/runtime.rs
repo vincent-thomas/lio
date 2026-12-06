@@ -1,8 +1,5 @@
 use std::io;
 
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-
 use super::*;
 use crate::{
   app::AppContext,
@@ -28,7 +25,7 @@ impl SearchRuntime {
 pub(super) fn stdin_is_tty(ctx: &AppContext) -> bool {
   #[cfg(unix)]
   {
-    is_tty(ctx.stdin().as_raw_fd())
+    is_tty(ctx.stdin().try_as_raw_fd().unwrap())
   }
 
   #[cfg(not(unix))]
@@ -41,7 +38,7 @@ pub(super) fn stdin_is_tty(ctx: &AppContext) -> bool {
 pub(super) fn stdout_is_tty(ctx: &AppContext) -> bool {
   #[cfg(unix)]
   {
-    is_tty(ctx.stdout().as_raw_fd())
+    is_tty(ctx.stdout().try_as_raw_fd().unwrap())
   }
 
   #[cfg(not(unix))]

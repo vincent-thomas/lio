@@ -1,13 +1,15 @@
-use super::common::{poll_until_recv, raw_id, socket_resource};
-use lio::api::resource::Resource;
-use lio::{Lio, api};
+use super::common::{
+  local_channel, poll_until_local_recv, poll_until_recv, raw_id,
+  socket_resource,
+};
+use lio::{Handle, Lio, api};
 use std::future::IntoFuture;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
 
-fn setup_listener() -> (Resource, std::net::SocketAddr) {
+fn setup_listener() -> (Handle, std::net::SocketAddr) {
   let listener =
     TcpListener::bind("127.0.0.1:0").expect("Failed to bind TCP listener");
   listener.set_nonblocking(true).expect("Failed to set listener non-blocking");
@@ -20,15 +22,15 @@ fn basic() {
   let mut lio = Lio::new(64).unwrap();
   let (listener, addr) = setup_listener();
 
-  let (sender_accept, receiver_accept) = mpsc::channel();
+  let (sender_accept, receiver_accept) = local_channel();
   api::accept(&listener).with_lio(&mut lio).send_with(sender_accept);
 
   let client = thread::spawn(move || {
     TcpStream::connect(addr).expect("Failed to connect client")
   });
 
-  let (accepted_fd, _) =
-    poll_until_recv(&mut lio, &receiver_accept).expect("Failed to accept");
+  let (accepted_fd, _) = poll_until_local_recv(&mut lio, &receiver_accept)
+    .expect("Failed to accept");
   let _ = raw_id(&accepted_fd);
 
   let mut client = client.join().expect("client thread panicked");
@@ -49,14 +51,14 @@ fn multiple() {
   let (listener, addr) = setup_listener();
 
   for _ in 0..5 {
-    let (sender_accept, receiver_accept) = mpsc::channel();
+    let (sender_accept, receiver_accept) = local_channel();
     api::accept(&listener).with_lio(&mut lio).send_with(sender_accept);
 
     let client = thread::spawn(move || {
       TcpStream::connect(addr).expect("Failed to connect client")
     });
-    let (accepted_fd, _) =
-      poll_until_recv(&mut lio, &receiver_accept).expect("Failed to accept");
+    let (accepted_fd, _) = poll_until_local_recv(&mut lio, &receiver_accept)
+      .expect("Failed to accept");
     let _ = raw_id(&accepted_fd);
     client.join().expect("client thread panicked");
   }
@@ -67,14 +69,15 @@ fn with_client_info() {
   let mut lio = Lio::new(64).unwrap();
   let (listener, addr) = setup_listener();
 
-  let (sender_accept, receiver_accept) = mpsc::channel();
+  let (sender_accept, receiver_accept) = local_channel();
   api::accept(&listener).with_lio(&mut lio).send_with(sender_accept);
   let client = thread::spawn(move || {
     TcpStream::connect(addr).expect("Failed to connect client")
   });
 
   let (accepted_fd, client_addr) =
-    poll_until_recv(&mut lio, &receiver_accept).expect("Failed to accept");
+    poll_until_local_recv(&mut lio, &receiver_accept)
+      .expect("Failed to accept");
   let _ = raw_id(&accepted_fd);
   assert_eq!(
     client_addr.ip(),
@@ -95,14 +98,15 @@ fn ipv6() {
     listener.local_addr().expect("Failed to query IPv6 listener address");
   let listener = socket_resource(listener);
 
-  let (sender_accept, receiver_accept) = mpsc::channel();
+  let (sender_accept, receiver_accept) = local_channel();
   api::accept(&listener).with_lio(&mut lio).send_with(sender_accept);
   let client = thread::spawn(move || {
     TcpStream::connect(addr).expect("Failed to connect IPv6 client")
   });
 
   let (accepted_fd, client_addr) =
-    poll_until_recv(&mut lio, &receiver_accept).expect("Failed to accept IPv6");
+    poll_until_local_recv(&mut lio, &receiver_accept)
+      .expect("Failed to accept IPv6");
   let _ = raw_id(&accepted_fd);
   assert!(client_addr.is_ipv6());
   client.join().expect("client thread panicked");

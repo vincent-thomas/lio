@@ -22,7 +22,9 @@ impl WasiCtx {
 
 async fn sleep(nanoseconds: u64) -> wasmtime::Result<()> {
   if nanoseconds > 0 {
-    op_waits(api::sleep(Duration::from_nanos(nanoseconds))).await?;
+    op_waits(api::sleep(Duration::from_nanos(nanoseconds)))
+      .await
+      .map_err(std::io::Error::from)?;
   }
   Ok(())
 }

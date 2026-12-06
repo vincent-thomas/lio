@@ -1,171 +1,458 @@
-/// Builds an [`Action::Io`](crate::api::op::Action::Io) from an [`Op`](crate::backend::op::Op)
-/// whose addresses the surrounding model owns.
-///
-/// Crate-private. [`BorrowedOp::from_op`](crate::backend::op::BorrowedOp::from_op)
-/// brands the operation `'static`. A public macro would let a downstream
-/// model clone an [`Op`](crate::backend::op::Op) and submit stack memory
-/// after `action` returns. External models build a [`BorrowedOp`](crate::backend::op::BorrowedOp)
-/// with the safe constructors and convert it with [`From`].
-///
-/// The operation is bound outside the `unsafe` block. The driver keeps the
-/// model pinned until the backend finishes the submission.
-macro_rules! action_io {
-  ($op:expr) => {{
-    let op = $op;
-    // SAFETY: `op` points only at memory owned by the model that builds this
-    // action, or it borrows nothing. The driver keeps that model pinned, and
-    // does not move those buffers, until the backend reports the operation
-    // finished.
-    $crate::api::op::Action::Io(unsafe {
-      $crate::backend::op::BorrowedOp::from_op(op)
-    })
-  }};
+#[macro_export]
+macro_rules! ready {
+  ($cx:ident, $op:expr) => {
+    match $crate::model::OpModel::poll(&mut ($op), $cx) {
+      $crate::model::Step::Pending(__parked) => {
+        return $crate::model::Step::Pending(__parked);
+      }
+      $crate::model::Step::Done(__val, __next_cx) => {
+        $cx = __next_cx;
+        __val
+      }
+    }
+  };
 }
 
-/// [`action_io!`] for an operation that names its resources by
-/// [`Resource::alias`](crate::api::resource::Resource::alias) of ones the
-/// model holds, and owns nothing else.
-macro_rules! action_lent {
-  ($op:expr) => {{
-    let op = $op;
-    // SAFETY: as for `action_io!`. The resources `op` names are aliases
-    // of ones in the model that builds this action, which the action
-    // borrows, and `op` owns nothing besides.
-    $crate::api::op::Action::Io(unsafe {
-      $crate::backend::op::BorrowedOp::aliasing(op)
-    })
-  }};
+#[macro_export]
+macro_rules! ready_in_stream {
+  ($cx:ident, $op:expr) => {
+    match $crate::model::OpModel::poll(&mut ($op), $cx) {
+      $crate::model::Step::Pending(__parked) => {
+        return $crate::model::Next::Pending(__parked);
+      }
+      $crate::model::Step::Done(__val, __next_cx) => {
+        $cx = __next_cx;
+        __val
+      }
+    }
+  };
 }
 
-/// [`action_io!`] with backend [`SubmitHints`](crate::backend::SubmitHints).
-macro_rules! action_io_hinted {
-  ($op:expr, $hints:expr) => {{
-    let op = $op;
-    let hints = $hints;
-    // SAFETY: `op` points only at memory owned by the model that builds this
-    // action, or borrows nothing. The driver keeps that memory pinned until
-    // the backend reports completion.
-    let borrowed = unsafe { $crate::backend::op::BorrowedOp::from_op(op) };
-    $crate::api::op::Action::IoHinted(borrowed, hints)
-  }};
+#[macro_export]
+macro_rules! ready_next {
+  ($cx:ident, $stream:expr) => {
+    match $crate::model::OpStream::poll_next(&mut ($stream), $cx) {
+      $crate::model::Next::Pending(__parked) => {
+        return $crate::model::Step::Pending(__parked);
+      }
+      $crate::model::Next::Item(__item, __next_cx) => {
+        $cx = __next_cx;
+        ::core::option::Option::Some(__item)
+      }
+      $crate::model::Next::End(__next_cx) => {
+        $cx = __next_cx;
+        ::core::option::Option::None
+      }
+    }
+  };
 }
 
-/// [`action_lent!`] with backend [`SubmitHints`](crate::backend::SubmitHints).
-macro_rules! action_lent_hinted {
-  ($op:expr, $hints:expr) => {{
-    let op = $op;
-    let hints = $hints;
-    // SAFETY: as for `action_lent!`. The resources `op` names are aliases of
-    // ones owned by the model that builds this action, and `op` owns nothing
-    // besides.
-    let borrowed = unsafe { $crate::backend::op::BorrowedOp::aliasing(op) };
-    $crate::api::op::Action::IoHinted(borrowed, hints)
-  }};
+#[macro_export]
+macro_rules! try_ready {
+  ($cx:ident, $op:expr) => {
+    match $crate::ready!($cx, $op) {
+      ::core::result::Result::Ok(__val) => __val,
+      ::core::result::Result::Err(__err) => {
+        return $crate::model::Step::Done(
+          ::core::result::Result::Err(::core::convert::From::from(__err)),
+          $cx,
+        );
+      }
+    }
+  };
 }
 
-/// Declares the type of one operation: what it was asked to do, held
-/// until it is polled, and the [`Cx`](crate::model::Cx) method that then
-/// starts it.
-///
-/// `= cx.method` names that method. `= status Op::X { .. }` stands for a
-/// method that only submits that op, which points at no memory, and
-/// reports whether it succeeded.
-///
-/// The generated type is an [`OpModel`](crate::model::OpModel) whose `poll`
-/// calls that method.
-macro_rules! leaf {
+#[macro_export]
+macro_rules! try_ok {
+  ($cx:ident, $res:expr) => {
+    match $res {
+      ::core::result::Result::Ok(__val) => __val,
+      ::core::result::Result::Err(__err) => {
+        return $crate::model::Step::Done(
+          ::core::result::Result::Err(::core::convert::From::from(__err)),
+          $cx,
+        );
+      }
+    }
+  };
+}
+
+#[macro_export]
+macro_rules! op_states {
   (
     $(#[$meta:meta])*
-    [$($generics:tt)*] $vis:vis struct $name:ident $(<$param:ident>)? (
-      $($arg:ident : $ty:ty),* $(,)?
-    ) -> $item:ty = cx.$method:ident
+    $vis:vis struct $name:ident ($state_enum:ident) -> $item:ty {
+      fields {
+        $($fvis:vis $field:ident : $fty:ty),* $(,)?
+      }
+      states($self_id:ident, $cx_id:ident) {
+        $(
+          $variant:ident ($op_id:ident : $op_ty:ty) => $body:block
+        )+
+      }
+    }
   ) => {
-    leaf!(@type [$(#[$meta])*] [$($generics)*] $vis $name [$($param)?]
-      [$($arg: $ty),*] $item, |cx| cx.$method($($arg),*));
-  };
-  (
-    $(#[$meta:meta])*
-    [$($generics:tt)*] $vis:vis struct $name:ident $(<$param:ident>)? (
-      $($arg:ident : $ty:ty),* $(,)?
-    ) -> $item:ty = status $op:expr
-  ) => {
-    leaf!(@type [$(#[$meta])*] [$($generics)*] $vis $name [$($param)?]
-      [$($arg: $ty),*] $item, |cx| cx.status($op));
-  };
-  (
-    @type [$(#[$meta:meta])*] [$($generics:tt)*] $vis:vis $name:ident
-    [$($param:ident)?] [$($arg:ident : $ty:ty),*] $item:ty,
-    |$cx:ident| $start:expr
-  ) => {
-    $(#[$meta])*
-    $vis struct $name<$($generics)*> {
-      state: $crate::model::Leaf<($($ty,)*), $item>,
+    $vis enum $state_enum {
+      $( $variant($op_ty), )+
     }
 
-    impl<$($generics)*> $name$(<$param>)? {
-      #[inline]
-      pub(crate) fn new($($arg: $ty),*) -> Self {
-        Self { state: $crate::model::Leaf::Idle(($($arg,)*)) }
+    $(#[$meta])*
+    $vis struct $name {
+      state: $state_enum,
+      $( $fvis $field : $fty, )*
+    }
+
+    impl $name {
+      #[allow(clippy::too_many_arguments)]
+      $vis fn from_parts(state: $state_enum $(, $field : $fty)*) -> Self {
+        Self { state $(, $field)* }
       }
     }
 
-    impl<$($generics)*> $crate::model::OpModel for $name$(<$param>)? {
+    impl $crate::model::OpModel for $name {
       type Item = $item;
 
-      #[inline]
-      fn poll(
+      fn poll<'__cx>(
         &mut self,
-        cx: &mut $crate::model::Cx<'_>,
-      ) -> $crate::model::Step<Self::Item> {
-        self.state.poll(cx, |$cx, ($($arg,)*)| $start)
+        mut $cx_id: $crate::model::Cx<'__cx>,
+      ) -> $crate::model::Step<'__cx, Self::Item> {
+        let $self_id = self;
+        loop {
+          let __tr: $crate::model::Transition<$state_enum, Self::Item> =
+            match &mut $self_id.state {
+              $(
+                $state_enum::$variant($op_id) => {
+                  #[allow(unused_mut)]
+                  let mut $op_id = $op_id;
+                  $body
+                }
+              )+
+            };
+          match __tr {
+            $crate::model::Transition::Next(__next) => $self_id.state = __next,
+            $crate::model::Transition::Done(__val) => {
+              return $crate::model::Step::Done(__val, $cx_id);
+            }
+          }
+        }
       }
     }
+  };
+
+  (
+    $(#[$meta:meta])*
+    $vis:vis struct $name:ident [ $($generics:tt)+ ] (
+      $state_enum:ident [ $($args:tt)+ ]
+    ) -> $item:ty {
+      fields {
+        $($fvis:vis $field:ident : $fty:ty),* $(,)?
+      }
+      states($self_id:ident, $cx_id:ident) {
+        $(
+          $variant:ident ($op_id:ident : $op_ty:ty) => $body:block
+        )+
+      }
+    }
+  ) => {
+    $vis enum $state_enum < $($generics)+ > {
+      $( $variant($op_ty), )+
+    }
+
+    $(#[$meta])*
+    $vis struct $name < $($generics)+ > {
+      state: $state_enum < $($args)+ >,
+      $( $fvis $field : $fty, )*
+    }
+
+    impl < $($generics)+ > $name < $($args)+ > {
+      #[allow(clippy::too_many_arguments)]
+      $vis fn from_parts(
+        state: $state_enum < $($args)+ > $(, $field : $fty)*
+      ) -> Self {
+        Self { state $(, $field)* }
+      }
+    }
+
+    impl < $($generics)+ > $crate::model::OpModel for $name < $($args)+ > {
+      type Item = $item;
+
+      fn poll<'__cx>(
+        &mut self,
+        mut $cx_id: $crate::model::Cx<'__cx>,
+      ) -> $crate::model::Step<'__cx, Self::Item> {
+        let $self_id = self;
+        loop {
+          let __tr: $crate::model::Transition<$state_enum<$($args)+>, Self::Item> =
+            match &mut $self_id.state {
+              $(
+                $state_enum::$variant($op_id) => {
+                  #[allow(unused_mut)]
+                  let mut $op_id = $op_id;
+                  $body
+                }
+              )+
+            };
+          match __tr {
+            $crate::model::Transition::Next(__next) => $self_id.state = __next,
+            $crate::model::Transition::Done(__val) => {
+              return $crate::model::Step::Done(__val, $cx_id);
+            }
+          }
+        }
+      }
+    }
+  };
+
+  (
+    @steps [$state_enum:ident]
+    [ $( $acc:tt )* ]
+    $variant:ident ($op_id:ident : $op_ty:ty) -> $next_var:ident => $step_body:block
+    $( $rest:tt )+
+  ) => {
+    $crate::op_states!(
+      @steps [$state_enum]
+      [
+        $( $acc )*
+        $variant ($op_id : $op_ty) => {
+          let __next_op = $step_body;
+          $crate::model::Transition::Next($state_enum::$next_var(__next_op))
+        }
+      ]
+      $( $rest )+
+    );
+  };
+
+  (
+    @steps [$state_enum:ident]
+    [ $( $acc:tt )* ]
+    $last_var:ident ($last_op:ident : $last_ty:ty) => $last_body:block
+  ) => {
+    $crate::op_states!(
+      @emit_from_steps
+      $( $acc )*
+      $last_var ($last_op : $last_ty) => {
+        let __out = $last_body;
+        $crate::model::Transition::Done(__out)
+      }
+    );
+  };
+
+  (
+    @steps_struct
+    [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [$state_enum:ident] [$item:ty]
+    [ $($fvis:vis $field:ident : $fty:ty),* ]
+    [$self_id:ident, $cx_id:ident]
+    [ $( $acc:tt )* ]
+    $variant:ident ($op_id:ident : $op_ty:ty) -> $next_var:ident => $step_body:block
+    $( $rest:tt )+
+  ) => {
+    $crate::op_states!(
+      @steps_struct
+      [ $(#[$meta])* ] [$vis] [$name] [$state_enum] [$item]
+      [ $($fvis $field : $fty),* ]
+      [$self_id, $cx_id]
+      [
+        $( $acc )*
+        $variant ($op_id : $op_ty) => {
+          let __next_op = $step_body;
+          $crate::model::Transition::Next($state_enum::$next_var(__next_op))
+        }
+      ]
+      $( $rest )+
+    );
+  };
+
+  (
+    @steps_struct
+    [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [$state_enum:ident] [$item:ty]
+    [ $($fvis:vis $field:ident : $fty:ty),* ]
+    [$self_id:ident, $cx_id:ident]
+    [ $( $acc:tt )* ]
+    $last_var:ident ($last_op:ident : $last_ty:ty) => $last_body:block
+  ) => {
+    $crate::op_states! {
+      $(#[$meta])*
+      $vis struct $name ($state_enum) -> $item {
+        fields { $($fvis $field : $fty),* }
+        states($self_id, $cx_id) {
+          $( $acc )*
+          $last_var ($last_op : $last_ty) => {
+            let __out = $last_body;
+            $crate::model::Transition::Done(__out)
+          }
+        }
+      }
+    }
+  };
+
+  (
+    @steps_gen
+    [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [ $($generics:tt)+ ]
+    [$state_enum:ident] [ $($args:tt)+ ] [$item:ty]
+    [ $($fvis:vis $field:ident : $fty:ty),* ]
+    [$self_id:ident, $cx_id:ident]
+    [ $( $acc:tt )* ]
+    $variant:ident ($op_id:ident : $op_ty:ty) -> $next_var:ident => $step_body:block
+    $( $rest:tt )+
+  ) => {
+    $crate::op_states!(
+      @steps_gen
+      [ $(#[$meta])* ] [$vis] [$name] [ $($generics)+ ]
+      [$state_enum] [ $($args)+ ] [$item]
+      [ $($fvis $field : $fty),* ]
+      [$self_id, $cx_id]
+      [
+        $( $acc )*
+        $variant ($op_id : $op_ty) => {
+          let __next_op = $step_body;
+          $crate::model::Transition::Next($state_enum::$next_var(__next_op))
+        }
+      ]
+      $( $rest )+
+    );
+  };
+
+  (
+    @steps_gen
+    [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [ $($generics:tt)+ ]
+    [$state_enum:ident] [ $($args:tt)+ ] [$item:ty]
+    [ $($fvis:vis $field:ident : $fty:ty),* ]
+    [$self_id:ident, $cx_id:ident]
+    [ $( $acc:tt )* ]
+    $last_var:ident ($last_op:ident : $last_ty:ty) => $last_body:block
+  ) => {
+    $crate::op_states! {
+      $(#[$meta])*
+      $vis struct $name [ $($generics)+ ] (
+        $state_enum [ $($args)+ ]
+      ) -> $item {
+        fields { $($fvis $field : $fty),* }
+        states($self_id, $cx_id) {
+          $( $acc )*
+          $last_var ($last_op : $last_ty) => {
+            let __out = $last_body;
+            $crate::model::Transition::Done(__out)
+          }
+        }
+      }
+    }
+  };
+
+  (
+    $(#[$meta:meta])*
+    $vis:vis struct $name:ident ($state_enum:ident) -> $item:ty {
+      fields {
+        $($fvis:vis $field:ident : $fty:ty),* $(,)?
+      }
+      steps($self_id:ident, $cx_id:ident) {
+        $( $steps_tt:tt )+
+      }
+    }
+  ) => {
+    $crate::op_states!(
+      @steps_struct
+      [ $(#[$meta])* ] [$vis] [$name] [$state_enum] [$item]
+      [ $($fvis $field : $fty),* ]
+      [$self_id, $cx_id]
+      []
+      $( $steps_tt )+
+    );
+  };
+
+  (
+    $(#[$meta:meta])*
+    $vis:vis struct $name:ident [ $($generics:tt)+ ] (
+      $state_enum:ident [ $($args:tt)+ ]
+    ) -> $item:ty {
+      fields {
+        $($fvis:vis $field:ident : $fty:ty),* $(,)?
+      }
+      steps($self_id:ident, $cx_id:ident) {
+        $( $steps_tt:tt )+
+      }
+    }
+  ) => {
+    $crate::op_states!(
+      @steps_gen
+      [ $(#[$meta])* ] [$vis] [$name] [ $($generics)+ ]
+      [$state_enum] [ $($args)+ ] [$item]
+      [ $($fvis $field : $fty),* ]
+      [$self_id, $cx_id]
+      []
+      $( $steps_tt )+
+    );
   };
 }
 
-/// Implements [`IntoResource`](crate::api::resource::IntoResource),
-/// [`AsResource`](crate::api::resource::AsResource) and
-/// [`FromResource`](crate::api::resource::FromResource) for a newtype over a
-/// `Resource`, or over another newtype that has them.
-#[cfg(feature = "high")]
-macro_rules! resource_newtype {
-  ($ty:ident(Resource)) => {
-    impl crate::api::resource::IntoResource for $ty {
-      fn into_resource(self) -> crate::api::resource::Resource {
-        self.0
-      }
-    }
-
-    impl crate::api::resource::AsResource for $ty {
-      fn as_resource(&self) -> &crate::api::resource::Resource {
-        &self.0
-      }
-    }
-
-    impl crate::api::resource::FromResource for $ty {
-      fn from_resource(resource: crate::api::resource::Resource) -> Self {
-        Self(resource)
-      }
-    }
+#[macro_export]
+macro_rules! join {
+  ($($arm:expr),+ $(,)?) => {
+    $crate::sync::join(($($arm,)+))
   };
-  ($ty:ident($inner:ident)) => {
-    impl crate::api::resource::IntoResource for $ty {
-      fn into_resource(self) -> crate::api::resource::Resource {
-        crate::api::resource::IntoResource::into_resource(self.0)
+}
+
+#[macro_export]
+macro_rules! select {
+  ($($arm:expr),+ $(,)?) => {
+    $crate::sync::select(($($arm,)+))
+  };
+}
+
+#[cfg(feature = "high")]
+macro_rules! handle_newtype {
+  ($ty:ident($inner:ty)) => {
+    impl Clone for $ty {
+      #[inline]
+      fn clone(&self) -> Self {
+        Self(self.0.clone())
       }
     }
 
-    impl crate::api::resource::AsResource for $ty {
-      fn as_resource(&self) -> &crate::api::resource::Resource {
-        crate::api::resource::AsResource::as_resource(&self.0)
+    impl core::fmt::Debug for $ty {
+      fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple(stringify!($ty)).field(&self.0).finish()
       }
     }
 
-    impl crate::api::resource::FromResource for $ty {
-      fn from_resource(resource: crate::api::resource::Resource) -> Self {
-        Self(<$inner as crate::api::resource::FromResource>::from_resource(
-          resource,
-        ))
+    impl $crate::handle::AsHandle for $ty {
+      #[inline]
+      fn as_handle(&self) -> &$crate::handle::Handle {
+        $crate::handle::AsHandle::as_handle(&self.0)
+      }
+    }
+
+    impl $crate::handle::AsHandle for &$ty {
+      #[inline]
+      fn as_handle(&self) -> &$crate::handle::Handle {
+        $crate::handle::AsHandle::as_handle(&self.0)
+      }
+    }
+
+    impl $crate::handle::FromHandle for $ty {
+      #[inline]
+      fn from_handle(handle: $crate::handle::Handle) -> Self {
+        Self(<$inner as $crate::handle::FromHandle>::from_handle(handle))
+      }
+    }
+
+    impl $crate::handle::IntoHandle for $ty {
+      #[inline]
+      fn into_handle(self) -> $crate::handle::Handle {
+        $crate::handle::IntoHandle::into_handle(self.0)
+      }
+    }
+
+    impl From<$crate::handle::Handle> for $ty {
+      #[inline]
+      fn from(handle: $crate::handle::Handle) -> Self {
+        <$ty as $crate::handle::FromHandle>::from_handle(handle)
+      }
+    }
+
+    impl From<$ty> for $crate::handle::Handle {
+      #[inline]
+      fn from(val: $ty) -> Self {
+        <$ty as $crate::handle::IntoHandle>::into_handle(val)
       }
     }
   };

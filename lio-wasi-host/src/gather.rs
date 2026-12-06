@@ -21,8 +21,7 @@ use std::io;
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 
-use lio::api;
-use lio::api::resource::Resource;
+use lio::{Handle, api};
 
 use crate::lend::{Stat, bump};
 use crate::local::Local;
@@ -97,7 +96,7 @@ type Ended = Box<dyn FnOnce(Option<io::Error>)>;
 
 /// One file stream's gathered writes.
 pub(crate) struct Gathered {
-  file: Resource,
+  file: Handle,
   /// Bytes the guest wrote and the kernel has not been given, which go at
   /// `offset`.
   buf: RefCell<Vec<u8>>,
@@ -119,7 +118,7 @@ pub(crate) type GatheredRef = Local<Rc<Gathered>>;
 
 impl Gathered {
   /// A buffer for writes to `file`, the first of them at `offset`.
-  pub(crate) fn new(file: Resource, offset: u64) -> GatheredRef {
+  pub(crate) fn new(file: Handle, offset: u64) -> GatheredRef {
     let gathered = Rc::new(Self {
       file,
       buf: RefCell::new(Vec::new()),
@@ -200,7 +199,7 @@ impl Gathered {
     let me = Rc::clone(self);
     // The task runs whether or not its handle is kept.
     let _task = api::write_at(&self.file, buf, at).when_done(
-      move |(written, mut buf): (io::Result<usize>, Vec<u8>)| {
+      move |(written, mut buf): (lio::Result<usize>, Vec<u8>)| {
         match written {
           Ok(n) if n > 0 && n < buf.len() => {
             buf.drain(..n);
@@ -209,7 +208,7 @@ impl Gathered {
           }
           Ok(n) if n == buf.len() => {}
           Ok(_) => me.failed(io::Error::from(io::ErrorKind::WriteZero)),
-          Err(error) => me.failed(error),
+          Err(error) => me.failed(error.into()),
         }
         me.returned(buf);
       },
@@ -315,7 +314,7 @@ mod tests {
   use std::os::fd::OwnedFd;
   use std::sync::atomic::Ordering;
 
-  fn open_rw(path: &std::path::Path) -> Resource {
+  fn open_rw(path: &std::path::Path) -> Handle {
     let file = OpenOptions::new()
       .read(true)
       .write(true)
@@ -323,7 +322,7 @@ mod tests {
       .truncate(true)
       .open(path)
       .unwrap();
-    Resource::from(OwnedFd::from(file))
+    Handle::from(OwnedFd::from(file))
   }
 
   #[test]
@@ -414,7 +413,7 @@ mod tests {
     let lio = Lio::new_with_backend(backend.clone(), 16).unwrap();
     let _installed = lio::install_global(lio.clone());
 
-    let g = Gathered::new(Resource::stdout(), 0);
+    let g = Gathered::new(Handle::stdout(), 0);
     let chunk = vec![0x55u8; FLUSH];
     let (waker, wakes) = counting_waker();
     let mut cx = Context::from_waker(&waker);
@@ -434,7 +433,7 @@ mod tests {
     // Completing the first write auto-flushes the second buffer and wakes the
     // waiting writer.
     let first = backend.in_flight()[0];
-    backend.complete(first, FLUSH as isize);
+    backend.complete_ok(first, FLUSH);
     lio.try_run().unwrap();
     assert_eq!(wakes.load(Ordering::Acquire), 1);
     assert!(is_writing());
@@ -443,7 +442,7 @@ mod tests {
 
     // Complete the second flush; `is_writing()` returns to false.
     let second = backend.in_flight()[0];
-    backend.complete(second, FLUSH as isize);
+    backend.complete_ok(second, FLUSH);
     lio.try_run().unwrap();
     assert!(!is_writing());
   }
@@ -458,7 +457,7 @@ mod tests {
 
     // Open read-only so `write_at` fails with `EBADF`.
     let ro = std::fs::File::open(&path).unwrap();
-    let g = Gathered::new(Resource::from(OwnedFd::from(ro)), 0);
+    let g = Gathered::new(Handle::from(OwnedFd::from(ro)), 0);
     g.push(0, b"nope");
     block_on(&lio, settled()).unwrap();
     let err = g.take_error();
@@ -468,7 +467,7 @@ mod tests {
 
     // Error delivered to `end()`.
     let ro = std::fs::File::open(&path).unwrap();
-    let g = Gathered::new(Resource::from(OwnedFd::from(ro)), 0);
+    let g = Gathered::new(Handle::from(OwnedFd::from(ro)), 0);
     let reported: Rc<Cell<Option<io::Error>>> = Rc::new(Cell::new(None));
     let done = Rc::new(Cell::new(false));
     let r = Rc::clone(&reported);

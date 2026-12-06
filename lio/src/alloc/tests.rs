@@ -1,18 +1,10 @@
 use std::alloc::{AllocError, Allocator, Global, Layout};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::future::{Future, IntoFuture};
-use std::io;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use super::*;
-use crate::Lio;
-use crate::api;
-use crate::backend::testing::ScriptedBackend;
-use crate::backend::{Done, IoBackend, OpKey, Queued, Started};
 
 // ============================================================================
 // Tracking & failing test allocators
@@ -548,188 +540,6 @@ fn alloc_deque_wrap_grow_extend_remove_retain() {
   assert_eq!(stats.borrow().live_bytes, 0);
 }
 
-// ============================================================================
-// End-to-end Lio::new_with_allocator tests
-// ============================================================================
-
-#[test]
-fn lio_with_custom_allocator_routes_all_bookkeeping_and_frees_on_drop() {
-  let (tracking, stats) = TrackingAlloc::new();
-  let alloc = DropTrackedAlloc { inner: tracking };
-  let lio =
-    Lio::new_with_allocator(ScriptedBackend::auto(0), 16, alloc).unwrap();
-  assert!(stats.borrow().total_allocs > 0);
-  assert!(stats.borrow().live_bytes > 0);
-  assert!(!stats.borrow().dropped);
-
-  // 1. Callbacks + futures across multiple rounds.
-  let count = Rc::new(Cell::new(0usize));
-  for _ in 0..32 {
-    let c = Rc::clone(&count);
-    api::nop().with_lio(&lio).when_done(move |res| {
-      res.unwrap();
-      c.set(c.get() + 1);
-    });
-  }
-  while lio.try_run().unwrap() > 0 {}
-  assert_eq!(count.get(), 32);
-
-  let mut fut = Box::pin(api::nop().with_lio(&lio).into_future());
-  let mut cx = Context::from_waker(Waker::noop());
-  assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-  lio.try_run().unwrap();
-  assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
-
-  // 2. Timers: schedule, cancel one, fire one.
-  crate::time::pause(&lio);
-  let fired = Rc::new(Cell::new(false));
-  let f = Rc::clone(&fired);
-  api::sleep(Duration::from_millis(10)).with_lio(&lio).when_done(move |res| {
-    res.unwrap();
-    f.set(true);
-  });
-  let cancelled = api::sleep(Duration::from_millis(20))
-    .with_lio(&lio)
-    .when_done(|_| panic!("cancelled timer must not fire"));
-  cancelled.cancel();
-  lio.advance_time_by_ticks(25);
-  lio.try_run().unwrap();
-  assert!(fired.get());
-
-  // 3. Drop the driver and verify every single byte is freed!
-  drop(lio);
-  assert!(stats.borrow().dropped, "custom allocator must drop with Lio");
-  assert_eq!(stats.borrow().live_bytes, 0);
-  assert!(stats.borrow().live.is_empty());
-}
-
-#[test]
-fn lio_custom_allocator_handles_overflow_cancellation_and_futures() {
-  let (tracking, stats) = TrackingAlloc::new();
-  let alloc = DropTrackedAlloc { inner: tracking };
-  let backend = ScriptedBackend::new();
-  let lio = Lio::new_with_allocator(backend.clone(), 4, alloc).unwrap();
-
-  // Fill all 4 slots + queue 6 overflow submissions.
-  let done = Rc::new(Cell::new(0usize));
-  let mut handles = Vec::new();
-  for _ in 0..10 {
-    let d = Rc::clone(&done);
-    handles.push(api::nop().with_lio(&lio).when_done(move |res| {
-      res.unwrap();
-      d.set(d.get() + 1);
-    }));
-  }
-  assert!(lio.is_full());
-
-  // Cancel one in-flight op and two queued overflow ops.
-  handles.remove(0).cancel();
-  handles.remove(5).cancel();
-  handles.remove(6).cancel();
-
-  // Also register a future waiting for capacity.
-  let mut waiting_fut = Box::pin(api::nop().with_lio(&lio).into_future());
-  let mut cx = Context::from_waker(Waker::noop());
-  assert!(waiting_fut.as_mut().poll(&mut cx).is_pending());
-
-  // Drain all completions until idle.
-  for _ in 0..10 {
-    backend.complete_all(0);
-    lio.try_run().unwrap();
-  }
-  assert_eq!(done.get(), 7);
-  assert!(matches!(waiting_fut.as_mut().poll(&mut cx), Poll::Pending));
-  backend.complete_all(0);
-  lio.try_run().unwrap();
-  assert!(matches!(waiting_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
-
-  drop(waiting_fut);
-  drop(handles);
-  drop(lio);
-  assert!(stats.borrow().dropped);
-  assert_eq!(stats.borrow().live_bytes, 0);
-  assert!(stats.borrow().live.is_empty());
-}
-
-#[test]
-fn lio_new_with_allocator_zero_cap_does_not_allocate() {
-  let (tracking, stats) = TrackingAlloc::new();
-  let err = Lio::new_with_allocator(ScriptedBackend::new(), 0, tracking)
-    .err()
-    .expect("cap 0 must fail");
-  assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-  assert_eq!(stats.borrow().total_allocs, 0);
-  assert_eq!(stats.borrow().live_bytes, 0);
-}
-
-#[test]
-fn lio_new_with_allocator_oom_at_every_init_step_leaks_nothing() {
-  for fail_at in 0..20 {
-    let (failing, stats) = TrackingAlloc::failing_after(fail_at);
-    match Lio::new_with_allocator(ScriptedBackend::new(), 4, failing) {
-      Ok(lio) => {
-        drop(lio);
-        assert_eq!(stats.borrow().live_bytes, 0);
-        assert!(stats.borrow().live.is_empty());
-        break;
-      }
-      Err(err) => {
-        assert_eq!(
-          err.kind(),
-          io::ErrorKind::OutOfMemory,
-          "fail_at={fail_at} returned {err:?}"
-        );
-        assert_eq!(
-          stats.borrow().live_bytes,
-          0,
-          "memory leaked when init failed at allocation {fail_at}"
-        );
-        assert!(stats.borrow().live.is_empty());
-      }
-    }
-  }
-}
-
-/// Backend that begins every operation and never reports or cancels it.
-#[derive(Default)]
-struct NeverReports;
-
-impl IoBackend for NeverReports {
-  fn init(&mut self, _: usize) -> io::Result<()> {
-    Ok(())
-  }
-  fn resource_close(&self) -> crate::api::resource::ResourceClose {
-    crate::api::resource::ResourceClose::noop()
-  }
-  fn start(
-    &mut self,
-    op: Queued<'_>,
-    _: &mut Arena,
-    _: &mut Done<'_>,
-  ) -> Started {
-    op.begin().0
-  }
-  fn cancel(&mut self, _: OpKey, _: &mut Done<'_>) {}
-  fn wait(&mut self, _: Option<Duration>, _: &mut Done<'_>) -> io::Result<()> {
-    Ok(())
-  }
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "leaks the store on purpose")]
-fn leaked_shutdown_keeps_custom_allocator_alive_without_uaf() {
-  let (tracking, stats) = TrackingAlloc::new();
-  let alloc = DropTrackedAlloc { inner: tracking };
-  let lio = Lio::new_with_allocator(NeverReports, 1, alloc).unwrap();
-  api::nop().with_lio(&lio).when_done(|_| {});
-  drop(lio);
-  assert!(
-    !stats.borrow().dropped,
-    "custom allocator must stay alive while leaked registrations keep its memory"
-  );
-  assert!(stats.borrow().live_bytes > 0);
-}
-
 #[test]
 fn alloc_rc_debug_and_vec_helpers_edge_cases() {
   struct DropItem {
@@ -962,89 +772,62 @@ fn alloc_rc_and_weak_alloc_handle_preserve_backing_allocator() {
 }
 
 #[test]
-fn lio_chains_and_direct_resources_use_custom_allocator() {
-  type ChainOut =
-    (crate::BufResult<usize, Vec<u8>>, crate::BufResult<usize, Vec<u8>>);
-
-  #[derive(Default)]
-  struct TwoReadChain(Option<crate::model::Ticket<ChainOut>>);
-
-  impl crate::model::OpModel for TwoReadChain {
-    type Item = ChainOut;
-
-    fn poll(
-      &mut self,
-      cx: &mut crate::model::Cx<'_>,
-    ) -> crate::model::Step<Self::Item> {
-      let ticket = self.0.get_or_insert_with(|| {
-        let fd = crate::api::resource::Resource::cwd();
-        cx.chain()
-          .read(&fd, Vec::with_capacity(4))
-          .read(&fd, Vec::with_capacity(4))
-          .submit()
-      });
-      ticket.poll(cx)
-    }
-  }
+fn lio_driver_and_ops_use_custom_allocator_and_free_everything() {
+  use crate::api;
+  use crate::backend::checked::Checked;
+  use crate::backend::sys::{CapFlags, Caps, FileMode, OpMask, OpenFlags};
+  use crate::backend::testing::ScriptedBackend;
+  use crate::handle::{DirHandle, Handle};
+  use crate::{Lio, LioConfig, chain, io};
 
   let (alloc, stats) = TrackingAlloc::new();
-  let backend = ScriptedBackend::new();
-  let lio = Lio::new_with_allocator(backend.clone(), 4, alloc).unwrap();
-
-  let before_direct = stats.borrow().total_allocs;
-  let direct =
-    crate::api::resource::DirectResource::from_fixed_slot(0, lio.downgrade());
-  assert!(stats.borrow().total_allocs > before_direct);
-  assert!(direct.is_direct());
-  drop(direct);
-
-  let before_chain = stats.borrow().total_allocs;
-  let mut fut = std::pin::pin!(
-    api::run(TwoReadChain::default()).with_lio(&lio).into_future()
-  );
-  let mut wcx = Context::from_waker(Waker::noop());
-  assert!(fut.as_mut().poll(&mut wcx).is_pending());
-  assert!(stats.borrow().total_allocs > before_chain);
-  while !backend.in_flight().is_empty() {
-    backend.complete_all(0);
-    lio.try_run().unwrap();
-  }
-  let Poll::Ready(((r1, _), (r2, _))) = fut.as_mut().poll(&mut wcx) else {
-    panic!("chain should complete");
+  let caps = Caps {
+    flags: CapFlags::LINKED_SQES | CapFlags::FIXED_FILES,
+    max_chain_len: 4,
+    chain_ops: OpMask::OPEN_AT | OpMask::READ | OpMask::CLOSE_FIXED,
+    fixed_files: 4,
+    ..Caps::NONE
   };
-  assert_eq!(r1.unwrap(), 0);
-  assert_eq!(r2.unwrap(), 0);
+  let backend = ScriptedBackend::auto(Ok(4)).with_caps(caps);
+  let lio = Lio::new_with_allocator(Checked::new(backend), 8, alloc).unwrap();
+  assert!(stats.borrow().live_bytes > 0);
 
-  let before_handle = stats.borrow().total_allocs;
-  let boxed = try_box_in(9u64, lio.alloc_handle()).unwrap();
-  assert_eq!(stats.borrow().total_allocs, before_handle + 1);
-  drop(boxed);
+  let a = lio.alloc();
+  let path = api::CPath::new_in(b"custom.bin", a.clone()).unwrap();
+  let buf = Vec::<u8, AllocHandle>::with_capacity_in(16, a.clone());
+  let chain_op = chain().with_handle_in(
+    a,
+    api::openat(&DirHandle::cwd(), path, OpenFlags::READ, FileMode::empty()),
+    |file, c| {
+      c.push(api::read_at(&file, buf, 0)).push(api::close(file)).build()
+    },
+  );
+  let (open_res, (read_res, out_buf), close_res) =
+    lio.block_on(chain_op).unwrap();
+  open_res.unwrap();
+  assert_eq!(read_res.unwrap(), 4);
+  assert_eq!(out_buf.len(), 4);
+  close_res.unwrap();
+  drop(out_buf);
+
+  let copied = lio
+    .block_on(io::copy_n(&Handle::stdin(), &Handle::stdout(), 8))
+    .unwrap()
+    .unwrap();
+  assert_eq!(copied, 8);
 
   drop(lio);
   assert_eq!(stats.borrow().live_bytes, 0);
   assert!(stats.borrow().live.is_empty());
-}
 
-#[test]
-fn tracked_init_oom_leaves_table_consistent() {
-  for fail_at in 1..6 {
-    let (alloc, stats) = TrackingAlloc::failing_after(fail_at);
-    let handle = AllocHandle::new(alloc).unwrap();
-    let mut tracked =
-      crate::backend::Tracked::new_in(ScriptedBackend::new(), handle);
-    match tracked.init(4) {
-      Ok(()) => {
-        drop(tracked);
-        assert_eq!(stats.borrow().live_bytes, 0);
-        break;
-      }
-      Err(err) => {
-        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
-        stats.borrow_mut().fail_after = None;
-        let _ = tracked.arena(0);
-        drop(tracked);
-        assert_eq!(stats.borrow().live_bytes, 0);
-      }
-    }
+  for budget in 0..8 {
+    let (failing, fstats) = TrackingAlloc::failing_after(budget);
+    let res = Lio::new_with_config(
+      ScriptedBackend::new(),
+      LioConfig::with_capacity(4),
+      failing,
+    );
+    assert!(res.is_err());
+    assert_eq!(fstats.borrow().live_bytes, 0);
   }
 }

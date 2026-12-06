@@ -1,27 +1,25 @@
 use super::common;
 
 use common::raw_id;
-use lio::{
-  Lio,
-  api::{self, resource::Resource},
-};
+use lio::{AsDirHandle, DirHandle, ErrorKind, Handle, Lio, api};
 use std::ffi::CString;
 
 fn open_file(
   lio: &mut Lio,
-  dir: &impl lio::api::resource::AsResource,
+  dir: &impl AsDirHandle,
   path: CString,
   flags: lio::api::OpenFlags,
   mode: u32,
-) -> Result<Resource, std::io::Error> {
-  let mut receiver =
-    api::openat(dir, path, flags, common::file_mode(mode)).with_lio(lio).send();
-  common::poll_recv(lio, &mut receiver)
+) -> lio::Result<Handle> {
+  let receiver = api::openat(dir, path, flags, common::file_mode(mode))
+    .with_lio(lio)
+    .send_local();
+  common::poll_local(lio, &receiver)
 }
 
 fn mkdir(lio: &mut Lio, path: CString) {
   let mut receiver =
-    api::mkdirat(&Resource::cwd(), path, common::file_mode(0o755))
+    api::mkdirat(&DirHandle::cwd(), path, common::file_mode(0o755))
       .with_lio(lio)
       .send();
   common::poll_recv(lio, &mut receiver).unwrap();
@@ -29,13 +27,13 @@ fn mkdir(lio: &mut Lio, path: CString) {
 
 fn unlink_file(lio: &mut Lio, path: CString) {
   let mut receiver =
-    api::unlinkat(&Resource::cwd(), path, api::UnlinkKind::File)
+    api::unlinkat(&DirHandle::cwd(), path, api::UnlinkKind::File)
       .with_lio(lio)
       .send();
   common::poll_recv(lio, &mut receiver).unwrap();
 }
 
-fn write_all_at(lio: &mut Lio, fd: &Resource, bytes: &[u8], offset: u64) {
+fn write_all_at(lio: &mut Lio, fd: &Handle, bytes: &[u8], offset: u64) {
   let mut written_total = 0usize;
   while written_total < bytes.len() {
     let chunk = bytes[written_total..].to_vec();
@@ -53,7 +51,7 @@ fn write_all_at(lio: &mut Lio, fd: &Resource, bytes: &[u8], offset: u64) {
 
 fn read_exact_at(
   lio: &mut Lio,
-  fd: &Resource,
+  fd: &Handle,
   len: usize,
   offset: u64,
 ) -> Vec<u8> {
@@ -80,17 +78,18 @@ fn test_openat_with_directory_fd() {
 
   let dir_res = open_file(
     &mut lio,
-    &Resource::cwd(),
+    &DirHandle::cwd(),
     dir_path.clone(),
     lio::api::OpenFlags::READ | lio::api::OpenFlags::DIRECTORY,
     0,
   )
   .expect("Failed to open directory");
+  let dir_handle = DirHandle::try_from_handle(&dir_res).unwrap();
 
   let file_path = CString::new("child.txt").unwrap();
   let fd = open_file(
     &mut lio,
-    &dir_res,
+    &dir_handle,
     file_path,
     lio::api::OpenFlags::READ
       | lio::api::OpenFlags::WRITE
@@ -118,7 +117,7 @@ fn test_openat_concurrent() {
     let path = common::temp_cpath(&format!("openat_concurrent_{i}"));
     let fd = open_file(
       &mut lio,
-      &Resource::cwd(),
+      &DirHandle::cwd(),
       path.clone(),
       lio::api::OpenFlags::READ
         | lio::api::OpenFlags::WRITE
@@ -147,7 +146,7 @@ fn test_openat_append_mode() {
 
   let writer = open_file(
     &mut lio,
-    &Resource::cwd(),
+    &DirHandle::cwd(),
     path.clone(),
     lio::api::OpenFlags::READ
       | lio::api::OpenFlags::WRITE
@@ -160,14 +159,12 @@ fn test_openat_append_mode() {
 
   let append_fd = open_file(
     &mut lio,
-    &Resource::cwd(),
+    &DirHandle::cwd(),
     path.clone(),
     lio::api::OpenFlags::WRITE | lio::api::OpenFlags::APPEND,
     0,
   )
   .expect("Failed to open append mode file");
-  // A write at an offset need not honor APPEND (pwrite on macOS does not),
-  // so this one has none.
   let mut receiver =
     api::write(&append_fd, b"World".to_vec()).with_lio(&mut lio).send();
   let (result, _) = common::poll_recv(&mut lio, &mut receiver);
@@ -175,7 +172,7 @@ fn test_openat_append_mode() {
 
   let reader = open_file(
     &mut lio,
-    &Resource::cwd(),
+    &DirHandle::cwd(),
     path.clone(),
     lio::api::OpenFlags::READ,
     0,
@@ -194,7 +191,7 @@ fn test_openat_excl_flag() {
 
   let fd = open_file(
     &mut lio,
-    &Resource::cwd(),
+    &DirHandle::cwd(),
     path.clone(),
     lio::api::OpenFlags::READ | lio::api::OpenFlags::WRITE | lio::api::OpenFlags::CREATE | lio::api::OpenFlags::EXCLUSIVE,
     0o666,
@@ -204,7 +201,7 @@ fn test_openat_excl_flag() {
 
   let result = open_file(
     &mut lio,
-    &Resource::cwd(),
+    &DirHandle::cwd(),
     path.clone(),
     lio::api::OpenFlags::READ
       | lio::api::OpenFlags::WRITE
@@ -212,7 +209,7 @@ fn test_openat_excl_flag() {
       | lio::api::OpenFlags::EXCLUSIVE,
     0o666,
   );
-  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+  assert_eq!(result.unwrap_err().kind(), ErrorKind::AlreadyExists);
 
   unlink_file(&mut lio, path);
 }
@@ -224,7 +221,7 @@ fn test_openat_directory() {
 
   let fd = open_file(
     &mut lio,
-    &Resource::cwd(),
+    &DirHandle::cwd(),
     path,
     lio::api::OpenFlags::READ | lio::api::OpenFlags::DIRECTORY,
     0,
@@ -239,7 +236,7 @@ fn test_openat_directory_flag_on_file() {
   let path = common::temp_cpath("openat_dir_flag");
   let _fd = open_file(
     &mut lio,
-    &Resource::cwd(),
+    &DirHandle::cwd(),
     path.clone(),
     lio::api::OpenFlags::READ
       | lio::api::OpenFlags::WRITE
@@ -251,12 +248,12 @@ fn test_openat_directory_flag_on_file() {
 
   let result = open_file(
     &mut lio,
-    &Resource::cwd(),
+    &DirHandle::cwd(),
     path.clone(),
     lio::api::OpenFlags::READ | lio::api::OpenFlags::DIRECTORY,
     0,
   );
-  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotADirectory);
+  assert_eq!(result.unwrap_err().kind(), ErrorKind::NotADirectory);
 
   unlink_file(&mut lio, path);
 }
