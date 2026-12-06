@@ -1,3 +1,10 @@
+//! Syscall-shaped leaf I/O constructors.
+//!
+//! Each function builds a cold [`Io`] (or [`IoStream`] for
+//! multishot operations such as [`accept_multi`] and [`recv_multi`]) backed by
+//! a single-syscall [`Atomic`](crate::Atomic) model in [`ops`]. Buffers move
+//! into the operation and return on completion inside [`BufResult`](crate::BufResult).
+
 pub mod ops;
 pub mod pid;
 

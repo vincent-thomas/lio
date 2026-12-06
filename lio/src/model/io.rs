@@ -129,6 +129,11 @@ impl<T> LocalReceiver<T> {
   }
 }
 
+/// Handle to a managed callback or channel operation spawned on [`Lio`].
+///
+/// Dropping `Task` detaches the operation so it runs to completion; call
+/// [`Task::cancel`] to cancel it and release its slot once in-flight kernel
+/// I/O drains.
 #[derive(Clone)]
 pub struct Task {
   key: SlabKey,
@@ -249,6 +254,13 @@ where
   }
 }
 
+/// Lazy, consumer-independent operation wrapper around an [`OpModel`].
+///
+/// Nothing is submitted until the `Io` is `.await`ed, passed to
+/// [`when_done`](Self::when_done) / [`send_local`](Self::send_local) /
+/// [`send`](Self::send) / [`send_with`](Self::send_with), or polled inside a
+/// composite [`OpModel`].
+#[must_use = "an Io operation does nothing until awaited, spawned, or polled"]
 pub struct Io<M, D = DefaultDriver> {
   model: M,
   driver: D,

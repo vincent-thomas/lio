@@ -1,3 +1,5 @@
+//! [`IoBackend`] wrapper that panics if submission, capacity, or completion invariants are violated.
+
 use alloc_crate::vec::Vec;
 use core::time::Duration;
 

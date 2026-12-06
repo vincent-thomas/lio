@@ -1,3 +1,5 @@
+//! Concrete [`OpModel`] and [`OpStream`] state types returned by [`crate::api`].
+
 use alloc_crate::vec::Vec;
 use core::ffi::CStr;
 use core::net::SocketAddr;

@@ -11,6 +11,7 @@
   clippy::too_many_lines
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc = include_str!("crate.md")]
 
 extern crate alloc as alloc_crate;
 extern crate self as lio;
@@ -38,43 +39,33 @@ pub(crate) mod slab;
 pub mod sync;
 pub mod time;
 
-pub use backend::sys::{CPath, IntoPath, NetAddr};
-pub use buf::{
-  BufResult, BufScratch, BufSlice, BufSliceMut, InlineScratch, IoBuf, IoBufMut,
-  IoBytes, IoBytesMut, RecvBuf, ScratchVec, Slice, SliceMut,
-};
-pub use chain::{
-  Chain, ChainBuilder, ChainHandleOut, ChainOp, ChainOutcome, StepRun,
-  StepRunOf, StepSpec, chain,
-};
+pub use buf::{BufResult, IoBuf, IoBufMut};
+pub use chain::{Chain, chain};
 pub use driver::{Full, Lio, LioConfig};
 #[cfg(feature = "std")]
 pub use driver::{GlobalLioGuard, install_global, uninstall_global};
 pub use error::{Error, ErrorKind, Reason, Result};
 pub use handle::{
-  AsDirHandle, AsHandle, DirHandle, FixedSlot, FromHandle, Handle, IntoHandle,
-  OpTarget, RawCloseFn, RawHandle, SharedHandle,
+  AsDirHandle, AsHandle, DirHandle, FromHandle, Handle, IntoHandle,
+  SharedHandle,
 };
 pub use model::{
-  Atomic, Cx, DefaultDriver, Interval, Io, IoFuture, IoStream, Items, Leaf,
-  LocalReceiver, LocalWaker, Next, OpModel, OpStream, Parked, Sender, Sleep,
-  Step, Task, Timed, Transition,
+  Atomic, Cx, Io, IoStream, LocalReceiver, LocalWaker, Next, OpModel, OpStream,
+  Parked, Sender, Step, Task,
 };
 #[cfg(feature = "std")]
 pub use model::{Receiver, StreamReceiver};
-pub use sync::{
-  Batch, Branch3, Branch4, Branch5, Branch6, Branch7, Branch8, Either, Group,
-  IntoLeaf, Join, Select, SelectArm, StreamSelect, batch, join, select,
-  select_stream,
-};
+pub use sync::{Either, Group, Join, batch, join, select, select_stream};
 pub use time::Instant;
 
 #[inline]
-pub const fn sleep(duration: core::time::Duration) -> Io<Sleep> {
-  Io::new(Sleep::new(duration))
+pub const fn sleep(duration: core::time::Duration) -> Io<model::Sleep> {
+  Io::new(model::Sleep::new(duration))
 }
 
 #[inline]
-pub const fn interval(period: core::time::Duration) -> IoStream<Interval> {
-  IoStream::new(Interval::new(period))
+pub const fn interval(
+  period: core::time::Duration,
+) -> IoStream<model::Interval> {
+  IoStream::new(model::Interval::new(period))
 }

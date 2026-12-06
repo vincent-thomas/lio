@@ -28,7 +28,7 @@ fn drop_cancels_a_blocked_pipe_read() {
     OwnedHandle::from_raw_handle(reader.into_raw_handle())
   });
   let mut buf = [0_u8; 4];
-  let mut bufs = [lio::BufSliceMut::from_slice(&mut buf)];
+  let mut bufs = [lio::buf::BufSliceMut::from_slice(&mut buf)];
 
   let mut backend = Iocp::new();
   backend.init(8, lio::alloc::AllocHandle::global()).unwrap();

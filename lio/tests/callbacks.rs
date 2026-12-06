@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use lio::alloc::AllocHandle;
 use lio::backend::sys::{Completions, Cqe, OpId, Submission};
-use lio::{Instant, Lio, RawCloseFn, api};
+use lio::handle::RawCloseFn;
+use lio::{Instant, Lio, api};
 
 /// Runs the loop until `done` is set, failing after a generous deadline.
 fn run_until(lio: &Lio, done: &Cell<bool>) {

@@ -1,3 +1,10 @@
+//! High-level filesystem types ([`File`], [`OpenOptions`], [`ReadDir`]) and path helpers.
+//!
+//! [`File`] wraps a [`Handle`] transparently (OS descriptor or ring-registered
+//! fixed slot) and exposes positional `read_at` / `write_at`, multi-step
+//! `read_exact_at` / `write_all_at`, metadata, synchronization, and directory
+//! traversal helpers (`read_to_string`, `write`, `remove_dir_all`).
+
 use std::ffi::{CString, OsStr, OsString};
 use std::path::{Path, PathBuf};
 

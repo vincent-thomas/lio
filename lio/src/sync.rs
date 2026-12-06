@@ -1,3 +1,16 @@
+//! Structured concurrency and batching models: [`join()`], [`select()`], [`Group`], and [`batch`].
+//!
+//! - [`join()`] polls `2..=8` models concurrently and waits for **all** arms to
+//!   finish so partial progress and owned buffers are never lost.
+//! - [`select()`] polls `2..=8` `&mut Option<M>` (or [`select_stream`] / `&mut Group<M>`)
+//!   arms in one turn, clears a winning `&mut Option<M>` arm to `None`, and
+//!   leaves losing arms untouched.
+//! - [`Group`] manages `0..N` homogeneous child models intrusively inside
+//!   `Lio`'s task slab with $O(1)$ per-completion wakeup and cancels remaining
+//!   children when dropped.
+//! - [`batch`] submits `2..=8` independent leaf operations in one backend
+//!   `submit` call.
+
 use alloc_crate::vec::Vec;
 use core::alloc::Allocator;
 use core::fmt;
@@ -345,6 +358,10 @@ impl_select_tuple!(
   (7, A7, B7)
 );
 
+pub use crate::slab::SlabKey as ChildId;
+
+/// Dynamic `0..N` child [`OpModel`] set yielding completions as an [`OpStream`]
+/// with $O(1)$ intrusive wakeup and structured cancellation on `Drop`.
 pub struct Group<M> {
   driver: WeakDriver,
   group_id: u32,
@@ -441,7 +458,7 @@ impl<M: OpModel + 'static> Group<M> {
     &mut self,
     cx: &mut Cx<'_>,
     model: M,
-  ) -> core::result::Result<SlabKey, Full<M>> {
+  ) -> core::result::Result<ChildId, Full<M>> {
     let mut d = cx.driver().borrow_mut();
     let parent_key = cx.task_key_in(&mut d);
     if self.group_id == 0 {
@@ -489,14 +506,14 @@ impl<M: OpModel + 'static> Group<M> {
     Ok(key)
   }
 
-  pub fn push(&mut self, cx: &mut Cx<'_>, model: M) -> SlabKey {
+  pub fn push(&mut self, cx: &mut Cx<'_>, model: M) -> ChildId {
     match self.try_push(cx, model) {
       Ok(key) => key,
       Err(_) => panic!("Group::push exceeded Lio task capacity"),
     }
   }
 
-  pub fn cancel(&mut self, key: SlabKey) -> bool {
+  pub fn cancel(&mut self, key: ChildId) -> bool {
     let Some(rc) = self.driver.upgrade() else {
       return false;
     };

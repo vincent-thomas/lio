@@ -1,3 +1,12 @@
+//! Owned zero-copy I/O buffers and scatter/gather scratch slices.
+//!
+//! Read and write operations move an owned [`IoBuf`] or [`IoBufMut`] into the
+//! driver slot while the kernel touches its memory and return it inside
+//! [`BufResult<T, B>`] on completion. Single buffers (`Vec<u8>`, `Box<[u8]>`,
+//! `[u8; N]`, [`Slice`], [`SliceMut`]) use a 16-byte [`InlineScratch<1>`];
+//! tuples, fixed arrays, and `Vec`s of [`IoBytes`] / [`IoBytesMut`] perform
+//! vectored scatter/gather I/O automatically.
+
 use alloc_crate::boxed::Box;
 use alloc_crate::vec::Vec;
 use core::alloc::Allocator;
