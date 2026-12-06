@@ -46,7 +46,7 @@ impl Command for StringsCommand {
     let mut buf = vec![0u8; 8192];
 
     loop {
-      let rx = api::read(&input, buf).with_lio(ctx.lio()).send();
+      let rx = api::read(&input, buf).with_lio(ctx.lio()).send_local();
       let (result, returned_buf) = io_util::run(ctx.lio(), rx);
       buf = returned_buf;
       let n = result?;
@@ -74,10 +74,7 @@ impl Command for StringsCommand {
   }
 }
 
-fn open_input(
-  ctx: &AppContext,
-  path: Option<&str>,
-) -> io::Result<lio::api::resource::Resource> {
+fn open_input(ctx: &AppContext, path: Option<&str>) -> io::Result<lio::Handle> {
   match path {
     Some(path) => io_util::run(
       ctx.lio(),
@@ -88,7 +85,7 @@ fn open_input(
         lio::api::FileMode::empty(),
       )
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     ),
     None => Ok(ctx.stdin()),
   }

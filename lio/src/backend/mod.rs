@@ -1,172 +1,202 @@
-//! I/O backend implementations for lio.
-//!
-//! This module provides the abstraction layer for different I/O backends and their
-//! implementations. It defines the core trait [`IoBackend`] that all backends must
-//! implement and manages the lifecycle of I/O operations.
-//!
-//! # Architecture
-//!
-//! The backend system is designed for thread-per-core runtime integration:
-//!
-//! - **[`IoBackend`]**: Unified trait for submission and completion. Each platform has
-//!   specific implementations (io_uring on Linux, kqueue on macOS/BSD, IOCP on Windows).
-//!
-//! # Design Goals
-//!
-//! - **Zero runtime allocation**: All capacity is pre-allocated via [`init`](IoBackend::init)
-//! - **Dyn-compatible**: Backends can be used as `Box<dyn IoBackend>`
-//! - **Thread-local ownership**: Each thread owns its backend instance (`&mut self`)
-//! - **Batched submission**: a backend starts each op as it is pushed, and
-//!   hands the kernel what has to wait in its next `wait`
-//! - **One table**: [`Tracked`] owns every operation from push to report. A
-//!   backend holds keys, never the right to report
-//!
-//! # Example
-//!
-//! ```
-//! use lio::backend::{Tracked, op::BorrowedOp, impls::DefaultBackend};
-//! use std::time::Duration;
-//!
-//! // A backend is driven through the table that tracks its operations.
-//! // `Lio` owns one; this is the same thing by hand.
-//! let mut io = Tracked::new(DefaultBackend::new());
-//! io.init(1024).unwrap();
-//!
-//! // A nop borrows nothing. Real submissions borrow an operation's memory,
-//! // which the driver keeps in place until the operation is reported.
-//! // SAFETY: this nop has no buffer for the backend to retain.
-//! unsafe { io.push(1, BorrowedOp::nop()) };
-//!
-//! let mut completions = Vec::new();
-//! io.wait(Some(Duration::ZERO), &mut completions).unwrap();
-//! ```
-
-pub mod op;
+pub mod checked;
+#[cfg(feature = "backend_impls")]
+pub mod impls;
+pub mod sys;
 pub mod testing;
 
-#[cfg(feature = "backend_impls")]
-pub mod impls {
-  #[cfg(unix)]
-  #[macro_use]
-  pub(crate) mod syscall;
+use alloc_crate::boxed::Box;
+use core::time::Duration;
 
-  #[cfg(target_os = "linux")]
-  mod io_uring;
+use crate::alloc::AllocHandle;
+use crate::error::Result;
+use crate::handle::RawCloseFn;
+use crate::time::Instant;
 
-  #[cfg(target_os = "linux")]
-  pub use io_uring::IoUring;
+pub use checked::Checked;
+pub use sys::{
+  BufRings, CapFlags, Caps, Completions, Cqe, CqeFlags, Link, OpId, OpMask,
+  Submission, SysOp,
+};
 
-  #[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "openbsd",
-    target_os = "netbsd"
-  ))]
-  mod pollingv2;
-  #[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "openbsd",
-    target_os = "netbsd"
-  ))]
-  pub use pollingv2::Poller;
+pub trait IoBackend {
+  fn init(&mut self, cap: usize, alloc: AllocHandle) -> Result<()>;
 
-  #[cfg(windows)]
-  mod iocp;
-  #[cfg(windows)]
-  pub use iocp::*;
+  fn now(&self) -> Instant;
 
-  #[cfg(target_os = "wasi")]
-  pub(crate) mod wasi;
-  #[cfg(target_os = "wasi")]
-  pub use wasi::Wasi;
+  fn raw_close(&self) -> RawCloseFn;
 
-  #[cfg(any(unix, windows))]
-  pub(crate) use super::sockaddr;
-  #[cfg(unix)]
-  pub(crate) mod iovec;
-  #[cfg(unix)]
-  pub(crate) mod unix_ops;
-  #[cfg(unix)]
-  pub(crate) mod unix_stat;
+  fn capabilities(&self) -> Caps {
+    Caps::NONE
+  }
 
-  /// The backend [`Lio::new`](crate::Lio::new) uses on this platform.
-  #[cfg(target_os = "linux")]
-  pub type DefaultBackend = IoUring;
+  fn buf_rings(&mut self) -> Option<&mut dyn BufRings> {
+    None
+  }
 
-  /// The backend [`Lio::new`](crate::Lio::new) uses on this platform.
-  #[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "openbsd",
-    target_os = "netbsd"
-  ))]
-  pub type DefaultBackend = Poller;
+  fn submit(
+    &mut self,
+    batch: &[Submission<'_>],
+    done: &mut Completions<'_>,
+  ) -> Result<()>;
 
-  /// The backend [`Lio::new`](crate::Lio::new) uses on this platform.
-  #[cfg(windows)]
-  pub type DefaultBackend = Iocp;
+  fn wait(
+    &mut self,
+    timeout: Option<Duration>,
+    done: &mut Completions<'_>,
+  ) -> Result<()>;
 
-  /// The backend [`Lio::new`](crate::Lio::new) uses on this platform.
-  #[cfg(target_os = "wasi")]
-  pub type DefaultBackend = Wasi;
+  fn cancel(&mut self, id: OpId, done: &mut Completions<'_>);
 }
 
-pub(crate) mod store;
+impl<B: IoBackend + ?Sized> IoBackend for Box<B, AllocHandle> {
+  #[inline]
+  fn init(&mut self, cap: usize, alloc: AllocHandle) -> Result<()> {
+    (**self).init(cap, alloc)
+  }
 
-/// The host OS's native close and standard handles.
-#[path = "impls/native.rs"]
-pub(crate) mod native;
+  #[inline]
+  fn now(&self) -> Instant {
+    (**self).now()
+  }
 
-/// OS socket-address conversions. Lives with the backend implementations but
-/// is also needed by `net` when no backend implementations are compiled in.
-#[cfg(any(unix, windows))]
-#[path = "impls/sockaddr.rs"]
-#[cfg_attr(not(feature = "backend_impls"), allow(dead_code))]
-pub(crate) mod sockaddr;
+  #[inline]
+  fn raw_close(&self) -> RawCloseFn {
+    (**self).raw_close()
+  }
 
-/// Socket-address queries on WASI, where a socket is a typed handle held by
-/// the WASI backend instead of a descriptor the OS can be asked about.
-#[cfg(target_os = "wasi")]
-pub(crate) mod sockaddr {
-  /// Looks up the local (`peer == false`) or remote address of a socket.
-  #[cfg(feature = "high")]
-  pub(crate) fn socket_name(
-    socket: &crate::api::resource::Resource,
-    peer: bool,
-  ) -> std::io::Result<std::net::SocketAddr> {
-    #[cfg(feature = "backend_impls")]
-    {
-      use std::os::fd::AsRawFd;
-      super::impls::wasi::socket_name(socket.as_raw_fd(), peer)
-    }
-    // Without the WASI backend nothing creates sockets.
-    #[cfg(not(feature = "backend_impls"))]
-    {
-      let _ = (socket, peer);
-      Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-    }
+  #[inline]
+  fn capabilities(&self) -> Caps {
+    (**self).capabilities()
+  }
+
+  #[inline]
+  fn buf_rings(&mut self) -> Option<&mut dyn BufRings> {
+    (**self).buf_rings()
+  }
+
+  #[inline]
+  fn submit(
+    &mut self,
+    batch: &[Submission<'_>],
+    done: &mut Completions<'_>,
+  ) -> Result<()> {
+    (**self).submit(batch, done)
+  }
+
+  #[inline]
+  fn wait(
+    &mut self,
+    timeout: Option<Duration>,
+    done: &mut Completions<'_>,
+  ) -> Result<()> {
+    (**self).wait(timeout, done)
+  }
+
+  #[inline]
+  fn cancel(&mut self, id: OpId, done: &mut Completions<'_>) {
+    (**self).cancel(id, done);
   }
 }
 
-mod table;
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::backend::sys::{ReadFlags, WriteFlags};
+  use crate::backend::testing::{POISON, ScriptedBackend};
+  use crate::buf::{InlineScratch, IoBuf, IoBufMut};
+  use crate::error::ErrorKind;
+  use crate::handle::{OpTarget, RawHandle};
+  use alloc_crate::vec;
+  use alloc_crate::vec::Vec;
 
-pub(crate) use table::Keep;
-pub use table::{
-  Attempted, ChainOpKind, Done, IoBackend, LinkFlag, Offered, OpCompleted,
-  OpKey, PerOp, Queued, Started, SubmitHints, Tracked,
-};
+  #[test]
+  fn checked_and_scripted_backend_verify_lifecycle_multishot_and_buf_rings() {
+    let caps = Caps {
+      flags: CapFlags::RECV_MULTI | CapFlags::ACCEPT_MULTI,
+      ..Caps::NONE
+    };
+    let scripted = ScriptedBackend::new().with_caps(caps);
+    let mut io = Checked::new(scripted.clone());
+    io.init(8, AllocHandle::global()).unwrap();
+
+    let mut out_vec = Vec::new_in(AllocHandle::global());
+    let mut read_buf: Vec<u8> = Vec::with_capacity(4);
+    let mut r_scr = InlineScratch::<1>::default();
+    let write_buf = [1u8, 2, 3];
+    let mut w_scr = InlineScratch::<1>::default();
+
+    {
+      let r_slices = read_buf.fill_slices_mut(&mut r_scr);
+      let w_slices = write_buf.fill_slices(&mut w_scr);
+      let batch = [
+        Submission::new(
+          OpId(0),
+          SysOp::Read {
+            fd: OpTarget::Os(RawHandle(3)),
+            bufs: r_slices,
+            offset: Some(0),
+            flags: ReadFlags::empty(),
+          },
+        ),
+        Submission::new(
+          OpId(1),
+          SysOp::Write {
+            fd: OpTarget::Os(RawHandle(3)),
+            bufs: w_slices,
+            offset: None,
+            flags: WriteFlags::empty(),
+          },
+        ),
+        Submission::new(
+          OpId(2),
+          SysOp::RecvMulti {
+            fd: OpTarget::Os(RawHandle(4)),
+            buf_group: 7,
+            flags: crate::backend::sys::RecvFlags::empty(),
+          },
+        ),
+      ];
+      let mut done = Completions::new(&mut out_vec);
+      io.submit(&batch, &mut done).unwrap();
+    }
+
+    let mut ring_mem = vec![0u8; 32];
+    // SAFETY: `ring_mem` provides 2 * 16 writable bytes for group 7.
+    unsafe {
+      io.buf_rings()
+        .unwrap()
+        .register_buf_ring(7, ring_mem.as_mut_ptr(), 16, 2)
+        .unwrap();
+    }
+
+    scripted.complete_ok(OpId(0), 3);
+    io.cancel(OpId(1), &mut Completions::new(&mut out_vec));
+    scripted.complete_provided_buf(OpId(2), 7, b"hi", true);
+    scripted.complete_provided_buf(OpId(2), 7, b"bye", false);
+
+    assert_completions_and_cancel(&mut io, &mut out_vec, &mut read_buf);
+  }
+
+  fn assert_completions_and_cancel(
+    io: &mut Checked<ScriptedBackend>,
+    out_vec: &mut Vec<crate::backend::sys::Cqe, AllocHandle>,
+    read_buf: &mut Vec<u8>,
+  ) {
+    io.wait(Some(Duration::from_millis(5)), &mut Completions::new(out_vec))
+      .unwrap();
+    assert_eq!(out_vec.len(), 3);
+    assert_eq!(out_vec[0].result, Ok(3));
+    // SAFETY: `Checked` poison-filled 3 bytes on `OpId(0)` completion.
+    unsafe { IoBufMut::set_init(read_buf, 3) };
+    assert_eq!(*read_buf, [POISON, POISON, POISON]);
+    assert!(out_vec[1].has_more());
+    assert_eq!(out_vec[1].buf_id(), Some(0));
+    assert!(!out_vec[2].has_more());
+    assert_eq!(out_vec[2].buf_id(), Some(1));
+    out_vec.clear();
+    io.wait(Some(Duration::from_millis(5)), &mut Completions::new(out_vec))
+      .unwrap();
+    assert_eq!(out_vec.len(), 1);
+    assert_eq!(out_vec[0].result.unwrap_err().kind(), ErrorKind::Cancelled);
+  }
+}

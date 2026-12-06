@@ -41,10 +41,12 @@ fn test_readdir_basic() {
     "readdir should return subdirectories"
   );
   assert!(
-    names
-      .iter()
-      .all(|name| name.as_slice() != b"." && name.as_slice() != b".."),
-    "readdir should omit dot entries"
+    names.iter().all(|name| name.as_slice() != b"."),
+    "readdir should omit dot entry"
+  );
+  assert!(
+    names.iter().all(|name| name.as_slice() != b".."),
+    "readdir should omit dotdot entry"
   );
   assert_eq!(buf.result.entries, names.len());
   assert!(buf.result.eof, "small directory should fit in one batch");

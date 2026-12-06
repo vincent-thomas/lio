@@ -1,6 +1,6 @@
 use std::{ffi::CString, io, os::unix::ffi::OsStrExt, path::Path};
 
-use lio::{Lio, api, api::resource::Resource};
+use lio::{Lio, api};
 
 use super::SearchBinaryMode;
 use crate::util::{fs as fs_util, io as io_util};
@@ -13,7 +13,8 @@ pub(super) fn path_is_explicit_file(
   let path = cwd.join(value);
   let path = CString::new(path.as_os_str().as_bytes())
     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
-  let mut rx = api::statat(&ctx.cwd(), path, true).with_lio(ctx.lio()).send();
+  let mut rx =
+    api::statat(&ctx.cwd(), path, true).with_lio(ctx.lio()).send_local();
   match io_util::run_recv(ctx.lio(), &mut rx) {
     Ok(stat) => Ok(stat.is_file()),
     Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -87,13 +88,13 @@ pub(super) fn read_searchable_file(
   let fd = match io_util::run(
     lio,
     api::openat(
-      &Resource::cwd(),
+      &lio::DirHandle::cwd(),
       cpath,
       lio::api::OpenFlags::READ,
       lio::api::FileMode::empty(),
     )
     .with_lio(lio)
-    .send(),
+    .send_local(),
   ) {
     Ok(fd) => fd,
     Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {

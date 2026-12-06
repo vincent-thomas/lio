@@ -1,1511 +1,1723 @@
-//! Typed I/O operations.
-//!
-//! Each type here is one operation as an [`OpModel`]: polling it starts the
-//! operation and produces its result. They are made by the functions in
-//! [`api`](crate::api), and are opaque.
-//!
-//! The functions in [`api`](crate::api) return each one in an
-//! [`Io`](crate::api::Io), which is what runs it and is itself a model to
-//! compose with.
-//!
-//! # How an operation is written
-//!
-//! An operation is two things, next to each other in this file:
-//!
-//! - its type, which holds what it was asked to do until it is polled, and
-//! - its method on [`Cx`], which moves the memory the operation uses into
-//!   the driver, says what to submit from it, and says how the result is
-//!   read back out of it.
-//!
-//! An operation that only submits an op pointing at no memory, and reports
-//! whether it succeeded, names that op in place of a method.
-//!
-//! The type's `poll` calls the method. Nothing else can: the methods are
-//! private to lio, so the result an operation produces is always the result
-//! of what it submitted.
+use alloc_crate::vec::Vec;
+use core::ffi::CStr;
+use core::net::SocketAddr;
+use core::time::Duration;
 
-use crate::alloc::{AllocDeque, AllocRc};
-use crate::ready;
-use std::cell::RefCell;
-use std::ffi::{CString, OsString};
-use std::io;
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
-use std::time::Duration;
-
+use crate::alloc::AllocHandle;
 use crate::api::Pid;
-use crate::api::op::{Action, Completion, CompletionFlags};
-use crate::api::resource::{Descriptor, DirectResource, Resource};
-use crate::backend::SubmitHints;
-use crate::backend::op::{
-  FileMode, FileStat, FileTimeUpdate, MsgBuf, MsgBufMut, MsgRecv, MsgSend, Op,
-  OpenFlags, RawBuf, RawBufMut, ReadDirBuf, ReadFlags, RecvFlags, SendFlags,
-  SetTimesTarget, ShutdownHow, SockDomain, SockProto, SockType, SocketAddrBuf,
-  SocketAddrFamily, SpawnSpec, StatTarget, UnlinkKind, WriteFlags,
-  is_valid_file_offset, is_valid_file_time, socket_addr_from_buf,
+use crate::backend::sys::{
+  CPath, CapFlags, Cqe, FileMode, FileStat, FileTimeUpdate, LinkKind, NetAddr,
+  OpMask, OpenFlags, PathOrFd, ReadDirBuf, ReadFlags, RecvFlags, SendFlags,
+  ShutdownHow, SockDomain, SockProto, SockType, SpawnSpec, SysOp, UnlinkKind,
+  WriteFlags, is_supported_socket, is_valid_file_offset, is_valid_file_time,
 };
-use crate::driver::Attempt;
-use crate::model::{Cx, Next, OpModel, OpStream, Ticket};
-use crate::registration::Regions;
-use crate::{BufResult, Initialized, IoBufMutVec, IoBufVec, IoSlicesMut};
+use crate::buf::{
+  BufResult, BufScratch, BufSliceMut, IoBuf, IoBufMut, IoBytesMut, RecvBuf,
+};
+use crate::chain::ChainOp;
+use crate::driver::WeakDriver;
+use crate::driver::ops::RacedCleanup;
+use crate::error::{Error, ErrorKind, Reason, Result};
+use crate::handle::{DirHandle, Handle, OpTarget};
+use crate::model::{
+  BuildCtx, Cx, FinishCtx, HandleMode, Io, IoStream, Leaf, MultiStep,
+  MultiTicket, Next, OpModel, OpStream, Step, TimedDriverState,
+};
+use crate::sync::IntoLeaf;
 
-pub use crate::backend::op::LinkKind;
+pub use crate::model::{Interval, Sleep};
 
-// ============================================================================
-// Shared pieces
-// ============================================================================
+macro_rules! impl_leaf_op {
+  ($name:ident, $state:ty, $out:ty, $mask:expr) => {
+    #[must_use = "an operation does nothing until it is run or polled"]
+    pub struct $name(Leaf<$state, $out>);
 
-pub(crate) fn os_string_from_bytes(bytes: &[u8]) -> OsString {
-  #[cfg(unix)]
-  {
-    use std::os::unix::ffi::OsStringExt;
-    OsString::from_vec(bytes.to_vec())
-  }
-  #[cfg(not(unix))]
-  {
-    OsString::from(String::from_utf8_lossy(bytes).into_owned())
-  }
-}
+    impl OpModel for $name {
+      type Item = $out;
 
-/// What an operation's memory holds until the driver uses it, once.
-fn held<T>(value: Option<T>) -> T {
-  let Some(value) = value else {
-    unreachable!("an operation's memory was used twice");
+      #[inline]
+      fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
+        self.0.poll(cx)
+      }
+    }
+
+    impl crate::model::sealed::Sealed for $name {
+      type Out = $out;
+
+      #[inline]
+      fn cancel_inner(&mut self) {
+        self.0.cancel_inner();
+      }
+
+      #[inline]
+      fn poll_timed<'a>(
+        &mut self,
+        cx: Cx<'a>,
+        duration: Duration,
+        timed: &mut TimedDriverState,
+      ) -> Step<'a, Self::Out> {
+        self.0.poll_timed(cx, duration, timed)
+      }
+    }
+
+    impl IntoLeaf for $name {
+      type State = $state;
+      type Out = $out;
+
+      #[inline]
+      fn into_leaf(self) -> Leaf<Self::State, Self::Out> {
+        self.0
+      }
+    }
+
+    impl ChainOp for $name {
+      const MASK: OpMask = $mask;
+    }
   };
-  value
 }
 
-pub(crate) fn nul_path_error() -> io::Error {
-  io::Error::new(
-    io::ErrorKind::InvalidInput,
-    "path contains an interior NUL byte",
-  )
-}
+macro_rules! impl_leaf_op_generic {
+  ($name:ident < $B:ident : $bound:ident >, $state:ty, $out:ty, $mask:expr) => {
+    impl_leaf_op_generic!(
+      @base $name < $B : $bound >, $state, $out
+    );
 
-fn offset_out_of_range_error() -> io::Error {
-  io::Error::new(
-    io::ErrorKind::InvalidInput,
-    "file offset exceeds the largest offset the OS supports (i64::MAX)",
-  )
-}
-
-fn invalid_file_time_error() -> io::Error {
-  io::Error::new(
-    io::ErrorKind::InvalidInput,
-    "timestamp nanoseconds must be less than 1_000_000_000",
-  )
-}
-
-/// Submits an operation that owns everything it names.
-fn owned(op: &mut Option<Op>) -> Action<'_> {
-  action_io!(held(op.take()))
-}
-
-impl Cx<'_> {
-  /// Submits `op`, which must not point at memory, and reports whether it
-  /// succeeded.
-  #[inline]
-  fn status(&mut self, op: Op) -> Ticket<io::Result<()>> {
-    self.submit_owned(op, owned, |_, done| done.status())
-  }
-
-  /// Submits `op`, which must not point at memory, and takes ownership of
-  /// the resource it creates.
-  ///
-  /// # Safety
-  ///
-  /// A successful `op` must report a new descriptor or handle that nothing
-  /// else owns.
-  #[inline]
-  unsafe fn created(&mut self, op: Op) -> Ticket<io::Result<Resource>> {
-    self.submit_owned(op, owned, |_, done| {
-      // SAFETY: the caller promised that a successful completion of this
-      // operation carries a new owned resource.
-      unsafe { Resource::from_completion(&done) }
-    })
-  }
-
-  /// Goes through the driver without doing anything, then produces what
-  /// `out` returns: for a request that is known to be invalid, so that its
-  /// error still arrives the way a result does.
-  #[inline]
-  fn refused<Out: 'static>(
-    &mut self,
-    out: impl FnOnce() -> Out + 'static,
-  ) -> Ticket<Out> {
-    fn finish<F: FnOnce() -> Out, Out>(
-      out: &mut Option<F>,
-      _: Completion,
-    ) -> Out {
-      held(out.take())()
+    impl<$B: $bound + 'static> ChainOp for $name<$B> {
+      const MASK: OpMask = $mask;
     }
-    self.submit(Some(out), |_| action_io!(Op::Nop), finish)
-  }
-}
+  };
+  (
+    $name:ident < $B:ident : $bound:ident >,
+    $state:ty,
+    $out:ty,
+    $mask:expr,
+    $check_ok:expr
+  ) => {
+    impl_leaf_op_generic!(
+      @base $name < $B : $bound >, $state, $out
+    );
 
-/// Lends the writable regions of `buf` to the backend, as its `R`.
-#[inline]
-fn lend_writable<B: IoBufMutVec, R>(
-  buf: &mut B,
-  regions: &mut Regions<R>,
-  mut region: impl FnMut(NonNull<u8>, usize) -> R,
-) {
-  let mut writable = IoSlicesMut::new();
-  buf.bufs_mut(&mut writable);
-  regions.lend(writable.into_iter().map(|lent| {
-    let len = lent.len();
-    region(NonNull::from(lent).cast(), len)
-  }));
-}
+    impl<$B: $bound + 'static> ChainOp for $name<$B> {
+      const MASK: OpMask = $mask;
 
-/// Gives `buf` back with the bytes the backend wrote marked initialized.
-/// `parts` is a lent region's pointer and length.
-#[inline]
-fn filled<B: IoBufMutVec, R>(
-  mut buf: B,
-  regions: &Regions<R>,
-  done: &Completion,
-  parts: impl Fn(&R) -> (*mut u8, usize),
-) -> BufResult<usize, B> {
-  let result = done.count().inspect(|&written| {
-    let mut remaining = written;
-    for (i, region) in regions.lent().iter().enumerate() {
-      let (ptr, cap) = parts(region);
-      // The backend filled the lent regions in order, so the first
-      // `min(remaining, cap)` bytes of region `i` are initialized.
-      buf.commit(i, Initialized::new(ptr, cap, remaining.min(cap)));
-      remaining = remaining.saturating_sub(cap);
+      #[inline]
+      fn is_step_ok(out: &Self::Out) -> bool {
+        ($check_ok)(out)
+      }
     }
-  });
-  (result, buf)
+  };
+  (@base $name:ident < $B:ident : $bound:ident >, $state:ty, $out:ty) => {
+    #[must_use = "an operation does nothing until it is run or polled"]
+    pub struct $name<$B: $bound + 'static>(Leaf<$state, $out>);
+
+    impl<$B: $bound + 'static> OpModel for $name<$B> {
+      type Item = $out;
+
+      #[inline]
+      fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
+        self.0.poll(cx)
+      }
+    }
+
+    impl<$B: $bound + 'static> crate::model::sealed::Sealed for $name<$B> {
+      type Out = $out;
+
+      #[inline]
+      fn cancel_inner(&mut self) {
+        self.0.cancel_inner();
+      }
+
+      #[inline]
+      fn poll_timed<'a>(
+        &mut self,
+        cx: Cx<'a>,
+        duration: Duration,
+        timed: &mut TimedDriverState,
+      ) -> Step<'a, Self::Out> {
+        self.0.poll_timed(cx, duration, timed)
+      }
+    }
+
+    impl<$B: $bound + 'static> IntoLeaf for $name<$B> {
+      type State = $state;
+      type Out = $out;
+
+      #[inline]
+      fn into_leaf(self) -> Leaf<Self::State, Self::Out> {
+        self.0
+      }
+    }
+  };
 }
 
-// ============================================================================
-// Nop, Sleep, Interval
-// ============================================================================
+#[inline]
+fn adopt_created_handle(
+  raw: usize,
+  fh: Option<Handle>,
+  fctx: &FinishCtx<'_>,
+) -> Handle {
+  match fh {
+    Some(h) => {
+      h.mark_fixed_opened(true);
+      h
+    }
+    None => fctx.adopt_raw_handle(raw),
+  }
+}
 
-leaf!(
-  /// Does nothing, through the driver.
-  [] pub struct Nop() -> io::Result<()> = status Op::Nop
-);
+#[inline]
+fn finish_unit<S>(
+  cqe: Cqe,
+  _state: S,
+  _fh: Option<Handle>,
+  _fctx: &FinishCtx<'_>,
+) -> Result<()> {
+  cqe.result.map(|_| ())
+}
 
-leaf!(
-  /// Completes after a duration.
-  [] pub struct Sleep(duration: Duration) -> io::Result<()> = cx.sleep
-);
+impl_leaf_op!(Nop, (), Result<()>, OpMask::NOP);
 
-impl Cx<'_> {
+impl Default for Nop {
   #[inline]
-  pub(crate) fn sleep(&mut self, duration: Duration) -> Ticket<io::Result<()>> {
-    self.submit(
-      duration,
-      |duration| Action::Sleep(*duration),
-      |_, done| {
-        assert!(done.flags().contains(CompletionFlags::TIMER));
-        if done.result() == 0 { Ok(()) } else { Err(done.os_error()) }
-      },
-    )
+  fn default() -> Self {
+    Self::new()
   }
 }
 
-/// Yields every time a period has passed, until it is dropped.
-#[must_use = "an operation does nothing until it is run or polled"]
-pub struct Interval {
-  period: Duration,
-  sleep: Sleep,
-}
-
-impl Interval {
-  pub(crate) fn new(period: Duration) -> Self {
-    Self { period, sleep: Sleep::new(period) }
-  }
-
-  pub fn period(&self) -> Duration {
-    self.period
-  }
-}
-
-impl OpStream for Interval {
-  type Item = io::Result<()>;
-
-  fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<Self::Item> {
-    let tick = ready!(self.sleep.poll(cx));
-    // The next period starts when this item has been delivered.
-    self.sleep = Sleep::new(self.period);
-    Next::Item(tick)
-  }
-}
-
-// ============================================================================
-// Sockets
-// ============================================================================
-
-leaf!(
-  /// Creates a socket.
-  [] pub struct Socket(domain: SockDomain, ty: SockType, proto: SockProto)
-    -> io::Result<Resource> = cx.socket
-);
-
-impl Cx<'_> {
+impl Nop {
   #[inline]
-  pub(crate) fn socket(
-    &mut self,
-    domain: SockDomain,
-    ty: SockType,
-    proto: SockProto,
-  ) -> Ticket<io::Result<Resource>> {
-    // SAFETY: a successful socket completion carries a new owned socket.
-    unsafe { self.created(Op::Socket { domain, ty, proto }) }
+  pub fn new() -> Self {
+    Self(Leaf::new((), |(), _| Ok(SysOp::Nop), finish_unit, HandleMode::None))
   }
 }
 
-leaf!(
-  /// Accepts a connection and its peer address.
-  [] pub struct Accept(listener: Descriptor)
-    -> io::Result<(Resource, SocketAddr)> = cx.accept
-);
+pub struct CloseState {
+  handle: Option<Handle>,
+}
 
-/// The address of a UNIX-domain socket: a filesystem path, or unnamed.
-///
-/// A client that connects without binding first is unnamed, so that is what
-/// [`accept_unix`](crate::api::accept_unix) usually reports for the peer.
-/// Linux abstract-namespace addresses are reported as unnamed too.
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl_leaf_op!(Close, CloseState, Result<()>, OpMask::CLOSE_FIXED);
+
+impl Close {
+  pub fn new(handle: Handle) -> Self {
+    Self(Leaf::new(
+      CloseState { handle: Some(handle) },
+      build_close,
+      finish_close,
+      HandleMode::None,
+    ))
+  }
+}
+
+fn build_close<'a>(
+  s: &'a mut CloseState,
+  bctx: &BuildCtx<'a>,
+) -> Result<SysOp<'a>> {
+  let Some(h) = s.handle.as_ref() else {
+    return Ok(SysOp::Nop);
+  };
+  match bctx.check_target(h)? {
+    OpTarget::Fixed(slot) => Ok(SysOp::CloseFixed { slot }),
+    OpTarget::Os(_) => Ok(SysOp::Nop),
+  }
+}
+
+fn finish_close(
+  cqe: Cqe,
+  mut s: CloseState,
+  _fh: Option<Handle>,
+  _fctx: &FinishCtx<'_>,
+) -> Result<()> {
+  if let Some(h) = s.handle.take()
+    && cqe.result.is_ok()
+  {
+    h.mark_closed_in_ring();
+  }
+  cqe.result.map(|_| ())
+}
+
+pub struct SocketState {
+  domain: SockDomain,
+  ty: SockType,
+  proto: SockProto,
+}
+
+impl_leaf_op!(Socket, SocketState, Result<Handle>, OpMask::SOCKET);
+
+impl Socket {
+  pub fn new(domain: SockDomain, ty: SockType, proto: SockProto) -> Self {
+    Self(Leaf::new(
+      SocketState { domain, ty, proto },
+      build_socket,
+      finish_created,
+      HandleMode::CreateAutoFixed,
+    ))
+  }
+
+  #[inline]
+  pub fn os_handle(mut self) -> Self {
+    self.0.set_handle_mode(HandleMode::CreateOs);
+    self
+  }
+}
+
+impl<D> Io<Socket, D> {
+  #[inline]
+  pub fn os_handle(mut self) -> Self {
+    self.model_mut().0.set_handle_mode(HandleMode::CreateOs);
+    self
+  }
+}
+
+fn build_socket<'a>(
+  s: &'a mut SocketState,
+  _bctx: &BuildCtx<'a>,
+) -> Result<SysOp<'a>> {
+  if !is_supported_socket(s.domain, s.ty, s.proto) {
+    return Err(Error::new(ErrorKind::InvalidInput));
+  }
+  Ok(SysOp::Socket { domain: s.domain, ty: s.ty, proto: s.proto })
+}
+
+fn finish_created<S>(
+  cqe: Cqe,
+  _state: S,
+  fh: Option<Handle>,
+  fctx: &FinishCtx<'_>,
+) -> Result<Handle> {
+  cqe.result.map(|raw| adopt_created_handle(raw, fh, fctx))
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct UnixAddr {
-  path: Option<PathBuf>,
+  bytes: [u8; 108],
+  len: u8,
 }
 
 impl UnixAddr {
-  /// The filesystem path, or `None` if the address is unnamed.
-  pub fn as_pathname(&self) -> Option<&Path> {
-    self.path.as_deref()
+  #[inline]
+  pub const fn unnamed() -> Self {
+    Self { bytes: [0; 108], len: 0 }
   }
 
-  /// Whether the address is unnamed.
-  pub fn is_unnamed(&self) -> bool {
-    self.path.is_none()
+  #[inline]
+  pub const fn is_unnamed(&self) -> bool {
+    self.len == 0
   }
 
-  pub(crate) fn from_buf(buf: &SocketAddrBuf) -> io::Result<Self> {
-    match buf.family {
-      SocketAddrFamily::Unix => {
-        let len = (buf.unix_path_len as usize).min(buf.unix_path.len());
-        let bytes = &buf.unix_path[..len];
-        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        let path =
-          (end > 0).then(|| PathBuf::from(os_string_from_bytes(&bytes[..end])));
-        Ok(Self { path })
+  #[inline]
+  pub fn as_bytes(&self) -> Option<&[u8]> {
+    (self.len > 0).then(|| &self.bytes[..usize::from(self.len)])
+  }
+
+  #[cfg(feature = "std")]
+  #[inline]
+  pub fn as_pathname(&self) -> Option<&std::path::Path> {
+    let bytes = self.as_bytes()?;
+    #[cfg(feature = "backend_impls")]
+    {
+      crate::backend::impls::bytes_to_path(bytes)
+    }
+    #[cfg(not(feature = "backend_impls"))]
+    {
+      core::str::from_utf8(bytes).ok().map(std::path::Path::new)
+    }
+  }
+
+  pub fn from_net_addr(addr: Option<NetAddr>) -> Result<Self> {
+    match addr {
+      None => Ok(Self::unnamed()),
+      Some(NetAddr::Unix { path, len }) => {
+        let slice = &path[..usize::from(len)];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        if end == 0 {
+          return Ok(Self::unnamed());
+        }
+        let mut bytes = [0u8; 108];
+        bytes[..end].copy_from_slice(&slice[..end]);
+        Ok(Self { bytes, len: end as u8 })
       }
-      SocketAddrFamily::Unspecified => Ok(Self { path: None }),
-      SocketAddrFamily::Ipv4 | SocketAddrFamily::Ipv6 => Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "not a UNIX socket address; use `accept` for IP listeners",
-      )),
+      Some(NetAddr::V4(_) | NetAddr::V6(_)) => {
+        Err(Error::with_reason(ErrorKind::Unsupported, Reason::InvalidAddress))
+      }
     }
   }
 }
 
-leaf!(
-  /// Accepts a connection on a Unix socket.
-  [] pub struct AcceptUnix(listener: Descriptor)
-    -> io::Result<(Resource, UnixAddr)> = cx.accept_unix
+pub struct AcceptState {
+  listener: Handle,
+  peer: Option<NetAddr>,
+}
+
+fn build_accept<'a>(
+  s: &'a mut AcceptState,
+  bctx: &BuildCtx<'a>,
+) -> Result<SysOp<'a>> {
+  let fd = bctx.check_target(&s.listener)?;
+  s.peer = None;
+  Ok(SysOp::Accept {
+    fd,
+    peer: Some(crate::backend::sys::OutMut::new(&mut s.peer)),
+  })
+}
+
+impl_leaf_op!(
+  AcceptAddr,
+  AcceptState,
+  Result<(Handle, Option<NetAddr>)>,
+  OpMask::ACCEPT
 );
 
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn accept(
-    &mut self,
-    listener: Descriptor,
-  ) -> Ticket<io::Result<(Resource, SocketAddr)>> {
-    self.accept_from(listener, |peer| {
-      socket_addr_from_buf(peer).map_err(|_| {
-        io::Error::new(
-          io::ErrorKind::Unsupported,
-          "not an IP socket address; use `accept_unix` for UNIX listeners",
-        )
-      })
-    })
+impl AcceptAddr {
+  pub fn new(listener: Handle) -> Self {
+    Self(Leaf::new(
+      AcceptState { listener, peer: None },
+      build_accept,
+      |cqe, s, fh, fctx| {
+        cqe.result.map(|raw| (adopt_created_handle(raw, fh, fctx), s.peer))
+      },
+      HandleMode::CreateAutoFixed,
+    ))
   }
 
   #[inline]
-  pub(crate) fn accept_unix(
-    &mut self,
-    listener: Descriptor,
-  ) -> Ticket<io::Result<(Resource, UnixAddr)>> {
-    self.accept_from(listener, UnixAddr::from_buf)
-  }
-
-  /// Accepts a connection, reading the peer's address with `peer`.
-  fn accept_from<A: 'static>(
-    &mut self,
-    listener: Descriptor,
-    peer: fn(&SocketAddrBuf) -> io::Result<A>,
-  ) -> Ticket<io::Result<(Resource, A)>> {
-    self.submit(
-      (listener, SocketAddrBuf::unspecified(), peer),
-      |(listener, addr, _)| {
-        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
-        // and the operation's state holds `listener` until completion.
-        let (fd, fixed) = unsafe { listener.alias_for_op() };
-        let op = Op::Accept { fd, addr: NonNull::from(addr) };
-        if let Some(slot) = fixed {
-          action_lent_hinted!(
-            op,
-            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-          )
-        } else {
-          action_lent!(op)
-        }
-      },
-      |(_, addr, peer), done| {
-        // SAFETY: a successful accept completion carries a new owned socket.
-        let socket = unsafe { Resource::from_completion(&done) }?;
-        peer(addr).map(|peer| (socket, peer))
-      },
-    )
+  pub fn os_handle(mut self) -> Self {
+    self.0.set_handle_mode(HandleMode::CreateOs);
+    self
   }
 }
 
-leaf!(
-  /// Connects a socket.
-  [] pub struct Connect(socket: Descriptor, addr: SocketAddrBuf)
-    -> io::Result<()> = cx.connect
-);
-
-leaf!(
-  /// Binds a socket to an address.
-  [] pub struct Bind(socket: Descriptor, addr: SocketAddrBuf)
-    -> io::Result<()> = cx.bind
-);
-
-leaf!(
-  /// Marks a socket as listening.
-  [] pub struct Listen(socket: Descriptor, backlog: i32)
-    -> io::Result<()> = cx.listen
-);
-
-leaf!(
-  /// Shuts down part of a connection.
-  [] pub struct Shutdown(socket: Descriptor, how: ShutdownHow)
-    -> io::Result<()> = cx.shutdown
-);
-
-impl Cx<'_> {
+impl<D> Io<AcceptAddr, D> {
   #[inline]
-  pub(crate) fn connect(
-    &mut self,
-    socket: Descriptor,
-    addr: SocketAddrBuf,
-  ) -> Ticket<io::Result<()>> {
-    let (fd, fixed) = socket.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Connect { fd, addr });
-    };
-    self.submit(
-      (socket, Some(Op::Connect { fd, addr }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
-  }
-
-  #[inline]
-  pub(crate) fn bind(
-    &mut self,
-    socket: Descriptor,
-    addr: SocketAddrBuf,
-  ) -> Ticket<io::Result<()>> {
-    let (fd, fixed) = socket.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Bind { fd, addr });
-    };
-    self.submit(
-      (socket, Some(Op::Bind { fd, addr }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
-  }
-
-  #[inline]
-  pub(crate) fn listen(
-    &mut self,
-    socket: Descriptor,
-    backlog: i32,
-  ) -> Ticket<io::Result<()>> {
-    let (fd, fixed) = socket.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Listen { fd, backlog });
-    };
-    self.submit(
-      (socket, Some(Op::Listen { fd, backlog }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
-  }
-
-  #[inline]
-  pub(crate) fn shutdown(
-    &mut self,
-    socket: Descriptor,
-    how: ShutdownHow,
-  ) -> Ticket<io::Result<()>> {
-    let (fd, fixed) = socket.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Shutdown { fd, how });
-    };
-    self.submit(
-      (socket, Some(Op::Shutdown { fd, how }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
+  pub fn os_handle(mut self) -> Self {
+    self.model_mut().0.set_handle_mode(HandleMode::CreateOs);
+    self
   }
 }
 
-leaf!(
-  /// Receives from a socket into an owned buffer.
-  [B: IoBufMutVec] pub struct Recv<B>(
-    socket: Descriptor,
-    buf: B,
-    flags: RecvFlags,
-  ) -> BufResult<usize, B> = cx.recv
+impl_leaf_op!(
+  Accept,
+  AcceptState,
+  Result<(Handle, SocketAddr)>,
+  OpMask::ACCEPT
 );
 
-leaf!(
-  /// Receives a datagram and the address it came from.
-  [B: IoBufMutVec] pub struct RecvFrom<B>(
-    socket: Descriptor,
-    buf: B,
-    flags: RecvFlags,
-  ) -> (io::Result<usize>, B, Option<SocketAddr>) = cx.recv_from
+impl Accept {
+  pub fn new(listener: Handle) -> Self {
+    Self(Leaf::new(
+      AcceptState { listener, peer: None },
+      build_accept,
+      finish_accept_ip,
+      HandleMode::CreateAutoFixed,
+    ))
+  }
+
+  #[inline]
+  pub fn os_handle(mut self) -> Self {
+    self.0.set_handle_mode(HandleMode::CreateOs);
+    self
+  }
+}
+
+impl<D> Io<Accept, D> {
+  #[inline]
+  pub fn os_handle(mut self) -> Self {
+    self.model_mut().0.set_handle_mode(HandleMode::CreateOs);
+    self
+  }
+}
+
+fn finish_accept_ip(
+  cqe: Cqe,
+  s: AcceptState,
+  fh: Option<Handle>,
+  fctx: &FinishCtx<'_>,
+) -> Result<(Handle, SocketAddr)> {
+  let raw = cqe.result?;
+  let handle = adopt_created_handle(raw, fh, fctx);
+  match s.peer.and_then(NetAddr::to_socket_addr) {
+    Some(addr) => Ok((handle, addr)),
+    None => {
+      Err(Error::with_reason(ErrorKind::Unsupported, Reason::InvalidAddress))
+    }
+  }
+}
+
+impl_leaf_op!(
+  AcceptUnix,
+  AcceptState,
+  Result<(Handle, UnixAddr)>,
+  OpMask::ACCEPT
 );
 
-/// The memory of a receive, besides the regions it lends: the buffer, and
-/// where the sender's address goes.
-struct Receiving<B> {
-  socket: Descriptor,
-  buf: Option<B>,
+impl AcceptUnix {
+  pub fn new(listener: Handle) -> Self {
+    Self(Leaf::new(
+      AcceptState { listener, peer: None },
+      build_accept,
+      finish_accept_unix,
+      HandleMode::CreateAutoFixed,
+    ))
+  }
+
+  #[inline]
+  pub fn os_handle(mut self) -> Self {
+    self.0.set_handle_mode(HandleMode::CreateOs);
+    self
+  }
+}
+
+impl<D> Io<AcceptUnix, D> {
+  #[inline]
+  pub fn os_handle(mut self) -> Self {
+    self.model_mut().0.set_handle_mode(HandleMode::CreateOs);
+    self
+  }
+}
+
+fn finish_accept_unix(
+  cqe: Cqe,
+  s: AcceptState,
+  fh: Option<Handle>,
+  fctx: &FinishCtx<'_>,
+) -> Result<(Handle, UnixAddr)> {
+  let raw = cqe.result?;
+  let handle = adopt_created_handle(raw, fh, fctx);
+  UnixAddr::from_net_addr(s.peer).map(|peer| (handle, peer))
+}
+
+pub struct AddrOpState {
+  socket: Handle,
+  addr: Result<NetAddr>,
+}
+
+impl_leaf_op!(Connect, AddrOpState, Result<()>, OpMask::CONNECT);
+
+impl Connect {
+  pub fn new(socket: Handle, addr: Result<NetAddr>) -> Self {
+    Self(Leaf::new(
+      AddrOpState { socket, addr },
+      |s, bctx| {
+        let fd = bctx.check_target(&s.socket)?;
+        Ok(SysOp::Connect { fd, addr: s.addr? })
+      },
+      finish_unit,
+      HandleMode::None,
+    ))
+  }
+}
+
+impl_leaf_op!(Bind, AddrOpState, Result<()>, OpMask::BIND);
+
+impl Bind {
+  pub fn new(socket: Handle, addr: Result<NetAddr>) -> Self {
+    Self(Leaf::new(
+      AddrOpState { socket, addr },
+      |s, bctx| {
+        let fd = bctx.check_target(&s.socket)?;
+        Ok(SysOp::Bind { fd, addr: s.addr? })
+      },
+      finish_unit,
+      HandleMode::None,
+    ))
+  }
+}
+
+pub struct ListenState {
+  socket: Handle,
+  backlog: i32,
+}
+
+impl_leaf_op!(Listen, ListenState, Result<()>, OpMask::LISTEN);
+
+impl Listen {
+  pub fn new(socket: Handle, backlog: i32) -> Self {
+    Self(Leaf::new(
+      ListenState { socket, backlog },
+      |s, bctx| {
+        let fd = bctx.check_target(&s.socket)?;
+        Ok(SysOp::Listen { fd, backlog: s.backlog })
+      },
+      finish_unit,
+      HandleMode::None,
+    ))
+  }
+}
+
+pub struct ShutdownState {
+  socket: Handle,
+  how: ShutdownHow,
+}
+
+impl_leaf_op!(Shutdown, ShutdownState, Result<()>, OpMask::SHUTDOWN);
+
+impl Shutdown {
+  pub fn new(socket: Handle, how: ShutdownHow) -> Self {
+    Self(Leaf::new(
+      ShutdownState { socket, how },
+      |s, bctx| {
+        let fd = bctx.check_target(&s.socket)?;
+        Ok(SysOp::Shutdown { fd, how: s.how })
+      },
+      finish_unit,
+      HandleMode::None,
+    ))
+  }
+}
+
+pub struct RecvState<B: IoBufMut> {
+  socket: Handle,
+  buf: B,
+  scratch: Option<B::Scratch>,
   flags: RecvFlags,
-  from: Option<SocketAddrBuf>,
 }
 
-impl<B: IoBufMutVec> Receiving<B> {
-  fn new(
-    socket: Descriptor,
+fn build_recv<'a, B: IoBufMut>(
+  s: &'a mut RecvState<B>,
+  bctx: &BuildCtx<'a>,
+) -> Result<SysOp<'a>> {
+  let fd = bctx.check_target(&s.socket)?;
+  let alloc = bctx.alloc();
+  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let bufs = s.buf.fill_slices_mut(scratch);
+  Ok(SysOp::Recv { fd, bufs, from: None, flags: s.flags })
+}
+
+impl_leaf_op_generic!(
+  Recv<B: IoBufMut>,
+  RecvState<B>,
+  BufResult<usize, B>,
+  OpMask::RECV
+);
+
+impl<B: IoBufMut + 'static> Recv<B> {
+  pub fn new(socket: Handle, buf: B, flags: RecvFlags) -> Self {
+    Self(Leaf::new(
+      RecvState { socket, buf, scratch: None, flags },
+      build_recv,
+      finish_recv,
+      HandleMode::None,
+    ))
+  }
+}
+
+fn finish_recv<B: IoBufMut>(
+  cqe: Cqe,
+  mut s: RecvState<B>,
+  _fh: Option<Handle>,
+  _fctx: &FinishCtx<'_>,
+) -> BufResult<usize, B> {
+  if let Ok(n) = cqe.result {
+    let init = n.min(s.buf.total_capacity());
+    // SAFETY: backend reported `n` sequential bytes initialized in `s.buf`.
+    unsafe { s.buf.set_init(init) };
+  }
+  (cqe.result, s.buf)
+}
+
+pub struct RecvFromState<B: IoBufMut> {
+  socket: Handle,
+  buf: B,
+  scratch: Option<B::Scratch>,
+  from: Option<NetAddr>,
+  flags: RecvFlags,
+}
+
+fn build_recv_from<'a, B: IoBufMut>(
+  s: &'a mut RecvFromState<B>,
+  bctx: &BuildCtx<'a>,
+) -> Result<SysOp<'a>> {
+  let fd = bctx.check_target(&s.socket)?;
+  let alloc = bctx.alloc();
+  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let bufs = s.buf.fill_slices_mut(scratch);
+  s.from = None;
+  let from = Some(crate::backend::sys::OutMut::new(&mut s.from));
+  Ok(SysOp::Recv { fd, bufs, from, flags: s.flags })
+}
+
+impl_leaf_op_generic!(
+  RecvFrom<B: IoBufMut>,
+  RecvFromState<B>,
+  (Result<usize>, B, Option<SocketAddr>),
+  OpMask::RECV
+);
+
+impl<B: IoBufMut + 'static> RecvFrom<B> {
+  pub fn new(socket: Handle, buf: B, flags: RecvFlags) -> Self {
+    Self(Leaf::new(
+      RecvFromState { socket, buf, scratch: None, from: None, flags },
+      build_recv_from,
+      finish_recv_from,
+      HandleMode::None,
+    ))
+  }
+}
+
+fn finish_recv_from<B: IoBufMut>(
+  cqe: Cqe,
+  mut s: RecvFromState<B>,
+  _fh: Option<Handle>,
+  _fctx: &FinishCtx<'_>,
+) -> (Result<usize>, B, Option<SocketAddr>) {
+  if let Ok(n) = cqe.result {
+    let init = n.min(s.buf.total_capacity());
+    // SAFETY: backend reported `n` sequential bytes initialized in `s.buf`.
+    unsafe { s.buf.set_init(init) };
+  }
+  let from = if cqe.result.is_ok() {
+    s.from.and_then(NetAddr::to_socket_addr)
+  } else {
+    None
+  };
+  (cqe.result, s.buf, from)
+}
+
+pub struct SendState<B: IoBuf> {
+  socket: Handle,
+  buf: B,
+  scratch: Option<B::Scratch>,
+  flags: SendFlags,
+}
+
+impl_leaf_op_generic!(
+  Send<B: IoBuf>,
+  SendState<B>,
+  BufResult<usize, B>,
+  OpMask::SEND,
+  is_full_write::<B>
+);
+
+impl<B: IoBuf + 'static> Send<B> {
+  pub fn new(socket: Handle, buf: B, flags: SendFlags) -> Self {
+    Self(Leaf::new(
+      SendState { socket, buf, scratch: None, flags },
+      build_send,
+      |cqe, s, _, _| (cqe.result, s.buf),
+      HandleMode::None,
+    ))
+  }
+}
+
+fn build_send<'a, B: IoBuf>(
+  s: &'a mut SendState<B>,
+  bctx: &BuildCtx<'a>,
+) -> Result<SysOp<'a>> {
+  let fd = bctx.check_target(&s.socket)?;
+  let alloc = bctx.alloc();
+  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let bufs = s.buf.fill_slices(scratch);
+  Ok(SysOp::Send { fd, bufs, to: None, flags: s.flags })
+}
+
+pub struct SendToState<B: IoBuf> {
+  socket: Handle,
+  buf: B,
+  scratch: Option<B::Scratch>,
+  to: Result<NetAddr>,
+  flags: SendFlags,
+}
+
+impl_leaf_op_generic!(
+  SendTo<B: IoBuf>,
+  SendToState<B>,
+  BufResult<usize, B>,
+  OpMask::SEND,
+  is_full_write::<B>
+);
+
+impl<B: IoBuf + 'static> SendTo<B> {
+  pub fn new(
+    socket: Handle,
     buf: B,
-    flags: RecvFlags,
-    with_from: bool,
+    to: Result<NetAddr>,
+    flags: SendFlags,
   ) -> Self {
-    Self {
-      socket,
-      buf: Some(buf),
-      flags,
-      from: with_from.then(SocketAddrBuf::unspecified),
-    }
-  }
-
-  fn recv<'a>(&'a mut self, regions: &'a mut Regions<MsgBufMut>) -> Action<'a> {
-    lend_writable(held(self.buf.as_mut()), regions, |ptr, len| {
-      // SAFETY: the region is this operation's buffer, which stays valid in
-      // place until the result is read.
-      unsafe { MsgBufMut::from_raw_parts(ptr, len) }
-    });
-    let regions = regions.lent_or(|| {
-      // SAFETY: a zero-length region is never read or written.
-      unsafe { MsgBufMut::from_raw_parts(NonNull::dangling(), 0) }
-    });
-    let msg = match self.from.as_mut() {
-      Some(from) => MsgRecv::with_from(regions, NonNull::from(from)),
-      None => MsgRecv::new(regions),
-    };
-    // SAFETY: the alias is kept from being dropped by `action_lent*!`, and
-    // the model holds `socket` for as long as the action.
-    let (fd, fixed) = unsafe { self.socket.alias_for_op() };
-    let op = Op::Recv { fd, msg, flags: self.flags };
-    if let Some(slot) = fixed {
-      action_lent_hinted!(
-        op,
-        SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-      )
-    } else {
-      action_lent!(op)
-    }
-  }
-
-  fn received(
-    &mut self,
-    regions: &Regions<MsgBufMut>,
-    done: &Completion,
-  ) -> BufResult<usize, B> {
-    filled(held(self.buf.take()), regions, done, |region| {
-      (region.ptr.as_ptr(), region.len)
-    })
+    Self(Leaf::new(
+      SendToState { socket, buf, scratch: None, to, flags },
+      build_send_to,
+      |cqe, s, _, _| (cqe.result, s.buf),
+      HandleMode::None,
+    ))
   }
 }
 
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn recv<B: IoBufMutVec>(
-    &mut self,
-    socket: Descriptor,
-    buf: B,
-    flags: RecvFlags,
-  ) -> Ticket<BufResult<usize, B>> {
-    self.submit_lending(
-      Receiving::new(socket, buf, flags, false),
-      Receiving::recv,
-      |recv, regions, done| recv.received(regions, &done),
-    )
-  }
-
-  #[inline]
-  pub(crate) fn recv_from<B: IoBufMutVec>(
-    &mut self,
-    socket: Descriptor,
-    buf: B,
-    flags: RecvFlags,
-  ) -> Ticket<(io::Result<usize>, B, Option<SocketAddr>)> {
-    self.submit_lending(
-      Receiving::new(socket, buf, flags, true),
-      Receiving::recv,
-      |recv, regions, done| {
-        let (result, buf) = recv.received(regions, &done);
-        let from = result
-          .as_ref()
-          .ok()
-          .and(recv.from.as_ref())
-          .and_then(|from| socket_addr_from_buf(from).ok());
-        (result, buf, from)
-      },
-    )
-  }
+fn build_send_to<'a, B: IoBuf>(
+  s: &'a mut SendToState<B>,
+  bctx: &BuildCtx<'a>,
+) -> Result<SysOp<'a>> {
+  let fd = bctx.check_target(&s.socket)?;
+  let to = Some(s.to?);
+  let alloc = bctx.alloc();
+  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let bufs = s.buf.fill_slices(scratch);
+  Ok(SysOp::Send { fd, bufs, to, flags: s.flags })
 }
 
-leaf!(
-  /// Sends an owned buffer on a socket.
-  [B: IoBufVec + std::marker::Send + Sync + 'static] pub struct Send<B>(
-    socket: Descriptor,
-    buf: B,
-    to: Option<SocketAddr>,
-    flags: SendFlags,
-  ) -> BufResult<usize, B> = cx.send
+pub struct ReadState<B: IoBufMut> {
+  file: Handle,
+  buf: B,
+  scratch: Option<B::Scratch>,
+  offset: Option<u64>,
+  flags: ReadFlags,
+}
+
+impl_leaf_op_generic!(
+  Read<B: IoBufMut>,
+  ReadState<B>,
+  BufResult<usize, B>,
+  OpMask::READ
 );
 
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn send<B: IoBufVec + 'static>(
-    &mut self,
-    socket: Descriptor,
+impl<B: IoBufMut + 'static> Read<B> {
+  pub fn new(file: Handle, buf: B, offset: Option<u64>) -> Self {
+    Self(Leaf::new(
+      ReadState { file, buf, scratch: None, offset, flags: ReadFlags::empty() },
+      build_read,
+      finish_read,
+      HandleMode::None,
+    ))
+  }
+}
+
+fn build_read<'a, B: IoBufMut>(
+  s: &'a mut ReadState<B>,
+  bctx: &BuildCtx<'a>,
+) -> Result<SysOp<'a>> {
+  if !is_valid_file_offset(s.offset) {
+    return Err(Error::with_reason(
+      ErrorKind::InvalidInput,
+      Reason::OffsetOverflow,
+    ));
+  }
+  let fd = bctx.check_target(&s.file)?;
+  let alloc = bctx.alloc();
+  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let bufs = s.buf.fill_slices_mut(scratch);
+  Ok(SysOp::Read { fd, bufs, offset: s.offset, flags: s.flags })
+}
+
+fn finish_read<B: IoBufMut>(
+  cqe: Cqe,
+  mut s: ReadState<B>,
+  _fh: Option<Handle>,
+  _fctx: &FinishCtx<'_>,
+) -> BufResult<usize, B> {
+  if let Ok(n) = cqe.result {
+    let init = n.min(s.buf.total_capacity());
+    // SAFETY: backend reported `n` sequential bytes initialized in `s.buf`.
+    unsafe { s.buf.set_init(init) };
+  }
+  (cqe.result, s.buf)
+}
+
+pub struct WriteState<B: IoBuf> {
+  file: Handle,
+  buf: B,
+  scratch: Option<B::Scratch>,
+  offset: Option<u64>,
+  flags: WriteFlags,
+}
+
+impl_leaf_op_generic!(
+  Write<B: IoBuf>,
+  WriteState<B>,
+  BufResult<usize, B>,
+  OpMask::WRITE,
+  is_full_write::<B>
+);
+
+#[inline]
+fn is_full_write<B: IoBuf>(out: &BufResult<usize, B>) -> bool {
+  matches!(out.0, Ok(n) if n >= out.1.total_len())
+}
+
+impl<B: IoBuf + 'static> Write<B> {
+  pub fn new(file: Handle, buf: B, offset: Option<u64>) -> Self {
+    Self::with_flags(file, buf, offset, WriteFlags::empty())
+  }
+
+  pub fn with_flags(
+    file: Handle,
     buf: B,
-    to: Option<SocketAddr>,
-    flags: SendFlags,
-  ) -> Ticket<BufResult<usize, B>> {
-    self.submit_lending(
-      (socket, Some(buf), to, flags),
-      |(socket, buf, to, flags), regions: &mut Regions<MsgBuf>| {
-        let buf = held(buf.as_ref());
-        regions
-          .lend((0..buf.buf_count()).map(|i| MsgBuf::from_slice(buf.buf(i))));
-        let regions = regions.lent_or(|| {
-          // SAFETY: a zero-length region is never read.
-          unsafe { MsgBuf::from_raw_parts(NonNull::dangling(), 0) }
-        });
-        let msg = MsgSend::new(regions, *to);
-        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
-        // and the model holds `socket` for as long as the action.
-        let (fd, fixed) = unsafe { socket.alias_for_op() };
-        let op = Op::Send { fd, msg, flags: *flags };
-        if let Some(slot) = fixed {
-          action_lent_hinted!(
-            op,
-            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-          )
-        } else {
-          action_lent!(op)
+    offset: Option<u64>,
+    flags: WriteFlags,
+  ) -> Self {
+    Self(Leaf::new(
+      WriteState { file, buf, scratch: None, offset, flags },
+      build_write,
+      |cqe, s, _, _| (cqe.result, s.buf),
+      HandleMode::None,
+    ))
+  }
+}
+
+fn build_write<'a, B: IoBuf>(
+  s: &'a mut WriteState<B>,
+  bctx: &BuildCtx<'a>,
+) -> Result<SysOp<'a>> {
+  if !is_valid_file_offset(s.offset) {
+    return Err(Error::with_reason(
+      ErrorKind::InvalidInput,
+      Reason::OffsetOverflow,
+    ));
+  }
+  let fd = bctx.check_target(&s.file)?;
+  let alloc = bctx.alloc();
+  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let bufs = s.buf.fill_slices(scratch);
+  Ok(SysOp::Write { fd, bufs, offset: s.offset, flags: s.flags })
+}
+
+pub struct FsyncState {
+  file: Handle,
+  data_only: bool,
+}
+
+impl_leaf_op!(Fsync, FsyncState, Result<()>, OpMask::FSYNC);
+
+impl Fsync {
+  pub fn new(file: Handle, data_only: bool) -> Self {
+    Self(Leaf::new(
+      FsyncState { file, data_only },
+      |s, bctx| {
+        let fd = bctx.check_target(&s.file)?;
+        Ok(SysOp::Fsync { fd, data_only: s.data_only })
+      },
+      finish_unit,
+      HandleMode::None,
+    ))
+  }
+}
+
+pub struct FtruncateState {
+  file: Handle,
+  len: u64,
+}
+
+impl_leaf_op!(Ftruncate, FtruncateState, Result<()>, OpMask::FTRUNCATE);
+
+impl Ftruncate {
+  pub fn new(file: Handle, len: u64) -> Self {
+    Self(Leaf::new(
+      FtruncateState { file, len },
+      |s, bctx| {
+        if !is_valid_file_offset(Some(s.len)) {
+          return Err(Error::with_reason(
+            ErrorKind::InvalidInput,
+            Reason::OffsetOverflow,
+          ));
         }
+        let fd = bctx.check_target(&s.file)?;
+        Ok(SysOp::Ftruncate { fd, len: s.len })
       },
-      |(_, buf, ..), _, done| (done.count(), held(buf.take())),
-    )
+      finish_unit,
+      HandleMode::None,
+    ))
   }
 }
 
-// ============================================================================
-// Files
-// ============================================================================
-
-leaf!(
-  /// Reads into an owned buffer. Produces the byte count and the buffer.
-  [B: IoBufMutVec] pub struct Read<B>(
-    file: Descriptor,
-    buf: B,
-    offset: Option<u64>,
-  ) -> BufResult<usize, B> = cx.read
-);
-
-impl Cx<'_> {
-  /// Reads at `offset`, or from the current position when `None`.
-  ///
-  /// An offset past [`FILE_OFFSET_MAX`] submits no read and fails with
-  /// `InvalidInput`.
-  ///
-  /// [`FILE_OFFSET_MAX`]: crate::backend::op::FILE_OFFSET_MAX
-  #[inline]
-  pub(crate) fn read<B: IoBufMutVec>(
-    &mut self,
-    file: Descriptor,
-    buf: B,
-    offset: Option<u64>,
-  ) -> Ticket<BufResult<usize, B>> {
-    if !is_valid_file_offset(offset) {
-      return self.refused(move || (Err(offset_out_of_range_error()), buf));
-    }
-    self.submit_lending(
-      (file, Some(buf), offset),
-      |(file, buf, offset), regions: &mut Regions<RawBufMut<'static>>| {
-        lend_writable(held(buf.as_mut()), regions, |ptr, len| {
-          // SAFETY: the region is this operation's buffer, which stays
-          // valid in place until the result is read.
-          unsafe { RawBufMut::from_raw_parts(ptr.as_ptr(), len) }
-        });
-        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
-        // and the model holds `file` for as long as the action.
-        let (fd, fixed) = unsafe { file.alias_for_op() };
-        let op = Op::Read {
-          fd,
-          iovecs: regions.as_ptr().cast(),
-          iov_count: regions.count(),
-          offset: *offset,
-          flags: ReadFlags::empty(),
-        };
-        if let Some(slot) = fixed {
-          action_lent_hinted!(
-            op,
-            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-          )
-        } else {
-          action_lent!(op)
-        }
-      },
-      |(_, buf, _), regions, done| {
-        filled(held(buf.take()), regions, &done, |region| {
-          (region.ptr, region.len)
-        })
-      },
-    )
-  }
+pub struct OpenAtState {
+  dir: Result<DirHandle>,
+  path: Result<CPath>,
+  flags: Result<OpenFlags>,
+  mode: FileMode,
 }
 
-leaf!(
-  /// Writes an owned buffer. Produces the byte count and the buffer.
-  [B: IoBufVec + std::marker::Send + Sync + 'static] pub struct Write<B>(
-    file: Descriptor,
-    buf: B,
-    offset: Option<u64>,
-  ) -> BufResult<usize, B> = cx.write
-);
+impl_leaf_op!(OpenAt, OpenAtState, Result<Handle>, OpMask::OPEN_AT);
 
-impl Cx<'_> {
-  /// Writes at `offset`, or at the current position when `None`.
-  ///
-  /// An offset past [`FILE_OFFSET_MAX`] submits no write and fails with
-  /// `InvalidInput`.
-  ///
-  /// [`FILE_OFFSET_MAX`]: crate::backend::op::FILE_OFFSET_MAX
-  #[inline]
-  pub(crate) fn write<B: IoBufVec + 'static>(
-    &mut self,
-    file: Descriptor,
-    buf: B,
-    offset: Option<u64>,
-  ) -> Ticket<BufResult<usize, B>> {
-    if !is_valid_file_offset(offset) {
-      return self.refused(move || (Err(offset_out_of_range_error()), buf));
-    }
-    self.submit_lending(
-      (file, Some(buf), offset),
-      |(file, buf, offset), regions: &mut Regions<RawBuf<'static>>| {
-        let buf = held(buf.as_ref());
-        regions.lend((0..buf.buf_count()).map(|i| {
-          let bytes = buf.buf(i);
-          // SAFETY: the bytes are this operation's buffer, which stays
-          // valid in place until the result is read.
-          unsafe {
-            RawBuf::from_raw_parts(bytes.as_ptr().cast_mut(), bytes.len())
-          }
-        }));
-        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
-        // and the model holds `file` for as long as the action.
-        let (fd, fixed) = unsafe { file.alias_for_op() };
-        let op = Op::Write {
-          fd,
-          iovecs: regions.as_ptr().cast(),
-          iov_count: regions.count(),
-          offset: *offset,
-          flags: WriteFlags::empty(),
-        };
-        if let Some(slot) = fixed {
-          action_lent_hinted!(
-            op,
-            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-          )
-        } else {
-          action_lent!(op)
-        }
-      },
-      |(_, buf, _), _, done| (done.count(), held(buf.take())),
-    )
-  }
-}
-
-leaf!(
-  /// Flushes a file to disk.
-  [] pub struct Fsync(file: Descriptor, data_only: bool)
-    -> io::Result<()> = cx.fsync
-);
-
-leaf!(
-  /// Truncates or extends an open file to `len` bytes.
-  [] pub struct Ftruncate(file: Descriptor, len: u64)
-    -> io::Result<()> = cx.ftruncate
-);
-
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn fsync(
-    &mut self,
-    file: Descriptor,
-    data_only: bool,
-  ) -> Ticket<io::Result<()>> {
-    let (fd, fixed) = file.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Fsync { fd, data_only });
-    };
-    self.submit(
-      (file, Some(Op::Fsync { fd, data_only }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
-  }
-
-  #[inline]
-  pub(crate) fn ftruncate(
-    &mut self,
-    file: Descriptor,
-    len: u64,
-  ) -> Ticket<io::Result<()>> {
-    if !is_valid_file_offset(Some(len)) {
-      return self.refused(|| Err(offset_out_of_range_error()));
-    }
-    let (fd, fixed) = file.resource_for_op();
-    let Some(slot) = fixed else {
-      return self.status(Op::Ftruncate { fd, len });
-    };
-    self.submit(
-      (file, Some(Op::Ftruncate { fd, len }), slot),
-      |(_, op, slot)| {
-        action_io_hinted!(
-          held(op.take()),
-          SubmitHints { fixed_fd: Some(*slot), ..SubmitHints::default() }
-        )
-      },
-      |_, done| done.status(),
-    )
-  }
-}
-
-leaf!(
-  /// Updates a file's access and modification timestamps.
-  [] pub struct SetTimes(
-    target: SetTimesTarget,
-    accessed: FileTimeUpdate,
-    modified: FileTimeUpdate,
-  ) -> io::Result<()> = cx.set_times
-);
-
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn set_times(
-    &mut self,
-    target: SetTimesTarget,
-    accessed: FileTimeUpdate,
-    modified: FileTimeUpdate,
-  ) -> Ticket<io::Result<()>> {
-    if !is_valid_file_time(accessed) || !is_valid_file_time(modified) {
-      return self.refused(|| Err(invalid_file_time_error()));
-    }
-    self.status(Op::SetTimes { target, accessed, modified })
-  }
-}
-
-leaf!(
-  /// Opens a file relative to a directory.
-  [] pub struct OpenAt(
-    dir: Resource,
-    path: CString,
-    flags: OpenFlags,
+impl OpenAt {
+  pub fn new(
+    dir: Result<DirHandle>,
+    path: Result<CPath>,
+    flags: Result<OpenFlags>,
     mode: FileMode,
-  ) -> io::Result<Resource> = cx.openat
+  ) -> Self {
+    let handle_mode = match flags {
+      Ok(f) if f.contains(OpenFlags::DIRECTORY) => HandleMode::CreateOs,
+      _ => HandleMode::CreateAutoFixed,
+    };
+    Self(Leaf::new(
+      OpenAtState { dir, path, flags, mode },
+      build_openat,
+      finish_created,
+      handle_mode,
+    ))
+  }
+
+  #[inline]
+  pub fn os_handle(mut self) -> Self {
+    self.0.set_handle_mode(HandleMode::CreateOs);
+    self
+  }
+}
+
+impl<D> Io<OpenAt, D> {
+  #[inline]
+  pub fn os_handle(mut self) -> Self {
+    self.model_mut().0.set_handle_mode(HandleMode::CreateOs);
+    self
+  }
+}
+
+fn build_openat<'a>(
+  s: &'a mut OpenAtState,
+  _bctx: &BuildCtx<'a>,
+) -> Result<SysOp<'a>> {
+  let dir = s.dir.as_ref().map_err(|e| *e)?.raw();
+  let path = s.path.as_ref().map_err(|e| *e)?.as_cstr();
+  let flags = s.flags?;
+  Ok(SysOp::OpenAt { dir, path, flags, mode: s.mode })
+}
+
+pub enum TargetSpec {
+  Fd(Handle),
+  Path { dir: Result<DirHandle>, path: Result<CPath>, follow_symlinks: bool },
+}
+
+fn resolve_target<'a>(
+  spec: &'a TargetSpec,
+  bctx: &BuildCtx<'a>,
+) -> Result<PathOrFd<'a>> {
+  match spec {
+    TargetSpec::Fd(h) => Ok(PathOrFd::Fd(bctx.check_target(h)?)),
+    TargetSpec::Path { dir, path, follow_symlinks } => {
+      let raw = dir.as_ref().map_err(|e| *e)?.raw();
+      let cstr = path.as_ref().map_err(|e| *e)?.as_cstr();
+      Ok(PathOrFd::Path {
+        dir: raw,
+        path: cstr,
+        follow_symlinks: *follow_symlinks,
+      })
+    }
+  }
+}
+
+pub struct StatState {
+  target: TargetSpec,
+  out: FileStat,
+}
+
+impl_leaf_op!(Stat, StatState, Result<FileStat>, OpMask::STAT);
+
+impl Stat {
+  pub fn new(target: TargetSpec) -> Self {
+    Self(Leaf::new(
+      StatState { target, out: FileStat::zeroed() },
+      |s, bctx| {
+        let target = resolve_target(&s.target, bctx)?;
+        Ok(SysOp::Stat {
+          target,
+          out: crate::backend::sys::OutMut::new(&mut s.out),
+        })
+      },
+      |cqe, s, _, _| cqe.result.map(|_| s.out),
+      HandleMode::None,
+    ))
+  }
+}
+
+pub struct ReadDirState {
+  dir: Handle,
+  buf: ReadDirBuf,
+}
+
+impl_leaf_op!(ReadDir, ReadDirState, Result<ReadDirBuf>, OpMask::READ_DIR);
+
+impl ReadDir {
+  pub fn new(dir: Handle, buf: ReadDirBuf) -> Self {
+    Self(Leaf::new(
+      ReadDirState { dir, buf },
+      |s, bctx| {
+        let fd = bctx.check_target(&s.dir)?;
+        Ok(SysOp::ReadDir {
+          fd,
+          buf: crate::backend::sys::OutMut::new(&mut s.buf),
+        })
+      },
+      |cqe, s, _, _| cqe.result.map(|_| s.buf),
+      HandleMode::None,
+    ))
+  }
+}
+
+pub struct ReadlinkAtState<B: IoBytesMut> {
+  dir: Result<DirHandle>,
+  path: Result<CPath>,
+  buf: B,
+}
+
+impl_leaf_op_generic!(
+  ReadlinkAt<B: IoBytesMut>,
+  ReadlinkAtState<B>,
+  BufResult<usize, B>,
+  OpMask::READLINK_AT
 );
 
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn openat(
-    &mut self,
-    dir: Resource,
-    path: CString,
-    flags: OpenFlags,
+impl<B: IoBytesMut + 'static> ReadlinkAt<B> {
+  pub fn new(dir: Result<DirHandle>, path: Result<CPath>, buf: B) -> Self {
+    Self(Leaf::new(
+      ReadlinkAtState { dir, path, buf },
+      |s, _| {
+        let dir = s.dir.as_ref().map_err(|e| *e)?.raw();
+        let path = s.path.as_ref().map_err(|e| *e)?.as_cstr();
+        let buf = BufSliceMut::from_uninit(s.buf.as_uninit_mut());
+        Ok(SysOp::ReadlinkAt { dir, path, buf })
+      },
+      finish_bytes_mut_readlink,
+      HandleMode::None,
+    ))
+  }
+}
+
+fn finish_bytes_mut_readlink<B: IoBytesMut>(
+  cqe: Cqe,
+  mut s: ReadlinkAtState<B>,
+  _fh: Option<Handle>,
+  _fctx: &FinishCtx<'_>,
+) -> BufResult<usize, B> {
+  if let Ok(n) = cqe.result {
+    let init = n.min(s.buf.capacity());
+    // SAFETY: backend reported `n` bytes written into `s.buf`.
+    unsafe { s.buf.set_init(init) };
+  }
+  (cqe.result, s.buf)
+}
+
+pub struct GetCwdState<B: IoBytesMut> {
+  buf: B,
+}
+
+impl_leaf_op_generic!(
+  GetCwd<B: IoBytesMut>,
+  GetCwdState<B>,
+  BufResult<usize, B>,
+  OpMask::GET_CWD
+);
+
+impl<B: IoBytesMut + 'static> GetCwd<B> {
+  pub fn new(buf: B) -> Self {
+    Self(Leaf::new(
+      GetCwdState { buf },
+      |s, _| {
+        let buf = BufSliceMut::from_uninit(s.buf.as_uninit_mut());
+        Ok(SysOp::GetCwd { buf })
+      },
+      finish_bytes_mut_getcwd,
+      HandleMode::None,
+    ))
+  }
+}
+
+fn finish_bytes_mut_getcwd<B: IoBytesMut>(
+  cqe: Cqe,
+  mut s: GetCwdState<B>,
+  _fh: Option<Handle>,
+  _fctx: &FinishCtx<'_>,
+) -> BufResult<usize, B> {
+  if let Ok(n) = cqe.result {
+    let init = n.min(s.buf.capacity());
+    // SAFETY: backend reported `n` bytes written into `s.buf`.
+    unsafe { s.buf.set_init(init) };
+  }
+  (cqe.result, s.buf)
+}
+
+pub struct MkdirAtState {
+  dir: Result<DirHandle>,
+  path: Result<CPath>,
+  mode: FileMode,
+}
+
+impl_leaf_op!(MkdirAt, MkdirAtState, Result<()>, OpMask::MKDIR_AT);
+
+impl MkdirAt {
+  pub fn new(
+    dir: Result<DirHandle>,
+    path: Result<CPath>,
     mode: FileMode,
-  ) -> Ticket<io::Result<Resource>> {
-    // SAFETY: a successful open completion carries a new owned descriptor.
-    unsafe { self.created(Op::OpenAt { dir_fd: dir, path, flags, mode }) }
-  }
-}
-
-/// What a [`Stat`] looks at.
-pub(crate) enum StatOf {
-  Path {
-    dir: Resource,
-    path: CString,
-    follow_symlinks: bool,
-  },
-  File(Resource),
-  /// A path that could not be a path: fails with [`nul_path_error`].
-  #[cfg_attr(not(feature = "high"), allow(dead_code))]
-  InvalidPath,
-}
-
-leaf!(
-  /// Reads a file's metadata.
-  [] pub struct Stat(of: StatOf) -> io::Result<FileStat> = cx.stat
-);
-
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn stat(&mut self, of: StatOf) -> Ticket<io::Result<FileStat>> {
-    let target = match of {
-      StatOf::Path { dir, path, follow_symlinks } => {
-        StatTarget::Path { dir_fd: dir, path, follow_symlinks }
-      }
-      StatOf::File(fd) => StatTarget::Fd { fd },
-      StatOf::InvalidPath => return self.refused(|| Err(nul_path_error())),
-    };
-    // Offered to the backend first, with the result on the stack: a stat
-    // never waits on a descriptor, so it is nearly always performed here
-    // and never has a slot.
-    let mut out = FileStat::zeroed();
-    let op = Op::Stat { target, out: NonNull::from(&mut out) };
-    let attempted = match self.offer(&op) {
-      Attempt::Done(done) => return self.finished(done.status().map(|()| out)),
-      Attempt::Declined => true,
-      Attempt::NotOffered => false,
-    };
-    let Op::Stat { target, .. } = op else {
-      unreachable!("a stat that was just built");
-    };
-    self.submit_offered(
-      (Some(target), FileStat::zeroed()),
-      |(target, out)| {
-        action_io!(Op::Stat {
-          target: held(target.take()),
-          out: NonNull::from(out),
-        })
+  ) -> Self {
+    Self(Leaf::new(
+      MkdirAtState { dir, path, mode },
+      |s, _| {
+        let dir = s.dir.as_ref().map_err(|e| *e)?.raw();
+        let path = s.path.as_ref().map_err(|e| *e)?.as_cstr();
+        Ok(SysOp::MkdirAt { dir, path, mode: s.mode })
       },
-      |(_, out), done| done.status().map(|()| *out),
-      attempted,
-    )
+      finish_unit,
+      HandleMode::None,
+    ))
   }
 }
 
-leaf!(
-  /// Reads directory entries into a buffer.
-  [] pub struct ReadDir(dir: Resource, buf: ReadDirBuf)
-    -> io::Result<ReadDirBuf> = cx.read_dir
-);
+pub struct UnlinkAtState {
+  dir: Result<DirHandle>,
+  path: Result<CPath>,
+  kind: UnlinkKind,
+}
 
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn read_dir(
-    &mut self,
-    dir: Resource,
-    buf: ReadDirBuf,
-  ) -> Ticket<io::Result<ReadDirBuf>> {
-    self.submit_repeatable(
-      (dir, buf),
-      |(dir, buf)| {
-        action_lent!(Op::ReadDir {
-          // SAFETY: the alias is kept from being dropped by `action_lent!`,
-          // and the model holds `dir` for as long as the action.
-          fd: unsafe { dir.alias() },
-          raw_buf: NonNull::from(buf.raw.as_mut_slice()).cast(),
-          raw_cap: buf.raw.len(),
-          entries: NonNull::from(buf.entries.as_mut_slice()).cast(),
-          entries_cap: buf.entries.len(),
-          opaque: NonNull::from(&mut buf.opaque),
-          opaque_drop: NonNull::from(&mut buf.opaque_drop),
-          out: NonNull::from(&mut buf.result),
-        })
+impl_leaf_op!(UnlinkAt, UnlinkAtState, Result<()>, OpMask::UNLINK_AT);
+
+impl UnlinkAt {
+  pub fn new(
+    dir: Result<DirHandle>,
+    path: Result<CPath>,
+    kind: UnlinkKind,
+  ) -> Self {
+    Self(Leaf::new(
+      UnlinkAtState { dir, path, kind },
+      |s, _| {
+        let dir = s.dir.as_ref().map_err(|e| *e)?.raw();
+        let path = s.path.as_ref().map_err(|e| *e)?.as_cstr();
+        Ok(SysOp::UnlinkAt { dir, path, kind: s.kind })
       },
-      |(_, buf), done| done.status().map(|()| std::mem::take(buf)),
-    )
+      finish_unit,
+      HandleMode::None,
+    ))
   }
 }
 
-leaf!(
-  /// Removes a file or an empty directory.
-  [] pub struct UnlinkAt(dir: Resource, path: CString, kind: UnlinkKind)
-    -> io::Result<()> = status Op::UnlinkAt { dir_fd: dir, path, kind }
-);
+pub struct RenameAtState {
+  old_dir: Result<DirHandle>,
+  old_path: Result<CPath>,
+  new_dir: Result<DirHandle>,
+  new_path: Result<CPath>,
+}
 
-leaf!(
-  /// Renames a file.
-  [] pub struct RenameAt(
-    old_dir: Resource,
-    old_path: CString,
-    new_dir: Resource,
-    new_path: CString,
-  ) -> io::Result<()> = status Op::RenameAt {
-    old_dir_fd: old_dir,
-    old_path,
-    new_dir_fd: new_dir,
-    new_path,
+impl_leaf_op!(RenameAt, RenameAtState, Result<()>, OpMask::RENAME_AT);
+
+impl RenameAt {
+  pub fn new(
+    old_dir: Result<DirHandle>,
+    old_path: Result<CPath>,
+    new_dir: Result<DirHandle>,
+    new_path: Result<CPath>,
+  ) -> Self {
+    Self(Leaf::new(
+      RenameAtState { old_dir, old_path, new_dir, new_path },
+      |s, _| {
+        let old_dir = s.old_dir.as_ref().map_err(|e| *e)?.raw();
+        let old_path = s.old_path.as_ref().map_err(|e| *e)?.as_cstr();
+        let new_dir = s.new_dir.as_ref().map_err(|e| *e)?.raw();
+        let new_path = s.new_path.as_ref().map_err(|e| *e)?.as_cstr();
+        Ok(SysOp::RenameAt { old_dir, old_path, new_dir, new_path })
+      },
+      finish_unit,
+      HandleMode::None,
+    ))
   }
-);
+}
 
-leaf!(
-  /// Creates a directory.
-  [] pub struct MkdirAt(dir: Resource, path: CString, mode: FileMode)
-    -> io::Result<()> = status Op::MkdirAt { dir_fd: dir, path, mode }
-);
+pub struct LinkAtState {
+  source_dir: Result<DirHandle>,
+  source_path: Result<CPath>,
+  new_dir: Result<DirHandle>,
+  new_path: Result<CPath>,
+  kind: LinkKind,
+}
 
-leaf!(
-  /// Creates a hard or symbolic link.
-  [] pub struct LinkAt(
-    source_dir: Resource,
-    source_path: CString,
-    new_dir: Resource,
-    new_path: CString,
+impl_leaf_op!(LinkAt, LinkAtState, Result<()>, OpMask::LINK_AT);
+
+impl LinkAt {
+  pub fn new(
+    source_dir: Result<DirHandle>,
+    source_path: Result<CPath>,
+    new_dir: Result<DirHandle>,
+    new_path: Result<CPath>,
     kind: LinkKind,
-  ) -> io::Result<()> = status Op::LinkAt {
-    kind,
-    source_dir_fd: source_dir,
-    source_path,
-    new_dir_fd: new_dir,
-    new_path,
-  }
-);
-
-leaf!(
-  /// Reads the target of a symbolic link into an owned buffer.
-  [B: IoBufMutVec] pub struct ReadlinkAt<B>(dir: Resource, path: CString, buf: B)
-    -> BufResult<usize, B> = cx.readlinkat
-);
-
-impl Cx<'_> {
-  /// # Panics
-  ///
-  /// When the operation is submitted, if `buf` has no writable region.
-  #[inline]
-  pub(crate) fn readlinkat<B: IoBufMutVec>(
-    &mut self,
-    dir: Resource,
-    path: CString,
-    buf: B,
-  ) -> Ticket<BufResult<usize, B>> {
-    self.submit(
-      (dir, Some(path), Some(buf), NonNull::<u8>::dangling(), 0usize),
-      |(dir, path, buf, lent, lent_len)| {
-        let mut regions = IoSlicesMut::new();
-        held(buf.as_mut()).bufs_mut(&mut regions);
-        let Some(region) = regions.into_iter().next() else {
-          panic!("readlink needs a buffer with at least one region");
-        };
-        *lent_len = region.len();
-        *lent = NonNull::from(region).cast();
-        action_io!(Op::ReadlinkAt {
-          dir_fd: dir.clone(),
-          path: held(path.take()),
-          buf: *lent,
-          buf_len: *lent_len,
+  ) -> Self {
+    Self(Leaf::new(
+      LinkAtState { source_dir, source_path, new_dir, new_path, kind },
+      |s, _| {
+        let source_dir = s.source_dir.as_ref().map_err(|e| *e)?.raw();
+        let source_path = s.source_path.as_ref().map_err(|e| *e)?.as_cstr();
+        let new_dir = s.new_dir.as_ref().map_err(|e| *e)?.raw();
+        let new_path = s.new_path.as_ref().map_err(|e| *e)?.as_cstr();
+        Ok(SysOp::LinkAt {
+          kind: s.kind,
+          source_dir,
+          source_path,
+          new_dir,
+          new_path,
         })
       },
-      |(_, _, buf, lent, lent_len), done| {
-        let mut buf = held(buf.take());
-        let result = done.count().inspect(|&len| {
-          let len = len.min(*lent_len);
-          // The backend wrote the first `len` bytes of the region it was
-          // lent.
-          buf.commit(0, Initialized::new(lent.as_ptr(), *lent_len, len));
-        });
-        (result, buf)
-      },
-    )
+      finish_unit,
+      HandleMode::None,
+    ))
   }
 }
 
-leaf!(
-  /// Reads the current working directory into an owned buffer.
-  [B: IoBufMutVec] pub struct GetCwd<B>(buf: B) -> BufResult<usize, B> = cx.getcwd
-);
-
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn getcwd<B: IoBufMutVec>(
-    &mut self,
-    buf: B,
-  ) -> Ticket<BufResult<usize, B>> {
-    self.submit(
-      (Some(buf), OsString::new()),
-      |(_, cwd)| action_io!(Op::GetCwd { out: NonNull::from(cwd) }),
-      |(buf, cwd), done| {
-        let mut buf = held(buf.take());
-        let result = done.status().and_then(|()| {
-          let bytes = cwd.as_encoded_bytes();
-          let mut regions = IoSlicesMut::new();
-          buf.bufs_mut(&mut regions);
-          let first = regions.into_iter().next();
-          match first {
-            Some(region) if bytes.len() <= region.len() => {
-              let ptr = region.as_mut_ptr().cast::<u8>();
-              let region_len = region.len();
-              for (dst, src) in region.iter_mut().zip(bytes) {
-                dst.write(*src);
-              }
-              buf.commit(0, Initialized::new(ptr, region_len, bytes.len()));
-              Ok(bytes.len())
-            }
-            _ => Err(io::Error::from_raw_os_error(
-              crate::backend::native::BUFFER_TOO_SMALL,
-            )),
-          }
-        });
-        (result, buf)
-      },
-    )
-  }
+pub struct SetTimesState {
+  target: TargetSpec,
+  accessed: FileTimeUpdate,
+  modified: FileTimeUpdate,
 }
 
-// ============================================================================
-// Processes
-// ============================================================================
+impl_leaf_op!(SetTimes, SetTimesState, Result<()>, OpMask::SET_TIMES);
 
-leaf!(
-  /// Starts a process.
-  [] pub struct Spawn(
-    program: CString,
-    args: Vec<CString>,
-    env: Option<Vec<CString>>,
-  ) -> io::Result<Pid> = cx.spawn
-);
-
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn spawn(
-    &mut self,
-    program: CString,
-    args: Vec<CString>,
-    env: Option<Vec<CString>>,
-  ) -> Ticket<io::Result<Pid>> {
-    let spec = SpawnSpec { program, args, env };
-    self.submit(Some(Op::Spawn { spec }), owned, |_, done| {
-      done.status().map(|()| Pid::from_raw(done.result() as i64))
-    })
-  }
-}
-
-// ============================================================================
-// Direct (fixed-file) operations & multishot accept
-// ============================================================================
-
-leaf!(
-  /// Opens a file into a ring-local [`DirectResource`] (or OS fallback).
-  [] pub struct OpenAtDirect(
-    dir: Resource,
-    path: CString,
-    flags: OpenFlags,
-    mode: FileMode,
-  ) -> io::Result<DirectResource> = cx.openat_direct
-);
-
-leaf!(
-  /// Accepts a connection into a ring-local [`DirectResource`] (or OS fallback).
-  [] pub struct AcceptDirect(listener: Descriptor)
-    -> io::Result<(DirectResource, SocketAddr)> = cx.accept_direct
-);
-
-leaf!(
-  /// Creates a socket into a ring-local [`DirectResource`] (or OS fallback).
-  [] pub struct SocketDirect(
-    domain: SockDomain,
-    ty: SockType,
-    proto: SockProto,
-  ) -> io::Result<DirectResource> = cx.socket_direct
-);
-
-leaf!(
-  /// Asynchronously closes a [`DirectResource`] if this handle is its last
-  /// owner.
-  [] pub struct CloseDirect(res: DirectResource)
-    -> io::Result<()> = cx.close_direct
-);
-
-impl Cx<'_> {
-  #[inline]
-  pub(crate) fn openat_direct(
-    &mut self,
-    dir: Resource,
-    path: CString,
-    flags: OpenFlags,
-    mode: FileMode,
-  ) -> Ticket<io::Result<DirectResource>> {
-    if self.lio().supports_direct_fds()
-      && let Some(slot) = self.lio().alloc_fixed_slot()
-    {
-      let lio = self.lio().downgrade();
-      return self.submit(
-        (Some(Op::OpenAt { dir_fd: dir, path, flags, mode }), slot, lio),
-        |(op, slot, _)| {
-          action_io_hinted!(
-            held(op.take()),
-            SubmitHints { target_slot: Some(*slot), ..SubmitHints::default() }
-          )
-        },
-        |(_, slot, lio), done| {
-          if done.result() >= 0 {
-            Ok(DirectResource::from_fixed_slot(*slot, lio.clone()))
-          } else {
-            if let Some(lio) = lio.upgrade() {
-              lio.release_fixed_slot(*slot);
-            }
-            Err(done.os_error())
-          }
-        },
-      );
-    }
-    let op = Op::OpenAt { dir_fd: dir, path, flags, mode };
-    self.submit_owned(op, owned, |_, done| {
-      // SAFETY: a successful open completion carries a new owned descriptor.
-      unsafe { Resource::from_completion(&done) }.map(DirectResource::from_os)
-    })
-  }
-
-  #[inline]
-  pub(crate) fn accept_direct(
-    &mut self,
-    listener: Descriptor,
-  ) -> Ticket<io::Result<(DirectResource, SocketAddr)>> {
-    if self.lio().supports_direct_fds()
-      && let Some(slot) = self.lio().alloc_fixed_slot()
-    {
-      let lio = self.lio().downgrade();
-      return self.submit(
-        (listener, SocketAddrBuf::unspecified(), slot, lio),
-        |(listener, addr, slot, _)| {
-          // SAFETY: the alias is kept from being dropped by `action_lent_hinted!`,
-          // and the operation's state holds `listener` until completion.
-          let (fd, fixed_fd) = unsafe { listener.alias_for_op() };
-          action_lent_hinted!(
-            Op::Accept { fd, addr: NonNull::from(addr) },
-            SubmitHints {
-              fixed_fd,
-              target_slot: Some(*slot),
-              ..SubmitHints::default()
-            }
-          )
-        },
-        |(_, addr, slot, lio), done| {
-          if done.result() < 0 {
-            if let Some(lio) = lio.upgrade() {
-              lio.release_fixed_slot(*slot);
-            }
-            return Err(done.os_error());
-          }
-          let res = DirectResource::from_fixed_slot(*slot, lio.clone());
-          let peer = socket_addr_from_buf(addr).map_err(|_| {
-            io::Error::new(
-              io::ErrorKind::Unsupported,
-              "not an IP socket address",
-            )
-          })?;
-          Ok((res, peer))
-        },
-      );
-    }
-    self.submit(
-      (listener, SocketAddrBuf::unspecified()),
-      |(listener, addr)| {
-        // SAFETY: the alias is kept from being dropped by `action_lent*!`,
-        // and the operation's state holds `listener` until completion.
-        let (fd, fixed_fd) = unsafe { listener.alias_for_op() };
-        let op = Op::Accept { fd, addr: NonNull::from(addr) };
-        if let Some(slot) = fixed_fd {
-          action_lent_hinted!(
-            op,
-            SubmitHints { fixed_fd: Some(slot), ..SubmitHints::default() }
-          )
-        } else {
-          action_lent!(op)
+impl SetTimes {
+  pub fn new(
+    target: TargetSpec,
+    accessed: FileTimeUpdate,
+    modified: FileTimeUpdate,
+  ) -> Self {
+    Self(Leaf::new(
+      SetTimesState { target, accessed, modified },
+      |s, bctx| {
+        if !is_valid_file_time(s.accessed) || !is_valid_file_time(s.modified) {
+          return Err(Error::with_reason(
+            ErrorKind::InvalidInput,
+            Reason::InvalidTimestamp,
+          ));
         }
+        let target = resolve_target(&s.target, bctx)?;
+        Ok(SysOp::SetTimes {
+          target,
+          accessed: s.accessed,
+          modified: s.modified,
+        })
       },
-      |(_, addr), done| {
-        // SAFETY: a successful accept completion carries a new owned socket.
-        let res = unsafe { Resource::from_completion(&done) }?;
-        let peer = socket_addr_from_buf(addr).map_err(|_| {
-          io::Error::new(io::ErrorKind::Unsupported, "not an IP socket address")
-        })?;
-        Ok((DirectResource::from_os(res), peer))
-      },
-    )
-  }
-
-  #[inline]
-  pub(crate) fn socket_direct(
-    &mut self,
-    domain: SockDomain,
-    ty: SockType,
-    proto: SockProto,
-  ) -> Ticket<io::Result<DirectResource>> {
-    if self.lio().supports_direct_fds()
-      && let Some(slot) = self.lio().alloc_fixed_slot()
-    {
-      let lio = self.lio().downgrade();
-      return self.submit(
-        (Some(Op::Socket { domain, ty, proto }), slot, lio),
-        |(op, slot, _)| {
-          action_io_hinted!(
-            held(op.take()),
-            SubmitHints { target_slot: Some(*slot), ..SubmitHints::default() }
-          )
-        },
-        |(_, slot, lio), done| {
-          if done.result() >= 0 {
-            Ok(DirectResource::from_fixed_slot(*slot, lio.clone()))
-          } else {
-            if let Some(lio) = lio.upgrade() {
-              lio.release_fixed_slot(*slot);
-            }
-            Err(done.os_error())
-          }
-        },
-      );
-    }
-    self.submit_owned(Op::Socket { domain, ty, proto }, owned, |_, done| {
-      // SAFETY: a successful socket completion carries a new owned socket.
-      unsafe { Resource::from_completion(&done) }.map(DirectResource::from_os)
-    })
-  }
-
-  #[inline]
-  pub(crate) fn close_direct(
-    &mut self,
-    res: DirectResource,
-  ) -> Ticket<io::Result<()>> {
-    let Some((slot, lio)) = res.take_fixed_for_close() else {
-      return self.finished(Ok(()));
-    };
-    self.submit(
-      (slot, lio),
-      |(slot, _)| action_io!(Op::CloseDirect { slot: *slot }),
-      |(slot, lio), done| {
-        if let Some(lio) = lio.upgrade() {
-          lio.release_fixed_slot(*slot);
-        }
-        done.status()
-      },
-    )
+      finish_unit,
+      HandleMode::None,
+    ))
   }
 }
 
-struct AcceptMultiQueue {
-  ready: AllocDeque<DirectResource>,
+pub struct SpawnState {
+  spec: Result<SpawnSpec>,
+  args_ptrs: Vec<&'static CStr, AllocHandle>,
+  env_ptrs: Vec<&'static CStr, AllocHandle>,
+}
+
+impl_leaf_op!(Spawn, SpawnState, Result<Pid>, OpMask::SPAWN);
+
+impl Spawn {
+  pub fn new(spec: Result<SpawnSpec>) -> Self {
+    Self(Leaf::new(
+      SpawnState {
+        spec,
+        args_ptrs: Vec::new_in(AllocHandle::global()),
+        env_ptrs: Vec::new_in(AllocHandle::global()),
+      },
+      build_spawn,
+      |cqe, _, _, _| cqe.result.map(|raw| Pid::from_raw(raw as i64)),
+      HandleMode::None,
+    ))
+  }
+}
+
+fn build_spawn<'a>(
+  s: &'a mut SpawnState,
+  bctx: &BuildCtx<'a>,
+) -> Result<SysOp<'a>> {
+  let spec = s.spec.as_ref().map_err(|e| *e)?;
+  if s.args_ptrs.is_empty() && !spec.args.is_empty() {
+    s.args_ptrs = Vec::with_capacity_in(spec.args.len(), bctx.alloc());
+    for arg in &spec.args {
+      // SAFETY: `spec` is pinned in `SpawnState` alongside `args_ptrs` until CQE.
+      let cstr: &'static CStr = unsafe { core::mem::transmute(arg.as_cstr()) };
+      s.args_ptrs.push(cstr);
+    }
+  }
+  let env = if let Some(env_list) = &spec.env {
+    if s.env_ptrs.is_empty() && !env_list.is_empty() {
+      s.env_ptrs = Vec::with_capacity_in(env_list.len(), bctx.alloc());
+      for entry in env_list {
+        // SAFETY: `spec` is pinned in `SpawnState` alongside `env_ptrs` until CQE.
+        let cstr: &'static CStr =
+          unsafe { core::mem::transmute(entry.as_cstr()) };
+        s.env_ptrs.push(cstr);
+      }
+    }
+    // SAFETY: `s.env_ptrs` lives for `'a` and borrows strings pinned in `s.spec`.
+    let slice: &'a [&'a CStr] =
+      unsafe { core::mem::transmute(s.env_ptrs.as_slice()) };
+    Some(slice)
+  } else {
+    None
+  };
+  // SAFETY: `s.args_ptrs` lives for `'a` and borrows strings pinned in `s.spec`.
+  let args: &'a [&'a CStr] =
+    unsafe { core::mem::transmute(s.args_ptrs.as_slice()) };
+  Ok(SysOp::Spawn { program: spec.program.as_cstr(), args, env })
+}
+
+struct MultiAcceptSlot {
+  listener: Handle,
+  allocate_fixed: bool,
+}
+
+unsafe fn build_accept_multi(
+  ptr: *mut u8,
+  lease_id: *const (),
+  _alloc: &AllocHandle,
+) -> Result<SysOp<'static>> {
+  // SAFETY: `ptr` points to `MultiAcceptSlot` pinned in `OpSlot`.
+  let slot = unsafe { &mut *ptr.cast::<MultiAcceptSlot>() };
+  let fd = slot.listener.checked_target(lease_id)?;
+  Ok(SysOp::AcceptMulti { fd, allocate_fixed: slot.allocate_fixed })
 }
 
 enum AcceptMultiMode {
   Idle,
-  Multi {
-    queue: AllocRc<RefCell<AcceptMultiQueue>>,
-    ticket: Option<Ticket<Option<io::Error>>>,
-  },
-  Fallback(AcceptDirect),
+  Multi { ticket: MultiTicket<MultiAcceptSlot>, fixed: bool },
+  Fallback(AcceptAddr),
   Ended,
 }
 
-/// Continuously accepts incoming connections into ring-local
-/// [`DirectResource`] handles.
-///
-/// On Linux `io_uring` (5.19+), submits a single multishot
-/// `IORING_OP_ACCEPT` with `IORING_ACCEPT_MULTISHOT | IORING_FILE_INDEX_ALLOC`
-/// and automatically re-arms if the kernel terminates multishot delivery.
-/// On all other backends, transparently falls back to repeated
-/// [`accept_direct`](crate::api::accept_direct) calls.
 #[must_use = "a stream does nothing until it is started or polled"]
-pub struct AcceptMultiDirect {
-  listener: Descriptor,
+pub struct AcceptMulti {
+  listener: Handle,
+  prefer_fixed: bool,
+  cancelled: bool,
   mode: AcceptMultiMode,
 }
 
-impl AcceptMultiDirect {
-  pub(crate) fn new(listener: Descriptor) -> Self {
-    Self { listener, mode: AcceptMultiMode::Idle }
+impl AcceptMulti {
+  pub fn new(listener: Handle) -> Self {
+    Self {
+      listener,
+      prefer_fixed: true,
+      cancelled: false,
+      mode: AcceptMultiMode::Idle,
+    }
   }
 
-  fn arm_multi(
-    listener: &Descriptor,
-    queue: &AllocRc<RefCell<AcceptMultiQueue>>,
-    cx: &mut Cx<'_>,
-  ) -> Ticket<Option<io::Error>> {
-    let weak_lio = cx.lio().downgrade();
-    cx.submit(
-      (listener.clone(), AllocRc::clone(queue), weak_lio),
-      |(listener, _, _)| {
-        // SAFETY: the alias is kept from being dropped by `action_lent_hinted!`,
-        // and the operation's state holds `listener` until completion.
-        let (fd, fixed_fd) = unsafe { listener.alias_for_op() };
-        action_lent_hinted!(
-          Op::AcceptMulti { fd, direct: true },
-          SubmitHints { fixed_fd, ..SubmitHints::default() }
-        )
-      },
-      |(_, queue, lio), done| {
-        let more = done.flags().contains(CompletionFlags::MORE);
-        if AllocRc::strong_count(queue) == 1 {
-          if done.result() >= 0
-            && let Some(lio) = lio.upgrade()
-          {
-            lio.close_fixed_slot(done.result() as u32);
-          }
-          return None;
-        }
-        if done.result() >= 0 {
-          let res =
-            DirectResource::from_fixed_slot(done.result() as u32, lio.clone());
-          queue.borrow_mut().ready.push_back(res);
-          None
-        } else if !more {
-          Some(done.os_error())
-        } else {
-          None
-        }
-      },
-    )
+  #[inline]
+  pub fn os_handle(mut self) -> Self {
+    self.prefer_fixed = false;
+    self
   }
 
-  fn poll_multi(
-    &mut self,
-    cx: &mut Cx<'_>,
-  ) -> Next<io::Result<DirectResource>> {
-    let AcceptMultiMode::Multi { queue, ticket } = &mut self.mode else {
-      unreachable!("poll_multi requires Multi mode");
+  pub fn cancel(&mut self) {
+    self.cancelled = true;
+    match &mut self.mode {
+      AcceptMultiMode::Idle => self.mode = AcceptMultiMode::Ended,
+      AcceptMultiMode::Multi { ticket, .. } => ticket.cancel(),
+      AcceptMultiMode::Fallback(accept) => crate::model::Atomic::cancel(accept),
+      AcceptMultiMode::Ended => {}
+    }
+  }
+
+  fn make_fallback(&self) -> AcceptAddr {
+    let op = AcceptAddr::new(self.listener.clone());
+    if self.prefer_fixed { op } else { op.os_handle() }
+  }
+
+  fn arm_multi<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Result<()>> {
+    let caps = cx.caps();
+    let fixed = self.prefer_fixed && caps.flags.contains(CapFlags::FIXED_FILES);
+    let cleanup = if fixed {
+      RacedCleanup::CloseAllocatedFixed
+    } else {
+      RacedCleanup::CloseRawHandle
     };
-
-    if let Some(conn) = queue.borrow_mut().ready.pop_front() {
-      return Next::Item(Ok(conn));
-    }
-
-    if let Some(t) = ticket.as_mut() {
-      match t.poll_with_cancelled(cx) {
-        crate::model::Step::Pending => {
-          return match queue.borrow_mut().ready.pop_front() {
-            Some(conn) => Next::Item(Ok(conn)),
-            None => Next::Pending,
-          };
-        }
-        crate::model::Step::Done((terminal_err, cancelled)) => {
-          *ticket = None;
-          if let Some(conn) = queue.borrow_mut().ready.pop_front() {
-            assert!(terminal_err.is_none());
-            return Next::Item(Ok(conn));
-          }
-          if !cancelled && let Some(err) = terminal_err {
-            self.mode = AcceptMultiMode::Ended;
-            return Next::Item(Err(err));
-          }
-        }
+    let res = {
+      let mut d = cx.driver().borrow_mut();
+      let task = cx.task_key_in(&mut d);
+      if !d.ops.can_alloc(1) {
+        d.tasks.push_op_waiter(task);
+        drop(d);
+        return Step::Pending(cx.park());
       }
-    }
-
-    let mut new_ticket = Self::arm_multi(&self.listener, queue, cx);
-    match new_ticket.poll_with_cancelled(cx) {
-      crate::model::Step::Pending => {
-        *ticket = Some(new_ticket);
-        match queue.borrow_mut().ready.pop_front() {
-          Some(conn) => Next::Item(Ok(conn)),
-          None => Next::Pending,
-        }
+      d.submit_multi_in_slot(
+        MultiAcceptSlot {
+          listener: self.listener.clone(),
+          allocate_fixed: fixed,
+        },
+        build_accept_multi,
+        cleanup,
+        task,
+      )
+    };
+    match res {
+      Ok(key) => {
+        let ticket = MultiTicket::new(key, WeakDriver::from_rc(cx.driver()));
+        self.mode = AcceptMultiMode::Multi { ticket, fixed };
+        Step::Done(Ok(()), cx)
       }
-      crate::model::Step::Done((terminal_err, cancelled)) => {
-        if let Some(conn) = queue.borrow_mut().ready.pop_front() {
-          assert!(terminal_err.is_none());
-          return Next::Item(Ok(conn));
-        }
-        if !cancelled && let Some(err) = terminal_err {
-          self.mode = AcceptMultiMode::Ended;
-          return Next::Item(Err(err));
-        }
+      Err((err, _)) => {
         self.mode = AcceptMultiMode::Ended;
-        Next::End
+        Step::Done(Err(err), cx)
       }
     }
   }
 }
 
-impl OpStream for AcceptMultiDirect {
-  type Item = io::Result<DirectResource>;
+impl<D> IoStream<AcceptMulti, D> {
+  #[inline]
+  pub fn os_handle(mut self) -> Self {
+    self.stream_mut().prefer_fixed = false;
+    self
+  }
 
-  fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<Self::Item> {
-    if matches!(self.mode, AcceptMultiMode::Idle) {
-      if cx.lio().supports_multishot_accept() {
-        let alloc = cx.lio().alloc_handle();
-        let queue = AllocRc::new_in(
-          RefCell::new(AcceptMultiQueue {
-            ready: AllocDeque::new_in(alloc.clone()),
-          }),
-          alloc,
-        );
-        let ticket = Self::arm_multi(&self.listener, &queue, cx);
-        self.mode = AcceptMultiMode::Multi { queue, ticket: Some(ticket) };
-      } else {
-        self.mode =
-          AcceptMultiMode::Fallback(AcceptDirect::new(self.listener.clone()));
+  #[inline]
+  pub fn cancel(&mut self) {
+    self.stream_mut().cancel();
+  }
+}
+
+enum MultiPoll<'a> {
+  Rearm(Cx<'a>),
+  Yield(Next<'a, Result<Handle>>),
+}
+
+fn step_accept_multi<'a>(
+  ticket: &mut MultiTicket<MultiAcceptSlot>,
+  is_fixed: bool,
+  cancelled: bool,
+  cx: Cx<'a>,
+) -> (MultiPoll<'a>, Option<AcceptMultiMode>) {
+  match ticket.poll_next(cx) {
+    MultiStep::Pending(p) => (MultiPoll::Yield(Next::Pending(p)), None),
+    MultiStep::More(cqe, next_cx) => {
+      let fctx = next_cx.finish_ctx();
+      let item = cqe.result.map(|val| {
+        if is_fixed {
+          fctx.adopt_allocated_fixed(val)
+        } else {
+          fctx.adopt_raw_handle(val)
+        }
+      });
+      (MultiPoll::Yield(Next::Item(item, next_cx)), None)
+    }
+    MultiStep::Done(cqe, _slot, next_cx) => match cqe.result {
+      Ok(val) => {
+        let fctx = next_cx.finish_ctx();
+        let h = if is_fixed {
+          fctx.adopt_allocated_fixed(val)
+        } else {
+          fctx.adopt_raw_handle(val)
+        };
+        let next_mode = if cancelled {
+          AcceptMultiMode::Ended
+        } else {
+          AcceptMultiMode::Idle
+        };
+        (MultiPoll::Yield(Next::Item(Ok(h), next_cx)), Some(next_mode))
+      }
+      Err(err) if err.kind() == ErrorKind::Cancelled => {
+        if cancelled {
+          (MultiPoll::Yield(Next::End(next_cx)), Some(AcceptMultiMode::Ended))
+        } else {
+          (MultiPoll::Rearm(next_cx), Some(AcceptMultiMode::Idle))
+        }
+      }
+      Err(err) => (
+        MultiPoll::Yield(Next::Item(Err(err), next_cx)),
+        Some(AcceptMultiMode::Ended),
+      ),
+    },
+  }
+}
+
+impl OpStream for AcceptMulti {
+  type Item = Result<Handle>;
+
+  fn poll_next<'a>(&mut self, mut cx: Cx<'a>) -> Next<'a, Self::Item> {
+    loop {
+      if matches!(self.mode, AcceptMultiMode::Idle) {
+        if cx.caps().flags.contains(CapFlags::ACCEPT_MULTI) {
+          if let Err(err) = crate::ready_in_stream!(cx, ArmAcceptMulti(self)) {
+            return Next::Item(Err(err), cx);
+          }
+        } else {
+          self.mode = AcceptMultiMode::Fallback(self.make_fallback());
+        }
+      }
+      match &mut self.mode {
+        AcceptMultiMode::Idle => unreachable!(),
+        AcceptMultiMode::Ended => return Next::End(cx),
+        AcceptMultiMode::Fallback(accept) => {
+          match crate::ready_in_stream!(cx, *accept) {
+            Ok((conn, _)) => {
+              if self.cancelled {
+                self.mode = AcceptMultiMode::Ended;
+              } else {
+                let fresh = AcceptAddr::new(self.listener.clone());
+                *accept =
+                  if self.prefer_fixed { fresh } else { fresh.os_handle() };
+              }
+              return Next::Item(Ok(conn), cx);
+            }
+            Err(err)
+              if self.cancelled && err.kind() == ErrorKind::Cancelled =>
+            {
+              self.mode = AcceptMultiMode::Ended;
+              return Next::End(cx);
+            }
+            Err(err) => {
+              self.mode = AcceptMultiMode::Ended;
+              return Next::Item(Err(err), cx);
+            }
+          }
+        }
+        AcceptMultiMode::Multi { ticket, fixed } => {
+          let (poll, next_mode) =
+            step_accept_multi(ticket, *fixed, self.cancelled, cx);
+          if let Some(m) = next_mode {
+            self.mode = m;
+          }
+          match poll {
+            MultiPoll::Rearm(next_cx) => cx = next_cx,
+            MultiPoll::Yield(out) => return out,
+          }
+        }
       }
     }
+  }
+}
 
+struct ArmAcceptMulti<'m>(&'m mut AcceptMulti);
+
+impl OpModel for ArmAcceptMulti<'_> {
+  type Item = Result<()>;
+
+  #[inline]
+  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Result<()>> {
+    self.0.arm_multi(cx)
+  }
+}
+
+struct MultiRecvSlot {
+  socket: Handle,
+  buf_group: u16,
+  flags: RecvFlags,
+}
+
+unsafe fn build_recv_multi(
+  ptr: *mut u8,
+  lease_id: *const (),
+  _alloc: &AllocHandle,
+) -> Result<SysOp<'static>> {
+  // SAFETY: `ptr` points to `MultiRecvSlot` pinned in `OpSlot`.
+  let slot = unsafe { &mut *ptr.cast::<MultiRecvSlot>() };
+  let fd = slot.socket.checked_target(lease_id)?;
+  Ok(SysOp::RecvMulti { fd, buf_group: slot.buf_group, flags: slot.flags })
+}
+
+enum RecvMultiMode {
+  Idle,
+  Multi(MultiTicket<MultiRecvSlot>),
+  Ended,
+}
+
+#[must_use = "a stream does nothing until it is started or polled"]
+pub struct RecvMulti {
+  socket: Handle,
+  buf_group: u16,
+  flags: RecvFlags,
+  mode: RecvMultiMode,
+}
+
+impl RecvMulti {
+  pub fn new(socket: Handle, buf_group: u16, flags: RecvFlags) -> Self {
+    Self { socket, buf_group, flags, mode: RecvMultiMode::Idle }
+  }
+
+  pub fn cancel(&mut self) {
     match &mut self.mode {
-      AcceptMultiMode::Idle => unreachable!("mode initialized above"),
-      AcceptMultiMode::Ended => Next::End,
-      AcceptMultiMode::Fallback(accept) => {
-        let res = ready!(accept.poll(cx)).map(|(conn, _addr)| conn);
-        if res.is_ok() {
-          *accept = AcceptDirect::new(self.listener.clone());
-        } else {
-          self.mode = AcceptMultiMode::Ended;
-        }
-        Next::Item(res)
+      RecvMultiMode::Idle => self.mode = RecvMultiMode::Ended,
+      RecvMultiMode::Multi(ticket) => ticket.cancel(),
+      RecvMultiMode::Ended => {}
+    }
+  }
+
+  fn arm_multi<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Result<()>> {
+    if !cx.caps().flags.contains(CapFlags::RECV_MULTI) {
+      self.mode = RecvMultiMode::Ended;
+      return Step::Done(Err(Error::unsupported()), cx);
+    }
+    let res = {
+      let mut d = cx.driver().borrow_mut();
+      let task = cx.task_key_in(&mut d);
+      if !d.ops.can_alloc(1) {
+        d.tasks.push_op_waiter(task);
+        drop(d);
+        return Step::Pending(cx.park());
       }
-      AcceptMultiMode::Multi { .. } => self.poll_multi(cx),
+      d.submit_multi_in_slot(
+        MultiRecvSlot {
+          socket: self.socket.clone(),
+          buf_group: self.buf_group,
+          flags: self.flags,
+        },
+        build_recv_multi,
+        RacedCleanup::ReplenishBuf { group: self.buf_group },
+        task,
+      )
+    };
+    match res {
+      Ok(key) => {
+        let ticket = MultiTicket::new(key, WeakDriver::from_rc(cx.driver()));
+        self.mode = RecvMultiMode::Multi(ticket);
+        Step::Done(Ok(()), cx)
+      }
+      Err((err, _)) => {
+        self.mode = RecvMultiMode::Ended;
+        Step::Done(Err(err), cx)
+      }
+    }
+  }
+}
+
+impl<D> IoStream<RecvMulti, D> {
+  #[inline]
+  pub fn cancel(&mut self) {
+    self.stream_mut().cancel();
+  }
+}
+
+struct ArmRecvMulti<'m>(&'m mut RecvMulti);
+
+impl OpModel for ArmRecvMulti<'_> {
+  type Item = Result<()>;
+
+  #[inline]
+  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Result<()>> {
+    self.0.arm_multi(cx)
+  }
+}
+
+impl OpStream for RecvMulti {
+  type Item = Result<RecvBuf>;
+
+  fn poll_next<'a>(&mut self, mut cx: Cx<'a>) -> Next<'a, Self::Item> {
+    if matches!(self.mode, RecvMultiMode::Idle)
+      && let Err(err) = crate::ready_in_stream!(cx, ArmRecvMulti(self))
+    {
+      return Next::Item(Err(err), cx);
+    }
+    let group = self.buf_group;
+    match &mut self.mode {
+      RecvMultiMode::Idle => unreachable!(),
+      RecvMultiMode::Ended => Next::End(cx),
+      RecvMultiMode::Multi(ticket) => match ticket.poll_next(cx) {
+        MultiStep::Pending(p) => Next::Pending(p),
+        MultiStep::More(cqe, next_cx) => {
+          let res = next_cx.finish_ctx().resolve_recv_buf(group, cqe);
+          Next::Item(res, next_cx)
+        }
+        MultiStep::Done(cqe, _, next_cx) => match cqe.result {
+          Ok(0) => {
+            let _ = next_cx.finish_ctx().resolve_recv_buf(group, cqe);
+            self.mode = RecvMultiMode::Ended;
+            Next::End(next_cx)
+          }
+          Ok(_) => {
+            let res = next_cx.finish_ctx().resolve_recv_buf(group, cqe);
+            self.mode = RecvMultiMode::Idle;
+            Next::Item(res, next_cx)
+          }
+          Err(err) if err.kind() == ErrorKind::Cancelled => {
+            self.mode = RecvMultiMode::Ended;
+            Next::End(next_cx)
+          }
+          Err(err) => {
+            self.mode = RecvMultiMode::Ended;
+            Next::Item(Err(err), next_cx)
+          }
+        },
+      },
     }
   }
 }
@@ -1514,732 +1726,157 @@ impl OpStream for AcceptMultiDirect {
 mod tests {
   use super::*;
   use crate::Lio;
-  use crate::api::io::Io;
-  use crate::backend::op::socket_addr_into_buf;
-  use crate::backend::testing::{Checked, POISON, ScriptedBackend};
-  use crate::model;
-  use std::cell::RefCell;
-  use std::collections::VecDeque;
-  use std::rc::Rc;
+  use crate::api;
+  use crate::backend::checked::Checked;
+  use crate::backend::sys::{Caps, CqeFlags, FileTime, OpId};
+  use crate::backend::testing::{POISON, ScriptedBackend};
+  use alloc_crate::rc::Rc;
+  use core::cell::RefCell;
 
-  const EIO: isize = -5;
+  #[test]
+  fn leaf_ops_submit_expected_masks_and_validate_inputs() {
+    let backend = ScriptedBackend::auto(Ok(3));
+    let lio = Lio::new_with_backend(Checked::new(backend), 8).unwrap();
+    let fd = Handle::stdin();
+    let cwd = DirHandle::cwd();
+    let addr: SocketAddr = "127.0.0.1:4000".parse().unwrap();
 
-  type Item<M> = <M as OpModel>::Item;
-
-  /// Runs the operation `make` builds twice, on its own through [`Io`] and
-  /// polled as a model, and finishes each with `result`. Returns what each
-  /// run submitted and produced, which must not depend on how it ran.
-  fn run<M>(make: impl Fn() -> M, result: isize) -> Vec<(Op, Item<M>)>
-  where
-    M: OpModel + 'static,
-    Item<M>: 'static,
-  {
-    let backend = ScriptedBackend::new();
-    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 1).unwrap();
-    let items = Rc::new(RefCell::new(Vec::new()));
-    let mut submitted = Vec::new();
-    for polled in [false, true] {
-      let sink = Rc::clone(&items);
-      if polled {
-        let _task =
-          model::spawn(&lio, make(), move |item| sink.borrow_mut().push(item));
-      } else {
-        Io::from_op(make())
-          .with_lio(&lio)
-          .when_done(move |item| sink.borrow_mut().push(item));
-      }
-      lio.try_run().unwrap();
-      let in_flight = backend.in_flight();
-      assert_eq!(in_flight.len(), 1, "one operation, one submission");
-      submitted.push(backend.op(in_flight[0]).unwrap());
-      backend.complete(in_flight[0], result);
-      lio.try_run().unwrap();
-      assert!(!lio.is_full(), "the slot is free again");
-    }
-    let items = std::mem::take(&mut *items.borrow_mut());
-    assert_eq!(items.len(), 2, "each run produced one item");
-    submitted.into_iter().zip(items).collect()
-  }
-
-  fn file() -> Resource {
-    Resource::stdin()
-  }
-
-  fn desc() -> Descriptor {
-    Descriptor::Os(Resource::stdin())
-  }
-
-  fn path(name: &str) -> CString {
-    CString::new(name).unwrap()
-  }
-
-  fn addr() -> SocketAddr {
-    "127.0.0.1:4000".parse().unwrap()
-  }
-
-  /// An operation that only reports success: `make` must submit what
-  /// `submits` accepts, and turn a result into `Ok(())` or its OS error.
-  fn reports_status<M>(make: impl Fn() -> M, submits: impl Fn(&Op) -> bool)
-  where
-    M: OpModel<Item = io::Result<()>> + 'static,
-  {
-    for (op, item) in run(&make, 0) {
-      assert!(submits(&op), "unexpected submission: {op:?}");
-      item.unwrap();
-    }
-    for (_, item) in run(&make, EIO) {
-      assert_eq!(item.unwrap_err().raw_os_error(), Some(5));
-    }
+    lio.block_on(api::nop()).unwrap().unwrap();
+    lio.block_on(api::bind(&fd, addr)).unwrap().unwrap();
+    lio.block_on(api::connect(&fd, addr)).unwrap().unwrap();
+    lio.block_on(api::listen(&fd, 8)).unwrap().unwrap();
+    lio.block_on(api::shutdown(&fd, ShutdownHow::Write)).unwrap().unwrap();
+    lio.block_on(api::fsync(&fd)).unwrap().unwrap();
+    lio.block_on(api::fdatasync(&fd)).unwrap().unwrap();
+    lio.block_on(api::ftruncate(&fd, 64)).unwrap().unwrap();
+    lio
+      .block_on(api::mkdirat(&cwd, "dir", FileMode::empty()))
+      .unwrap()
+      .unwrap();
+    lio.block_on(api::unlinkat(&cwd, "f", UnlinkKind::File)).unwrap().unwrap();
+    lio.block_on(api::renameat(&cwd, "a", &cwd, "b")).unwrap().unwrap();
+    lio
+      .block_on(api::linkat(&cwd, "a", &cwd, "b", LinkKind::Soft))
+      .unwrap()
+      .unwrap();
+    lio.block_on(api::fstat(&fd)).unwrap().unwrap();
+    lio.block_on(api::statat(&cwd, "a", true)).unwrap().unwrap();
+    lio.block_on(api::readdir(&fd, ReadDirBuf::default())).unwrap().unwrap();
+    let (rl_res, rl_buf) = lio
+      .block_on(api::readlinkat(&cwd, "lnk", Vec::<u8>::with_capacity(8)))
+      .unwrap();
+    assert_eq!(rl_res.unwrap(), 3);
+    assert_eq!(rl_buf, [POISON; 3]);
+    let (cwd_res, cwd_buf) =
+      lio.block_on(api::getcwd(Vec::<u8>::with_capacity(8))).unwrap();
+    assert_eq!(cwd_res.unwrap(), 3);
+    assert_eq!(cwd_buf.len(), 3);
+    let pid =
+      lio.block_on(api::spawn("/bin/true", ["true"], None)).unwrap().unwrap();
+    assert_eq!(pid.as_raw(), 3);
   }
 
   #[test]
-  fn operations_that_report_status_submit_their_op() {
-    reports_status(Nop::new, |op| matches!(op, Op::Nop));
-    reports_status(
-      || Connect::new(desc(), socket_addr_into_buf(addr())),
-      |op| matches!(op, Op::Connect { addr: to, .. } if socket_addr_from_buf(to).ok() == Some(addr())),
-    );
-    reports_status(
-      || Bind::new(desc(), socket_addr_into_buf(addr())),
-      |op| matches!(op, Op::Bind { addr: at, .. } if socket_addr_from_buf(at).ok() == Some(addr())),
-    );
-    reports_status(
-      || Listen::new(desc(), 7),
-      |op| matches!(op, Op::Listen { backlog: 7, .. }),
-    );
-    reports_status(
-      || Shutdown::new(desc(), ShutdownHow::Write),
-      |op| matches!(op, Op::Shutdown { how: ShutdownHow::Write, .. }),
-    );
-    reports_status(
-      || Fsync::new(desc(), false),
-      |op| matches!(op, Op::Fsync { data_only: false, .. }),
-    );
-    reports_status(
-      || Fsync::new(desc(), true),
-      |op| matches!(op, Op::Fsync { data_only: true, .. }),
-    );
-    reports_status(
-      || Ftruncate::new(desc(), 128),
-      |op| matches!(op, Op::Ftruncate { len: 128, .. }),
-    );
-    reports_status(
-      || UnlinkAt::new(file(), path("gone"), UnlinkKind::File),
-      |op| matches!(op, Op::UnlinkAt { path, kind: UnlinkKind::File, .. } if path.as_bytes() == b"gone"),
-    );
-    reports_status(
-      || RenameAt::new(file(), path("old"), file(), path("new")),
-      |op| matches!(op, Op::RenameAt { old_path, new_path, .. } if old_path.as_bytes() == b"old" && new_path.as_bytes() == b"new"),
-    );
-    reports_status(
-      || MkdirAt::new(file(), path("dir"), FileMode::empty()),
-      |op| matches!(op, Op::MkdirAt { path, .. } if path.as_bytes() == b"dir"),
-    );
-    reports_status(
-      || LinkAt::new(file(), path("from"), file(), path("to"), LinkKind::Soft),
-      |op| matches!(op, Op::LinkAt { kind: LinkKind::Soft, source_path, new_path, .. } if source_path.as_bytes() == b"from" && new_path.as_bytes() == b"to"),
-    );
+  fn vectored_rw_and_invalid_offsets_or_timestamps_or_nul_paths() {
+    let backend = ScriptedBackend::auto(Ok(5));
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8).unwrap();
+    let fd = Handle::stdin();
+
+    let bufs = (Vec::<u8>::with_capacity(3), Vec::<u8>::with_capacity(4));
+    let (res, (b0, b1)) = lio.block_on(api::read(&fd, bufs)).unwrap();
+    assert_eq!(res.unwrap(), 5);
+    assert_eq!((b0.len(), b1.len()), (3, 2));
+
+    let (bad_r, rbuf) = lio
+      .block_on(api::read_at(&fd, Vec::<u8>::with_capacity(4), u64::MAX))
+      .unwrap();
+    assert_eq!(bad_r.unwrap_err().reason(), Some(Reason::OffsetOverflow));
+    assert_eq!(rbuf.capacity(), 4);
+
+    let bad_trunc = lio.block_on(api::ftruncate(&fd, u64::MAX)).unwrap();
+    assert_eq!(bad_trunc.unwrap_err().reason(), Some(Reason::OffsetOverflow));
+
+    let bad_time =
+      FileTimeUpdate::At(FileTime { secs: 0, nanos: 1_000_000_000 });
+    let t_err = lio
+      .block_on(api::futimens(&fd, bad_time, FileTimeUpdate::Omit))
+      .unwrap()
+      .unwrap_err();
+    assert_eq!(t_err.reason(), Some(Reason::InvalidTimestamp));
+
+    let nul_err = lio
+      .block_on(api::statat(&DirHandle::cwd(), "bad\0path", true))
+      .unwrap()
+      .unwrap_err();
+    assert_eq!(nul_err.reason(), Some(Reason::InteriorNul));
   }
 
   #[test]
-  fn set_times_submits_fd_and_path_targets() {
-    reports_status(
-      || {
-        SetTimes::new(
-          SetTimesTarget::Fd { fd: file() },
-          FileTimeUpdate::Now,
-          FileTimeUpdate::Omit,
-        )
-      },
-      |op| {
-        matches!(
-          op,
-          Op::SetTimes {
-            target: SetTimesTarget::Fd { .. },
-            accessed: FileTimeUpdate::Now,
-            modified: FileTimeUpdate::Omit,
-          }
-        )
-      },
-    );
-    reports_status(
-      || {
-        SetTimes::new(
-          SetTimesTarget::Path {
-            dir_fd: file(),
-            path: path("t"),
-            follow_symlinks: false,
-          },
-          FileTimeUpdate::At(crate::backend::op::FileTime {
-            secs: 42,
-            nanos: 123,
-          }),
-          FileTimeUpdate::Now,
-        )
-      },
-      |op| {
-        matches!(
-          op,
-          Op::SetTimes {
-            target: SetTimesTarget::Path { path, follow_symlinks: false, .. },
-            accessed: FileTimeUpdate::At(crate::backend::op::FileTime {
-              secs: 42,
-              nanos: 123,
-            }),
-            modified: FileTimeUpdate::Now,
-          } if path.as_bytes() == b"t"
-        )
-      },
-    );
-  }
-
-  #[test]
-  fn socket_and_openat_own_the_resource_they_create() {
-    let socket =
-      || Socket::new(SockDomain::IPV4, SockType::STREAM, SockProto::TCP);
-    for (op, item) in run(socket, 9) {
-      assert!(matches!(op, Op::Socket { .. }));
-      item.unwrap();
-    }
-    for (_, item) in run(socket, EIO) {
-      assert_eq!(item.unwrap_err().raw_os_error(), Some(5));
-    }
-
-    let open =
-      || OpenAt::new(file(), path("f"), OpenFlags::READ, FileMode::empty());
-    for (op, item) in run(open, 9) {
-      assert!(matches!(op, Op::OpenAt { path, .. } if path.as_bytes() == b"f"));
-      item.unwrap();
-    }
-    for (_, item) in run(open, EIO) {
-      assert_eq!(item.unwrap_err().raw_os_error(), Some(5));
-    }
-  }
-
-  #[test]
-  fn read_returns_the_buffer_with_only_the_written_bytes() {
-    let read = || Read::new(desc(), Vec::<u8>::with_capacity(8), Some(40));
-    for (op, (result, buf)) in run(read, 3) {
-      assert!(matches!(op, Op::Read { iov_count: 1, offset: Some(40), .. }));
-      assert_eq!(result.unwrap(), 3);
-      assert_eq!(buf, [POISON; 3]);
-    }
-    for (_, (result, buf)) in run(read, EIO) {
-      assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
-      assert!(buf.is_empty());
-    }
-  }
-
-  #[test]
-  fn read_fills_several_regions_in_order() {
-    let read = || {
-      let bufs = (Vec::<u8>::with_capacity(4), Vec::<u8>::with_capacity(4));
-      Read::new(desc(), bufs, None)
+  fn accept_multi_rearms_on_cancelled_and_falls_back_when_unsupported() {
+    let caps = Caps {
+      flags: CapFlags::ACCEPT_MULTI | CapFlags::FIXED_FILES,
+      fixed_files: 4,
+      ..Caps::NONE
     };
-    for (op, (result, (first, second))) in run(read, 6) {
-      assert!(matches!(op, Op::Read { iov_count: 2, offset: None, .. }));
-      assert_eq!(result.unwrap(), 6);
-      assert_eq!((first.len(), second.len()), (4, 2));
-    }
-  }
-
-  #[test]
-  fn an_offset_the_os_cannot_take_submits_nothing_and_fails() {
-    let past = Some(u64::MAX);
-    for (op, (result, buf)) in
-      run(|| Read::new(desc(), Vec::<u8>::with_capacity(8), past), 0)
-    {
-      assert!(matches!(op, Op::Nop), "no read was submitted");
-      assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-      assert!(buf.is_empty());
-    }
-    for (op, (result, buf)) in run(|| Write::new(desc(), vec![1u8; 4], past), 0)
-    {
-      assert!(matches!(op, Op::Nop), "no write was submitted");
-      assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-      assert_eq!(buf, [1; 4]);
-    }
-    for (op, result) in run(|| Ftruncate::new(desc(), u64::MAX), 0) {
-      assert!(matches!(op, Op::Nop), "no ftruncate was submitted");
-      assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    }
-    let bad_time = FileTimeUpdate::At(crate::backend::op::FileTime {
-      secs: 0,
-      nanos: 1_000_000_000,
-    });
-    for (op, result) in run(
-      || {
-        SetTimes::new(
-          SetTimesTarget::Fd { fd: file() },
-          bad_time,
-          FileTimeUpdate::Omit,
-        )
-      },
-      0,
-    ) {
-      assert!(matches!(op, Op::Nop), "no set_times was submitted");
-      assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    }
-    for (op, result) in run(
-      || {
-        SetTimes::new(
-          SetTimesTarget::Fd { fd: file() },
-          FileTimeUpdate::Omit,
-          bad_time,
-        )
-      },
-      0,
-    ) {
-      assert!(matches!(op, Op::Nop), "no set_times was submitted");
-      assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    }
-  }
-
-  #[test]
-  fn write_returns_the_count_and_the_buffer() {
-    let write = || Write::new(desc(), vec![1u8; 4], Some(2));
-    for (op, (result, buf)) in run(write, 3) {
-      assert!(matches!(op, Op::Write { iov_count: 1, offset: Some(2), .. }));
-      assert_eq!(result.unwrap(), 3);
-      assert_eq!(buf, [1; 4]);
-    }
-    for (_, (result, buf)) in run(write, EIO) {
-      assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
-      assert_eq!(buf, [1; 4]);
-    }
-    let two = || Write::new(desc(), (vec![1u8; 2], vec![2u8; 2]), None);
-    for (op, (result, _)) in run(two, 4) {
-      assert!(matches!(op, Op::Write { iov_count: 2, .. }));
-      assert_eq!(result.unwrap(), 4);
-    }
-  }
-
-  #[test]
-  fn recv_returns_the_buffer_with_only_the_received_bytes() {
-    let recv =
-      || Recv::new(desc(), Vec::<u8>::with_capacity(8), RecvFlags::PEEK);
-    for (op, (result, buf)) in run(recv, 3) {
-      let Op::Recv { msg, flags, .. } = op else {
-        panic!("recv must submit a recv");
-      };
-      assert_eq!(msg.buf_count.get(), 1);
-      assert_eq!(flags, RecvFlags::PEEK);
-      assert_eq!(result.unwrap(), 3);
-      assert_eq!(buf, [POISON; 3]);
-    }
-    for (_, (result, buf)) in run(recv, EIO) {
-      assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
-      assert!(buf.is_empty());
-    }
-  }
-
-  #[test]
-  fn recv_from_reports_no_sender_when_none_was_written() {
-    let recv =
-      || RecvFrom::new(desc(), Vec::<u8>::with_capacity(8), RecvFlags::empty());
-    for (op, (result, buf, from)) in run(recv, 2) {
-      assert!(matches!(op, Op::Recv { .. }));
-      assert_eq!(result.unwrap(), 2);
-      assert_eq!(buf.len(), 2);
-      assert_eq!(from, None, "the scripted backend writes no address");
-    }
-    for (_, (result, _, from)) in run(recv, EIO) {
-      assert!(result.is_err());
-      assert_eq!(from, None);
-    }
-  }
-
-  #[test]
-  fn send_returns_the_count_and_the_buffer() {
-    let send =
-      || Send::new(desc(), b"hello".to_vec(), Some(addr()), SendFlags::OOB);
-    for (op, (result, buf)) in run(send, 5) {
-      let Op::Send { msg, flags, .. } = op else {
-        panic!("send must submit a send");
-      };
-      assert_eq!(msg.buf_count.get(), 1);
-      assert_eq!(flags, SendFlags::OOB);
-      assert_eq!(result.unwrap(), 5);
-      assert_eq!(buf, b"hello");
-    }
-    for (_, (result, buf)) in run(send, EIO) {
-      assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
-      assert_eq!(buf, b"hello");
-    }
-  }
-
-  #[test]
-  fn empty_buffer_collections_submit_one_empty_region() {
-    let send =
-      || Send::new(desc(), Vec::<Vec<u8>>::new(), None, SendFlags::empty());
-    for (op, _) in run(send, 0) {
-      let Op::Send { msg, .. } = op else { panic!("send must submit a send") };
-      assert_eq!(msg.buf_count.get(), 1);
-    }
-    let recv = || Recv::new(desc(), Vec::<Vec<u8>>::new(), RecvFlags::empty());
-    for (op, (result, bufs)) in run(recv, 0) {
-      let Op::Recv { msg, .. } = op else { panic!("recv must submit a recv") };
-      assert_eq!(msg.buf_count.get(), 1);
-      assert_eq!(result.unwrap(), 0);
-      assert!(bufs.is_empty());
-    }
-  }
-
-  #[test]
-  fn accept_reads_the_peer_address_for_its_family() {
-    // The scripted backend writes no address, which is what an unnamed UNIX
-    // peer looks like and what no IP peer does.
-    for (op, item) in run(|| AcceptUnix::new(desc()), 9) {
-      assert!(matches!(op, Op::Accept { .. }));
-      let (_socket, peer) = item.unwrap();
-      assert!(peer.is_unnamed());
-    }
-    for (op, item) in run(|| Accept::new(desc()), 9) {
-      assert!(matches!(op, Op::Accept { .. }));
-      assert_eq!(item.unwrap_err().kind(), io::ErrorKind::Unsupported);
-    }
-    for (_, item) in run(|| Accept::new(desc()), EIO) {
-      assert_eq!(item.unwrap_err().raw_os_error(), Some(5));
-    }
-  }
-
-  #[test]
-  fn unix_addresses_are_read_from_their_buffer() {
-    let mut buf = SocketAddrBuf::unspecified();
-    assert!(UnixAddr::from_buf(&buf).unwrap().is_unnamed());
-
-    buf.family = SocketAddrFamily::Unix;
-    buf.unix_path[..4].copy_from_slice(b"sock");
-    buf.unix_path_len = 4;
-    let named = UnixAddr::from_buf(&buf).unwrap();
-    assert_eq!(named.as_pathname(), Some(Path::new("sock")));
-    assert!(!named.is_unnamed());
-
-    buf.unix_path_len = 0;
-    assert!(UnixAddr::from_buf(&buf).unwrap().is_unnamed());
-
-    let ip = socket_addr_into_buf(addr());
-    let err = UnixAddr::from_buf(&ip).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-  }
-
-  #[test]
-  fn stat_looks_at_a_path_or_a_file() {
-    let by_path = || {
-      Stat::new(StatOf::Path {
-        dir: file(),
-        path: path("f"),
-        follow_symlinks: true,
-      })
-    };
-    for (op, item) in run(by_path, 0) {
-      assert!(matches!(
-        op,
-        Op::Stat { target: StatTarget::Path { path, follow_symlinks: true, .. }, .. } if path.as_bytes() == b"f"
-      ));
-      item.unwrap();
-    }
-    for (op, item) in run(|| Stat::new(StatOf::File(file())), EIO) {
-      assert!(matches!(op, Op::Stat { target: StatTarget::Fd { .. }, .. }));
-      assert_eq!(item.unwrap_err().raw_os_error(), Some(5));
-    }
-    for (op, item) in run(|| Stat::new(StatOf::InvalidPath), 0) {
-      assert!(matches!(op, Op::Nop), "no stat was submitted");
-      assert_eq!(item.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    }
-  }
-
-  #[test]
-  fn read_dir_returns_its_buffer() {
-    let read_dir = || ReadDir::new(file(), ReadDirBuf::default());
-    for (op, item) in run(read_dir, 0) {
-      assert!(matches!(op, Op::ReadDir { .. }));
-      item.unwrap();
-    }
-    for (_, item) in run(read_dir, EIO) {
-      assert_eq!(item.unwrap_err().raw_os_error(), Some(5));
-    }
-  }
-
-  #[test]
-  fn readlinkat_returns_the_buffer_with_only_the_written_bytes() {
-    let readlink =
-      || ReadlinkAt::new(file(), path("link"), Vec::<u8>::with_capacity(8));
-    for (op, (result, buf)) in run(readlink, 3) {
-      assert!(
-        matches!(op, Op::ReadlinkAt { path, buf_len: 8, .. } if path.as_bytes() == b"link")
-      );
-      assert_eq!(result.unwrap(), 3);
-      assert_eq!(buf, [POISON; 3]);
-    }
-    for (_, (result, buf)) in run(readlink, EIO) {
-      assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
-      assert!(buf.is_empty());
-    }
-  }
-
-  #[test]
-  fn getcwd_copies_the_directory_into_the_buffer() {
-    let getcwd = || GetCwd::new(Vec::<u8>::with_capacity(8));
-    // The scripted backend writes no directory: an empty one fits.
-    for (op, (result, buf)) in run(getcwd, 0) {
-      assert!(matches!(op, Op::GetCwd { .. }));
-      assert_eq!(result.unwrap(), 0);
-      assert!(buf.is_empty());
-    }
-    for (_, (result, _)) in run(getcwd, EIO) {
-      assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
-    }
-  }
-
-  #[test]
-  fn spawn_reports_the_process_it_started() {
-    let spawn =
-      || Spawn::new(path("/bin/true"), vec![path("true")], Some(vec![]));
-    for (op, item) in run(spawn, 1234) {
-      let Op::Spawn { spec } = op else { panic!("spawn must submit a spawn") };
-      assert_eq!(spec.program.as_bytes(), b"/bin/true");
-      assert_eq!(spec.args, [path("true")]);
-      assert_eq!(spec.env, Some(vec![]));
-      assert_eq!(item.unwrap().as_raw(), 1234);
-    }
-    for (_, item) in run(spawn, EIO) {
-      assert_eq!(item.unwrap_err().raw_os_error(), Some(5));
-    }
-  }
-
-  #[test]
-  fn sleep_and_interval_wait_on_the_driver_s_clock() {
-    let backend = ScriptedBackend::new();
-    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 2).unwrap();
-    crate::time::pause(&lio);
-    let ticks = Rc::new(RefCell::new(Vec::new()));
-
-    for polled in [false, true] {
-      let sink = Rc::clone(&ticks);
-      let sleep = Sleep::new(Duration::from_millis(5));
-      if polled {
-        let _task =
-          model::spawn(&lio, sleep, move |tick| sink.borrow_mut().push(tick));
-      } else {
-        Io::from_op(sleep)
-          .with_lio(&lio)
-          .when_done(move |tick| sink.borrow_mut().push(tick));
-      }
-    }
-    lio.try_run().unwrap();
-    assert!(ticks.borrow().is_empty(), "no time has passed");
-    assert!(backend.pushed().is_empty(), "a sleep is not backend work");
-    lio.advance_time_by_ticks(10);
-    lio.try_run().unwrap();
-    assert_eq!(ticks.borrow().len(), 2);
-
-    let sink = Rc::clone(&ticks);
-    let interval = Interval::new(Duration::from_millis(5));
-    assert_eq!(interval.period(), Duration::from_millis(5));
-    let task = model::spawn_stream(&lio, interval, move |tick| {
-      sink.borrow_mut().push(tick)
-    });
-    for _ in 0..3 {
-      lio.advance_time_by_ticks(10);
-      lio.try_run().unwrap();
-    }
-    assert_eq!(ticks.borrow().len(), 5, "one tick per period");
-    task.cancel();
-    lio.advance_time_by_ticks(10);
-    lio.try_run().unwrap();
-    assert_eq!(ticks.borrow().len(), 5, "a cancelled interval stops");
-    assert!(ticks.borrow().iter().all(|tick| tick.is_ok()));
-    assert!(!lio.is_full());
-  }
-
-  #[derive(Default)]
-  struct MockAcceptState {
-    multishot: bool,
-    started: usize,
-    in_flight: Vec<crate::backend::OpKey>,
-    events: VecDeque<(isize, bool, bool)>,
-    closed_slots: Vec<u32>,
-  }
-
-  #[derive(Clone)]
-  struct MockAcceptBackend(Rc<RefCell<MockAcceptState>>);
-
-  impl MockAcceptBackend {
-    fn new(multishot: bool) -> Self {
-      Self(Rc::new(RefCell::new(MockAcceptState {
-        multishot,
-        ..Default::default()
-      })))
-    }
-
-    fn push_event(&self, result: isize, more: bool, cancelled: bool) {
-      self.0.borrow_mut().events.push_back((result, more, cancelled));
-    }
-
-    fn started(&self) -> usize {
-      self.0.borrow().started
-    }
-  }
-
-  impl crate::backend::IoBackend for MockAcceptBackend {
-    fn init(&mut self, _cap: usize) -> io::Result<()> {
-      Ok(())
-    }
-
-    fn resource_close(&self) -> crate::api::resource::ResourceClose {
-      crate::api::resource::ResourceClose::noop()
-    }
-
-    fn start(
-      &mut self,
-      queued: crate::backend::Queued<'_>,
-      _step_arena: &mut crate::alloc::Arena,
-      _done: &mut crate::backend::Done<'_>,
-    ) -> crate::backend::Started {
-      let (started, key, _) = queued.begin();
-      let mut state = self.0.borrow_mut();
-      state.started += 1;
-      state.in_flight.push(key);
-      started
-    }
-
-    fn cancel(
-      &mut self,
-      key: crate::backend::OpKey,
-      done: &mut crate::backend::Done<'_>,
-    ) {
-      let mut state = self.0.borrow_mut();
-      if let Some(pos) = state.in_flight.iter().position(|&k| k == key) {
-        state.in_flight.remove(pos);
-        // SAFETY: mock backend owns no user memory.
-        unsafe { done.cancelled(key, -125) };
-      }
-    }
-
-    fn wait(
-      &mut self,
-      _timeout: Option<Duration>,
-      done: &mut crate::backend::Done<'_>,
-    ) -> io::Result<()> {
-      let mut state = self.0.borrow_mut();
-      while let Some((result, more, cancelled)) = state.events.pop_front() {
-        let Some(&key) = state.in_flight.first() else {
-          state.events.push_front((result, more, cancelled));
-          break;
-        };
-        if more {
-          // SAFETY: mock backend owns no user memory.
-          unsafe { done.more(key, result) };
-        } else {
-          state.in_flight.remove(0);
-          // SAFETY: mock backend owns no user memory.
-          unsafe {
-            if cancelled {
-              done.cancelled(key, result);
-            } else {
-              done.complete(key, result);
-            }
-          }
-        }
-      }
-      Ok(())
-    }
-
-    fn supports_multishot_accept(&self) -> bool {
-      self.0.borrow().multishot
-    }
-
-    fn close_fixed_slot(&mut self, slot: u32) {
-      self.0.borrow_mut().closed_slots.push(slot);
-    }
-  }
-
-  #[test]
-  fn accept_multi_direct_rearms_silently_on_cancelled_terminal_cqe() {
-    let backend = MockAcceptBackend::new(true);
-    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
+    let backend = ScriptedBackend::new().with_caps(caps);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8).unwrap();
     let seen = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&seen);
-
-    let stream = AcceptMultiDirect::new(
-      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+    let sink = seen.clone();
+    let task = api::accept_multi(&Handle::stdin())
+      .with_lio(&lio)
+      .for_each(move |item| sink.borrow_mut().push(item));
+    assert_eq!(backend.in_flight().len(), 1);
+    let id0 = backend.in_flight()[0];
+    backend.complete_with_flags(id0, Ok(2), CqeFlags::MORE, 0);
+    backend.complete_with_flags(
+      id0,
+      Err(Error::cancelled()),
+      CqeFlags::empty(),
+      0,
     );
-    let task = model::spawn_stream(&lio, stream, move |item| {
-      sink.borrow_mut().push(item);
-    });
-    assert_eq!(backend.started(), 1);
-
-    backend.push_event(10, true, false);
-    backend.push_event(-125, false, true);
     lio.try_run().unwrap();
-
-    assert_eq!(backend.started(), 2);
     assert_eq!(seen.borrow().len(), 1);
-    assert!(seen.borrow()[0].is_ok());
+    assert!(seen.borrow()[0].as_ref().unwrap().is_fixed());
+    assert_eq!(backend.in_flight().len(), 1);
 
-    backend.push_event(11, false, false);
+    let id1 = backend.in_flight()[0];
+    backend.complete_err(id1, Error::from_os(ErrorKind::Other, 5));
     lio.try_run().unwrap();
-
-    assert_eq!(backend.started(), 3);
     assert_eq!(seen.borrow().len(), 2);
-    assert!(seen.borrow()[1].is_ok());
+    assert!(seen.borrow()[1].is_err());
+    seen.borrow_mut().clear();
+    assert!(!task.cancel());
 
-    task.cancel();
-    lio.try_run().unwrap();
+    let fb_backend = ScriptedBackend::new();
+    let fb_lio =
+      Lio::new_with_backend(Checked::new(fb_backend.clone()), 4).unwrap();
+    let fb_seen = Rc::new(RefCell::new(Vec::new()));
+    let fb_sink = fb_seen.clone();
+    let _t = api::accept_multi(&Handle::stdin())
+      .with_lio(&fb_lio)
+      .for_each(move |item| fb_sink.borrow_mut().push(item));
+    fb_backend.complete_err(OpId(0), Error::from_os(ErrorKind::Other, 5));
+    fb_lio.try_run().unwrap();
+    assert_eq!(fb_seen.borrow().len(), 1);
+    assert!(fb_seen.borrow()[0].is_err());
   }
 
   #[test]
-  fn accept_multi_direct_ends_stream_on_real_terminal_error() {
-    let backend = MockAcceptBackend::new(true);
-    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
-    let seen = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&seen);
-
-    let stream = AcceptMultiDirect::new(
-      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+  fn unix_addr_decodes_unnamed_named_and_rejects_ip() {
+    assert!(UnixAddr::from_net_addr(None).unwrap().is_unnamed());
+    assert!(
+      UnixAddr::from_net_addr(Some(NetAddr::unix(b"\0abstract").unwrap()))
+        .unwrap()
+        .is_unnamed()
     );
-    let _task = model::spawn_stream(&lio, stream, move |item| {
-      sink.borrow_mut().push(item);
-    });
-    assert_eq!(backend.started(), 1);
-
-    backend.push_event(10, true, false);
-    backend.push_event(EIO, false, false);
-    lio.try_run().unwrap();
-
-    assert_eq!(backend.started(), 1);
-    let results = seen.borrow();
-    assert_eq!(results.len(), 2);
-    assert!(results[0].is_ok());
-    assert_eq!(results[1].as_ref().unwrap_err().raw_os_error(), Some(5));
-    drop(results);
-
-    lio.try_run().unwrap();
-    assert_eq!(backend.started(), 1);
-  }
-
-  #[test]
-  fn accept_multi_direct_fallback_ends_stream_on_error() {
-    let backend = MockAcceptBackend::new(false);
-    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
-    let seen = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&seen);
-
-    let stream = AcceptMultiDirect::new(
-      crate::api::resource::AsDescriptor::to_descriptor(&file()),
+    let named =
+      UnixAddr::from_net_addr(Some(NetAddr::unix(b"/tmp/s.sock\0").unwrap()))
+        .unwrap();
+    assert_eq!(named.as_bytes(), Some(&b"/tmp/s.sock"[..]));
+    let ip: NetAddr = "127.0.0.1:80".parse::<SocketAddr>().unwrap().into();
+    assert_eq!(
+      UnixAddr::from_net_addr(Some(ip)).unwrap_err().kind(),
+      ErrorKind::Unsupported
     );
-    let _task = model::spawn_stream(&lio, stream, move |item| {
-      sink.borrow_mut().push(item);
-    });
-    assert_eq!(backend.started(), 1);
-
-    backend.push_event(EIO, false, false);
-    lio.try_run().unwrap();
-
-    assert_eq!(backend.started(), 1);
-    let results = seen.borrow();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].as_ref().unwrap_err().raw_os_error(), Some(5));
   }
 }

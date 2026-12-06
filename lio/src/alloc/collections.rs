@@ -5,12 +5,14 @@
 //! construction helpers and the two containers whose `_in` constructors are
 //! still unstable (`Rc` and `VecDeque`).
 
-use std::alloc::{AllocError, Allocator, Layout};
-use std::cell::Cell;
-use std::fmt;
-use std::mem::ManuallyDrop;
-use std::ops::Deref;
-use std::ptr::{self, NonNull};
+use alloc_crate::boxed::Box;
+use alloc_crate::vec::Vec;
+use core::alloc::{AllocError, Allocator, Layout};
+use core::cell::Cell;
+use core::fmt;
+use core::mem::ManuallyDrop;
+use core::ops::Deref;
+use core::ptr::{self, NonNull};
 
 use super::{AllocHandle, oom};
 
@@ -187,10 +189,10 @@ impl<T> AllocRc<T> {
     unsafe { (*this.ptr.as_ptr()).strong.get() }
   }
 
+  #[cfg(test)]
   #[inline]
   pub(crate) fn alloc_handle(this: &Self) -> AllocHandle {
-    // SAFETY: `this.ptr` points to a live `RcBox<T>` whose `alloc` field is
-    // immutable while any strong or weak handle exists.
+    // SAFETY: `this.ptr` points to a live `RcBox<T>`.
     unsafe { (*this.ptr.as_ptr()).alloc.clone() }
   }
 
@@ -206,6 +208,31 @@ impl<T> AllocRc<T> {
       weak.set(next);
     }
     AllocWeak { ptr: Some(this.ptr) }
+  }
+
+  pub(crate) fn try_unwrap(this: Self) -> Result<T, Self> {
+    if Self::strong_count(&this) != 1 {
+      return Err(this);
+    }
+    let ptr = this.ptr;
+    core::mem::forget(this);
+    // SAFETY: `strong == 1`, so `this` had exclusive ownership of `value`.
+    let value = unsafe {
+      (*ptr.as_ptr()).strong.set(0);
+      ManuallyDrop::take(&mut (*ptr.as_ptr()).value)
+    };
+    // SAFETY: releases the implicit strong->weak count; deallocates if 0.
+    let weak = unsafe {
+      let cell = &(*ptr.as_ptr()).weak;
+      let next = cell.get() - 1;
+      cell.set(next);
+      next
+    };
+    if weak == 0 {
+      // SAFETY: both strong and weak counts are now 0.
+      unsafe { dealloc_rc_box(ptr) };
+    }
+    Ok(value)
   }
 }
 
@@ -296,26 +323,22 @@ impl<T> AllocWeak<T> {
     Self { ptr: None }
   }
 
-  /// Returns a raw pointer to the inner value, or null for [`AllocWeak::new`].
+  #[cfg(test)]
   #[inline]
   pub(crate) fn as_ptr(&self) -> *const T {
     match self.ptr {
-      Some(ptr) => {
-        // SAFETY: `ptr` points to a live `RcBox<T>` while `weak >= 1`.
-        unsafe { (&raw const (*ptr.as_ptr()).value).cast::<T>() }
-      }
+      // SAFETY: `ptr` points to a live `RcBox<T>` allocation while `weak >= 1`.
+      Some(ptr) => unsafe { (&raw const (*ptr.as_ptr()).value).cast::<T>() },
       None => ptr::null(),
     }
   }
 
+  #[cfg(test)]
   #[inline]
   pub(crate) fn alloc_handle(&self) -> AllocHandle {
     match self.ptr {
-      Some(ptr) => {
-        // SAFETY: `ptr` points to a live `RcBox<T>` while `weak >= 1`, and its
-        // `alloc` field stays immutable until `dealloc_rc_box` runs at `weak == 0`.
-        unsafe { (*ptr.as_ptr()).alloc.clone() }
-      }
+      // SAFETY: `ptr` points to a live `RcBox<T>` allocation while `weak >= 1`.
+      Some(ptr) => unsafe { (*ptr.as_ptr()).alloc.clone() },
       None => AllocHandle::global(),
     }
   }
@@ -427,6 +450,7 @@ impl<T> AllocDeque<T> {
     Ok(Self { ptr: block.cast::<T>(), cap, head: 0, len: 0, alloc })
   }
 
+  #[cfg(test)]
   #[inline]
   pub(crate) fn len(&self) -> usize {
     self.len
@@ -529,6 +553,7 @@ impl<T> AllocDeque<T> {
 
   /// Appends all elements from `src` in bulk, leaving `src` empty while
   /// preserving its capacity.
+  #[cfg(test)]
   #[inline]
   pub(crate) fn extend_from_vec(&mut self, src: &mut Vec<T, AllocHandle>) {
     let count = src.len();
@@ -568,6 +593,7 @@ impl<T> AllocDeque<T> {
 
   /// Removes and returns the element at logical `index`, preserving the order
   /// of the remaining elements.
+  #[cfg(test)]
   pub(crate) fn remove(&mut self, index: usize) -> Option<T> {
     if index >= self.len {
       return None;
@@ -591,6 +617,7 @@ impl<T> AllocDeque<T> {
   }
 
   /// Retains only the elements specified by the predicate, preserving order.
+  #[cfg(test)]
   pub(crate) fn retain(&mut self, mut f: impl FnMut(&T) -> bool) {
     for _ in 0..self.len {
       let Some(item) = self.pop_front() else {
@@ -603,12 +630,14 @@ impl<T> AllocDeque<T> {
   }
 
   /// Iterates over elements from front to back.
+  #[cfg(test)]
   #[inline]
   pub(crate) fn iter(&self) -> DequeIter<'_, T> {
     DequeIter { deque: self, pos: 0 }
   }
 
   /// Drops all elements, resetting the deque to empty while keeping capacity.
+  #[cfg(test)]
   #[inline]
   pub(crate) fn clear(&mut self) {
     let old_head = self.head;
@@ -685,11 +714,13 @@ impl<T> Drop for AllocDeque<T> {
 }
 
 /// Front-to-back iterator over an [`AllocDeque`].
+#[cfg(test)]
 pub(crate) struct DequeIter<'a, T> {
   deque: &'a AllocDeque<T>,
   pos: usize,
 }
 
+#[cfg(test)]
 impl<'a, T> Iterator for DequeIter<'a, T> {
   type Item = &'a T;
 

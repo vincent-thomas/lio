@@ -94,7 +94,7 @@ impl Command for UniqCommand {
 
 fn emit_group(
   ctx: &AppContext,
-  stdout: &lio::api::resource::Resource,
+  stdout: &lio::Handle,
   mode: UniqMode,
   line: &str,
   count: usize,
@@ -115,10 +115,7 @@ fn emit_group(
   io_util::write_all(ctx.lio(), stdout, out)
 }
 
-fn open_input(
-  ctx: &AppContext,
-  path: Option<&str>,
-) -> io::Result<lio::api::resource::Resource> {
+fn open_input(ctx: &AppContext, path: Option<&str>) -> io::Result<lio::Handle> {
   match path {
     Some(path) => io_util::run(
       ctx.lio(),
@@ -129,21 +126,21 @@ fn open_input(
         lio::api::FileMode::empty(),
       )
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     ),
     None => Ok(ctx.stdin()),
   }
 }
 
 struct LineReader {
-  fd: lio::api::resource::Resource,
+  fd: lio::Handle,
   buf: Vec<u8>,
   pending: Vec<u8>,
   eof: bool,
 }
 
 impl LineReader {
-  fn new(fd: lio::api::resource::Resource) -> Self {
+  fn new(fd: lio::Handle) -> Self {
     Self { fd, buf: vec![0u8; 8192], pending: Vec::new(), eof: false }
   }
 
@@ -167,7 +164,7 @@ impl LineReader {
 
       let rx = api::read(&self.fd, std::mem::take(&mut self.buf))
         .with_lio(ctx.lio())
-        .send();
+        .send_local();
       let (result, returned_buf) = io_util::run(ctx.lio(), rx);
       self.buf = returned_buf;
       let n = result?;

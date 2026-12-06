@@ -1,4 +1,4 @@
-use super::common::{self, poll_recv};
+use super::common::{self, poll_local, poll_recv};
 use lio::api::ShutdownHow;
 use lio::{Lio, api};
 use std::net::SocketAddr;
@@ -33,11 +33,10 @@ fn test_shutdown_write() {
     api::connect(&client_sock, bound_addr).with_lio(&mut lio).send();
 
   // Accept connection on server
-  let mut accept_recv = api::accept(&server_sock).with_lio(&mut lio).send();
+  let accept_recv = api::accept(&server_sock).with_lio(&mut lio).send_local();
 
   poll_recv(&mut lio, &mut connect_recv).unwrap();
-  let (server_client_fd, _addr) =
-    poll_recv(&mut lio, &mut accept_recv).unwrap();
+  let (server_client_fd, _addr) = poll_local(&mut lio, &accept_recv).unwrap();
 
   // Shutdown write on client
   let mut shutdown_recv =
@@ -102,11 +101,10 @@ fn test_shutdown_read() {
     api::connect(&client_sock, bound_addr).with_lio(&mut lio).send();
 
   // Accept connection on server
-  let mut accept_recv = api::accept(&server_sock).with_lio(&mut lio).send();
+  let accept_recv = api::accept(&server_sock).with_lio(&mut lio).send_local();
 
   poll_recv(&mut lio, &mut connect_recv).unwrap();
-  let (server_client_fd, _addr) =
-    poll_recv(&mut lio, &mut accept_recv).unwrap();
+  let (server_client_fd, _addr) = poll_local(&mut lio, &accept_recv).unwrap();
 
   // Shutdown read on client
   let mut shutdown_recv =
@@ -161,11 +159,10 @@ fn test_shutdown_both() {
     api::connect(&client_sock, bound_addr).with_lio(&mut lio).send();
 
   // Accept connection on server
-  let mut accept_recv = api::accept(&server_sock).with_lio(&mut lio).send();
+  let accept_recv = api::accept(&server_sock).with_lio(&mut lio).send_local();
 
   poll_recv(&mut lio, &mut connect_recv).unwrap();
-  let (server_client_fd, _addr) =
-    poll_recv(&mut lio, &mut accept_recv).unwrap();
+  let (server_client_fd, _addr) = poll_local(&mut lio, &accept_recv).unwrap();
 
   // Shutdown both directions on client
   let mut shutdown_recv =
@@ -285,11 +282,10 @@ fn test_shutdown_twice() {
     api::connect(&client_sock, bound_addr).with_lio(&mut lio).send();
 
   // Accept connection on server
-  let mut accept_recv = api::accept(&server_sock).with_lio(&mut lio).send();
+  let accept_recv = api::accept(&server_sock).with_lio(&mut lio).send_local();
 
   poll_recv(&mut lio, &mut connect_recv).unwrap();
-  let (_server_client_fd, _addr) =
-    poll_recv(&mut lio, &mut accept_recv).unwrap();
+  let (_server_client_fd, _addr) = poll_local(&mut lio, &accept_recv).unwrap();
 
   // First shutdown
   let mut shutdown_recv =
@@ -338,11 +334,10 @@ fn test_shutdown_sequential_directions() {
     api::connect(&client_sock, bound_addr).with_lio(&mut lio).send();
 
   // Accept connection on server
-  let mut accept_recv = api::accept(&server_sock).with_lio(&mut lio).send();
+  let accept_recv = api::accept(&server_sock).with_lio(&mut lio).send_local();
 
   poll_recv(&mut lio, &mut connect_recv).unwrap();
-  let (server_client_fd, _addr) =
-    poll_recv(&mut lio, &mut accept_recv).unwrap();
+  let (server_client_fd, _addr) = poll_local(&mut lio, &accept_recv).unwrap();
 
   // Shutdown write first
   let mut shutdown_recv =
@@ -406,11 +401,10 @@ fn test_shutdown_before_data_sent() {
     api::connect(&client_sock, bound_addr).with_lio(&mut lio).send();
 
   // Accept connection on server
-  let mut accept_recv = api::accept(&server_sock).with_lio(&mut lio).send();
+  let accept_recv = api::accept(&server_sock).with_lio(&mut lio).send_local();
 
   poll_recv(&mut lio, &mut connect_recv).unwrap();
-  let (server_client_fd, _addr) =
-    poll_recv(&mut lio, &mut accept_recv).unwrap();
+  let (server_client_fd, _addr) = poll_local(&mut lio, &accept_recv).unwrap();
 
   // Shutdown immediately after connection, before any data transfer
   let mut shutdown_recv =
@@ -459,11 +453,11 @@ fn test_shutdown_ipv6() {
     api::connect(&client_sock, bound_addr).with_lio(&mut lio).send();
 
   // Accept connection on server
-  let mut accept_recv = api::accept(&server_sock).with_lio(&mut lio).send();
+  let accept_recv = api::accept(&server_sock).with_lio(&mut lio).send_local();
 
   poll_recv(&mut lio, &mut connect_recv).expect("Failed to connect IPv6");
   let (server_client_fd, _addr) =
-    poll_recv(&mut lio, &mut accept_recv).expect("Failed to accept IPv6");
+    poll_local(&mut lio, &accept_recv).expect("Failed to accept IPv6");
 
   // Shutdown write on IPv6 socket
   let mut shutdown_recv =
@@ -510,11 +504,11 @@ fn test_shutdown_concurrent() {
       api::connect(&client_sock, bound_addr).with_lio(&mut lio).send();
 
     // Accept connection
-    let mut accept_recv = api::accept(&server_sock).with_lio(&mut lio).send();
+    let accept_recv = api::accept(&server_sock).with_lio(&mut lio).send_local();
 
     poll_recv(&mut lio, &mut connect_recv).unwrap();
     let (_server_client_fd, _addr) =
-      poll_recv(&mut lio, &mut accept_recv).unwrap();
+      poll_local(&mut lio, &accept_recv).unwrap();
 
     // Shutdown
     let mut shutdown_recv =
@@ -556,11 +550,10 @@ fn test_shutdown_with_pending_data() {
     api::connect(&client_sock, bound_addr).with_lio(&mut lio).send();
 
   // Accept connection on server
-  let mut accept_recv = api::accept(&server_sock).with_lio(&mut lio).send();
+  let accept_recv = api::accept(&server_sock).with_lio(&mut lio).send_local();
 
   poll_recv(&mut lio, &mut connect_recv).unwrap();
-  let (server_client_fd, _addr) =
-    poll_recv(&mut lio, &mut accept_recv).unwrap();
+  let (server_client_fd, _addr) = poll_local(&mut lio, &accept_recv).unwrap();
 
   // Send some data from client
   let data = b"Data before shutdown".to_vec();

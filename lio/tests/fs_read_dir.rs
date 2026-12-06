@@ -4,7 +4,7 @@
 #[path = "common.rs"]
 mod common;
 
-use common::poll_recv;
+use common::poll_local;
 use lio::{
   Lio,
   fs::{self, ReadDir},
@@ -29,9 +29,9 @@ fn fs_read_dir_yields_entries_one_by_one() {
     std::fs::write(dir.join(format!("alpha_{idx}.txt")), b"a").unwrap();
   }
 
-  let mut open = fs::read_dir(&dir).with_lio(&lio).send();
+  let open = fs::read_dir(&dir).with_lio(&lio).send_local();
   let mut read_dir: ReadDir =
-    poll_recv(&mut lio, &mut open).expect("open read_dir");
+    poll_local(&mut lio, &open).expect("open read_dir");
 
   let mut names = BTreeSet::new();
   for entry in &mut read_dir {
@@ -67,9 +67,9 @@ fn fs_read_dir_returns_none_for_empty_directory() {
   ));
   std::fs::create_dir(&dir).unwrap();
 
-  let mut open = fs::read_dir(&dir).with_lio(&lio).send();
+  let open = fs::read_dir(&dir).with_lio(&lio).send_local();
   let mut read_dir: ReadDir =
-    poll_recv(&mut lio, &mut open).expect("open read_dir");
+    poll_local(&mut lio, &open).expect("open read_dir");
 
   assert!(read_dir.next().is_none());
 

@@ -71,7 +71,7 @@ impl Command for TrCommand {
     let mut last_output = None;
 
     loop {
-      let rx = api::read(&stdin, buf).with_lio(ctx.lio()).send();
+      let rx = api::read(&stdin, buf).with_lio(ctx.lio()).send_local();
       let (result, returned_buf) = io_util::run(ctx.lio(), rx);
       buf = returned_buf;
       let n = result?;

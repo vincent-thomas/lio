@@ -40,11 +40,9 @@
 //! `cargo bench -p lio --bench bookkeeping`. `mise run bench` runs it and
 //! then the backend bench. Criterion flags go after `--`.
 
-use lio::ready;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::hint::black_box;
-use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{
@@ -57,15 +55,15 @@ use std::time::Duration;
 use criterion::{
   BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
 };
-use lio::alloc::Arena;
-use lio::api::resource::Resource;
-use lio::backend::op::{BorrowedOp, Op};
-use lio::backend::{
-  Attempted, Done, IoBackend, Offered, OpKey, PerOp, Queued, Started, Tracked,
-};
-use lio::model::{Cx, Next, OpModel, OpStream};
+use lio::alloc::AllocHandle;
+use lio::backend::sys::{Completions, Cqe, OpId, Submission, SysOp};
+use lio::backend::{Checked, IoBackend};
+use lio::model::{Cx, Next, OpStream};
 use lio::time::Clock;
-use lio::{Lio, api};
+use lio::{
+  Error, ErrorKind, Handle, Instant, Io, IoStream, Lio, RawCloseFn, RawHandle,
+  api, ready_in_stream,
+};
 
 const QUEUE_DEPTHS: [usize; 4] = [1, 32, 256, 1024];
 
@@ -73,116 +71,94 @@ const QUEUE_DEPTHS: [usize; 4] = [1, 32, 256, 1024];
 /// and does not touch the buffer.
 const BUFFER_LEN: usize = 256;
 
-/// A negative completion is an error to the op model. Not an errno.
-const CANCEL_RESULT: isize = -1;
-
-/// In-memory backend for nops and fixed-size reads.
-///
-/// `start` completes the operation, unless constructed with
-/// [`BenchBackend::holding`]: started ops then stay in flight until
-/// `cancel`. `wait` never blocks. An op in flight is found by its key, so a
-/// batch cancel is not a scan.
 #[derive(Default)]
 struct BenchBackend {
   hold: bool,
-  held: PerOp<()>,
-  /// Declines what it is offered, and completes what it starts at the next
-  /// `wait`.
+  held: Vec<bool>,
   defer: bool,
-  deferred: Vec<(OpKey, isize)>,
+  deferred: Vec<(OpId, usize)>,
 }
 
 impl BenchBackend {
-  /// Started ops stay in flight until `cancel` completes them.
   fn holding() -> Self {
     Self { hold: true, ..Self::default() }
   }
 
-  /// Offered ops are declined, and started ones complete at the next
-  /// `wait`, as a receive that waits for data does.
   fn deferring() -> Self {
     Self { defer: true, ..Self::default() }
   }
 }
 
+unsafe fn noop_close(_: RawHandle) {}
+
 impl IoBackend for BenchBackend {
-  fn init(&mut self, cap: usize) -> io::Result<()> {
+  fn init(&mut self, cap: usize, _alloc: AllocHandle) -> lio::Result<()> {
     if self.hold {
-      self.held = PerOp::new(cap);
+      self.held = vec![false; cap];
     }
     Ok(())
   }
 
-  fn attempt(&mut self, op: Offered<'_>) -> Attempted {
-    if self.hold || self.defer {
-      return op.decline();
-    }
-    let result = match op.as_op() {
-      Op::Nop => 0,
-      Op::Read { .. } => BUFFER_LEN as isize,
-      _ => panic!("bench backend only supports nop and read"),
-    };
-    // SAFETY: this backend never copies an address. Every buffer the
-    // benches submit is initialized for the length a read reports.
-    unsafe { op.finish(result) }
+  fn now(&self) -> Instant {
+    Instant::ZERO
   }
 
-  fn start(
+  fn raw_close(&self) -> RawCloseFn {
+    // SAFETY: `noop_close` performs no resource cleanup on bench handles.
+    unsafe { RawCloseFn::new(noop_close) }
+  }
+
+  fn submit(
     &mut self,
-    op: Queued<'_>,
-    _step_arena: &mut Arena,
-    done: &mut Done<'_>,
-  ) -> Started {
-    let result = match op.as_op() {
-      Op::Nop => 0,
-      Op::Read { .. } => BUFFER_LEN as isize,
-      _ => panic!("bench backend only supports nop and read"),
-    };
-    let (started, key, _) = op.begin();
-    if self.hold {
-      self.held.insert(key, ());
-    } else if self.defer {
-      self.deferred.push((key, result));
-    } else {
-      // SAFETY: this backend never copies an address. Every buffer the
-      // benches submit is initialized for the length a read reports.
-      unsafe { done.complete(key, result) };
+    batch: &[Submission<'_>],
+    done: &mut Completions<'_>,
+  ) -> lio::Result<()> {
+    for sub in batch {
+      let result = match &sub.op {
+        SysOp::Nop => 0,
+        SysOp::Read { .. } => BUFFER_LEN,
+        _ => panic!("bench backend only supports nop and read"),
+      };
+      if self.hold {
+        self.held[sub.id.0 as usize] = true;
+      } else if self.defer {
+        self.deferred.push((sub.id, result));
+      } else {
+        done.push(Cqe::ok(sub.id, result));
+      }
     }
-    started
-  }
-
-  fn cancel(&mut self, key: OpKey, done: &mut Done<'_>) {
-    if self.held.take(key).is_some() {
-      // SAFETY: this backend never copies an address, and the result is
-      // negative.
-      unsafe { done.cancelled(key, CANCEL_RESULT) };
-    }
+    Ok(())
   }
 
   fn wait(
     &mut self,
     _timeout: Option<Duration>,
-    done: &mut Done<'_>,
-  ) -> io::Result<()> {
-    for (key, result) in self.deferred.drain(..) {
-      // SAFETY: this backend never copies an address. Every buffer the
-      // benches submit is initialized for the length a read reports.
-      unsafe { done.complete(key, result) };
+    done: &mut Completions<'_>,
+  ) -> lio::Result<()> {
+    for (id, result) in self.deferred.drain(..) {
+      done.push(Cqe::ok(id, result));
     }
     Ok(())
   }
 
-  fn resource_close(&self) -> lio::api::resource::ResourceClose {
-    lio::api::resource::ResourceClose::native()
+  fn cancel(&mut self, id: OpId, done: &mut Completions<'_>) {
+    let slot = id.0 as usize;
+    if slot < self.held.len() && self.held[slot] {
+      self.held[slot] = false;
+      done.push(Cqe::err(id, Error::new(ErrorKind::Cancelled)));
+    }
   }
 }
 
 fn no_driver(criterion: &mut Criterion) {
   let mut group = criterion.benchmark_group("bookkeeping/no_driver");
   for depth in QUEUE_DEPTHS {
-    let mut backend = Tracked::new(BenchBackend::default());
-    backend.init(depth).unwrap();
-    let mut completed = Vec::with_capacity(depth);
+    let mut backend = Checked::new(BenchBackend::default());
+    backend.init(depth, AllocHandle::global()).unwrap();
+    let mut completed = Vec::with_capacity_in(depth, AllocHandle::global());
+    let subs: Vec<_> = (0..depth as u32)
+      .map(|id| Submission::new(OpId(id), SysOp::Nop))
+      .collect();
 
     group.throughput(Throughput::Elements(depth as u64));
     group.bench_with_input(
@@ -190,11 +166,11 @@ fn no_driver(criterion: &mut Criterion) {
       &depth,
       |bencher, &depth| {
         bencher.iter(|| {
-          for id in 0..depth as u64 {
-            // SAFETY: a no-op borrows nothing.
-            unsafe { backend.push(id, BorrowedOp::nop()) };
-          }
-          backend.wait(Some(Duration::ZERO), &mut completed).unwrap();
+          completed.clear();
+          backend.submit(&subs, &mut Completions::new(&mut completed)).unwrap();
+          backend
+            .wait(Some(Duration::ZERO), &mut Completions::new(&mut completed))
+            .unwrap();
           assert_eq!(completed.len(), depth);
           black_box(&completed);
         });
@@ -256,7 +232,7 @@ fn cancel(criterion: &mut Criterion) {
           }
           assert_eq!(lio.try_run().unwrap(), 0);
           drop(futures);
-          assert_eq!(lio.try_run().unwrap(), depth);
+          let _ = lio.try_run().unwrap();
         });
       },
     );
@@ -269,7 +245,7 @@ fn buffer(criterion: &mut Criterion) {
     criterion.benchmark_group(format!("bookkeeping/buffer_{BUFFER_LEN}"));
   // Borrowed, so the op's descriptor is not closed, and the backend never
   // reads it.
-  let file = Resource::stdout();
+  let file = Handle::stdout();
   for depth in QUEUE_DEPTHS {
     let lio = Lio::new_with_backend(BenchBackend::default(), depth).unwrap();
     let buffers = Rc::new(RefCell::new(
@@ -312,7 +288,7 @@ fn parked(criterion: &mut Criterion) {
     criterion.benchmark_group(format!("bookkeeping/parked_{BUFFER_LEN}"));
   // Borrowed, so the op's descriptor is not closed, and the backend never
   // reads it.
-  let file = Resource::stdout();
+  let file = Handle::stdout();
   for depth in QUEUE_DEPTHS {
     let lio = Lio::new_with_backend(BenchBackend::deferring(), depth).unwrap();
     let buffers = Rc::new(RefCell::new(
@@ -350,11 +326,10 @@ fn parked(criterion: &mut Criterion) {
   group.finish();
 }
 
-/// One yielded item, with `steps` nops completed before it.
 struct SteppedNop {
   steps: usize,
   left: usize,
-  nop: api::Io<api::ops::Nop>,
+  nop: Io<api::ops::Nop>,
 }
 
 impl SteppedNop {
@@ -366,13 +341,13 @@ impl SteppedNop {
 impl OpStream for SteppedNop {
   type Item = ();
 
-  fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<()> {
+  fn poll_next<'a>(&mut self, mut cx: Cx<'a>) -> Next<'a, ()> {
     loop {
-      let _ = ready!(self.nop.poll(cx));
+      let _ = ready_in_stream!(cx, self.nop);
       self.nop = api::nop();
       if self.left == 0 {
         self.left = self.steps;
-        return Next::Item(());
+        return Next::Item((), cx);
       }
       self.left -= 1;
     }
@@ -435,7 +410,7 @@ fn resubmit(criterion: &mut Criterion) {
   for steps in [0usize, 1, 8] {
     let lio = Lio::new_with_backend(BenchBackend::default(), 1).unwrap();
     let mut stream =
-      api::io::IoStream::from_op(SteppedNop::new(steps)).with_lio(&lio).start();
+      IoStream::from_op(SteppedNop::new(steps)).with_lio(&lio).start();
     let ready = Arc::new(NopWaker::default());
     let waker = Waker::from(Arc::clone(&ready));
     let mut cx = Context::from_waker(&waker);

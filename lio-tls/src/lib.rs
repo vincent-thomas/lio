@@ -68,11 +68,8 @@ use std::net::SocketAddr;
 use std::ops::DerefMut;
 use std::sync::Arc;
 
-use lio::api::Io;
-use lio::api::resource::AsDescriptor;
-use lio::model::{Cx, OpModel, Step};
 use lio::net::TcpStream;
-use lio::ready;
+use lio::{AsHandle, Cx, Io, OpModel, Step, ready};
 use rustls::{
   ClientConfig, ClientConnection, ConnectionCommon, ServerConfig,
   ServerConnection, SideData,
@@ -82,7 +79,6 @@ pub mod ops;
 
 use ops::{ConnectHandshake, Handshake, Recv, Send};
 
-/// How many bytes one receive from the socket asks for.
 const RECV_SIZE: usize = 16 * 1024;
 
 /// A TLS connector for establishing client TLS connections.
@@ -119,7 +115,7 @@ impl TlsConnector {
     stream: TcpStream,
   ) -> Io<Handshake<ClientConnection>> {
     let conn = self.build_client_connection(domain);
-    Io::from_op(Handshake::new(conn.map(|conn| TlsStream::new(stream, conn))))
+    Io::new(Handshake::new(conn.map(|conn| TlsStream::new(stream, conn))))
   }
 
   /// Fails with [`io::ErrorKind::InvalidInput`] without I/O when `domain` is
@@ -129,10 +125,7 @@ impl TlsConnector {
     domain: &str,
     addr: SocketAddr,
   ) -> Io<ConnectHandshake> {
-    Io::from_op(ConnectHandshake::new(
-      addr,
-      self.build_client_connection(domain),
-    ))
+    Io::new(ConnectHandshake::new(addr, self.build_client_connection(domain)))
   }
 }
 
@@ -151,7 +144,7 @@ impl TlsAcceptor {
   pub fn accept(&self, stream: TcpStream) -> Io<Handshake<ServerConnection>> {
     let conn =
       ServerConnection::new(self.config.clone()).map_err(io::Error::other);
-    Io::from_op(Handshake::new(conn.map(|conn| TlsStream::new(stream, conn))))
+    Io::new(Handshake::new(conn.map(|conn| TlsStream::new(stream, conn))))
   }
 }
 
@@ -211,14 +204,14 @@ impl<C, D, T> TlsStream<C, T>
 where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
-  T: AsDescriptor + 'static,
+  T: AsHandle + 'static,
 {
   /// Sends all of `buf` as plaintext over the TLS session.
   ///
   /// The operation yields the number of bytes sent, `buf` and the stream.
   /// It is done once the encrypted bytes have been handed to the socket.
   pub fn send<B: AsRef<[u8]>>(self, buf: B) -> Io<Send<C, B, T>> {
-    Io::from_op(Send::new(self, buf))
+    Io::new(Send::new(self, buf))
   }
 
   /// Receives plaintext into `buf`, filling it from the start.
@@ -227,30 +220,29 @@ where
   /// stream. Zero bytes means the peer closed the session with a
   /// `close_notify` (or that `buf` is empty).
   pub fn recv<B: AsMut<[u8]>>(self, buf: B) -> Io<Recv<C, B, T>> {
-    Io::from_op(Recv::new(self, buf))
+    Io::new(Recv::new(self, buf))
   }
 }
 
-/// Lets `?`-style early returns work in a function that returns
-/// `Step<io::Result<_>>`.
 macro_rules! tri {
-  ($result:expr) => {
+  ($cx:ident, $result:expr) => {
     match $result {
       Ok(value) => value,
-      Err(err) => return Step::Done(Err(err)),
+      Err(err) => return Step::Done(Err(err), $cx),
     }
   };
 }
+
 pub(crate) fn process_tls_bytes<C, D>(
   conn: &mut C,
-  result: io::Result<usize>,
+  result: lio::Result<usize>,
   buf: &[u8],
 ) -> io::Result<()>
 where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
 {
-  let n = result?;
+  let n = result.map_err(io::Error::from)?;
   if n == 0 {
     return Err(io::Error::new(
       io::ErrorKind::UnexpectedEof,
@@ -267,10 +259,6 @@ where
   Ok(())
 }
 
-/// A stream and the socket operation it has in flight, if any.
-///
-/// Only the models in [`ops`] hold one. They are done only when no socket
-/// operation is in flight, so the stream they hand back is whole.
 struct Session<C, T = TcpStream> {
   stream: TlsStream<C, T>,
   sending: Option<Io<lio::api::ops::Send<Vec<u8>>>>,
@@ -281,7 +269,7 @@ impl<C, D, T> Session<C, T>
 where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
-  T: AsDescriptor + 'static,
+  T: AsHandle + 'static,
 {
   fn new(stream: TlsStream<C, T>) -> Self {
     Self { stream, sending: None, receiving: None }
@@ -296,18 +284,20 @@ where
     self.stream
   }
 
-  /// Sends everything rustls has to send.
-  fn poll_flush(&mut self, cx: &mut Cx<'_>) -> Step<io::Result<()>> {
+  fn poll_flush<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, io::Result<()>> {
     loop {
       if let Some(sending) = &mut self.sending {
-        let (result, mut chunk) = ready!(sending.poll(cx));
+        let (result, mut chunk) = ready!(cx, *sending);
         self.sending = None;
-        match tri!(result) {
+        match tri!(cx, result.map_err(io::Error::from)) {
           0 => {
-            return Step::Done(Err(io::Error::new(
-              io::ErrorKind::WriteZero,
-              "failed to write TLS bytes",
-            )));
+            return Step::Done(
+              Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write TLS bytes",
+              )),
+              cx,
+            );
           }
           n if n < chunk.len() => {
             chunk.drain(..n);
@@ -322,96 +312,128 @@ where
         }
       }
       if !self.stream.conn.wants_write() {
-        return Step::Done(Ok(()));
+        return Step::Done(Ok(()), cx);
       }
       let mut chunk = std::mem::take(&mut self.stream.send_buf);
       while self.stream.conn.wants_write() {
-        tri!(self.stream.conn.write_tls(&mut chunk));
+        tri!(cx, self.stream.conn.write_tls(&mut chunk));
       }
       self.sending = Some(lio::api::send(&self.stream.transport, chunk, None));
     }
   }
 
-  /// Receives once from the socket and hands what came to rustls.
-  fn poll_fill(&mut self, cx: &mut Cx<'_>) -> Step<io::Result<()>> {
+  fn poll_fill<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, io::Result<()>> {
     let receiving = self.receiving.get_or_insert_with(|| {
       let mut buf = std::mem::take(&mut self.stream.recv_buf);
       buf.clear();
       buf.reserve(RECV_SIZE);
       lio::api::recv(&self.stream.transport, buf, None)
     });
-    let (result, buf) = ready!(receiving.poll(cx));
+    let (result, buf) = ready!(cx, *receiving);
     self.receiving = None;
     let processed = process_tls_bytes(&mut self.stream.conn, result, &buf);
     self.stream.recv_buf = buf;
-    Step::Done(processed)
+    Step::Done(processed, cx)
   }
 
-  fn poll_handshake(&mut self, cx: &mut Cx<'_>) -> Step<io::Result<()>> {
+  fn poll_handshake<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, io::Result<()>> {
     loop {
-      tri!(ready!(self.poll_flush(cx)));
+      tri!(cx, ready!(cx, SessionFlush(self)));
       if !self.stream.conn.is_handshaking() {
-        return Step::Done(Ok(()));
+        return Step::Done(Ok(()), cx);
       }
       // With nothing left to send, rustls stops reading only once the
       // peer has closed the session.
       if !self.stream.conn.wants_read() {
-        return Step::Done(Err(io::Error::new(
-          io::ErrorKind::UnexpectedEof,
-          "peer closed the TLS session during the handshake",
-        )));
+        return Step::Done(
+          Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "peer closed the TLS session during the handshake",
+          )),
+          cx,
+        );
       }
-      tri!(ready!(self.poll_fill(cx)));
+      tri!(cx, ready!(cx, SessionFill(self)));
     }
   }
 
-  /// Sends `data[*written..]`, counting what rustls has taken in
-  /// `written`.
-  fn poll_send(
+  fn poll_send<'a>(
     &mut self,
-    cx: &mut Cx<'_>,
+    mut cx: Cx<'a>,
     data: &[u8],
     written: &mut usize,
-  ) -> Step<io::Result<usize>> {
+  ) -> Step<'a, io::Result<usize>> {
     loop {
-      tri!(ready!(self.poll_flush(cx)));
+      tri!(cx, ready!(cx, SessionFlush(self)));
       let Some(rest) = data.get(*written..).filter(|rest| !rest.is_empty())
       else {
-        return Step::Done(Ok(*written));
+        return Step::Done(Ok(*written), cx);
       };
-      // rustls takes as much as its send buffer allows, which after a
-      // flush is more than nothing.
-      match tri!(self.stream.conn.writer().write(rest)) {
+      match tri!(cx, self.stream.conn.writer().write(rest)) {
         0 => {
-          return Step::Done(Err(io::Error::new(
-            io::ErrorKind::WriteZero,
-            "rustls took no plaintext",
-          )));
+          return Step::Done(
+            Err(io::Error::new(
+              io::ErrorKind::WriteZero,
+              "rustls took no plaintext",
+            )),
+            cx,
+          );
         }
         n => *written += n,
       }
     }
   }
 
-  fn poll_recv(
+  fn poll_recv<'a>(
     &mut self,
-    cx: &mut Cx<'_>,
+    mut cx: Cx<'a>,
     buf: &mut [u8],
-  ) -> Step<io::Result<usize>> {
+  ) -> Step<'a, io::Result<usize>> {
     if buf.is_empty() {
-      return Step::Done(Ok(0));
+      return Step::Done(Ok(0), cx);
     }
     loop {
       if self.receiving.is_none() {
         match self.stream.conn.reader().read(buf) {
           Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-          done => return Step::Done(done),
+          done => return Step::Done(done, cx),
         }
-        // Whatever rustls has to say, a key update say, goes out first.
-        tri!(ready!(self.poll_flush(cx)));
+        tri!(cx, ready!(cx, SessionFlush(self)));
       }
-      tri!(ready!(self.poll_fill(cx)));
+      tri!(cx, ready!(cx, SessionFill(self)));
     }
+  }
+}
+
+struct SessionFlush<'s, C, T>(&'s mut Session<C, T>);
+
+impl<C, D, T> OpModel for SessionFlush<'_, C, T>
+where
+  C: DerefMut<Target = ConnectionCommon<D>>,
+  D: SideData,
+  T: AsHandle + 'static,
+{
+  type Item = io::Result<()>;
+
+  #[inline]
+  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
+    self.0.poll_flush(cx)
+  }
+}
+
+struct SessionFill<'s, C, T>(&'s mut Session<C, T>);
+
+impl<C, D, T> OpModel for SessionFill<'_, C, T>
+where
+  C: DerefMut<Target = ConnectionCommon<D>>,
+  D: SideData,
+  T: AsHandle + 'static,
+{
+  type Item = io::Result<()>;
+
+  #[inline]
+  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
+    self.0.poll_fill(cx)
   }
 }
 

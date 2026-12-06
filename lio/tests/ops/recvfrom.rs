@@ -4,15 +4,13 @@ use super::common::{
   TcpPair, as_tcp_stream, poll_recv, poll_until_recv, setup_tcp_pair,
   socket_resource,
 };
-use lio::Lio;
-use lio::api;
-use lio::api::resource::Resource;
+use lio::{Handle, Lio, api};
 use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc;
 
 struct UdpPair {
-  receiver: Resource,
+  receiver: Handle,
   sender: UdpSocket,
   sender_addr: SocketAddr,
 }
@@ -32,12 +30,12 @@ fn setup_udp_pair() -> UdpPair {
   UdpPair { receiver, sender, sender_addr }
 }
 
-fn send_all(fd: &Resource, data: &[u8]) {
+fn send_all(fd: &Handle, data: &[u8]) {
   as_tcp_stream(fd).write_all(data).expect("peer send failed");
 }
 
 #[cfg(unix)]
-fn setup_unix_dgram_pair() -> (Resource, Resource) {
+fn setup_unix_dgram_pair() -> (Handle, Handle) {
   use std::os::unix::net::UnixDatagram;
   let (a, b) = UnixDatagram::pair().expect("socketpair failed");
   (socket_resource(a), socket_resource(b))
@@ -55,7 +53,7 @@ fn basic() {
     api::recvfrom(&receiver, vec![0u8; 1024], None).with_lio(&mut lio).send();
 
   let (bytes_received, received_buf, from_addr): (
-    std::io::Result<usize>,
+    lio::Result<usize>,
     Vec<u8>,
     Option<SocketAddr>,
   ) = poll_recv(&mut lio, &mut receiver_op);
@@ -81,7 +79,7 @@ fn multiple() {
       .send_with(sender_recv);
 
     let (bytes_received, received_buf, from_addr): (
-      std::io::Result<usize>,
+      lio::Result<usize>,
       Vec<u8>,
       Option<SocketAddr>,
     ) = poll_until_recv(&mut lio, &receiver_recv);
@@ -107,7 +105,7 @@ fn partial_buffer() {
     .send_with(sender_recv);
 
   let (bytes_received, received_buf, from_addr): (
-    std::io::Result<usize>,
+    lio::Result<usize>,
     Vec<u8>,
     Option<SocketAddr>,
   ) = poll_until_recv(&mut lio, &receiver_recv);
@@ -132,7 +130,7 @@ fn with_flags() {
     .send_with(sender_recv);
 
   let (bytes_received, received_buf, from_addr): (
-    std::io::Result<usize>,
+    lio::Result<usize>,
     Vec<u8>,
     Option<SocketAddr>,
   ) = poll_until_recv(&mut lio, &receiver_recv);
@@ -157,7 +155,7 @@ fn tcp_stream() {
     .send();
 
   let (bytes_received, received_buf, from_addr): (
-    std::io::Result<usize>,
+    lio::Result<usize>,
     Vec<u8>,
     Option<SocketAddr>,
   ) = poll_recv(&mut lio, &mut receiver_op);
@@ -181,7 +179,7 @@ fn unix_dgram() {
     api::recvfrom(&receiver, vec![0u8; 1024], None).with_lio(&mut lio).send();
 
   let (bytes_received, received_buf, from_addr): (
-    std::io::Result<usize>,
+    lio::Result<usize>,
     Vec<u8>,
     Option<SocketAddr>,
   ) = poll_recv(&mut lio, &mut receiver_op);

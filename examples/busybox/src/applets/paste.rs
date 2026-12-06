@@ -84,7 +84,7 @@ impl Command for PasteCommand {
           lio::api::FileMode::empty(),
         )
         .with_lio(ctx.lio())
-        .send(),
+        .send_local(),
       );
     }
 
@@ -147,14 +147,14 @@ fn delim_at(delims: &str, index: usize) -> char {
 }
 
 struct LineReader {
-  fd: lio::api::resource::Resource,
+  fd: lio::Handle,
   buf: Vec<u8>,
   pending: Vec<u8>,
   eof: bool,
 }
 
 impl LineReader {
-  fn new(fd: lio::api::resource::Resource) -> Self {
+  fn new(fd: lio::Handle) -> Self {
     Self { fd, buf: vec![0u8; 8192], pending: Vec::new(), eof: false }
   }
 
@@ -177,7 +177,7 @@ impl LineReader {
 
       let rx = api::read(&self.fd, std::mem::take(&mut self.buf))
         .with_lio(ctx.lio())
-        .send();
+        .send_local();
       let (result, returned_buf) = io_util::run(ctx.lio(), rx);
       self.buf = returned_buf;
       let n = result?;

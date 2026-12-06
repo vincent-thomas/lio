@@ -11,9 +11,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration as StdDuration;
 
+use crate::local::{IoHandle, Local};
 use lio::api;
 use lio::api::ops::Accept;
-use lio::api::resource::Resource;
 use rustix::net::sockopt;
 use rustix::net::{AddressFamily, Shutdown, SocketType};
 use wasmtime::StoreContextMut;
@@ -27,7 +27,9 @@ use crate::bindings::wasi::sockets::types::{
   self, Duration, ErrorCode, IpAddress, IpAddressFamily, IpSocketAddress,
   Ipv4SocketAddress, Ipv6SocketAddress,
 };
-use crate::io::{Op, op, op_waits, socket_error};
+use crate::io::{
+  Op, borrowed_fd, lio_socket_error, op, op_waits, socket_error,
+};
 use crate::stream::{ByteReader, ByteWriter, ReadFrom, Status, WriteTo};
 use crate::{LioWasi, WasiCtx};
 
@@ -75,7 +77,7 @@ enum TcpState {
 
 /// A TCP socket.
 pub struct TcpSocket {
-  resource: Resource,
+  resource: IoHandle,
   family: IpAddressFamily,
   state: TcpState,
   /// Alive for as long as the connect that put the socket in `Connecting`
@@ -89,7 +91,7 @@ pub struct TcpSocket {
 
 /// A UDP socket.
 pub struct UdpSocket {
-  resource: Resource,
+  resource: IoHandle,
   family: IpAddressFamily,
   connected: Option<SocketAddr>,
 }
@@ -166,7 +168,7 @@ fn address(
 fn socket(
   family: IpAddressFamily,
   kind: SocketType,
-) -> Result<Resource, ErrorCode> {
+) -> Result<IoHandle, ErrorCode> {
   let domain = match family {
     IpAddressFamily::Ipv4 => AddressFamily::INET,
     IpAddressFamily::Ipv6 => AddressFamily::INET6,
@@ -179,14 +181,15 @@ fn socket(
   let flags = rustix::fs::fcntl_getfl(&socket).map_err(errno)?;
   rustix::fs::fcntl_setfl(&socket, flags | rustix::fs::OFlags::NONBLOCK)
     .map_err(errno)?;
-  Ok(Resource::from(socket))
+  Ok(Local::new(lio::Handle::from(socket)))
 }
 
-fn name(resource: &Resource, peer: bool) -> Result<IpSocketAddress, ErrorCode> {
+fn name(resource: &IoHandle, peer: bool) -> Result<IpSocketAddress, ErrorCode> {
+  let fd = borrowed_fd(resource);
   let found = if peer {
-    rustix::net::getpeername(resource)
+    rustix::net::getpeername(fd)
   } else {
-    rustix::net::getsockname(resource).map(Some)
+    rustix::net::getsockname(fd).map(Some)
   };
   let address = match found {
     Ok(Some(address)) => address,
@@ -200,17 +203,15 @@ fn name(resource: &Resource, peer: bool) -> Result<IpSocketAddress, ErrorCode> {
   }
 }
 
-fn shut_read(resource: &Resource) {
-  let _ = rustix::net::shutdown(resource, Shutdown::Read);
+fn shut_read(resource: &IoHandle) {
+  let _ = rustix::net::shutdown(borrowed_fd(resource), Shutdown::Read);
 }
 
-fn shut_write(resource: &Resource) {
-  let _ = rustix::net::shutdown(resource, Shutdown::Write);
+fn shut_write(resource: &IoHandle) {
+  let _ = rustix::net::shutdown(borrowed_fd(resource), Shutdown::Write);
 }
 
-/// Whether an accept failed for the one connection it was taking, which
-/// says nothing about the next.
-fn lost_connection(error: &std::io::Error) -> bool {
+fn lost_connection(error: lio::Error) -> bool {
   matches!(
     error.raw_os_error(),
     Some(libc::ECONNABORTED | libc::ECONNRESET | libc::EPROTO | libc::EINTR)
@@ -226,7 +227,7 @@ fn ended(how: Result<(), ErrorCode>) -> Status<ErrorCode> {
 
 /// The host end of a listener's `stream<tcp-socket>`.
 struct Acceptor<D> {
-  listener: Resource,
+  listener: IoHandle,
   family: IpAddressFamily,
   /// The accept in flight. It outlives a cancelled guest read, so a
   /// connection it takes is given to the next one.
@@ -250,8 +251,9 @@ impl<D: 'static> StreamProducer<D> for Acceptor<D> {
       return Poll::Ready(Ok(StreamResult::Completed));
     }
     let resource = loop {
-      let accepting =
-        me.accepting.get_or_insert_with(|| op_waits(api::accept(&me.listener)));
+      let accepting = me
+        .accepting
+        .get_or_insert_with(|| op_waits(api::accept(&me.listener).os_handle()));
       let accepted = match Pin::new(accepting).poll(cx) {
         Poll::Ready(accepted) => accepted,
         Poll::Pending if finish => {
@@ -261,12 +263,8 @@ impl<D: 'static> StreamProducer<D> for Acceptor<D> {
       };
       me.accepting = None;
       match accepted {
-        Ok((resource, _peer)) => break resource,
-        // That connection is gone, and the listener is as it was: the
-        // next one is accepted.
-        Err(error) if lost_connection(&error) => {}
-        // The listener is unusable, or the host is out of something a
-        // retry would only spin on: the stream ends.
+        Ok((resource, _peer)) => break Local::new(resource),
+        Err(error) if lost_connection(error) => {}
         Err(_) => return Poll::Ready(Ok(StreamResult::Dropped)),
       }
     };
@@ -334,33 +332,33 @@ fn buffer_size(value: u64) -> Result<usize, ErrorCode> {
 }
 
 fn hop_limit(
-  resource: &Resource,
+  resource: &IoHandle,
   family: IpAddressFamily,
 ) -> Result<u8, ErrorCode> {
+  let fd = borrowed_fd(resource);
   match family {
-    IpAddressFamily::Ipv4 => sockopt::ip_ttl(resource)
+    IpAddressFamily::Ipv4 => sockopt::ip_ttl(fd)
       .map(|ttl| u8::try_from(ttl).unwrap_or(u8::MAX))
       .map_err(errno),
-    IpAddressFamily::Ipv6 => {
-      sockopt::ipv6_unicast_hops(resource).map_err(errno)
-    }
+    IpAddressFamily::Ipv6 => sockopt::ipv6_unicast_hops(fd).map_err(errno),
   }
 }
 
 fn set_hop_limit(
-  resource: &Resource,
+  resource: &IoHandle,
   family: IpAddressFamily,
   value: u8,
 ) -> Result<(), ErrorCode> {
   if value == 0 {
     return Err(ErrorCode::InvalidArgument);
   }
+  let fd = borrowed_fd(resource);
   match family {
     IpAddressFamily::Ipv4 => {
-      sockopt::set_ip_ttl(resource, u32::from(value)).map_err(errno)
+      sockopt::set_ip_ttl(fd, u32::from(value)).map_err(errno)
     }
     IpAddressFamily::Ipv6 => {
-      sockopt::set_ipv6_unicast_hops(resource, Some(value)).map_err(errno)
+      sockopt::set_ipv6_unicast_hops(fd, Some(value)).map_err(errno)
     }
   }
 }
@@ -397,14 +395,12 @@ impl types::HostTcpSocket for WasiCtx {
         return Err(ErrorCode::InvalidState);
       }
       let local = address(socket.family, local)?;
-      // A listener may rebind an address whose last user is lingering.
-      sockopt::set_socket_reuseaddr(&socket.resource, true).map_err(errno)?;
-      rustix::net::bind(&socket.resource, &local).map_err(
-        |error| match error {
-          rustix::io::Errno::AFNOSUPPORT => ErrorCode::InvalidArgument,
-          other => errno(other),
-        },
-      )?;
+      let fd = borrowed_fd(&socket.resource);
+      sockopt::set_socket_reuseaddr(fd, true).map_err(errno)?;
+      rustix::net::bind(fd, &local).map_err(|error| match error {
+        rustix::io::Errno::AFNOSUPPORT => ErrorCode::InvalidArgument,
+        other => errno(other),
+      })?;
       socket.state = TcpState::Bound;
       Ok(())
     })())
@@ -462,7 +458,8 @@ impl types::HostTcpSocket for WasiCtx {
       match socket.state {
         TcpState::Unbound | TcpState::Bound => {}
         TcpState::Listening => {
-          rustix::net::listen(&socket.resource, backlog).map_err(errno)?;
+          rustix::net::listen(borrowed_fd(&socket.resource), backlog)
+            .map_err(errno)?;
         }
         TcpState::Connecting | TcpState::Connected | TcpState::Closed => {
           return Err(ErrorCode::InvalidState);
@@ -475,7 +472,7 @@ impl types::HostTcpSocket for WasiCtx {
 
   fn get_keep_alive_enabled(&mut self, this: Handle<TcpSocket>) -> Sock<bool> {
     let socket = self.tcp(&this)?;
-    Ok(sockopt::socket_keepalive(&socket.resource).map_err(errno))
+    Ok(sockopt::socket_keepalive(borrowed_fd(&socket.resource)).map_err(errno))
   }
 
   fn set_keep_alive_enabled(
@@ -484,7 +481,10 @@ impl types::HostTcpSocket for WasiCtx {
     value: bool,
   ) -> Sock<()> {
     let socket = self.tcp(&this)?;
-    Ok(sockopt::set_socket_keepalive(&socket.resource, value).map_err(errno))
+    Ok(
+      sockopt::set_socket_keepalive(borrowed_fd(&socket.resource), value)
+        .map_err(errno),
+    )
   }
 
   fn get_keep_alive_idle_time(
@@ -492,7 +492,11 @@ impl types::HostTcpSocket for WasiCtx {
     this: Handle<TcpSocket>,
   ) -> Sock<Duration> {
     let socket = self.tcp(&this)?;
-    Ok(sockopt::tcp_keepidle(&socket.resource).map(nanos).map_err(errno))
+    Ok(
+      sockopt::tcp_keepidle(borrowed_fd(&socket.resource))
+        .map(nanos)
+        .map_err(errno),
+    )
   }
 
   fn set_keep_alive_idle_time(
@@ -502,7 +506,8 @@ impl types::HostTcpSocket for WasiCtx {
   ) -> Sock<()> {
     let socket = self.tcp(&this)?;
     Ok(seconds(value).and_then(|idle| {
-      sockopt::set_tcp_keepidle(&socket.resource, idle).map_err(errno)
+      sockopt::set_tcp_keepidle(borrowed_fd(&socket.resource), idle)
+        .map_err(errno)
     }))
   }
 
@@ -511,7 +516,11 @@ impl types::HostTcpSocket for WasiCtx {
     this: Handle<TcpSocket>,
   ) -> Sock<Duration> {
     let socket = self.tcp(&this)?;
-    Ok(sockopt::tcp_keepintvl(&socket.resource).map(nanos).map_err(errno))
+    Ok(
+      sockopt::tcp_keepintvl(borrowed_fd(&socket.resource))
+        .map(nanos)
+        .map_err(errno),
+    )
   }
 
   fn set_keep_alive_interval(
@@ -521,13 +530,14 @@ impl types::HostTcpSocket for WasiCtx {
   ) -> Sock<()> {
     let socket = self.tcp(&this)?;
     Ok(seconds(value).and_then(|interval| {
-      sockopt::set_tcp_keepintvl(&socket.resource, interval).map_err(errno)
+      sockopt::set_tcp_keepintvl(borrowed_fd(&socket.resource), interval)
+        .map_err(errno)
     }))
   }
 
   fn get_keep_alive_count(&mut self, this: Handle<TcpSocket>) -> Sock<u32> {
     let socket = self.tcp(&this)?;
-    Ok(sockopt::tcp_keepcnt(&socket.resource).map_err(errno))
+    Ok(sockopt::tcp_keepcnt(borrowed_fd(&socket.resource)).map_err(errno))
   }
 
   fn set_keep_alive_count(
@@ -540,7 +550,8 @@ impl types::HostTcpSocket for WasiCtx {
       Err(ErrorCode::InvalidArgument)
     } else {
       let count = value.min(i8::MAX as u32);
-      sockopt::set_tcp_keepcnt(&socket.resource, count).map_err(errno)
+      sockopt::set_tcp_keepcnt(borrowed_fd(&socket.resource), count)
+        .map_err(errno)
     })
   }
 
@@ -557,7 +568,7 @@ impl types::HostTcpSocket for WasiCtx {
   fn get_receive_buffer_size(&mut self, this: Handle<TcpSocket>) -> Sock<u64> {
     let socket = self.tcp(&this)?;
     Ok(
-      sockopt::socket_recv_buffer_size(&socket.resource)
+      sockopt::socket_recv_buffer_size(borrowed_fd(&socket.resource))
         .map(|size| size as u64)
         .map_err(errno),
     )
@@ -570,7 +581,7 @@ impl types::HostTcpSocket for WasiCtx {
   ) -> Sock<()> {
     let socket = self.tcp(&this)?;
     Ok(buffer_size(value).and_then(|size| {
-      sockopt::set_socket_recv_buffer_size(&socket.resource, size)
+      sockopt::set_socket_recv_buffer_size(borrowed_fd(&socket.resource), size)
         .map_err(errno)
     }))
   }
@@ -578,7 +589,7 @@ impl types::HostTcpSocket for WasiCtx {
   fn get_send_buffer_size(&mut self, this: Handle<TcpSocket>) -> Sock<u64> {
     let socket = self.tcp(&this)?;
     Ok(
-      sockopt::socket_send_buffer_size(&socket.resource)
+      sockopt::socket_send_buffer_size(borrowed_fd(&socket.resource))
         .map(|size| size as u64)
         .map_err(errno),
     )
@@ -591,7 +602,7 @@ impl types::HostTcpSocket for WasiCtx {
   ) -> Sock<()> {
     let socket = self.tcp(&this)?;
     Ok(buffer_size(value).and_then(|size| {
-      sockopt::set_socket_send_buffer_size(&socket.resource, size)
+      sockopt::set_socket_send_buffer_size(borrowed_fd(&socket.resource), size)
         .map_err(errno)
     }))
   }
@@ -641,7 +652,7 @@ impl<T: Send + 'static> types::HostTcpSocketWithStore<T> for LioWasi {
         };
       }
     });
-    Ok(connected.map_err(|e| socket_error(&e)))
+    Ok(connected.map_err(lio_socket_error))
   }
 
   fn listen(
@@ -654,7 +665,8 @@ impl<T: Send + 'static> types::HostTcpSocketWithStore<T> for LioWasi {
       if socket.state != TcpState::Bound {
         return Err(ErrorCode::InvalidState);
       }
-      rustix::net::listen(&socket.resource, socket.backlog).map_err(errno)?;
+      rustix::net::listen(borrowed_fd(&socket.resource), socket.backlog)
+        .map_err(errno)?;
       socket.state = TcpState::Listening;
       Ok((socket.resource.clone(), socket.family))
     })();
@@ -731,7 +743,7 @@ impl types::HostUdpSocket for WasiCtx {
   ) -> Sock<()> {
     let socket = self.udp(&this)?;
     Ok(address(socket.family, local).and_then(|local| {
-      rustix::net::bind(&socket.resource, &local).map_err(errno)
+      rustix::net::bind(borrowed_fd(&socket.resource), &local).map_err(errno)
     }))
   }
 
@@ -746,7 +758,8 @@ impl types::HostUdpSocket for WasiCtx {
       if remote.ip().is_unspecified() || remote.port() == 0 {
         return Err(ErrorCode::InvalidArgument);
       }
-      rustix::net::connect(&socket.resource, &remote).map_err(errno)?;
+      rustix::net::connect(borrowed_fd(&socket.resource), &remote)
+        .map_err(errno)?;
       socket.connected = Some(remote);
       Ok(())
     })())
@@ -812,7 +825,7 @@ impl types::HostUdpSocket for WasiCtx {
   fn get_receive_buffer_size(&mut self, this: Handle<UdpSocket>) -> Sock<u64> {
     let socket = self.udp(&this)?;
     Ok(
-      sockopt::socket_recv_buffer_size(&socket.resource)
+      sockopt::socket_recv_buffer_size(borrowed_fd(&socket.resource))
         .map(|size| size as u64)
         .map_err(errno),
     )
@@ -825,7 +838,7 @@ impl types::HostUdpSocket for WasiCtx {
   ) -> Sock<()> {
     let socket = self.udp(&this)?;
     Ok(buffer_size(value).and_then(|size| {
-      sockopt::set_socket_recv_buffer_size(&socket.resource, size)
+      sockopt::set_socket_recv_buffer_size(borrowed_fd(&socket.resource), size)
         .map_err(errno)
     }))
   }
@@ -833,7 +846,7 @@ impl types::HostUdpSocket for WasiCtx {
   fn get_send_buffer_size(&mut self, this: Handle<UdpSocket>) -> Sock<u64> {
     let socket = self.udp(&this)?;
     Ok(
-      sockopt::socket_send_buffer_size(&socket.resource)
+      sockopt::socket_send_buffer_size(borrowed_fd(&socket.resource))
         .map(|size| size as u64)
         .map_err(errno),
     )
@@ -846,7 +859,7 @@ impl types::HostUdpSocket for WasiCtx {
   ) -> Sock<()> {
     let socket = self.udp(&this)?;
     Ok(buffer_size(value).and_then(|size| {
-      sockopt::set_socket_send_buffer_size(&socket.resource, size)
+      sockopt::set_socket_send_buffer_size(borrowed_fd(&socket.resource), size)
         .map_err(errno)
     }))
   }
@@ -855,6 +868,11 @@ impl types::HostUdpSocket for WasiCtx {
     self.table.delete(rep)?;
     Ok(())
   }
+}
+
+enum UdpSend {
+  Connected(Op<api::ops::Send<Vec<u8>>>),
+  Unconnected(Op<api::ops::SendTo<Vec<u8>>>),
 }
 
 impl<T: Send + 'static> types::HostUdpSocketWithStore<T> for LioWasi {
@@ -876,29 +894,35 @@ impl<T: Send + 'static> types::HostUdpSocketWithStore<T> for LioWasi {
             Ok(remote) => remote,
             Err(error) => return Ok(Err(error)),
           };
-          // A connected socket sends only to its peer.
           if connected.is_some_and(|peer| peer != remote) {
             return Ok(Err(ErrorCode::InvalidArgument));
           }
           if connected.is_some() {
-            Ok(op(api::send(&socket.resource, data, None)))
+            Ok(UdpSend::Connected(op(api::send(&socket.resource, data, None))))
           } else {
-            Ok(op(api::sendto(&socket.resource, data, remote, None)))
+            Ok(UdpSend::Unconnected(op(api::sendto(
+              &socket.resource,
+              data,
+              remote,
+              None,
+            ))))
           }
         }
-        (None, Some(_)) => Ok(op(api::send(&socket.resource, data, None))),
+        (None, Some(_)) => {
+          Ok(UdpSend::Connected(op(api::send(&socket.resource, data, None))))
+        }
         (None, None) => Err(ErrorCode::InvalidArgument),
       })
     })?;
-    let send = match send {
-      Ok(send) => send,
+    let (sent, _data) = match send {
+      Ok(UdpSend::Connected(send)) => send.await,
+      Ok(UdpSend::Unconnected(send)) => send.await,
       Err(error) => return Ok(Err(error)),
     };
-    let (sent, _data) = send.await;
     Ok(match sent {
       Ok(sent) if sent == len => Ok(()),
       Ok(_) => Err(ErrorCode::DatagramTooLarge),
-      Err(error) => Err(socket_error(&error)),
+      Err(error) => Err(lio_socket_error(error)),
     })
   }
 
@@ -932,7 +956,7 @@ impl<T: Send + 'static> types::HostUdpSocketWithStore<T> for LioWasi {
       }
       (Err(error), _) => {
         return_udp_buf(buf);
-        Err(socket_error(&error))
+        Err(lio_socket_error(error))
       }
     })
   }
@@ -1026,20 +1050,16 @@ impl<T: Send + 'static> ip_name_lookup::HostWithStore<T> for LioWasi {
   }
 }
 
-fn disconnect_udp(resource: &Resource) -> Result<(), ErrorCode> {
+fn disconnect_udp(resource: &IoHandle) -> Result<(), ErrorCode> {
   #[cfg(target_vendor = "apple")]
   {
-    use std::os::fd::AsRawFd;
+    let raw = resource.try_as_raw_fd().map_err(lio_socket_error)?;
     // On Apple platforms, `rustix::net::connect_unspec` passes a zeroed
     // `sockaddr_storage` (`sa_len == 0`), which fails with `EINVAL`.
     // `disconnectx` dissolves both IPv4 and IPv6 UDP associations directly.
-    // SAFETY: `resource` holds a valid open socket descriptor.
+    // SAFETY: `raw` is a valid open socket descriptor.
     let rc = unsafe {
-      libc::disconnectx(
-        resource.as_raw_fd(),
-        libc::SAE_ASSOCID_ANY,
-        libc::SAE_CONNID_ANY,
-      )
+      libc::disconnectx(raw, libc::SAE_ASSOCID_ANY, libc::SAE_CONNID_ANY)
     };
     if rc == 0 {
       Ok(())
@@ -1049,7 +1069,7 @@ fn disconnect_udp(resource: &Resource) -> Result<(), ErrorCode> {
   }
   #[cfg(not(target_vendor = "apple"))]
   {
-    match rustix::net::connect_unspec(resource) {
+    match rustix::net::connect_unspec(borrowed_fd(resource)) {
       // Dissolving the association reports the family it no longer has.
       Ok(()) | Err(rustix::io::Errno::AFNOSUPPORT) => Ok(()),
       // The system still has the peer, so the host goes on saying so.

@@ -1,5 +1,6 @@
-use std::alloc::{AllocError, Layout};
-use std::time::Duration;
+use alloc_crate::vec::Vec;
+use core::alloc::{AllocError, Layout};
+use core::time::Duration;
 
 use crate::alloc::{
   AllocHandle, oom, try_vec_resize_with, try_vec_with_capacity_in,
@@ -551,7 +552,7 @@ impl Clock {
   /// that one's `prev`.
   fn take_slot(&mut self, level: usize, slot: usize) -> u32 {
     let wheel = &mut self.levels[level];
-    let head = std::mem::replace(&mut wheel.heads[slot], NIL);
+    let head = core::mem::replace(&mut wheel.heads[slot], NIL);
     assert_eq!(
       wheel.is_marked(slot),
       head != NIL,

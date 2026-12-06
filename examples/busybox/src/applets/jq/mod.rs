@@ -131,7 +131,7 @@ impl Command for JqCommand {
           lio::api::FileMode::empty(),
         )
         .with_lio(ctx.lio())
-        .send(),
+        .send_local(),
       );
     }
 
@@ -188,10 +188,8 @@ impl Command for JqCommand {
 fn stdin_is_tty(ctx: &AppContext) -> bool {
   #[cfg(unix)]
   {
-    use std::os::fd::AsRawFd;
-
     let stdin = ctx.stdin();
-    unsafe { libc::isatty(stdin.as_raw_fd()) == 1 }
+    unsafe { libc::isatty(stdin.try_as_raw_fd().unwrap()) == 1 }
   }
 
   #[cfg(not(unix))]
@@ -204,11 +202,11 @@ fn stdin_is_tty(ctx: &AppContext) -> bool {
 #[cfg(feature = "jq")]
 fn read_file_batch(
   ctx: &AppContext,
-  files: &[lio::api::resource::Resource],
+  files: &[lio::Handle],
 ) -> io::Result<Vec<Vec<u8>>> {
   #[derive(Debug)]
   struct PendingRead {
-    fd: lio::api::resource::Resource,
+    fd: lio::Handle,
     buf: Vec<u8>,
     bytes: Vec<u8>,
     done: bool,
@@ -236,7 +234,7 @@ fn read_file_batch(
       read_receivers.push(
         api::read(&file.fd, std::mem::take(&mut file.buf))
           .with_lio(ctx.lio())
-          .send(),
+          .send_local(),
       );
       active_indices.push(index);
     }

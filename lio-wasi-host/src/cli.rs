@@ -2,7 +2,7 @@
 
 use std::io::{self, IsTerminal};
 
-use lio::api::resource::Resource;
+use crate::local::{IoHandle, Local};
 use wasmtime::component::{
   Access, FutureReader, Resource as Handle, StreamReader,
 };
@@ -29,7 +29,7 @@ fn error(error: &io::Error) -> ErrorCode {
   }
 }
 
-fn nothing(_: &Resource) {}
+fn nothing(_: &IoHandle) {}
 
 impl environment::Host for WasiCtx {
   fn get_environment(&mut self) -> wasmtime::Result<Vec<(String, String)>> {
@@ -65,7 +65,7 @@ impl<T: Send + 'static> stdin::HostWithStore<T> for LioWasi {
     mut host: Access<T, Self>,
   ) -> wasmtime::Result<(StreamReader<u8>, FutureReader<Result<(), ErrorCode>>)>
   {
-    let from = ReadFrom::Cursor(Resource::stdin());
+    let from = ReadFrom::Cursor(Local::new(lio::Handle::stdin()));
     let lending = host.get().lending.clone();
     let (reader, status) = ByteReader::new(from, error, nothing, lending);
     Ok((
@@ -77,7 +77,7 @@ impl<T: Send + 'static> stdin::HostWithStore<T> for LioWasi {
 
 fn write<T: Send + 'static>(
   mut host: Access<T, LioWasi>,
-  to: Resource,
+  to: IoHandle,
   data: StreamReader<u8>,
 ) -> wasmtime::Result<FutureReader<Result<(), ErrorCode>>> {
   let lending = host.get().lending.clone();
@@ -92,7 +92,7 @@ impl<T: Send + 'static> stdout::HostWithStore<T> for LioWasi {
     host: Access<T, Self>,
     data: StreamReader<u8>,
   ) -> wasmtime::Result<FutureReader<Result<(), ErrorCode>>> {
-    write(host, Resource::stdout(), data)
+    write(host, Local::new(lio::Handle::stdout()), data)
   }
 }
 
@@ -101,7 +101,7 @@ impl<T: Send + 'static> stderr::HostWithStore<T> for LioWasi {
     host: Access<T, Self>,
     data: StreamReader<u8>,
   ) -> wasmtime::Result<FutureReader<Result<(), ErrorCode>>> {
-    write(host, Resource::stderr(), data)
+    write(host, Local::new(lio::Handle::stderr()), data)
   }
 }
 

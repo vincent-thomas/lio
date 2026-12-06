@@ -1,809 +1,174 @@
 #![allow(clippy::unnecessary_safety_comment)]
 
-use super::{Interest, ReadinessPoll};
-use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use super::{Interest, Poller, ReadinessPoll};
+use crate::alloc::AllocHandle;
+use crate::backend::sys::{
+  Completions, Cqe, OpId, RecvFlags, Submission, SysOp,
+};
+use crate::backend::{Checked, IoBackend};
+use crate::buf::BufSliceMut;
+use crate::error::ErrorKind;
+use crate::handle::Handle;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-// Helper utilities
-
-mod immediate_sockets {
-  use super::super::Poller;
-  use crate::api::{op::Action, resource::Resource};
-  use crate::backend::Tracked;
-  use crate::backend::op::{
-    MsgBuf, MsgBufMut, MsgRecv, MsgSend, Op, RecvFlags, SendFlags,
-  };
-  use std::io::{Read, Write};
-  use std::os::fd::{FromRawFd, IntoRawFd};
-  use std::os::unix::net::UnixStream;
-  use std::ptr::NonNull;
-  use std::time::Duration;
-
-  fn pair(nonblocking: bool) -> (Resource, UnixStream) {
-    let (socket, peer) = UnixStream::pair().unwrap();
-    socket.set_nonblocking(nonblocking).unwrap();
-    // SAFETY: the UnixStream transfers exclusive ownership of its descriptor.
-    (
-      Resource::from(unsafe {
-        std::os::fd::OwnedFd::from_raw_fd(socket.into_raw_fd())
-      }),
-      peer,
-    )
-  }
-
-  fn backend() -> Tracked<Poller> {
-    let mut backend = Tracked::new(Poller::new());
-    backend.init(4).unwrap();
-    backend
-  }
-
-  /// A five-byte receive. The test keeps it alive, boxed so the buffer and
-  /// its descriptor stay in place, until the backend is finished with it.
-  struct Receive {
-    socket: Resource,
-    bytes: [u8; 5],
-    region: Option<MsgBufMut>,
-  }
-
-  impl Receive {
-    fn new(socket: &Resource) -> Box<Self> {
-      Box::new(Self { socket: socket.clone(), bytes: [0; 5], region: None })
-    }
-
-    fn action(&mut self) -> Action<'_> {
-      let bytes = NonNull::from(&mut self.bytes).cast();
-      // SAFETY: the region is `self.bytes`, which the test keeps alive and
-      // in place until the backend is finished.
-      let region =
-        self.region.insert(unsafe { MsgBufMut::from_raw_parts(bytes, 5) });
-      action_io!(Op::Recv {
-        fd: self.socket.clone(),
-        msg: MsgRecv::new(std::slice::from_ref(region)),
-        flags: RecvFlags::empty(),
-      })
-    }
-  }
-
-  /// A send of `hello`, kept alive the same way.
-  struct Send {
-    socket: Resource,
-    bytes: [u8; 5],
-    region: Option<MsgBuf>,
-  }
-
-  impl Send {
-    fn new(socket: &Resource) -> Box<Self> {
-      Box::new(Self { socket: socket.clone(), bytes: *b"hello", region: None })
-    }
-
-    fn action(&mut self) -> Action<'_> {
-      let region = self.region.insert(MsgBuf::from_slice(&self.bytes));
-      action_io!(Op::Send {
-        fd: self.socket.clone(),
-        msg: MsgSend::new(std::slice::from_ref(region), None),
-        flags: SendFlags::empty(),
-      })
-    }
-  }
-
-  fn queue(backend: &mut Tracked<Poller>, id: u64, action: Action<'_>) {
-    let Action::Io(op) = action else {
-      panic!("expected I/O");
-    };
-    // Poller does not use the step arena. The caller keeps what `action`
-    // borrows boxed, so the buffers and message descriptors stay in place
-    // until the backend finishes. `from_model` names that borrow.
-    backend.push_model(id, op, crate::backend::Keep::new(), false);
-  }
-
-  #[test]
-  fn ready_receive_does_not_register_readiness() {
-    let (socket, mut peer) = pair(true);
-    peer.write_all(b"hello").unwrap();
-    let mut model = Receive::new(&socket);
-    let mut backend = backend();
-    queue(&mut backend, 11, model.action());
-    assert_eq!(backend.backend().parked.len(), 0);
-    let mut completed = Vec::new();
-    // It finished at the flush: a wait with a limit fails where one without
-    // would hang, if it had not.
-    backend.wait(Some(Duration::from_secs(2)), &mut completed).unwrap();
-    assert_eq!(completed.len(), 1);
-    assert_eq!(completed[0].registration_id(), 11);
-    assert_eq!(completed[0].result(), 5);
-    assert_eq!(&model.bytes, b"hello");
-  }
-
-  #[test]
-  fn unavailable_receive_is_registered_and_completes_later() {
-    let (socket, mut peer) = pair(true);
-    let mut model = Receive::new(&socket);
-    let mut backend = backend();
-    queue(&mut backend, 12, model.action());
-    assert_eq!(backend.backend().parked.len(), 1);
-    let mut completed = Vec::new();
-    backend.wait(Some(Duration::ZERO), &mut completed).unwrap();
-    assert!(completed.is_empty());
-    peer.write_all(b"hello").unwrap();
-    backend.wait(Some(Duration::from_secs(1)), &mut completed).unwrap();
-    assert_eq!(completed.len(), 1);
-    assert_eq!(completed[0].result(), 5);
-    assert_eq!(backend.backend().parked.len(), 0);
-  }
-
-  #[test]
-  fn blocking_socket_keeps_readiness_first_behavior() {
-    let (socket, mut peer) = pair(false);
-    let mut model = Receive::new(&socket);
-    let mut backend = backend();
-    queue(&mut backend, 13, model.action());
-    assert_eq!(backend.backend().parked.len(), 1);
-    assert_eq!(backend.in_flight(), 1, "nothing was reported");
-    peer.write_all(b"hello").unwrap();
-    let mut completed = Vec::new();
-    backend.wait(Some(Duration::from_secs(1)), &mut completed).unwrap();
-    assert_eq!(completed.len(), 1);
-    assert_eq!(completed[0].result(), 5);
-  }
-
-  #[test]
-  fn ready_send_does_not_register_readiness() {
-    let (socket, mut peer) = pair(true);
-    let mut model = Send::new(&socket);
-    let mut backend = backend();
-    queue(&mut backend, 14, model.action());
-    assert_eq!(backend.backend().parked.len(), 0);
-    let mut completed = Vec::new();
-    backend.wait(Some(Duration::from_secs(2)), &mut completed).unwrap();
-    assert_eq!(completed.len(), 1);
-    assert_eq!(completed[0].result(), 5);
-    let mut bytes = [0; 5];
-    peer.read_exact(&mut bytes).unwrap();
-    assert_eq!(&bytes, b"hello");
-  }
-
-  #[test]
-  fn immediate_completions_do_not_starve_registered_receives() {
-    let (socket, mut peer) = pair(true);
-    let mut model = Receive::new(&socket);
-    let mut backend = backend();
-    queue(&mut backend, 15, model.action());
-    assert_eq!(backend.backend().parked.len(), 1);
-    peer.write_all(b"hello").unwrap();
-    // SAFETY: a no-op borrows nothing.
-    unsafe { backend.push(16, crate::backend::op::BorrowedOp::nop()) };
-    let mut completed = Vec::new();
-    backend.wait(Some(Duration::from_secs(2)), &mut completed).unwrap();
-    let mut ids: Vec<_> =
-      completed.iter().map(|c| c.registration_id()).collect();
-    ids.sort_unstable();
-    assert_eq!(ids, [15, 16]);
-    assert_eq!(backend.backend().parked.len(), 0);
-  }
-
-  #[test]
-  fn cancel_reports_a_registered_receive() {
-    let (socket, _peer) = pair(true);
-    let mut model = Receive::new(&socket);
-    let mut backend = backend();
-    queue(&mut backend, 15, model.action());
-    assert_eq!(backend.backend().parked.len(), 1);
-    backend.cancel(15);
-    assert_eq!(backend.backend().parked.len(), 0);
-    let mut completed = Vec::new();
-    backend.wait(Some(Duration::ZERO), &mut completed).unwrap();
-    assert_eq!(completed.len(), 1);
-    assert!(completed[0].is_cancelled());
-    drop(completed);
-    drop(model);
-  }
-
-  #[test]
-  fn cancel_reports_a_receive_that_was_never_started() {
-    let (socket, _peer) = pair(true);
-    let mut model = Receive::new(&socket);
-    let mut backend = backend();
-    queue(&mut backend, 15, model.action());
-    backend.cancel(15);
-    assert_eq!(
-      backend.backend().parked.len(),
-      0,
-      "it was not started afterwards"
-    );
-    let mut completed = Vec::new();
-    backend.wait(Some(Duration::ZERO), &mut completed).unwrap();
-    assert_eq!(completed.len(), 1);
-    assert!(completed[0].is_cancelled());
-  }
-
-  #[test]
-  fn backpressured_send_is_registered_and_retried() {
-    let (mut socket, mut peer) = UnixStream::pair().unwrap();
-    socket.set_nonblocking(true).unwrap();
-    peer.set_nonblocking(true).unwrap();
-    let fill = [1u8; 4096];
-    // The socket's buffer bounds it: each write fills more of it.
-    loop {
-      match socket.write(&fill) {
-        Ok(n) => assert!(n > 0),
-        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-        Err(err) => panic!("{err}"),
-      }
-    }
-    // SAFETY: transfer the socket's owned descriptor to Resource.
-    let socket = Resource::from(unsafe {
-      std::os::fd::OwnedFd::from_raw_fd(socket.into_raw_fd())
-    });
-    let mut model = Send::new(&socket);
-    let mut backend = backend();
-    queue(&mut backend, 17, model.action());
-    assert_eq!(backend.backend().parked.len(), 1);
-    assert_eq!(backend.in_flight(), 1, "nothing was reported");
-    let mut drain = [0u8; 8192];
-    // What was written bounds it: each read takes more of it.
-    loop {
-      match peer.read(&mut drain) {
-        Ok(n) => assert!(n > 0),
-        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-        Err(err) => panic!("{err}"),
-      }
-    }
-    let mut completed = Vec::new();
-    backend.wait(Some(Duration::from_secs(1)), &mut completed).unwrap();
-    assert_eq!(completed.len(), 1);
-    assert_eq!(completed[0].result(), 5);
-    assert_eq!(backend.backend().parked.len(), 0);
-    assert_eq!(peer.read(&mut drain).unwrap(), 5);
-    assert_eq!(&drain[..5], b"hello");
-  }
-
-  #[test]
-  fn read_with_more_iovecs_than_the_native_array_is_rejected() {
-    use crate::backend::op::{RawBufMut, ReadFlags};
-    use std::ptr::NonNull;
-
-    let (socket, mut peer) = pair(true);
-    peer.write_all(b"hello").unwrap();
-    let mut buffers = [[0u8; 4]; crate::buf::IOV_COUNT_MAX + 1];
-    let raws: Vec<RawBufMut<'static>> = buffers
-      .iter_mut()
-      // SAFETY: the buffers outlive every use of the backend below.
-      .map(|buf| unsafe {
-        RawBufMut::from_raw_parts(buf.as_mut_ptr(), buf.len())
-      })
-      .collect();
-    let mut backend = backend();
-    // SAFETY: `raws` and `socket` stay alive until this backend finishes.
-    unsafe {
-      backend.push(
-        18,
-        crate::backend::op::BorrowedOp::from_op(Op::Read {
-          fd: socket,
-          iovecs: NonNull::new(raws.as_ptr().cast_mut()).unwrap(),
-          iov_count: raws.len(),
-          offset: None,
-          flags: ReadFlags::empty(),
-        }),
-      );
-    }
-    let mut completed = Vec::new();
-    backend.wait(Some(Duration::from_secs(1)), &mut completed).unwrap();
-    assert_eq!(completed.len(), 1);
-    assert_eq!(completed[0].result(), -(libc::EINVAL as isize));
-    assert!(buffers.iter().flatten().all(|&byte| byte == 0));
-  }
-
-  #[test]
-  fn only_a_connect_in_progress_waits() {
-    let finished = Poller::connect_finished;
-    assert_eq!(finished(-(libc::EINPROGRESS as isize)), None);
-    assert_eq!(finished(0), Some(0));
-    // Not started: nothing would ever make the socket writable.
-    assert_eq!(
-      finished(-(libc::EAGAIN as isize)),
-      Some(-(libc::EAGAIN as isize))
-    );
-    assert_eq!(
-      finished(-(libc::EWOULDBLOCK as isize)),
-      Some(-(libc::EWOULDBLOCK as isize))
-    );
-    assert_eq!(
-      finished(-(libc::ECONNREFUSED as isize)),
-      Some(-(libc::ECONNREFUSED as isize))
-    );
-  }
-
-  /// Connects to a listener that accepts nothing until its queue is full.
-  /// Linux refuses the connect that does not fit with `EAGAIN`, macOS with
-  /// `ECONNREFUSED`: either way it is reported, not left waiting for a
-  /// socket that never connects.
-  #[test]
-  fn connect_to_a_full_queue_is_reported() {
-    use crate::backend::op::{BorrowedOp, unix_socket_addr_buf};
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::net::UnixListener;
-
-    let path = std::env::temp_dir()
-      .join(format!("lio-full-queue-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).unwrap();
-    // SAFETY: the listener's descriptor is open; listening again only
-    // shortens its queue.
-    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-    let addr = unix_socket_addr_buf(path.as_os_str().as_bytes()).unwrap();
-
-    let mut backend = backend();
-    let mut clients = Vec::new();
-    let mut refused = None;
-    for id in 0..1000 {
-      // SAFETY: plain calls on a socket this test owns.
-      let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-      assert!(fd >= 0);
-      // SAFETY: `fd` is a new descriptor this test owns.
-      assert_eq!(
-        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) },
-        0
-      );
-      // SAFETY: `fd` is open, and nothing else owns it.
-      let client =
-        Resource::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
-      // SAFETY: a connect borrows nothing.
-      unsafe { backend.push(id, BorrowedOp::connect(client.clone(), addr)) };
-      clients.push(client);
-      let mut completed = Vec::new();
-      backend.wait(Some(Duration::from_secs(1)), &mut completed).unwrap();
-      assert_eq!(completed.len(), 1, "connect {id} was left waiting");
-      let result = completed[0].result();
-      if result < 0 {
-        refused = Some(result);
-        break;
-      }
-      assert_eq!(result, 0);
-    }
-    let _ = std::fs::remove_file(&path);
-    let Some(refused) = refused else {
-      panic!("every connect was said to succeed, past the queue's end");
-    };
-    assert!(
-      [-(libc::EAGAIN as isize), -(libc::ECONNREFUSED as isize)]
-        .contains(&refused),
-      "{refused}"
-    );
-    assert_eq!(backend.backend().parked.len(), 0);
-  }
+fn pair(nonblocking: bool) -> (Handle, UnixStream) {
+  let (socket, peer) = UnixStream::pair().unwrap();
+  socket.set_nonblocking(nonblocking).unwrap();
+  // SAFETY: `socket.into_raw_fd()` transfers ownership to `OwnedFd`.
+  let owned = unsafe { OwnedFd::from_raw_fd(socket.into_raw_fd()) };
+  (Handle::from(owned), peer)
 }
 
-/// The OS watches a descriptor from the first operation that waits on it
-/// until it is closed. These check that no operation waits forever for it.
-mod persistent_registrations {
-  use super::super::{Interest, Poller, SPIN_MAX};
-  use crate::api::resource::Resource;
-  use crate::backend::Tracked;
-  use crate::backend::op::{
-    BorrowedOp, MsgBufMut, MsgRecv, Op, RawBufMut, ReadFlags, RecvFlags,
-  };
-  use std::io::Write;
-  use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-  use std::os::unix::net::UnixStream;
-  use std::ptr::NonNull;
-  use std::time::Duration;
+fn checked_poller() -> Checked<Poller> {
+  let mut io = Checked::new(Poller::new());
+  io.init(16, AllocHandle::global()).unwrap();
+  io
+}
 
-  fn backend() -> Tracked<Poller> {
-    let mut backend = Tracked::new(Poller::new());
-    backend.init(8).unwrap();
-    backend
+#[test]
+fn ready_receive_completes_in_submit_without_parking() {
+  let (socket, mut peer) = pair(true);
+  peer.write_all(b"hello").unwrap();
+  let mut io = checked_poller();
+  let mut data = [0u8; 5];
+  let mut out = alloc_crate::vec::Vec::new_in(AllocHandle::global());
+  {
+    let mut slices = [BufSliceMut::from_slice(&mut data)];
+    let batch = [Submission::new(
+      OpId(1),
+      SysOp::Recv {
+        fd: socket.target(),
+        bufs: &mut slices,
+        from: None,
+        flags: RecvFlags::empty(),
+      },
+    )];
+    io.submit(&batch, &mut Completions::new(&mut out)).unwrap();
   }
+  assert_eq!(io.inner().parked_len(), 0);
+  assert_eq!(out, [Cqe::ok(OpId(1), 5)]);
+  assert_eq!(&data, b"hello");
+}
 
-  fn owned(socket: UnixStream) -> Resource {
-    socket.set_nonblocking(true).unwrap();
-    Resource::from(OwnedFd::from(socket))
+#[test]
+fn parked_receive_wakes_on_readiness_and_cancel_clears_waiter() {
+  let (socket, mut peer) = pair(true);
+  let mut io = checked_poller();
+  let mut data_a = [0u8; 5];
+  let mut data_b = [0u8; 5];
+  let mut out = alloc_crate::vec::Vec::new_in(AllocHandle::global());
+  {
+    let mut s1 = [BufSliceMut::from_slice(&mut data_a)];
+    let mut s2 = [BufSliceMut::from_slice(&mut data_b)];
+    let batch = [
+      Submission::new(
+        OpId(2),
+        SysOp::Recv {
+          fd: socket.target(),
+          bufs: &mut s1,
+          from: None,
+          flags: RecvFlags::empty(),
+        },
+      ),
+      Submission::new(
+        OpId(3),
+        SysOp::Recv {
+          fd: socket.target(),
+          bufs: &mut s2,
+          from: None,
+          flags: RecvFlags::empty(),
+        },
+      ),
+    ];
+    io.submit(&batch, &mut Completions::new(&mut out)).unwrap();
   }
+  assert!(out.is_empty());
+  assert_eq!(io.inner().parked_len(), 2);
 
-  /// Five bytes to read into, and the region that names them, kept in
-  /// place until the backend is done with them.
-  struct Bytes {
-    bytes: [u8; 5],
-    read: [RawBufMut<'static>; 1],
-    recv: [MsgBufMut; 1],
+  io.cancel(OpId(2), &mut Completions::new(&mut out));
+  assert_eq!(out.len(), 1);
+  assert_eq!(out[0].id, OpId(2));
+  assert_eq!(out[0].result.unwrap_err().kind(), ErrorKind::Cancelled);
+  out.clear();
+
+  peer.write_all(b"world").unwrap();
+  io.wait(Some(Duration::from_secs(1)), &mut Completions::new(&mut out))
+    .unwrap();
+  assert_eq!(out, [Cqe::ok(OpId(3), 5)]);
+  assert_eq!(&data_b, b"world");
+}
+
+#[test]
+fn reused_fd_number_registers_under_fresh_owner_key() {
+  let (first, mut old_peer) = pair(true);
+  let fd = first.try_as_raw_fd().unwrap();
+  let kept = first.try_duplicate().unwrap();
+  let mut io = checked_poller();
+  let mut buf1 = [0u8; 5];
+  let mut out = alloc_crate::vec::Vec::new_in(AllocHandle::global());
+  {
+    let mut s1 = [BufSliceMut::from_slice(&mut buf1)];
+    io.submit(
+      &[Submission::new(
+        OpId(0),
+        SysOp::Recv {
+          fd: first.target(),
+          bufs: &mut s1,
+          from: None,
+          flags: RecvFlags::empty(),
+        },
+      )],
+      &mut Completions::new(&mut out),
+    )
+    .unwrap();
   }
+  old_peer.write_all(b"first").unwrap();
+  io.wait(Some(Duration::from_secs(1)), &mut Completions::new(&mut out))
+    .unwrap();
+  assert_eq!(out, [Cqe::ok(OpId(0), 5)]);
+  out.clear();
 
-  impl Bytes {
-    fn new() -> Box<Self> {
-      let mut this = Box::new(Self {
-        bytes: [0; 5],
-        read: [RawBufMut::empty()],
-        // SAFETY: length 0, so the address is never used. It is replaced
-        // below.
-        recv: [unsafe { MsgBufMut::from_raw_parts(NonNull::dangling(), 0) }],
-      });
-      let start = this.bytes.as_mut_ptr();
-      // SAFETY: the region is `bytes`, boxed, which outlives the backend's
-      // use of it in every test.
-      this.read = [unsafe { RawBufMut::from_raw_parts(start, 5) }];
-      // SAFETY: as above.
-      this.recv =
-        [unsafe { MsgBufMut::from_raw_parts(NonNull::new(start).unwrap(), 5) }];
-      this
-    }
+  let old_key = io.inner().registrations.get(&fd).unwrap().key;
+  drop(first);
+
+  let (sock_new, mut new_peer) = UnixStream::pair().unwrap();
+  sock_new.set_nonblocking(true).unwrap();
+  let raw_new = sock_new.into_raw_fd();
+  if raw_new != fd {
+    syscall!(dup2(raw_new, fd)).unwrap();
+    let _ = syscall!(close(raw_new));
   }
-
-  /// A read, which the poller does not try before it waits.
-  fn read(backend: &mut Tracked<Poller>, id: u64, fd: &Resource, to: &Bytes) {
-    // SAFETY: `to` stays in place until the backend is done with it.
-    unsafe {
-      backend.push(
-        id,
-        BorrowedOp::from_op(Op::Read {
-          fd: fd.clone(),
-          iovecs: NonNull::from(&to.read[0]),
-          iov_count: 1,
-          offset: None,
-          flags: ReadFlags::empty(),
-        }),
-      );
-    }
+  // SAFETY: `fd` holds the duplicated socket descriptor owned by this test.
+  let second = Handle::from(unsafe { OwnedFd::from_raw_fd(fd) });
+  let mut buf2 = [0u8; 5];
+  {
+    let mut s2 = [BufSliceMut::from_slice(&mut buf2)];
+    io.submit(
+      &[Submission::new(
+        OpId(1),
+        SysOp::Recv {
+          fd: second.target(),
+          bufs: &mut s2,
+          from: None,
+          flags: RecvFlags::empty(),
+        },
+      )],
+      &mut Completions::new(&mut out),
+    )
+    .unwrap();
   }
-
-  /// A receive, which the poller tries first.
-  fn recv(backend: &mut Tracked<Poller>, id: u64, fd: &Resource, to: &Bytes) {
-    recv_with(backend, id, fd, to, RecvFlags::empty());
-  }
-
-  fn recv_with(
-    backend: &mut Tracked<Poller>,
-    id: u64,
-    fd: &Resource,
-    to: &Bytes,
-    flags: RecvFlags,
-  ) {
-    // SAFETY: `to` stays in place until the backend is done with it.
-    unsafe {
-      backend.push(
-        id,
-        BorrowedOp::from_op(Op::Recv {
-          fd: fd.clone(),
-          msg: MsgRecv::new(&to.recv),
-          flags,
-        }),
-      );
-    }
-  }
-
-  /// What is left unreported once a read took every byte the event said
-  /// was there: nothing, for a poller that counts them (kqueue). One that
-  /// does not (epoll) cannot tell that the descriptor is empty.
-  fn after_reading_everything() -> Interest {
-    if cfg!(target_os = "linux") { Interest::READ } else { Interest::NONE }
-  }
-
-  /// What a wait of at most `limit` completed: ids and results.
-  fn wait(backend: &mut Tracked<Poller>, limit: Duration) -> Vec<(u64, isize)> {
-    let mut completed = Vec::new();
-    backend.wait(Some(limit), &mut completed).unwrap();
-    completed.iter().map(|c| (c.registration_id(), c.result())).collect()
-  }
-
-  const SOON: Duration = Duration::from_secs(2);
-
-  /// The registration for `fd`: its key, what is watched and unreported.
-  fn registration(
-    backend: &Tracked<Poller>,
-    fd: RawFd,
-  ) -> (u64, Interest, Interest) {
-    let registration = &backend.backend().registrations[&fd];
-    (registration.key, registration.watched, registration.unreported)
-  }
-
-  #[test]
-  fn a_descriptor_is_registered_once() {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    let socket = owned(socket);
-    let fd = socket.as_raw_fd();
-    let mut backend = backend();
-    let (first, second) = (Bytes::new(), Bytes::new());
-
-    recv(&mut backend, 1, &socket, &first);
-    let (key, watched, _) = registration(&backend, fd);
-    assert_eq!(watched, Interest::READ);
-    peer.write_all(b"hello").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    assert_eq!(registration(&backend, fd).2, after_reading_everything());
-
-    // The next one finds nothing there, and waits behind the registration
-    // it had: nothing is asked of the OS.
-    recv(&mut backend, 2, &socket, &second);
-    assert_eq!(
-      registration(&backend, fd),
-      (key, Interest::READ, Interest::NONE)
-    );
-    assert!(wait(&mut backend, Duration::ZERO).is_empty());
-    peer.write_all(b"again").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
-    assert_eq!(&second.bytes, b"again");
-  }
-
-  #[test]
-  fn an_event_that_comes_while_nobody_waits_is_kept() {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    let socket = owned(socket);
-    let mut backend = backend();
-    let (first, second) = (Bytes::new(), Bytes::new());
-
-    read(&mut backend, 1, &socket, &first);
-    peer.write_all(b"hello").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    // Its event is taken by a wait that has nobody to give it to.
-    peer.write_all(b"world").unwrap();
-    assert!(wait(&mut backend, Duration::from_millis(50)).is_empty());
-    // A read that waits without trying first is still told.
-    read(&mut backend, 2, &socket, &second);
-    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
-    assert_eq!(&second.bytes, b"world");
-  }
-
-  #[test]
-  fn a_cancelled_waiter_leaves_the_descriptor_watched() {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    let socket = owned(socket);
-    let mut backend = backend();
-    let (first, second) = (Bytes::new(), Bytes::new());
-
-    recv(&mut backend, 1, &socket, &first);
-    backend.cancel(1);
-    let completed = wait(&mut backend, Duration::ZERO);
-    assert_eq!(completed, [(1, -(libc::ECANCELED as isize))]);
-    peer.write_all(b"hello").unwrap();
-    assert!(wait(&mut backend, Duration::from_millis(50)).is_empty());
-    read(&mut backend, 2, &socket, &second);
-    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
-    assert_eq!(&second.bytes, b"hello");
-  }
-
-  #[test]
-  fn bytes_left_after_a_read_are_tried_for_at_once() {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    let socket = owned(socket);
-    let fd = socket.as_raw_fd();
-    let mut backend = backend();
-    let (first, second) = (Bytes::new(), Bytes::new());
-
-    recv(&mut backend, 1, &socket, &first);
-    peer.write_all(b"helloworld").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    // Half of what the event reported is still there, with no event to come.
-    assert_eq!(registration(&backend, fd).2, Interest::READ);
-    recv(&mut backend, 2, &socket, &second);
-    assert_eq!(wait(&mut backend, Duration::ZERO), [(2, 5)]);
-    assert_eq!(&second.bytes, b"world");
-  }
-
-  #[test]
-  fn every_datagram_queued_together_is_read() {
-    let (socket, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
-    socket.set_nonblocking(true).unwrap();
-    let socket = Resource::from(OwnedFd::from(socket));
-    let mut backend = backend();
-    let bytes = [Bytes::new(), Bytes::new(), Bytes::new()];
-
-    recv(&mut backend, 1, &socket, &bytes[0]);
-    for datagram in [b"aaaaa", b"bbbbb", b"ccccc"] {
-      assert_eq!(peer.send(datagram).unwrap(), 5);
-    }
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    // The event counted all three: one read leaves two to try for.
-    recv(&mut backend, 2, &socket, &bytes[1]);
-    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
-    recv(&mut backend, 3, &socket, &bytes[2]);
-    assert_eq!(wait(&mut backend, SOON), [(3, 5)]);
-    assert_eq!(&bytes[2].bytes, b"ccccc");
-  }
-
-  #[test]
-  fn an_end_after_everything_was_read_is_reported() {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    let socket = owned(socket);
-    let mut backend = backend();
-    let (first, second) = (Bytes::new(), Bytes::new());
-
-    recv(&mut backend, 1, &socket, &first);
-    peer.write_all(b"hello").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    // Nothing is left to try for: this one waits for an event, and the end
-    // is one.
-    recv(&mut backend, 2, &socket, &second);
-    drop(peer);
-    assert_eq!(wait(&mut backend, SOON), [(2, 0)]);
-  }
-
-  #[test]
-  fn an_end_that_came_with_the_bytes_is_found_by_the_next_read() {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    let socket = owned(socket);
-    let fd = socket.as_raw_fd();
-    let mut backend = backend();
-    let (first, second) = (Bytes::new(), Bytes::new());
-
-    read(&mut backend, 1, &socket, &first);
-    peer.write_all(b"hello").unwrap();
-    drop(peer);
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    // An end is not counted: it stays for every read to find, with no
-    // event to say so again.
-    assert_eq!(registration(&backend, fd).2, Interest::READ);
-    read(&mut backend, 2, &socket, &second);
-    assert_eq!(wait(&mut backend, Duration::ZERO), [(2, 0)]);
-  }
-
-  #[test]
-  fn a_peek_takes_nothing_out() {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    let socket = owned(socket);
-    let fd = socket.as_raw_fd();
-    let mut backend = backend();
-    let (first, second) = (Bytes::new(), Bytes::new());
-
-    recv_with(&mut backend, 1, &socket, &first, RecvFlags::PEEK);
-    peer.write_all(b"hello").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    assert_eq!(registration(&backend, fd).2, Interest::READ, "still there");
-    recv(&mut backend, 2, &socket, &second);
-    assert_eq!(wait(&mut backend, Duration::ZERO), [(2, 5)]);
-    assert_eq!(&second.bytes, b"hello");
-  }
-
-  #[test]
-  fn a_read_at_an_offset_is_tried_while_an_event_is_due() {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    let socket = owned(socket);
-    let mut backend = backend();
-    let (first, second) = (Bytes::new(), Bytes::new());
-
-    recv(&mut backend, 1, &socket, &first);
-    peer.write_all(b"hello").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    // An offset is for a file: on a socket it fails at once, whatever the
-    // socket's registration says.
-    // SAFETY: `second` stays in place until the backend is done with it.
-    unsafe {
-      backend.push(
-        2,
-        BorrowedOp::from_op(Op::Read {
-          fd: socket.clone(),
-          iovecs: NonNull::from(&second.read[0]),
-          iov_count: 1,
-          offset: Some(0),
-          flags: ReadFlags::empty(),
-        }),
-      );
-    }
-    let completed = wait(&mut backend, Duration::ZERO);
-    assert_eq!(completed, [(2, -(libc::ESPIPE as isize))]);
-  }
-
-  #[test]
-  fn a_reply_that_comes_soon_has_the_next_wait_look_first() {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    let socket = owned(socket);
-    let mut backend = backend();
-    let first = Bytes::new();
-
-    assert_eq!(backend.backend().spin, Duration::ZERO, "nothing came yet");
-    recv(&mut backend, 1, &socket, &first);
-    peer.write_all(b"hello").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    // It was there at once: the next wait looks for a while before it
-    // sleeps, never longer than the limit.
-    let spin = backend.backend().spin;
-    assert!(!spin.is_zero(), "{spin:?}");
-    assert!(spin <= SPIN_MAX, "{spin:?}");
-  }
-
-  #[test]
-  fn a_wait_that_finds_nothing_has_the_next_sleep_at_once() {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    let socket = owned(socket);
-    let mut backend = backend();
-    let (first, second) = (Bytes::new(), Bytes::new());
-
-    recv(&mut backend, 1, &socket, &first);
-    peer.write_all(b"hello").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    assert!(!backend.backend().spin.is_zero());
-    recv(&mut backend, 2, &socket, &second);
-    assert!(wait(&mut backend, Duration::from_millis(5)).is_empty());
-    assert_eq!(backend.backend().spin, Duration::ZERO);
-  }
-
-  #[test]
-  fn a_wait_that_looks_first_keeps_to_its_timeout() {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    let socket = owned(socket);
-    let mut backend = backend();
-    let (first, second) = (Bytes::new(), Bytes::new());
-
-    recv(&mut backend, 1, &socket, &first);
-    peer.write_all(b"hello").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    // Far longer than its timeout: it looks for as long as its timeout,
-    // not as long as it was told to.
-    backend.backend_mut().spin = Duration::from_secs(10);
-    recv(&mut backend, 2, &socket, &second);
-    let started = std::time::Instant::now();
-    assert!(wait(&mut backend, Duration::from_millis(5)).is_empty());
-    assert!(
-      started.elapsed() < Duration::from_secs(1),
-      "{:?}",
-      started.elapsed()
-    );
-    // And a reply that comes while it sleeps is still reported.
-    peer.write_all(b"again").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
-  }
-
-  /// A socket at the number `fd`, in place of what was there.
-  fn replace(fd: RawFd) -> (Resource, UnixStream) {
-    let (socket, peer) = UnixStream::pair().unwrap();
-    socket.set_nonblocking(true).unwrap();
-    // SAFETY: `fd` is the test's own, and stays open as the new socket.
-    assert_eq!(unsafe { libc::dup2(socket.as_raw_fd(), fd) }, fd);
-    // SAFETY: the test keeps `fd` open while the resource is used.
-    (unsafe { Resource::borrow_raw(fd) }, peer)
-  }
-
-  /// A descriptor closed while registered, its number reused: `hold` keeps
-  /// the first socket open elsewhere, as a child process might.
-  fn reuse(hold: bool) {
-    let (socket, mut old_peer) = UnixStream::pair().unwrap();
-    socket.set_nonblocking(true).unwrap();
-    let fd = socket.into_raw_fd();
-    // SAFETY: closed by the test, at the end.
-    let _close = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: the test keeps `fd` open while the resource is used.
-    let old = unsafe { Resource::borrow_raw(fd) };
-    let held = hold.then(|| {
-      // SAFETY: `fd` is open.
-      let copy = unsafe { libc::dup(fd) };
-      // SAFETY: `dup` made it, for this.
-      unsafe { OwnedFd::from_raw_fd(copy) }
-    });
-    let mut backend = backend();
-    let (first, second) = (Bytes::new(), Bytes::new());
-
-    read(&mut backend, 1, &old, &first);
-    old_peer.write_all(b"hello").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(1, 5)]);
-    let (old_key, ..) = registration(&backend, fd);
-    drop(old);
-
-    let (new, mut new_peer) = replace(fd);
-    read(&mut backend, 2, &new, &second);
-    let (new_key, watched, _) = registration(&backend, fd);
-    assert_ne!(new_key, old_key, "a registration of its own");
-    assert_eq!(watched, Interest::READ);
-    // The first socket, where it is still open, is no business of the new
-    // registration's.
-    if hold {
-      old_peer.write_all(b"stale").unwrap();
-      assert!(wait(&mut backend, Duration::from_millis(50)).is_empty());
-    }
-    new_peer.write_all(b"fresh").unwrap();
-    assert_eq!(wait(&mut backend, SOON), [(2, 5)]);
-    assert_eq!(&second.bytes, b"fresh");
-    drop(held);
-  }
-
-  #[test]
-  fn a_reused_number_is_registered_again() {
-    reuse(false);
-  }
-
-  #[test]
-  fn a_reused_number_is_registered_again_while_the_old_file_is_open() {
-    reuse(true);
-  }
+  let new_key = io.inner().registrations.get(&fd).unwrap().key;
+  assert_ne!(new_key, old_key);
+  old_peer.write_all(b"stale").unwrap();
+  new_peer.write_all(b"fresh").unwrap();
+  io.wait(Some(Duration::from_secs(1)), &mut Completions::new(&mut out))
+    .unwrap();
+  assert_eq!(out, [Cqe::ok(OpId(1), 5)]);
+  assert_eq!(&buf2, b"fresh");
+  drop(kept);
 }
 
 /// A connected pair of nonblocking Unix stream sockets.

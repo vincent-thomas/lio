@@ -71,7 +71,7 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::time::Instant;
 
-use lio::api::resource::Resource;
+use lio::Handle;
 use wasmtime::component::{HasData, Linker, ResourceTable};
 
 pub use exec::block_on;
@@ -150,7 +150,7 @@ impl WasiCtxBuilder {
     if !dir.metadata()?.is_dir() {
       return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory));
     }
-    let resource = Resource::from(OwnedFd::from(dir));
+    let resource = local::Local::new(Handle::from(OwnedFd::from(dir)));
     self.preopens.push((Descriptor::preopen(resource), guest.into()));
     Ok(self)
   }

@@ -41,7 +41,7 @@ impl Command for SleepCommand {
   fn execute(&self, ctx: &AppContext) -> io::Result<()> {
     let rx = api::sleep(Duration::from_secs_f64(self.seconds))
       .with_lio(ctx.lio())
-      .send();
+      .send_local();
     io_util::run(ctx.lio(), rx)?;
     Ok(())
   }

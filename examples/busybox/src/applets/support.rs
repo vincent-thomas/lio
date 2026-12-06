@@ -1,9 +1,6 @@
 use std::{ffi::CString, io};
 
-use lio::{
-  Lio,
-  api::{self, resource::Resource},
-};
+use lio::{Handle, Lio, api};
 
 use crate::util::io as io_util;
 
@@ -43,11 +40,11 @@ pub struct DdStats {
 
 enum DdPending {
   Read {
-    rx: api::io::Receiver<(io::Result<usize>, Vec<u8>)>,
+    rx: lio::LocalReceiver<(lio::Result<usize>, Vec<u8>)>,
     output_offset: usize,
   },
   Write {
-    rx: api::io::Receiver<(io::Result<usize>, Vec<u8>)>,
+    rx: lio::LocalReceiver<(lio::Result<usize>, Vec<u8>)>,
     expected: usize,
   },
 }
@@ -91,8 +88,8 @@ pub fn parse_dd_size(value: &str) -> io::Result<usize> {
 
 pub fn dd_copy_sequential(
   lio: &Lio,
-  input: &Resource,
-  output: &Resource,
+  input: &Handle,
+  output: &Handle,
   spec: &DdSpec,
   stats: &mut DdStats,
 ) -> io::Result<()> {
@@ -116,10 +113,12 @@ pub fn dd_copy_sequential(
     let (result, mut returned_buf) = if spec.input.is_some() {
       io_util::run(
         lio,
-        api::read_at(input, buf, input_offset as u64).with_lio(lio).send(),
+        api::read_at(input, buf, input_offset as u64)
+          .with_lio(lio)
+          .send_local(),
       )
     } else {
-      io_util::run(lio, api::read(input, buf).with_lio(lio).send())
+      io_util::run(lio, api::read(input, buf).with_lio(lio).send_local())
     };
 
     let n = result?;
@@ -134,7 +133,7 @@ pub fn dd_copy_sequential(
         lio,
         api::write_at(output, returned_buf, output_offset as u64)
           .with_lio(lio)
-          .send(),
+          .send_local(),
       );
       let written = write_result?;
       if written != n {
@@ -163,8 +162,8 @@ pub fn dd_copy_sequential(
 
 pub fn dd_copy_file_to_file(
   lio: &Lio,
-  input: &Resource,
-  output: &Resource,
+  input: &Handle,
+  output: &Handle,
   spec: &DdSpec,
   stats: &mut DdStats,
 ) -> io::Result<()> {
@@ -219,7 +218,7 @@ pub fn dd_copy_file_to_file(
       let rx =
         api::read_at(input, vec![0u8; spec.block_size], input_offset as u64)
           .with_lio(lio)
-          .send();
+          .send_local();
       let slot = pending
         .iter_mut()
         .find(|entry| entry.is_none())
@@ -239,7 +238,7 @@ pub fn dd_copy_file_to_file(
       };
 
       match state {
-        DdPending::Read { mut rx, output_offset } => {
+        DdPending::Read { rx, output_offset } => {
           if let Some((result, mut buf)) = rx.try_recv() {
             made_progress = true;
             let n = result?;
@@ -251,7 +250,7 @@ pub fn dd_copy_file_to_file(
             buf.truncate(n);
             let write_rx = api::write_at(output, buf, output_offset as u64)
               .with_lio(lio)
-              .send();
+              .send_local();
             *slot = Some(DdPending::Write { rx: write_rx, expected: n });
             if n < spec.block_size {
               eof_seen = true;
@@ -260,7 +259,7 @@ pub fn dd_copy_file_to_file(
             *slot = Some(DdPending::Read { rx, output_offset });
           }
         }
-        DdPending::Write { mut rx, expected } => {
+        DdPending::Write { rx, expected } => {
           if let Some((result, _buf)) = rx.try_recv() {
             made_progress = true;
             let written = result?;
@@ -309,13 +308,13 @@ fn update_dd_output_stats(
 
 fn discard_stdin_prefix(
   lio: &Lio,
-  input: &Resource,
+  input: &Handle,
   mut remaining: usize,
 ) -> io::Result<()> {
   while remaining > 0 {
     let buf = vec![0u8; remaining.min(8192)];
     let (result, _) =
-      io_util::run(lio, api::read(input, buf).with_lio(lio).send());
+      io_util::run(lio, api::read(input, buf).with_lio(lio).send_local());
     let n = result?;
     if n == 0 {
       break;
@@ -483,7 +482,7 @@ pub fn write_wrapped_output(
   encoded: &str,
   width: usize,
 ) -> io::Result<()> {
-  let stdout = Resource::stdout();
+  let stdout = Handle::stdout();
   if encoded.is_empty() {
     return io_util::write_all(lio, &stdout, b"\n".to_vec());
   }
@@ -498,7 +497,7 @@ pub fn write_wrapped_output(
 
 fn write_wrapped_chunk(
   lio: &Lio,
-  output: &Resource,
+  output: &Handle,
   encoded: &[u8],
   width: usize,
   line_len: &mut usize,
@@ -520,8 +519,8 @@ fn write_wrapped_chunk(
 
 pub fn stream_base64_output(
   lio: &Lio,
-  input: &Resource,
-  output: &Resource,
+  input: &Handle,
+  output: &Handle,
   width: usize,
 ) -> io::Result<()> {
   stream_encoded_output(lio, input, output, width, 3, encode_base64)
@@ -529,8 +528,8 @@ pub fn stream_base64_output(
 
 pub fn stream_base32_output(
   lio: &Lio,
-  input: &Resource,
-  output: &Resource,
+  input: &Handle,
+  output: &Handle,
   width: usize,
 ) -> io::Result<()> {
   stream_encoded_output(lio, input, output, width, 5, encode_base32)
@@ -538,8 +537,8 @@ pub fn stream_base32_output(
 
 fn stream_encoded_output<F>(
   lio: &Lio,
-  input: &Resource,
-  output: &Resource,
+  input: &Handle,
+  output: &Handle,
   width: usize,
   group_size: usize,
   encode: F,
@@ -553,7 +552,7 @@ where
   let mut wrote_any = false;
 
   loop {
-    let rx = api::read(input, buf).with_lio(lio).send();
+    let rx = api::read(input, buf).with_lio(lio).send_local();
     let (result, returned_buf) = io_util::run(lio, rx);
     buf = returned_buf;
     let n = result?;

@@ -1,7 +1,6 @@
 use super::common;
 
-use lio::api::resource::Resource;
-use lio::{Lio, api};
+use lio::{DirHandle, Lio, api};
 use std::fs;
 use std::sync::mpsc;
 
@@ -10,7 +9,7 @@ use common::{path_to_cstring, poll_until_recv, temp_path};
 #[test]
 fn test_linkat_hard_link_basic() {
   let mut lio = Lio::new(64).unwrap();
-  let cwd = Resource::cwd();
+  let cwd = DirHandle::cwd();
   let source = temp_path("linkat_source");
   let link = temp_path("linkat_link");
 
@@ -24,7 +23,7 @@ fn test_linkat_hard_link_basic() {
     path_to_cstring(&source),
     &cwd,
     path_to_cstring(&link),
-    api::ops::LinkKind::Hard,
+    api::LinkKind::Hard,
   )
   .with_lio(&mut lio)
   .send_with(sender);
@@ -43,7 +42,7 @@ fn test_linkat_hard_link_basic() {
 #[test]
 fn test_linkat_soft_link_basic() {
   let mut lio = Lio::new(64).unwrap();
-  let cwd = Resource::cwd();
+  let cwd = DirHandle::cwd();
   let target = temp_path("symlinkat_target");
   let link = temp_path("symlinkat_link");
 
@@ -57,7 +56,7 @@ fn test_linkat_soft_link_basic() {
     path_to_cstring(&target),
     &cwd,
     path_to_cstring(&link),
-    api::ops::LinkKind::Soft,
+    api::LinkKind::Soft,
   )
   .with_lio(&mut lio)
   .send_with(sender);

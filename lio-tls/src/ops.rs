@@ -3,7 +3,7 @@
 //! You get these from [`TlsConnector::connect`](crate::TlsConnector::connect),
 //! [`TlsAcceptor::accept`](crate::TlsAcceptor::accept),
 //! [`TlsStream::send`] and [`TlsStream::recv`], wrapped in an
-//! [`Io`](lio::api::Io).
+//! [`Io`](lio::Io).
 //!
 //! Each holds the stream while it runs and hands it back when it is done.
 //! Polled after that, each panics.
@@ -12,14 +12,16 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::DerefMut;
 
-use lio::BufResult;
-use lio::api::resource::{AsDescriptor, DirectResource};
-use lio::api::{SockDomain, SockProto, SockType};
-use lio::model::{Cx, OpModel, Step, Ticket};
+use lio::api::{self, SockDomain, SockProto, SockType, ops};
 use lio::net::TcpStream;
+use lio::{
+  AsHandle, BufResult, Chain, Cx, Handle, Io, OpModel, Step, StepRunOf,
+};
 use rustls::{ClientConnection, ConnectionCommon, SideData};
 
-use crate::{RECV_SIZE, Session, TlsStream, process_tls_bytes};
+use crate::{
+  ClientTlsStream, RECV_SIZE, Session, TlsStream, process_tls_bytes,
+};
 
 /// The TLS handshake. Yields the stream, ready for application data.
 #[must_use = "an operation does nothing until it is run or polled"]
@@ -31,10 +33,8 @@ impl<C, D, T> Handshake<C, T>
 where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
-  T: AsDescriptor + 'static,
+  T: AsHandle + 'static,
 {
-  /// A handshake over `stream`, or, given an error, one that fails with
-  /// it when polled.
   pub(crate) fn new(stream: io::Result<TlsStream<C, T>>) -> Self {
     Self { state: Some(stream.map(Session::new)) }
   }
@@ -44,49 +44,73 @@ impl<C, D, T> OpModel for Handshake<C, T>
 where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
-  T: AsDescriptor + 'static,
+  T: AsHandle + 'static,
 {
   type Item = io::Result<TlsStream<C, T>>;
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
     let Some(state) = self.state.take() else {
       panic!("TLS handshake polled after it was done");
     };
     let mut session = match state {
       Ok(session) => session,
-      Err(err) => return Step::Done(Err(err)),
+      Err(err) => return Step::Done(Err(err), cx),
     };
     match session.poll_handshake(cx) {
-      Step::Pending => {
+      Step::Pending(p) => {
         self.state = Some(Ok(session));
-        Step::Pending
+        Step::Pending(p)
       }
-      Step::Done(result) => Step::Done(result.map(|()| session.into_stream())),
+      Step::Done(result, next_cx) => {
+        Step::Done(result.map(|()| session.into_stream()), next_cx)
+      }
     }
   }
 }
 
+type ConnectExchangeOp = Io<
+  Chain<(
+    StepRunOf<Io<ops::Socket>>,
+    StepRunOf<Io<ops::Connect>>,
+    StepRunOf<Io<ops::Send<Vec<u8>>>>,
+    StepRunOf<Io<ops::Recv<Vec<u8>>>>,
+  )>,
+>;
+
 type ConnectExchangeOut = (
-  io::Result<()>,
-  io::Result<()>,
+  lio::Result<Handle>,
+  lio::Result<()>,
   BufResult<usize, Vec<u8>>,
   BufResult<usize, Vec<u8>>,
-  io::Result<DirectResource>,
 );
 
-type ConnectOnlyOut =
-  (io::Result<()>, io::Result<()>, io::Result<DirectResource>);
+type ConnectOnlyOp =
+  Io<Chain<(StepRunOf<Io<ops::Socket>>, StepRunOf<Io<ops::Connect>>)>>;
 
+type ConnectOnlyOut = (lio::Result<Handle>, lio::Result<()>);
+
+#[allow(clippy::large_enum_variant)]
 enum ConnectHandshakeState {
-  Init { addr: SocketAddr, conn: io::Result<ClientConnection> },
-  Chain { conn: ClientConnection, ticket: Ticket<ConnectExchangeOut> },
-  ConnectOnly { conn: ClientConnection, ticket: Ticket<ConnectOnlyOut> },
-  Handshaking(Session<ClientConnection, DirectResource>),
+  Init {
+    addr: SocketAddr,
+    conn: io::Result<ClientConnection>,
+  },
+  Chain {
+    sock: Handle,
+    conn: ClientConnection,
+    chain: Box<ConnectExchangeOp>,
+  },
+  ConnectOnly {
+    sock: Handle,
+    conn: ClientConnection,
+    chain: Box<ConnectOnlyOp>,
+  },
+  Handshaking(Session<ClientConnection, TcpStream>),
 }
 
 #[must_use = "an operation does nothing until it is run or polled"]
 pub struct ConnectHandshake {
-  state: Option<ConnectHandshakeState>,
+  state: Option<Box<ConnectHandshakeState>>,
 }
 
 impl ConnectHandshake {
@@ -94,7 +118,7 @@ impl ConnectHandshake {
     addr: SocketAddr,
     conn: io::Result<ClientConnection>,
   ) -> Self {
-    Self { state: Some(ConnectHandshakeState::Init { addr, conn }) }
+    Self { state: Some(Box::new(ConnectHandshakeState::Init { addr, conn })) }
   }
 }
 
@@ -106,7 +130,6 @@ fn ip_domain(addr: SocketAddr) -> SockDomain {
 }
 
 fn start_connect_chain(
-  cx: &mut Cx<'_>,
   addr: SocketAddr,
   mut conn: ClientConnection,
 ) -> io::Result<ConnectHandshakeState> {
@@ -116,118 +139,132 @@ fn start_connect_chain(
   }
   let domain = ip_domain(addr);
   if client_hello.is_empty() {
-    let ticket = cx
-      .chain()
-      .socket(domain, SockType::STREAM, SockProto::TCP, |sock, c| {
-        c.connect(&sock, addr).keep(sock)
-      })
-      .submit();
-    return Ok(ConnectHandshakeState::ConnectOnly { conn, ticket });
+    let (sock, chain) = lio::chain().with_handle(
+      api::socket(domain, SockType::STREAM, SockProto::TCP),
+      |sock, c| {
+        let chain = c.push(api::connect(&sock, addr)).build();
+        (sock, chain)
+      },
+    );
+    return Ok(ConnectHandshakeState::ConnectOnly {
+      sock,
+      conn,
+      chain: Box::new(chain),
+    });
   }
   let recv_buf = Vec::with_capacity(RECV_SIZE);
-  let ticket = cx
-    .chain()
-    .socket(domain, SockType::STREAM, SockProto::TCP, |sock, c| {
-      c.connect(&sock, addr)
-        .send(&sock, client_hello, None)
-        .recv(&sock, recv_buf, None)
-        .keep(sock)
-    })
-    .submit();
-  Ok(ConnectHandshakeState::Chain { conn, ticket })
+  let (sock, chain) = lio::chain().with_handle(
+    api::socket(domain, SockType::STREAM, SockProto::TCP),
+    |sock, c| {
+      let chain = c
+        .push(api::connect(&sock, addr))
+        .push(api::send(&sock, client_hello, None))
+        .push(api::recv(&sock, recv_buf, None))
+        .build();
+      (sock, chain)
+    },
+  );
+  Ok(ConnectHandshakeState::Chain { sock, conn, chain: Box::new(chain) })
 }
 
 fn finish_connect_exchange(
+  sock: Handle,
   mut conn: ClientConnection,
   out: ConnectExchangeOut,
-) -> io::Result<Session<ClientConnection, DirectResource>> {
-  let (
-    sock_res,
-    conn_res,
-    (send_res, mut client_hello),
-    (recv_res, recv_buf),
-    kept,
-  ) = out;
-  sock_res?;
-  conn_res?;
-  let sock = kept?;
-  match send_res? {
+) -> io::Result<Session<ClientConnection, TcpStream>> {
+  let (sock_res, conn_res, (send_res, mut client_hello), (recv_res, recv_buf)) =
+    out;
+  sock_res.map_err(io::Error::from)?;
+  conn_res.map_err(io::Error::from)?;
+  let tcp = TcpStream::from(sock);
+  match send_res.map_err(io::Error::from)? {
     0 => {
       Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write TLS bytes"))
     }
     n if n < client_hello.len() => {
       client_hello.drain(..n);
-      let stream = TlsStream::from_parts(sock, conn, Vec::new(), recv_buf);
+      let stream = TlsStream::from_parts(tcp, conn, Vec::new(), recv_buf);
       Ok(Session::with_pending_send(stream, client_hello))
     }
     _ => {
       client_hello.clear();
       process_tls_bytes(&mut conn, recv_res, &recv_buf)?;
-      let stream = TlsStream::from_parts(sock, conn, client_hello, recv_buf);
+      let stream = TlsStream::from_parts(tcp, conn, client_hello, recv_buf);
       Ok(Session::new(stream))
     }
   }
 }
 
 fn finish_connect_only(
+  sock: Handle,
   conn: ClientConnection,
   out: ConnectOnlyOut,
-) -> io::Result<Session<ClientConnection, DirectResource>> {
-  let (sock_res, conn_res, kept) = out;
-  sock_res?;
-  conn_res?;
-  let sock = kept?;
-  Ok(Session::new(TlsStream::new(sock, conn)))
+) -> io::Result<Session<ClientConnection, TcpStream>> {
+  let (sock_res, conn_res) = out;
+  sock_res.map_err(io::Error::from)?;
+  conn_res.map_err(io::Error::from)?;
+  Ok(Session::new(TlsStream::new(TcpStream::from(sock), conn)))
 }
 
 impl OpModel for ConnectHandshake {
-  type Item = io::Result<TlsStream<ClientConnection, DirectResource>>;
+  type Item = io::Result<ClientTlsStream>;
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
     let Some(mut state) = self.state.take() else {
       panic!("TLS connect handshake polled after it was done");
     };
     loop {
-      state = match state {
+      *state = match *state {
         ConnectHandshakeState::Init { addr, conn } => {
-          match conn.and_then(|conn| start_connect_chain(cx, addr, conn)) {
+          match conn.and_then(|conn| start_connect_chain(addr, conn)) {
             Ok(next) => next,
-            Err(err) => return Step::Done(Err(err)),
+            Err(err) => return Step::Done(Err(err), cx),
           }
         }
-        ConnectHandshakeState::Chain { conn, mut ticket } => {
-          match ticket.poll(cx) {
-            Step::Pending => {
-              self.state = Some(ConnectHandshakeState::Chain { conn, ticket });
-              return Step::Pending;
+        ConnectHandshakeState::Chain { sock, conn, mut chain } => {
+          match chain.poll(cx) {
+            Step::Pending(p) => {
+              *state = ConnectHandshakeState::Chain { sock, conn, chain };
+              self.state = Some(state);
+              return Step::Pending(p);
             }
-            Step::Done(out) => match finish_connect_exchange(conn, out) {
-              Ok(session) => ConnectHandshakeState::Handshaking(session),
-              Err(err) => return Step::Done(Err(err)),
-            },
+            Step::Done(out, next_cx) => {
+              cx = next_cx;
+              match finish_connect_exchange(sock, conn, out) {
+                Ok(session) => ConnectHandshakeState::Handshaking(session),
+                Err(err) => return Step::Done(Err(err), cx),
+              }
+            }
           }
         }
-        ConnectHandshakeState::ConnectOnly { conn, mut ticket } => {
-          match ticket.poll(cx) {
-            Step::Pending => {
-              self.state =
-                Some(ConnectHandshakeState::ConnectOnly { conn, ticket });
-              return Step::Pending;
+        ConnectHandshakeState::ConnectOnly { sock, conn, mut chain } => {
+          match chain.poll(cx) {
+            Step::Pending(p) => {
+              *state = ConnectHandshakeState::ConnectOnly { sock, conn, chain };
+              self.state = Some(state);
+              return Step::Pending(p);
             }
-            Step::Done(out) => match finish_connect_only(conn, out) {
-              Ok(session) => ConnectHandshakeState::Handshaking(session),
-              Err(err) => return Step::Done(Err(err)),
-            },
+            Step::Done(out, next_cx) => {
+              cx = next_cx;
+              match finish_connect_only(sock, conn, out) {
+                Ok(session) => ConnectHandshakeState::Handshaking(session),
+                Err(err) => return Step::Done(Err(err), cx),
+              }
+            }
           }
         }
         ConnectHandshakeState::Handshaking(mut session) => {
           match session.poll_handshake(cx) {
-            Step::Pending => {
-              self.state = Some(ConnectHandshakeState::Handshaking(session));
-              return Step::Pending;
+            Step::Pending(p) => {
+              *state = ConnectHandshakeState::Handshaking(session);
+              self.state = Some(state);
+              return Step::Pending(p);
             }
-            Step::Done(result) => {
-              return Step::Done(result.map(|()| session.into_stream()));
+            Step::Done(result, next_cx) => {
+              return Step::Done(
+                result.map(|()| session.into_stream()),
+                next_cx,
+              );
             }
           }
         }
@@ -241,7 +278,6 @@ impl OpModel for ConnectHandshake {
 #[must_use = "an operation does nothing until it is run or polled"]
 pub struct Send<C, B, T = TcpStream> {
   running: Option<(Session<C, T>, B)>,
-  /// How much of the buffer rustls has taken.
   written: usize,
 }
 
@@ -249,7 +285,7 @@ impl<C, D, B, T> Send<C, B, T>
 where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
-  T: AsDescriptor + 'static,
+  T: AsHandle + 'static,
 {
   pub(crate) fn new(stream: TlsStream<C, T>, buf: B) -> Self {
     Self { running: Some((Session::new(stream), buf)), written: 0 }
@@ -261,20 +297,22 @@ where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
   B: AsRef<[u8]>,
-  T: AsDescriptor + 'static,
+  T: AsHandle + 'static,
 {
   type Item = (io::Result<usize>, B, TlsStream<C, T>);
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
     let Some((mut session, buf)) = self.running.take() else {
       panic!("TLS send polled after it was done");
     };
     match session.poll_send(cx, buf.as_ref(), &mut self.written) {
-      Step::Pending => {
+      Step::Pending(p) => {
         self.running = Some((session, buf));
-        Step::Pending
+        Step::Pending(p)
       }
-      Step::Done(result) => Step::Done((result, buf, session.into_stream())),
+      Step::Done(result, next_cx) => {
+        Step::Done((result, buf, session.into_stream()), next_cx)
+      }
     }
   }
 }
@@ -290,7 +328,7 @@ impl<C, D, B, T> Recv<C, B, T>
 where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
-  T: AsDescriptor + 'static,
+  T: AsHandle + 'static,
 {
   pub(crate) fn new(stream: TlsStream<C, T>, buf: B) -> Self {
     Self { running: Some((Session::new(stream), buf)) }
@@ -302,20 +340,22 @@ where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
   B: AsMut<[u8]>,
-  T: AsDescriptor + 'static,
+  T: AsHandle + 'static,
 {
   type Item = (io::Result<usize>, B, TlsStream<C, T>);
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
     let Some((mut session, mut buf)) = self.running.take() else {
       panic!("TLS recv polled after it was done");
     };
     match session.poll_recv(cx, buf.as_mut()) {
-      Step::Pending => {
+      Step::Pending(p) => {
         self.running = Some((session, buf));
-        Step::Pending
+        Step::Pending(p)
       }
-      Step::Done(result) => Step::Done((result, buf, session.into_stream())),
+      Step::Done(result, next_cx) => {
+        Step::Done((result, buf, session.into_stream()), next_cx)
+      }
     }
   }
 }

@@ -66,7 +66,7 @@ impl Command for OdCommand {
     let mut offset = 0usize;
 
     loop {
-      let rx = api::read(&input, buf).with_lio(ctx.lio()).send();
+      let rx = api::read(&input, buf).with_lio(ctx.lio()).send_local();
       let (result, returned_buf) = io_util::run(ctx.lio(), rx);
       buf = returned_buf;
       let n = result?;
@@ -100,10 +100,7 @@ impl Command for OdCommand {
   }
 }
 
-fn open_input(
-  ctx: &AppContext,
-  path: Option<&str>,
-) -> io::Result<lio::api::resource::Resource> {
+fn open_input(ctx: &AppContext, path: Option<&str>) -> io::Result<lio::Handle> {
   match path {
     Some(path) => io_util::run(
       ctx.lio(),
@@ -114,7 +111,7 @@ fn open_input(
         lio::api::FileMode::empty(),
       )
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     ),
     None => Ok(ctx.stdin()),
   }

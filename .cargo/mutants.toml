@@ -5,15 +5,17 @@
 examine_globs = [
   "lio/src/alloc/*.rs",
   "lio/src/slab.rs",
-  "lio/src/registration.rs",
-  "lio/src/lio.rs",
-  "lio/src/backend/store.rs",
-  "lio/src/backend/table.rs",
+  "lio/src/error.rs",
+  "lio/src/buf.rs",
+  "lio/src/handle.rs",
+  "lio/src/backend/checked.rs",
   "lio/src/backend/testing.rs",
+  "lio/src/driver/*.rs",
+  "lio/src/model/*.rs",
+  "lio/src/sync.rs",
+  "lio/src/chain.rs",
   "lio/src/time.rs",
   "lio/src/time/clock.rs",
-  "lio/src/api/io.rs",
-  "lio/src/api/op.rs",
 ]
 exclude_re = [
   # TICK_MS is 1, so multiplying and dividing by it are the same.

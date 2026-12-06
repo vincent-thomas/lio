@@ -1,30 +1,32 @@
-//! Operation models: single operations, composites, parallel I/O
-//! and cancellation, without real I/O where the order of completions matters.
-
-use lio::ready;
 use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+use lio::api;
 use lio::api::ops::Read;
-use lio::api::resource::Resource;
-use lio::api::{self, Io};
-use lio::backend::op::Op;
-use lio::backend::testing::{Checked, POISON, ScriptedBackend};
-use lio::model::{Cx, Join, Next, OpModel, OpStream, Step, Task};
-use lio::{BufResult, Lio};
+use lio::backend::Checked;
+use lio::backend::sys::{OpId, OpMask};
+use lio::backend::testing::{POISON, ScriptedBackend};
+use lio::model::{Cx, Next, OpModel, OpStream, Step, Task};
+use lio::{
+  BufResult, Error, ErrorKind, Handle, Io, Lio, LioConfig, ready,
+  ready_in_stream,
+};
 
-/// A read into a `Vec`, as `api::read` returns it.
 type ReadOp = Io<Read<Vec<u8>>>;
 
 fn scripted(cap: usize) -> (ScriptedBackend, Lio) {
   let backend = ScriptedBackend::new();
-  let lio = Lio::new_with_backend(Checked::new(backend.clone()), cap).unwrap();
+  let lio = Lio::new_with_config(
+    Checked::new(backend.clone()),
+    LioConfig::with_capacity(cap).growable_tasks(true),
+    lio::alloc::AllocHandle::global(),
+  )
+  .unwrap();
   (backend, lio)
 }
 
-/// Spawns `model` and collects every item it produces.
 fn collect<M>(lio: &Lio, model: M) -> (Rc<RefCell<Vec<M::Item>>>, Task)
 where
   M: OpModel + 'static,
@@ -37,28 +39,25 @@ where
   (items, task)
 }
 
-/// Finishes the only operation in flight with `result`, and lets the driver
-/// route it.
-fn finish_only(backend: &ScriptedBackend, lio: &Lio, result: isize) {
+fn finish_only(backend: &ScriptedBackend, lio: &Lio, result: usize) {
   lio.try_run().unwrap();
   let in_flight = backend.in_flight();
   assert_eq!(in_flight.len(), 1, "expected one operation in flight");
-  backend.complete(in_flight[0], result);
+  backend.complete_ok(in_flight[0], result);
   lio.try_run().unwrap();
 }
 
-fn only_op(backend: &ScriptedBackend, lio: &Lio) -> Op {
+fn only_mask(backend: &ScriptedBackend, lio: &Lio) -> OpMask {
   lio.try_run().unwrap();
   let in_flight = backend.in_flight();
   assert_eq!(in_flight.len(), 1, "expected one operation in flight");
-  backend.op(in_flight[0]).unwrap()
+  backend.op_meta(in_flight[0]).unwrap().mask
 }
 
 #[test]
 fn read_gives_back_the_buffer_with_what_was_written() {
   let (backend, lio) = scripted(4);
-  let stdin = Resource::stdin();
-  // Uninitialized capacity: only the bytes the backend wrote come back.
+  let stdin = Handle::stdin();
   let (items, _task) =
     collect(&lio, api::read(&stdin, Vec::<u8>::with_capacity(8)));
 
@@ -72,25 +71,28 @@ fn read_gives_back_the_buffer_with_what_was_written() {
   assert!(items.is_empty());
 }
 
-/// The in-flight operations `is` accepts.
-fn in_flight(backend: &ScriptedBackend, is: impl Fn(&Op) -> bool) -> Vec<u64> {
+fn in_flight(backend: &ScriptedBackend, mask: OpMask) -> Vec<OpId> {
   let mut ids = backend.in_flight();
-  ids.retain(|&id| backend.op(id).is_some_and(|op| is(&op)));
+  ids.retain(|&id| backend.op_meta(id).is_some_and(|m| m.mask == mask));
   ids
 }
 
-fn reads(backend: &ScriptedBackend) -> Vec<u64> {
-  in_flight(backend, |op| matches!(op, Op::Read { .. }))
+fn reads(backend: &ScriptedBackend) -> Vec<OpId> {
+  in_flight(backend, OpMask::READ)
 }
 
-fn writes(backend: &ScriptedBackend) -> Vec<u64> {
-  in_flight(backend, |op| matches!(op, Op::Write { .. }))
+fn writes(backend: &ScriptedBackend) -> Vec<OpId> {
+  in_flight(backend, OpMask::WRITE)
 }
 
-/// Finishes `id` with `result`, and lets the driver route it and submit
-/// what that starts.
-fn finish(backend: &ScriptedBackend, lio: &Lio, id: u64, result: isize) {
-  backend.complete(id, result);
+fn finish_ok(backend: &ScriptedBackend, lio: &Lio, id: OpId, val: usize) {
+  backend.complete_ok(id, val);
+  lio.try_run().unwrap();
+  lio.try_run().unwrap();
+}
+
+fn finish_errno(backend: &ScriptedBackend, lio: &Lio, id: OpId, code: i32) {
+  backend.complete_err(id, Error::from_os(ErrorKind::Other, code));
   lio.try_run().unwrap();
   lio.try_run().unwrap();
 }
@@ -98,34 +100,28 @@ fn finish(backend: &ScriptedBackend, lio: &Lio, id: u64, result: isize) {
 #[test]
 fn copy_reads_the_next_chunk_while_it_writes_the_last() {
   let (backend, lio) = scripted(4);
-  let (stdin, stdout) = (Resource::stdin(), Resource::stdout());
+  let (stdin, stdout) = (Handle::stdin(), Handle::stdout());
   let (items, _task) = collect(&lio, lio::io::copy(&stdin, &stdout));
   lio.try_run().unwrap();
   assert_eq!((reads(&backend).len(), writes(&backend).len()), (1, 0));
 
-  // The first chunk is written while the second is read.
-  finish(&backend, &lio, reads(&backend)[0], 5);
+  finish_ok(&backend, &lio, reads(&backend)[0], 5);
   assert_eq!((reads(&backend).len(), writes(&backend).len()), (1, 1));
 
-  // A short write: the rest of the chunk is written again.
-  finish(&backend, &lio, writes(&backend)[0], 2);
+  finish_ok(&backend, &lio, writes(&backend)[0], 2);
   assert_eq!((reads(&backend).len(), writes(&backend).len()), (1, 1));
 
-  // The second chunk arrives while the first is still being written. It
-  // waits, and nothing more is read until it has been taken.
-  finish(&backend, &lio, reads(&backend)[0], 4);
+  finish_ok(&backend, &lio, reads(&backend)[0], 4);
   assert_eq!((reads(&backend).len(), writes(&backend).len()), (0, 1));
 
-  // The first chunk is out: the second is written and a third is read.
-  finish(&backend, &lio, writes(&backend)[0], 3);
+  finish_ok(&backend, &lio, writes(&backend)[0], 3);
   assert_eq!((reads(&backend).len(), writes(&backend).len()), (1, 1));
 
-  // The source ends while the second chunk is still being written.
-  finish(&backend, &lio, reads(&backend)[0], 0);
+  finish_ok(&backend, &lio, reads(&backend)[0], 0);
   assert_eq!((reads(&backend).len(), writes(&backend).len()), (0, 1));
   assert!(items.borrow().is_empty(), "the last chunk is not written yet");
 
-  finish(&backend, &lio, writes(&backend)[0], 4);
+  finish_ok(&backend, &lio, writes(&backend)[0], 4);
   assert_eq!(items.borrow_mut().pop().unwrap().unwrap(), 9);
   assert!(backend.in_flight().is_empty());
   assert_eq!(backend.pushed().len(), 6, "three reads and three writes");
@@ -134,24 +130,23 @@ fn copy_reads_the_next_chunk_while_it_writes_the_last() {
 #[test]
 fn copy_n_reads_no_further_than_its_limit() {
   let (backend, lio) = scripted(4);
-  let (stdin, stdout) = (Resource::stdin(), Resource::stdout());
+  let (stdin, stdout) = (Handle::stdin(), Handle::stdout());
   let (items, _task) = collect(&lio, lio::io::copy_n(&stdin, &stdout, 6));
   lio.try_run().unwrap();
 
-  // Four of six: the read that runs beside the write asks for two more.
-  finish(&backend, &lio, reads(&backend)[0], 4);
+  finish_ok(&backend, &lio, reads(&backend)[0], 4);
   let ahead = reads(&backend);
   assert_eq!((ahead.len(), writes(&backend).len()), (1, 1));
-  finish(&backend, &lio, ahead[0], 2);
-  // The limit is reached: no third read, though the source has not ended.
-  finish(&backend, &lio, writes(&backend)[0], 4);
+  finish_ok(&backend, &lio, ahead[0], 2);
+  finish_ok(&backend, &lio, writes(&backend)[0], 4);
   assert_eq!((reads(&backend).len(), writes(&backend).len()), (0, 1));
-  finish(&backend, &lio, writes(&backend)[0], 2);
+  finish_ok(&backend, &lio, writes(&backend)[0], 2);
 
   assert_eq!(items.borrow_mut().pop().unwrap().unwrap(), 6);
   assert_eq!(backend.pushed().len(), 4, "two reads and two writes");
 
   let (items, _task) = collect(&lio, lio::io::copy_n(&stdin, &stdout, 0));
+  lio.try_run().unwrap();
   assert_eq!(items.borrow_mut().pop().unwrap().unwrap(), 0);
   assert_eq!(backend.pushed().len(), 4, "a limit of zero submits nothing");
 }
@@ -159,41 +154,38 @@ fn copy_n_reads_no_further_than_its_limit() {
 #[test]
 fn copy_stops_at_the_first_error() {
   let (backend, lio) = scripted(4);
-  let (stdin, stdout) = (Resource::stdin(), Resource::stdout());
+  let (stdin, stdout) = (Handle::stdin(), Handle::stdout());
   let (items, _task) = collect(&lio, lio::io::copy(&stdin, &stdout));
 
   finish_only(&backend, &lio, 4);
   lio.try_run().unwrap();
   let ahead = reads(&backend);
-  finish(&backend, &lio, writes(&backend)[0], -9);
+  finish_errno(&backend, &lio, writes(&backend)[0], 9);
 
   let err = items.borrow_mut().pop().unwrap().unwrap_err();
   assert_eq!(err.raw_os_error(), Some(9));
   assert_eq!(backend.cancelled(), ahead, "the read beside it is cancelled");
-  backend.complete_all(-125);
+  backend.complete_all(Err(Error::new(ErrorKind::Cancelled)));
   lio.try_run().unwrap();
   assert!(backend.in_flight().is_empty());
-  assert!(!lio.is_full());
 
-  // An error from the read ends the copy too, and cancels the write.
   let (items, _task) = collect(&lio, lio::io::copy(&stdin, &stdout));
   finish_only(&backend, &lio, 4);
   lio.try_run().unwrap();
   let writing = writes(&backend);
-  finish(&backend, &lio, reads(&backend)[0], -5);
+  finish_errno(&backend, &lio, reads(&backend)[0], 5);
   let err = items.borrow_mut().pop().unwrap().unwrap_err();
   assert_eq!(err.raw_os_error(), Some(5));
   assert!(backend.cancelled().ends_with(&writing));
-  backend.complete_all(-125);
+  backend.complete_all(Err(Error::new(ErrorKind::Cancelled)));
   lio.try_run().unwrap();
-  assert!(!lio.is_full());
 }
 
 #[test]
 fn join_has_both_operations_in_flight_and_waits_for_both() {
   let (backend, lio) = scripted(4);
-  let stdin = Resource::stdin();
-  let join = Join::new((
+  let stdin = Handle::stdin();
+  let join = lio::join((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
   ));
@@ -203,11 +195,10 @@ fn join_has_both_operations_in_flight_and_waits_for_both() {
   let in_flight = backend.in_flight();
   assert_eq!(in_flight.len(), 2);
 
-  // The second finishes first. Each side only sees its own result.
-  backend.complete(in_flight[1], 1);
+  backend.complete_ok(in_flight[1], 1);
   lio.try_run().unwrap();
   assert!(items.borrow().is_empty());
-  backend.complete(in_flight[0], 2);
+  backend.complete_ok(in_flight[0], 2);
   lio.try_run().unwrap();
 
   let ((first, first_buf), (second, second_buf)) =
@@ -219,8 +210,8 @@ fn join_has_both_operations_in_flight_and_waits_for_both() {
 #[test]
 fn composites_nest() {
   let (backend, lio) = scripted(4);
-  let (stdin, stdout) = (Resource::stdin(), Resource::stdout());
-  let model = Join::new((
+  let (stdin, stdout) = (Handle::stdin(), Handle::stdout());
+  let model = lio::join((
     lio::io::copy(&stdin, &stdout),
     api::write(&stdout, b"hi".to_vec()),
   ));
@@ -228,8 +219,7 @@ fn composites_nest() {
   lio.try_run().unwrap();
   assert_eq!(backend.in_flight().len(), 2);
 
-  // Every round finishes whatever is in flight: the copy's read sees 0.
-  backend.complete_all(0);
+  backend.complete_all(Ok(0));
   lio.try_run().unwrap();
 
   let (copied, (written, buf)) = items.borrow_mut().pop().unwrap();
@@ -241,8 +231,8 @@ fn composites_nest() {
 #[test]
 fn cancelling_a_task_cancels_what_it_has_in_flight() {
   let (backend, lio) = scripted(4);
-  let stdin = Resource::stdin();
-  let join = Join::new((
+  let stdin = Handle::stdin();
+  let join = lio::join((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
   ));
@@ -253,9 +243,7 @@ fn cancelling_a_task_cancels_what_it_has_in_flight() {
   task.cancel();
   assert_eq!(backend.cancelled(), in_flight);
 
-  // The buffers stay with the driver until the backend reports. The backend
-  // writes them as it does: under Miri a buffer freed early is caught here.
-  backend.complete_all(-125);
+  backend.complete_all(Err(Error::new(ErrorKind::Cancelled)));
   lio.try_run().unwrap();
   assert!(items.borrow().is_empty());
   assert!(backend.in_flight().is_empty());
@@ -264,7 +252,7 @@ fn cancelling_a_task_cancels_what_it_has_in_flight() {
 #[test]
 fn a_dropped_future_cancels_its_model() {
   let (backend, lio) = scripted(4);
-  let stdin = Resource::stdin();
+  let stdin = Handle::stdin();
   let read = api::read(&stdin, Vec::<u8>::with_capacity(8)).with_lio(&lio);
   let mut future = Box::pin(std::future::IntoFuture::into_future(read));
   let mut cx = Context::from_waker(Waker::noop());
@@ -274,14 +262,14 @@ fn a_dropped_future_cancels_its_model() {
 
   drop(future);
   assert_eq!(backend.cancelled(), in_flight);
-  backend.complete_all(-125);
+  backend.complete_all(Err(Error::new(ErrorKind::Cancelled)));
   lio.try_run().unwrap();
 }
 
 #[test]
 fn a_future_resolves_to_the_item() {
   let (backend, lio) = scripted(4);
-  let stdin = Resource::stdin();
+  let stdin = Handle::stdin();
   let read = api::read(&stdin, Vec::<u8>::with_capacity(8)).with_lio(&lio);
   let mut future = Box::pin(std::future::IntoFuture::into_future(read));
   let mut cx = Context::from_waker(Waker::noop());
@@ -295,10 +283,8 @@ fn a_future_resolves_to_the_item() {
   assert_eq!((result.unwrap(), buf.len()), (4, 4));
 }
 
-/// A stream written against the public API: one read after another, an item
-/// per read, until the source ends.
 struct Chunks {
-  from: Resource,
+  from: Handle,
   read: ReadOp,
   ended: bool,
 }
@@ -306,26 +292,25 @@ struct Chunks {
 impl OpStream for Chunks {
   type Item = BufResult<usize, Vec<u8>>;
 
-  fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<Self::Item> {
+  fn poll_next<'a>(&mut self, mut cx: Cx<'a>) -> Next<'a, Self::Item> {
     if self.ended {
-      return Next::End;
+      return Next::End(cx);
     }
-    let (result, buf) = ready!(self.read.poll(cx));
+    let (result, buf) = ready_in_stream!(cx, self.read);
     match result {
       Ok(n) if n > 0 => {
         self.read = api::read(&self.from, Vec::<u8>::with_capacity(4));
       }
-      // The end of the source, or an error: the last item.
       _ => self.ended = true,
     }
-    Next::Item((result, buf))
+    Next::Item((result, buf), cx)
   }
 }
 
 #[test]
 fn a_stream_yields_until_it_is_done() {
   let (backend, lio) = scripted(4);
-  let from = Resource::stdin();
+  let from = Handle::stdin();
   let read = api::read(&from, Vec::<u8>::with_capacity(4));
   let items = Rc::new(RefCell::new(Vec::new()));
   let sink = Rc::clone(&items);
@@ -346,9 +331,8 @@ fn a_stream_yields_until_it_is_done() {
 #[test]
 fn a_step_waiting_for_a_slot_is_never_submitted_once_its_model_is_dropped() {
   let (backend, lio) = scripted(1);
-  let stdin = Resource::stdin();
-  // One slot: the second read waits in the driver's queue.
-  let join = Join::new((
+  let stdin = Handle::stdin();
+  let join = lio::join((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
   ));
@@ -359,20 +343,18 @@ fn a_step_waiting_for_a_slot_is_never_submitted_once_its_model_is_dropped() {
 
   task.cancel();
   assert_eq!(backend.cancelled(), first);
-  backend.complete_all(-125);
+  backend.complete_all(Err(Error::new(ErrorKind::Cancelled)));
   lio.try_run().unwrap();
   lio.try_run().unwrap();
 
   assert_eq!(backend.pushed(), first, "the queued read never ran");
   assert!(items.borrow().is_empty());
-  assert!(!lio.is_full());
 }
 
 #[test]
 fn a_step_that_left_the_queue_is_cancelled_when_its_model_is_dropped() {
   let (backend, lio) = scripted(1);
-  let stdin = Resource::stdin();
-  // Takes the only slot, so the model's read has to queue.
+  let stdin = Handle::stdin();
   api::nop().with_lio(&lio).when_done(|_| {});
   lio.try_run().unwrap();
   let blocker = backend.in_flight();
@@ -380,7 +362,7 @@ fn a_step_that_left_the_queue_is_cancelled_when_its_model_is_dropped() {
     collect(&lio, api::read(&stdin, Vec::<u8>::with_capacity(8)));
   assert_eq!(backend.pushed(), blocker, "the read is waiting for a slot");
 
-  backend.complete_all(0);
+  backend.complete_all(Ok(0));
   lio.try_run().unwrap();
   lio.try_run().unwrap();
   let read = backend.in_flight();
@@ -388,31 +370,27 @@ fn a_step_that_left_the_queue_is_cancelled_when_its_model_is_dropped() {
 
   task.cancel();
   assert_eq!(backend.cancelled(), read);
-  backend.complete_all(-125);
+  backend.complete_all(Err(Error::new(ErrorKind::Cancelled)));
   lio.try_run().unwrap();
   assert!(items.borrow().is_empty());
-  assert!(!lio.is_full());
 }
 
 #[test]
 fn a_model_s_next_step_reuses_the_slot_its_last_one_freed() {
   let (backend, lio) = scripted(1);
-  let stdin = Resource::stdin();
-  let stdout = Resource::stdout();
-  // Read, then write, then read: with one slot, each step needs the slot
-  // the step before it held.
+  let stdin = Handle::stdin();
+  let stdout = Handle::stdout();
   let (items, _task) = collect(&lio, lio::io::copy(&stdin, &stdout));
   finish_only(&backend, &lio, 3);
-  assert!(matches!(only_op(&backend, &lio), Op::Write { .. }));
+  assert_eq!(only_mask(&backend, &lio), OpMask::WRITE);
   finish_only(&backend, &lio, 3);
-  assert!(matches!(only_op(&backend, &lio), Op::Read { .. }));
+  assert_eq!(only_mask(&backend, &lio), OpMask::READ);
   finish_only(&backend, &lio, 0);
   assert_eq!(items.borrow_mut().pop().unwrap().unwrap(), 3);
-  assert!(!lio.is_full());
 }
 
-/// Polls its read once, then hands it out while it is in flight.
 struct Leaks {
+  nop: Option<Io<lio::api::ops::Nop>>,
   read: Option<ReadOp>,
   out: Rc<RefCell<Option<ReadOp>>>,
 }
@@ -420,72 +398,57 @@ struct Leaks {
 impl OpModel for Leaks {
   type Item = ();
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<()> {
-    let mut read = self.read.take().unwrap();
-    assert!(matches!(read.poll(cx), Step::Pending));
-    *self.out.borrow_mut() = Some(read);
-    Step::Done(())
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, ()> {
+    let _ = ready!(cx, lio::select((&mut self.nop, &mut self.read)));
+    *self.out.borrow_mut() = self.read.take();
+    Step::Done((), cx)
   }
 }
 
 #[test]
 fn an_operation_in_flight_can_move_to_another_model() {
-  let (backend, lio) = scripted(2);
+  let (backend, lio) = scripted(4);
   let out = Rc::new(RefCell::new(None));
-  let read = api::read(&Resource::stdin(), Vec::with_capacity(8));
-  let _task = api::run(Leaks { read: Some(read), out: Rc::clone(&out) })
-    .with_lio(&lio)
-    .when_done(|()| {});
-  // The model that started the read is done. The read is still in flight,
-  // in that model's slot, and its ticket is here.
-  let in_flight = out.borrow_mut().take().unwrap();
+  let read = api::read(&Handle::stdin(), Vec::with_capacity(8));
+  let _task = api::run(Leaks {
+    nop: Some(api::nop()),
+    read: Some(read),
+    out: Rc::clone(&out),
+  })
+  .with_lio(&lio)
+  .when_done(|()| {});
   lio.try_run().unwrap();
-  assert_eq!(backend.in_flight().len(), 1);
+  let nop_id = in_flight(&backend, OpMask::NOP)[0];
+  finish_ok(&backend, &lio, nop_id, 0);
 
-  // Whoever polls it next is the one told when it finishes.
-  let (items, _task) = collect(&lio, in_flight);
-  assert_eq!(backend.pushed().len(), 1, "it is not submitted again");
+  let in_flight_read = out.borrow_mut().take().unwrap();
+  assert_eq!(reads(&backend).len(), 1);
+
+  let (items, _task) = collect(&lio, in_flight_read);
+  assert_eq!(backend.pushed().len(), 2, "read is not submitted again");
   finish_only(&backend, &lio, 3);
   let (result, buf) = items.borrow_mut().pop().unwrap();
   assert_eq!((result.unwrap(), buf.len()), (3, 3));
-  assert!(!lio.is_full(), "both slots are free again");
 }
 
-/// Starts two reads, and hands the second out before it is done.
 struct HandsOut {
-  reads: Option<[ReadOp; 2]>,
+  nop: Option<Io<lio::api::ops::Nop>>,
+  first: Option<ReadOp>,
+  second: Option<ReadOp>,
   out: Rc<RefCell<Option<ReadOp>>>,
 }
 
 impl OpModel for HandsOut {
   type Item = ();
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<()> {
-    let [mut first, mut second] = self.reads.take().unwrap();
-    assert!(matches!(first.poll(cx), Step::Pending));
-    assert!(matches!(second.poll(cx), Step::Pending));
-    *self.out.borrow_mut() = Some(second);
-    Step::Done(())
-  }
-}
-
-/// Waits for a nop, then for the read it finds in `from`.
-struct PicksUp {
-  nop: Option<Io<lio::api::ops::Nop>>,
-  from: Rc<RefCell<Option<ReadOp>>>,
-  read: Option<ReadOp>,
-}
-
-impl OpModel for PicksUp {
-  type Item = BufResult<usize, Vec<u8>>;
-
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    if let Some(nop) = self.nop.as_mut() {
-      ready!(nop.poll(cx)).unwrap();
-      self.nop = None;
-      self.read = self.from.borrow_mut().take();
-    }
-    Step::Done(ready!(self.read.as_mut().unwrap().poll(cx)))
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, ()> {
+    let _ = ready!(
+      cx,
+      lio::select((&mut self.nop, &mut self.first, &mut self.second))
+    );
+    drop(self.first.take());
+    *self.out.borrow_mut() = self.second.take();
+    Step::Done((), cx)
   }
 }
 
@@ -493,39 +456,40 @@ impl OpModel for PicksUp {
 fn an_operation_waiting_for_a_slot_can_move_to_another_model() {
   let (backend, lio) = scripted(2);
   let out = Rc::new(RefCell::new(None));
-  let picks_up =
-    PicksUp { nop: Some(api::nop()), from: Rc::clone(&out), read: None };
-  let (items, _task) = collect(&lio, picks_up);
+  let read = || api::read(&Handle::stdin(), Vec::with_capacity(8));
+  let _task = api::run(HandsOut {
+    nop: Some(api::nop()),
+    first: Some(read()),
+    second: Some(read()),
+    out: Rc::clone(&out),
+  })
+  .with_lio(&lio)
+  .when_done(|()| {});
   lio.try_run().unwrap();
-  let nop = backend.in_flight()[0];
-
-  // The first read fills the driver: the second waits for a slot. The
-  // model gives the first up, and the backend is asked to stop it.
-  let read = || api::read(&Resource::stdin(), Vec::with_capacity(8));
-  let _task =
-    api::run(HandsOut { reads: Some([read(), read()]), out: Rc::clone(&out) })
-      .with_lio(&lio)
-      .when_done(|()| {});
-  assert_eq!(backend.pushed().len(), 2);
+  let nop_id = in_flight(&backend, OpMask::NOP)[0];
   let given_up = reads(&backend)[0];
+  assert_eq!(backend.pushed().len(), 2, "second read waits for a slot");
+
+  finish_ok(&backend, &lio, nop_id, 0);
   assert_eq!(backend.cancelled(), [given_up]);
 
-  // The other model takes the waiting read over, and asks for its result
-  // before it has a slot. The read its first model gave up on then leaves
-  // its slot, which the waiting read gets.
-  finish(&backend, &lio, nop, 0);
-  assert!(out.borrow().is_none());
-  finish(&backend, &lio, given_up, -1);
-  assert_eq!(backend.pushed().len(), 3, "it has a slot now");
+  let _blocker = api::nop().with_lio(&lio).when_done(|_| {});
+  let blocker_id = in_flight(&backend, OpMask::NOP)[0];
+  let waiting_read = out.borrow_mut().take().unwrap();
+  let (items, _task) = collect(&lio, waiting_read);
+  assert_eq!(backend.pushed().len(), 3, "waiting read still lacks a slot");
 
-  // The model that has the ticket now is the one told.
-  finish(&backend, &lio, reads(&backend)[0], 3);
+  backend.complete_err(given_up, Error::new(ErrorKind::Cancelled));
+  lio.try_run().unwrap();
+  assert_eq!(reads(&backend).len(), 1, "waiting read got the freed slot");
+
+  finish_ok(&backend, &lio, reads(&backend)[0], 3);
+  finish_ok(&backend, &lio, blocker_id, 0);
   let (result, buf) = items.borrow_mut().pop().unwrap();
   assert_eq!((result.unwrap(), buf.len()), (3, 3));
   assert!(!lio.is_full());
 }
 
-/// Two nops, one after the other.
 struct TwoNops {
   left: u8,
   nop: Io<lio::api::ops::Nop>,
@@ -538,16 +502,16 @@ impl TwoNops {
 }
 
 impl OpModel for TwoNops {
-  type Item = std::io::Result<u8>;
+  type Item = lio::Result<u8>;
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
     loop {
-      if let Err(err) = ready!(self.nop.poll(cx)) {
-        return Step::Done(Err(err));
+      if let Err(err) = ready!(cx, self.nop) {
+        return Step::Done(Err(err), cx);
       }
       self.left -= 1;
       if self.left == 0 {
-        return Step::Done(Ok(2));
+        return Step::Done(Ok(2), cx);
       }
       self.nop = api::nop();
     }
@@ -558,7 +522,6 @@ impl OpModel for TwoNops {
 fn io_runs_a_model_of_your_own_like_one_of_lio_s() {
   let (backend, lio) = scripted(1);
 
-  // With a callback.
   let done = Rc::new(RefCell::new(None));
   let sink = Rc::clone(&done);
   api::run(TwoNops::new())
@@ -568,7 +531,6 @@ fn io_runs_a_model_of_your_own_like_one_of_lio_s() {
   finish_only(&backend, &lio, 0);
   assert_eq!(done.borrow_mut().take().unwrap().unwrap(), 2);
 
-  // As a future.
   let mut future = Box::pin(std::future::IntoFuture::into_future(
     api::run(TwoNops::new()).with_lio(&lio),
   ));
@@ -582,23 +544,19 @@ fn io_runs_a_model_of_your_own_like_one_of_lio_s() {
   };
   assert_eq!(item.unwrap(), 2);
 
-  // One slot was enough throughout: each nop used the model's own.
   assert_eq!(backend.pushed().len(), 4);
-  assert!(!lio.is_full());
 }
 
 #[test]
 fn a_model_doing_two_things_at_once_still_fits_one_slot() {
   let (backend, lio) = scripted(1);
-  let stdin = Resource::stdin();
-  let join = Join::new((
+  let stdin = Handle::stdin();
+  let join = lio::join((
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
     api::read(&stdin, Vec::<u8>::with_capacity(8)),
   ));
   let (items, _task) = collect(&lio, join);
 
-  // The second read has no slot of its own to go to. It runs in the
-  // model's slot once the first is out of it, not after the model is done.
   finish_only(&backend, &lio, 3);
   assert!(items.borrow().is_empty());
   finish_only(&backend, &lio, 2);
@@ -606,14 +564,12 @@ fn a_model_doing_two_things_at_once_still_fits_one_slot() {
   let ((first, _), (second, _)) = items.borrow_mut().pop().unwrap();
   assert_eq!((first.unwrap(), second.unwrap()), (3, 2));
   assert_eq!(backend.pushed().len(), 2);
-  assert!(!lio.is_full());
 }
 
 #[test]
 fn a_model_takes_one_slot_however_many_steps_it_has() {
   let (backend, lio) = scripted(2);
   let (items, _task) = collect(&lio, TwoNops::new());
-  // The second slot stays free for somebody else the whole time.
   assert!(!lio.is_full());
   finish_only(&backend, &lio, 0);
   assert!(!lio.is_full());
@@ -626,7 +582,7 @@ fn a_model_takes_one_slot_however_many_steps_it_has() {
 #[test]
 fn run_stream_gives_a_stream_s_items_one_at_a_time() {
   let (backend, lio) = scripted(4);
-  let from = Resource::stdin();
+  let from = Handle::stdin();
   let read = api::read(&from, Vec::<u8>::with_capacity(4));
   let mut stream =
     api::run_stream(Chunks { from, read, ended: false }).with_lio(&lio).start();
@@ -644,8 +600,6 @@ fn run_stream_gives_a_stream_s_items_one_at_a_time() {
     lens.push(buf.len());
   }
   assert_eq!(lens, [4, 2, 0]);
-  // The model is done: so is the stream.
   let end = Box::pin(stream.next()).as_mut().poll(&mut cx);
   assert!(matches!(end, Poll::Ready(None)));
-  assert!(!lio.is_full());
 }

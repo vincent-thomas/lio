@@ -1,12 +1,11 @@
-use lio::api::resource::Resource;
-use lio::{Lio, api};
+use lio::{Handle, Lio, api};
 use std::cell::{Cell, RefCell};
 use std::net::UdpSocket;
 use std::rc::Rc;
 
 struct Pair {
-  sender: Resource,
-  receiver: Resource,
+  sender: Handle,
+  receiver: Handle,
   send_buf: Rc<RefCell<Option<Vec<u8>>>>,
   recv_buf: Rc<RefCell<Option<Vec<u8>>>>,
 }
@@ -73,19 +72,18 @@ impl Workload {
   }
 }
 
-/// Transfers ownership of a std socket to a `Resource`.
-fn into_resource(socket: UdpSocket) -> Resource {
+fn into_resource(socket: UdpSocket) -> Handle {
   #[cfg(unix)]
   {
     use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-    // SAFETY: the socket hands its owned descriptor to exactly one Resource.
-    Resource::from(unsafe { OwnedFd::from_raw_fd(socket.into_raw_fd()) })
+    // SAFETY: the socket hands its owned descriptor to `Handle` once.
+    Handle::from(unsafe { OwnedFd::from_raw_fd(socket.into_raw_fd()) })
   }
   #[cfg(windows)]
   {
     use std::os::windows::io::{FromRawHandle, IntoRawSocket, OwnedHandle};
-    // SAFETY: the socket hands its owned handle to exactly one Resource.
-    Resource::from(unsafe {
+    // SAFETY: the socket hands its owned handle to `Handle` once.
+    Handle::from(unsafe {
       OwnedHandle::from_raw_handle(socket.into_raw_socket() as _)
     })
   }

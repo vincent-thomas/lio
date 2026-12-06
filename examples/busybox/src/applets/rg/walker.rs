@@ -692,7 +692,7 @@ impl FileWalker {
             false,
           )
           .with_lio(ctx.lio())
-          .send(),
+          .send_local(),
         )
       })
       .collect();

@@ -20,11 +20,9 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use lio::api::ops::LinkKind;
-use lio::api::resource::Resource;
-use lio::api::{self, FileMode, OpenFlags, ShutdownHow, UnlinkKind};
+use lio::api::{self, FileMode, LinkKind, OpenFlags, ShutdownHow, UnlinkKind};
 use lio::net::{TcpListener, TcpStream, UdpSocket};
-use lio::{Lio, fs};
+use lio::{DirHandle, ErrorKind, Handle, Lio, fs};
 
 fn block_on<F: IntoFuture>(lio: &Lio, future: F) -> F::Output {
   let mut future = pin!(future.into_future());
@@ -48,23 +46,23 @@ fn mode(octal: u32) -> FileMode {
 fn main() -> io::Result<()> {
   let lio = Lio::new(64)?;
   let _installed = lio::install_global(lio.clone());
-  let cwd = Resource::cwd();
+  let cwd = DirHandle::cwd();
 
   block_on(&lio, async {
     api::nop().await?;
     println!("nop: ok");
 
-    // Directories, as anchors for what follows.
     api::mkdirat(&cwd, c("work"), mode(0o755)).await?;
     let exists = api::mkdirat(&cwd, c("work"), mode(0o755)).await;
-    assert_eq!(exists.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-    let dir = api::openat(
+    assert_eq!(exists.unwrap_err().kind(), ErrorKind::AlreadyExists);
+    let dir_handle = api::openat(
       &cwd,
       c("work"),
       OpenFlags::READ | OpenFlags::DIRECTORY,
       mode(0),
     )
     .await?;
+    let dir = DirHandle::try_from_handle(&dir_handle)?;
     println!("mkdirat, openat a directory: ok");
 
     // Positional I/O, several buffers per operation.
@@ -102,7 +100,7 @@ fn main() -> io::Result<()> {
     assert_eq!(stat.size, 11);
     assert!(api::fstat(&dir).await?.is_dir());
     let missing = api::statat(&dir, c("absent"), true).await;
-    assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(missing.unwrap_err().kind(), ErrorKind::NotFound);
     println!("fstat, statat: ok");
 
     // Links.
@@ -213,11 +211,10 @@ fn main() -> io::Result<()> {
     }
     fs::remove_dir_all(c("/tree")).await?;
     let gone = api::statat(&cwd, c("tree"), true).await;
-    assert_eq!(gone.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(gone.unwrap_err().kind(), ErrorKind::NotFound);
     println!("remove_dir_all: ok");
 
-    // Standard output, and two writes to it at once.
-    let out = Resource::stdout();
+    let out = Handle::stdout();
     let (written, _) = api::write(&out, b"written by lio\n".to_vec()).await;
     assert_eq!(written?, 15);
     let first = api::write(&out, b"first, ".to_vec()).into_future();
@@ -293,25 +290,22 @@ async fn sockets() -> io::Result<()> {
   assert_eq!(&both, b"ab");
   println!("tcp queued receives: ok");
 
-  // Shutting down the write side ends the peer's stream.
   client.shutdown(ShutdownHow::Write).await?;
   let (received, _) = server.recv(Vec::<u8>::with_capacity(16)).await;
   assert_eq!(received?, 0, "the client is done sending");
   let (sent, _) = client.send(b"late".to_vec()).await;
-  assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-  // The other direction still works.
+  assert_eq!(sent.unwrap_err().kind(), ErrorKind::BrokenPipe);
   let (sent, _) = server.send(b"bye".to_vec()).await;
   assert_eq!(sent?, 3);
   let (received, buf) = client.recv(Vec::<u8>::with_capacity(16)).await;
   assert_eq!((received?, buf.as_slice()), (3, &b"bye"[..]));
   println!("tcp shutdown: ok");
 
-  // Nobody listens on a closed listener's port.
   drop((server, client, listener));
   let refused = TcpStream::connect(addr).await;
   assert_eq!(
     refused.err().map(|error| error.kind()),
-    Some(io::ErrorKind::ConnectionRefused)
+    Some(ErrorKind::ConnectionRefused)
   );
   println!("tcp connect to a closed port: refused");
 

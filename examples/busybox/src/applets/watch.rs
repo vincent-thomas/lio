@@ -178,7 +178,7 @@ fn sleep_interruptibly(ctx: &AppContext, duration: Duration) -> io::Result<()> {
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
     let step = remaining.min(Duration::from_millis(50));
-    let rx = lio::api::sleep(step).with_lio(ctx.lio()).send();
+    let rx = lio::api::sleep(step).with_lio(ctx.lio()).send_local();
     io_util::run(ctx.lio(), rx)?;
   }
   Ok(())

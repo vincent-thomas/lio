@@ -3,8 +3,7 @@
 //! Usage:
 //! - `cargo run --example curl -- http://example.com/`
 
-use lio::api::resource::Resource;
-use lio::{Lio, api};
+use lio::{Handle, Lio, LocalReceiver, Receiver, api};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 
@@ -27,7 +26,7 @@ fn main() -> io::Result<()> {
   let request = HttpRequest::parse(&url)?;
   let addr = resolve_first(&request.host, request.port)?;
 
-  let socket = run(
+  let socket = run_local(
     &lio,
     api::socket(
       api::SockDomain::IPV4,
@@ -35,7 +34,7 @@ fn main() -> io::Result<()> {
       api::SockProto::TCP,
     )
     .with_lio(&lio)
-    .send(),
+    .send_local(),
   )?;
 
   run(&lio, api::connect(&socket, addr).with_lio(&lio).send())?;
@@ -60,7 +59,7 @@ fn main() -> io::Result<()> {
     response.extend_from_slice(&buf[..n]);
   }
 
-  let stdout = Resource::stdout();
+  let stdout = Handle::stdout();
   let response = parse_http_response(response)?;
   if verbose {
     let mut head = format!(
@@ -140,7 +139,7 @@ fn resolve_first(host: &str, port: u16) -> io::Result<SocketAddr> {
 fn print_help(lio: &Lio) -> io::Result<()> {
   write_all_stdout(
     lio,
-    &Resource::stdout(),
+    &Handle::stdout(),
     b"\
 curl - very small lio HTTP example
 
@@ -270,7 +269,7 @@ fn decode_chunked_body(mut body: &[u8]) -> io::Result<Vec<u8>> {
   }
 }
 
-fn write_all(lio: &Lio, fd: &Resource, buf: Vec<u8>) -> io::Result<()> {
+fn write_all(lio: &Lio, fd: &Handle, buf: Vec<u8>) -> io::Result<()> {
   let mut written = 0usize;
   while written < buf.len() {
     let (result, _) = run(
@@ -289,7 +288,7 @@ fn write_all(lio: &Lio, fd: &Resource, buf: Vec<u8>) -> io::Result<()> {
   Ok(())
 }
 
-fn write_all_stdout(lio: &Lio, fd: &Resource, buf: Vec<u8>) -> io::Result<()> {
+fn write_all_stdout(lio: &Lio, fd: &Handle, buf: Vec<u8>) -> io::Result<()> {
   let mut written = 0usize;
   while written < buf.len() {
     let ((result, _), ()) = (
@@ -308,7 +307,18 @@ fn write_all_stdout(lio: &Lio, fd: &Resource, buf: Vec<u8>) -> io::Result<()> {
   Ok(())
 }
 
-fn run<T>(lio: &Lio, mut rx: api::Receiver<T>) -> T {
+fn run<T>(lio: &Lio, mut rx: Receiver<T>) -> T {
+  loop {
+    if let Some(result) = rx.try_recv() {
+      return result;
+    }
+    if lio.try_run().expect("lio.try_run()") == 0 {
+      lio.run().expect("lio.run()");
+    }
+  }
+}
+
+fn run_local<T>(lio: &Lio, rx: LocalReceiver<T>) -> T {
   loop {
     if let Some(result) = rx.try_recv() {
       return result;

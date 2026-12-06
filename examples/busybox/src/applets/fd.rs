@@ -327,7 +327,7 @@ fn search_path(
   path: &Path,
   options: &FdCommand,
   color_output: bool,
-  stdout: &lio::api::resource::Resource,
+  stdout: &lio::Handle,
 ) -> io::Result<()> {
   let matcher = PatternMatcher::new(options)?;
   let walker = shared_walker::FileWalker::new(
@@ -560,7 +560,7 @@ fn collect_matched_entry_modes(
           false,
         )
         .with_lio(ctx.lio())
-        .send(),
+        .send_local(),
       )
     })
     .collect();
@@ -605,7 +605,7 @@ fn search_path_parallel(
   path: &Path,
   options: &FdCommand,
   color_output: bool,
-  stdout: &lio::api::resource::Resource,
+  stdout: &lio::Handle,
   walker: &shared_walker::FileWalker,
   matcher: &PatternMatcher,
 ) -> io::Result<()> {
@@ -942,7 +942,7 @@ fn search_path_parallel(
 fn emit_or_queue_entry(
   ctx: &AppContext,
   options: &FdCommand,
-  stdout: &lio::api::resource::Resource,
+  stdout: &lio::Handle,
   cwd: &Path,
   entry_path: PathBuf,
   file_type: LioFileType,
@@ -990,7 +990,7 @@ fn pending_entry_batch_size(options: &FdCommand, need_modes: bool) -> usize {
 fn flush_pending_entries(
   ctx: &AppContext,
   options: &FdCommand,
-  stdout: &lio::api::resource::Resource,
+  stdout: &lio::Handle,
   cwd: &Path,
   need_modes: bool,
   remaining_limit: Option<usize>,
@@ -1037,7 +1037,7 @@ fn flush_pending_entries(
 fn emit_entry(
   ctx: &AppContext,
   options: &FdCommand,
-  stdout: &lio::api::resource::Resource,
+  stdout: &lio::Handle,
   cwd: &Path,
   entry_path: &Path,
   file_type: LioFileType,
@@ -1411,7 +1411,7 @@ fn collect_file_modes(
           false,
         )
         .with_lio(ctx.lio())
-        .send(),
+        .send_local(),
       )
     })
     .collect();
@@ -1424,7 +1424,7 @@ fn collect_file_modes(
 
 fn flush_output_buffer(
   ctx: &AppContext,
-  stdout: &lio::api::resource::Resource,
+  stdout: &lio::Handle,
   output_buf: &mut OutputBuffer,
 ) -> io::Result<()> {
   output_buf.flush(ctx, stdout, true)
@@ -1432,7 +1432,7 @@ fn flush_output_buffer(
 
 fn flush_output_buffer_if_needed(
   ctx: &AppContext,
-  stdout: &lio::api::resource::Resource,
+  stdout: &lio::Handle,
   output_buf: &mut OutputBuffer,
 ) -> io::Result<()> {
   if output_buf.len() < OUTPUT_BATCH_BYTES {
@@ -1483,7 +1483,7 @@ impl OutputBuffer {
   fn flush(
     &mut self,
     _ctx: &AppContext,
-    _stdout: &lio::api::resource::Resource,
+    _stdout: &lio::Handle,
     reset_style: bool,
   ) -> io::Result<()> {
     if reset_style {

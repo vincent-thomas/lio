@@ -7,7 +7,7 @@ use lio::api;
 use std::io::Write;
 use std::sync::mpsc;
 
-fn send_all(fd: &lio::api::resource::Resource, data: &[u8]) {
+fn send_all(fd: &lio::Handle, data: &[u8]) {
   common::as_tcp_stream(fd).write_all(data).expect("peer send failed");
 }
 

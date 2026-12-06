@@ -78,7 +78,7 @@ impl Command for DdCommand {
             lio::api::FileMode::empty(),
           )
           .with_lio(ctx.lio())
-          .send(),
+          .send_local(),
         )?
       }
       None => ctx.stdin(),
@@ -97,7 +97,7 @@ impl Command for DdCommand {
             lio::api::FileMode::from_octal(0o666).unwrap(),
           )
           .with_lio(ctx.lio())
-          .send(),
+          .send_local(),
         )?
       }
       None => ctx.stdout(),

@@ -1,522 +1,1151 @@
-//! Buffer abstractions for zero-copy I/O operations.
-//!
-//! This module provides buffer types and traits for efficient I/O without unnecessary
-//! allocations. The core abstractions are [`IoBuf`] for write operations (immutable
-//! access to data) and [`IoBufMut`] for read operations (mutable access + capacity).
-//!
-//! # Traits
-//!
-//! - [`IoBuf`]: For write operations - provides immutable access to data to be written.
-//! - [`IoBufMut`]: For read operations - provides mutable access and capacity for reads.
-//!
-//! The traits expose memory as slices rather than raw pointers, so implementing
-//! them requires no `unsafe` and an implementation cannot hand the kernel memory
-//! it does not own. After a read, lio passes an [`Initialized`] proof to
-//! [`IoBufMut::commit`]; that proof is the only way to publish the bytes the
-//! kernel wrote.
-//!
-//! # Constants
-//!
-//! - [`IOV_COUNT_MAX`]: Maximum number of buffers for vectored I/O (16).
+use alloc_crate::boxed::Box;
+use alloc_crate::vec::Vec;
+use core::alloc::Allocator;
+use core::cell::Cell;
+use core::fmt;
+use core::marker::PhantomData;
+use core::mem::MaybeUninit;
+use core::ops::Deref;
+use core::ptr::NonNull;
 
-use std::marker::PhantomData;
-use std::mem::MaybeUninit;
+use crate::alloc::{AllocHandle, AllocRc};
 
-/// Proof that the first [`len`](Self::len) bytes of one buffer region were
-/// initialized.
-///
-/// Only lio mints this, after a read has written those bytes. Applying it to
-/// a [`Vec<u8>`](Initialized::apply_to_vec) is safe: the proof cannot be
-/// forged, and it is rejected unless it names that `Vec`'s allocation.
-pub struct Initialized<'a> {
-  ptr: *mut u8,
+pub type BufResult<T, B> = (crate::Result<T>, B);
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct BufSlice<'a> {
+  ptr: *const u8,
   len: usize,
-  region: usize,
-  _lt: PhantomData<&'a mut [MaybeUninit<u8>]>,
+  _lt: PhantomData<&'a [u8]>,
 }
 
-impl<'a> Initialized<'a> {
-  pub(crate) fn new(ptr: *mut u8, region: usize, len: usize) -> Self {
-    assert!(
-      len <= region,
-      "initialized length {len} exceeds the buffer region {region}"
-    );
-    Self { ptr, len, region, _lt: PhantomData }
+// SAFETY: `BufSlice` is an immutable view over initialized bytes.
+unsafe impl Send for BufSlice<'_> {}
+// SAFETY: `BufSlice` carries no interior mutability.
+unsafe impl Sync for BufSlice<'_> {}
+
+impl<'a> BufSlice<'a> {
+  #[inline]
+  pub const fn new(bytes: &'a [u8]) -> Self {
+    Self { ptr: bytes.as_ptr(), len: bytes.len(), _lt: PhantomData }
   }
 
-  /// How many bytes were initialized.
-  pub fn len(&self) -> usize {
-    self.len
+  #[inline]
+  pub const fn empty() -> Self {
+    Self { ptr: NonNull::<u8>::dangling().as_ptr(), len: 0, _lt: PhantomData }
   }
 
-  /// Whether no bytes were initialized.
-  pub fn is_empty(&self) -> bool {
-    self.len == 0
-  }
-
-  /// The region this proof describes.
-  pub fn region_len(&self) -> usize {
-    self.region
-  }
-
-  /// Start of the initialized region.
-  pub fn as_ptr(&self) -> *mut u8 {
+  #[inline]
+  pub const fn as_ptr(self) -> *const u8 {
     self.ptr
   }
 
-  /// Publishes `self` as `vec`'s initialized length.
-  ///
-  /// # Panics
-  ///
-  /// Panics if `self` does not describe `vec`'s current allocation, or if the
-  /// initialized length exceeds `vec`'s capacity. A proof minted for one
-  /// buffer cannot resize another.
-  pub fn apply_to_vec(self, vec: &mut Vec<u8>) {
-    assert!(
-      vec.as_mut_ptr() == self.ptr,
-      "initialized proof does not match this Vec"
-    );
-    assert!(
-      self.len <= vec.capacity(),
-      "initialized proof is longer than this Vec's capacity"
-    );
-    // SAFETY: this proof was minted for this allocation after `len` bytes
-    // were initialized, and `len` is within capacity. The exclusive borrow
-    // keeps the allocation in place, so the pointer check identifies it.
-    unsafe { vec.set_len(self.len) }
-  }
-}
-
-/// Maximum number of buffers supported for vectored I/O operations.
-///
-/// This matches the typical kernel limit and ensures efficient syscall handling.
-pub const IOV_COUNT_MAX: usize = 16;
-
-/// Result type for operations that return both a result and a buffer.
-///
-/// This is commonly used for read/write operations where the buffer
-/// is returned along with the operation result. The buffer is always
-/// returned regardless of success or failure.
-///
-/// # Example
-///
-/// ```
-/// use lio::BufResult;
-///
-/// // Simulating an I/O result that returns the buffer
-/// let buf = vec![0u8; 1024];
-/// let result: BufResult<usize, Vec<u8>> = (Ok(512), buf);
-///
-/// let (io_result, returned_buf) = result;
-/// assert_eq!(io_result.unwrap(), 512);
-/// assert_eq!(returned_buf.len(), 1024);
-/// ```
-pub type BufResult<T, B> = (std::io::Result<T>, B);
-
-/// A buffer for write operations - provides immutable access to data.
-///
-/// This trait is used for operations that send data (write, send, etc.).
-///
-/// The slice returned by [`as_slice`](IoBuf::as_slice) must stay at the same
-/// address for as long as the buffer is owned by an in-flight operation. lio
-/// never moves a buffer while the kernel may be reading it, and only calls
-/// `&self` methods on it in that time.
-///
-/// # Safety
-///
-/// `as_slice` returns bytes that stay at that address until the buffer is
-/// dropped or the operation completes. A shared borrow does not reallocate
-/// or move them.
-pub unsafe trait IoBuf: Send + Sync + 'static {
-  /// Returns the bytes to write.
-  fn as_slice(&self) -> &[u8];
-}
-
-/// A mutable buffer for read operations - provides mutable access and capacity.
-///
-/// This trait extends [`IoBuf`] for operations that receive data (read, recv, etc.).
-/// It provides mutable access to the buffer's whole capacity and the ability to
-/// set the length after a read completes.
-///
-/// # Safety
-///
-/// `as_uninit_mut` is the whole writable region. Its prefix of length
-/// [`as_slice().len()`](IoBuf::as_slice) is initialized. `commit` publishes
-/// only the prefix [`Initialized`] proves.
-pub unsafe trait IoBufMut: IoBuf {
-  /// Returns the entire writable region of the buffer, from its start up to
-  /// its capacity. Reads fill this region from the beginning.
-  ///
-  /// The first [`as_slice().len()`](IoBuf::as_slice) elements are initialized;
-  /// the rest may not be.
-  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>];
-
-  /// Publishes `initialized` as the buffer's valid prefix.
-  ///
-  /// lio calls this after a read with a proof for the region
-  /// [`as_uninit_mut`](IoBufMut::as_uninit_mut) returned. Implementors that
-  /// store bytes in a [`Vec<u8>`] should call
-  /// [`Initialized::apply_to_vec`].
-  fn commit(&mut self, initialized: Initialized<'_>);
-}
-
-// SAFETY: `Vec<u8>` does not move its allocation under a shared borrow.
-unsafe impl IoBuf for Vec<u8> {
-  fn as_slice(&self) -> &[u8] {
-    self
-  }
-}
-
-// SAFETY: `as_uninit_mut` covers the allocation. `commit` accepts only a
-// proof for that allocation.
-unsafe impl IoBufMut for Vec<u8> {
-  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-    let cap = self.capacity();
-    // SAFETY: the allocation holds `cap` bytes, and `MaybeUninit<u8>` permits
-    // uninitialized contents. The borrow of `self` prevents reallocation.
-    unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr().cast(), cap) }
-  }
-
-  fn commit(&mut self, initialized: Initialized<'_>) {
-    initialized.apply_to_vec(self);
-  }
-}
-
-// SAFETY: a boxed slice does not move its allocation under a shared borrow.
-unsafe impl IoBuf for Box<[u8]> {
-  fn as_slice(&self) -> &[u8] {
-    self
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// Vectored I/O Buffer Traits (Scatter/Gather)
-// ═══════════════════════════════════════════════════════════════════════════════
-
-/// A collection of buffers for vectored writes (`writev`).
-///
-/// Implemented for any single [`IoBuf`], and for tuples, arrays, and `Vec<B>`
-/// of them. The address stability requirement of [`IoBuf`] applies to every
-/// buffer.
-///
-/// # Safety
-///
-/// Every buffer `buf` returns stays at that address while this collection is
-/// owned by an in-flight operation.
-pub unsafe trait IoBufVec {
-  /// Returns the number of buffers in the collection.
-  fn buf_count(&self) -> usize;
-
-  /// Returns the bytes of buffer at index `i`.
-  fn buf(&self, i: usize) -> &[u8];
-}
-
-/// The writable regions of an [`IoBufMutVec`], collected by
-/// [`IoBufMutVec::bufs_mut`].
-///
-/// Every region borrows from the collection for the same lifetime `'a`, so the
-/// borrow checker proves they are disjoint and all valid at once.
-///
-/// Holds at most [`IOV_COUNT_MAX`] regions; further pushes are ignored.
-pub struct IoSlicesMut<'a> {
-  /// Only the first `len` are written: a single buffer, the common case,
-  /// should not pay for the other fifteen.
-  slices: [MaybeUninit<&'a mut [MaybeUninit<u8>]>; IOV_COUNT_MAX],
-  len: usize,
-}
-
-impl<'a> IoSlicesMut<'a> {
-  /// Creates an empty set of regions.
-  pub fn new() -> Self {
-    Self { slices: [const { MaybeUninit::uninit() }; IOV_COUNT_MAX], len: 0 }
-  }
-
-  /// Appends a region. Ignored once [`IOV_COUNT_MAX`] regions are held.
-  pub fn push(&mut self, region: &'a mut [MaybeUninit<u8>]) {
-    if let Some(slot) = self.slices.get_mut(self.len) {
-      slot.write(region);
-      self.len += 1;
-    }
-  }
-
-  /// Returns the number of regions held.
-  pub fn len(&self) -> usize {
+  #[inline]
+  pub const fn len(self) -> usize {
     self.len
   }
 
-  /// Returns true if no regions are held.
-  pub fn is_empty(&self) -> bool {
+  #[inline]
+  pub const fn is_empty(self) -> bool {
     self.len == 0
   }
+
+  #[inline]
+  pub const fn as_slice(self) -> &'a [u8] {
+    // SAFETY: `BufSlice<'a>` is only constructed from valid `'a` byte slices.
+    unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+  }
 }
 
-impl Default for IoSlicesMut<'_> {
+#[repr(C)]
+#[derive(Debug)]
+pub struct BufSliceMut<'a> {
+  ptr: *mut u8,
+  len: usize,
+  _lt: PhantomData<&'a mut [MaybeUninit<u8>]>,
+}
+
+// SAFETY: `BufSliceMut` uniquely borrows writable memory like `&mut [MaybeUninit<u8>]`.
+unsafe impl Send for BufSliceMut<'_> {}
+
+impl<'a> BufSliceMut<'a> {
+  #[inline]
+  pub fn from_uninit(bytes: &'a mut [MaybeUninit<u8>]) -> Self {
+    Self { ptr: bytes.as_mut_ptr().cast(), len: bytes.len(), _lt: PhantomData }
+  }
+
+  #[inline]
+  pub fn from_slice(bytes: &'a mut [u8]) -> Self {
+    Self { ptr: bytes.as_mut_ptr(), len: bytes.len(), _lt: PhantomData }
+  }
+
+  #[inline]
+  pub const fn empty() -> Self {
+    Self { ptr: NonNull::<u8>::dangling().as_ptr(), len: 0, _lt: PhantomData }
+  }
+
+  #[inline]
+  pub const fn as_mut_ptr(&self) -> *mut u8 {
+    self.ptr
+  }
+
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.len
+  }
+
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  #[inline]
+  pub fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: `BufSliceMut<'a>` uniquely borrows `self.len` writable bytes.
+    unsafe { core::slice::from_raw_parts_mut(self.ptr.cast(), self.len) }
+  }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RawSlice {
+  ptr: *mut u8,
+  len: usize,
+}
+
+const _: () = assert!(size_of::<RawSlice>() == size_of::<BufSlice<'static>>());
+const _: () =
+  assert!(align_of::<RawSlice>() == align_of::<BufSlice<'static>>());
+const _: () =
+  assert!(size_of::<RawSlice>() == size_of::<BufSliceMut<'static>>());
+const _: () =
+  assert!(align_of::<RawSlice>() == align_of::<BufSliceMut<'static>>());
+
+// SAFETY: `RawSlice` cannot be dereferenced outside crate-checked borrows.
+unsafe impl Send for RawSlice {}
+// SAFETY: `RawSlice` has no interior mutability.
+unsafe impl Sync for RawSlice {}
+
+impl RawSlice {
+  pub const EMPTY: Self =
+    Self { ptr: NonNull::<u8>::dangling().as_ptr(), len: 0 };
+}
+
+impl Default for RawSlice {
+  #[inline]
   fn default() -> Self {
-    Self::new()
+    Self::EMPTY
   }
 }
 
-impl<'a> IntoIterator for IoSlicesMut<'a> {
-  type Item = &'a mut [MaybeUninit<u8>];
-  type IntoIter = IoSlicesMutIter<'a>;
-
-  fn into_iter(self) -> Self::IntoIter {
-    IoSlicesMutIter { regions: self, next: 0 }
+pub trait BufScratch: Default {
+  #[inline]
+  fn new_in(alloc: AllocHandle) -> Self {
+    let _ = alloc;
+    Self::default()
   }
 }
 
-/// The regions of an [`IoSlicesMut`], in the order they were pushed.
-pub struct IoSlicesMutIter<'a> {
-  regions: IoSlicesMut<'a>,
-  next: usize,
+#[derive(Debug)]
+pub struct InlineScratch<const N: usize>([RawSlice; N]);
+
+impl<const N: usize> Default for InlineScratch<N> {
+  #[inline]
+  fn default() -> Self {
+    Self([RawSlice::EMPTY; N])
+  }
 }
 
-impl<'a> Iterator for IoSlicesMutIter<'a> {
-  type Item = &'a mut [MaybeUninit<u8>];
+impl<const N: usize> BufScratch for InlineScratch<N> {}
 
-  fn next(&mut self) -> Option<Self::Item> {
-    if self.next >= self.regions.len {
-      return None;
+impl InlineScratch<1> {
+  #[inline]
+  pub fn one<'buf, 'scr>(
+    &'scr mut self,
+    bytes: &'buf [u8],
+  ) -> &'scr [BufSlice<'buf>]
+  where
+    'buf: 'scr,
+  {
+    self.0[0] = RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() };
+    // SAFETY: `RawSlice` and `BufSlice<'buf>` are `#[repr(C)]` `(ptr, len)`
+    // pairs, and `self.0[0]` was just initialized from `bytes` (`'buf: 'scr`).
+    unsafe { core::slice::from_raw_parts(self.0.as_ptr().cast(), 1) }
+  }
+
+  #[inline]
+  pub fn one_mut<'buf, 'scr>(
+    &'scr mut self,
+    bytes: &'buf mut [MaybeUninit<u8>],
+  ) -> &'scr mut [BufSliceMut<'buf>]
+  where
+    'buf: 'scr,
+  {
+    self.0[0] = RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() };
+    // SAFETY: `RawSlice` and `BufSliceMut<'buf>` are `#[repr(C)]` `(ptr, len)`
+    // pairs, and `self.0[0]` uniquely borrows `bytes` for `'scr` (`'buf: 'scr`).
+    unsafe { core::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), 1) }
+  }
+}
+
+impl<const N: usize> InlineScratch<N> {
+  #[inline]
+  pub fn cursor<'scr, 'buf>(&'scr mut self) -> ScratchCursor<'scr, 'buf>
+  where
+    'buf: 'scr,
+  {
+    ScratchCursor { slots: &mut self.0, len: 0, _lt: PhantomData }
+  }
+
+  #[inline]
+  pub fn cursor_mut<'scr, 'buf>(&'scr mut self) -> ScratchCursorMut<'scr, 'buf>
+  where
+    'buf: 'scr,
+  {
+    ScratchCursorMut { slots: &mut self.0, len: 0, _lt: PhantomData }
+  }
+}
+
+pub struct ScratchCursor<'scr, 'buf> {
+  slots: &'scr mut [RawSlice],
+  len: usize,
+  _lt: PhantomData<&'scr [BufSlice<'buf>]>,
+}
+
+impl<'scr, 'buf> ScratchCursor<'scr, 'buf>
+where
+  'buf: 'scr,
+{
+  #[inline]
+  pub fn push(&mut self, bytes: &'buf [u8]) {
+    assert!(self.len < self.slots.len(), "InlineScratch capacity exceeded");
+    self.slots[self.len] =
+      RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() };
+    self.len += 1;
+  }
+
+  #[inline]
+  pub fn finish(self) -> &'scr [BufSlice<'buf>] {
+    // SAFETY: the first `self.len` entries were initialized from `'buf` slices
+    // with `'buf: 'scr`, and `RawSlice` matches `BufSlice` layout.
+    unsafe { core::slice::from_raw_parts(self.slots.as_ptr().cast(), self.len) }
+  }
+}
+
+pub struct ScratchCursorMut<'scr, 'buf> {
+  slots: &'scr mut [RawSlice],
+  len: usize,
+  _lt: PhantomData<&'scr mut [BufSliceMut<'buf>]>,
+}
+
+impl<'scr, 'buf> ScratchCursorMut<'scr, 'buf>
+where
+  'buf: 'scr,
+{
+  #[inline]
+  pub fn push(&mut self, bytes: &'buf mut [MaybeUninit<u8>]) {
+    assert!(self.len < self.slots.len(), "InlineScratch capacity exceeded");
+    self.slots[self.len] =
+      RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() };
+    self.len += 1;
+  }
+
+  #[inline]
+  pub fn finish(self) -> &'scr mut [BufSliceMut<'buf>] {
+    // SAFETY: the first `self.len` entries uniquely borrow disjoint `'buf`
+    // regions with `'buf: 'scr`, and `RawSlice` matches `BufSliceMut` layout.
+    unsafe {
+      core::slice::from_raw_parts_mut(self.slots.as_mut_ptr().cast(), self.len)
     }
-    let slot = self.regions.slices.get(self.next)?;
-    self.next += 1;
-    // SAFETY: `push` wrote the first `len` slots. `next` only moves forward
-    // and nothing else reads a slot (the type is neither `Clone` nor has a
-    // `Drop` that would), so each reference is moved out exactly once. The
-    // bytes left behind in the `MaybeUninit` are never used as a reference
-    // again, as with `std::array::IntoIter`.
-    Some(unsafe { slot.assume_init_read() })
-  }
-
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    let left = self.regions.len - self.next;
-    (left, Some(left))
   }
 }
 
-/// A collection of mutable buffers for vectored reads (`readv`).
-///
-/// Implemented for any single [`IoBufMut`], and for tuples, arrays, and
-/// `Vec<B>` of them.
-///
-/// All regions are handed out by one [`bufs_mut`](IoBufMutVec::bufs_mut) call,
-/// so they are borrowed together and cannot move or free one another. As with
-/// [`IoBuf`], they must stay in place while the collection is owned by an
-/// in-flight operation; lio does not touch the collection in that time.
+#[derive(Debug)]
+pub struct ScratchVec(Vec<RawSlice, AllocHandle>);
+
+impl Default for ScratchVec {
+  #[inline]
+  fn default() -> Self {
+    Self(Vec::new_in(AllocHandle::global()))
+  }
+}
+
+impl BufScratch for ScratchVec {
+  #[inline]
+  fn new_in(alloc: AllocHandle) -> Self {
+    Self(Vec::new_in(alloc))
+  }
+}
+
+impl ScratchVec {
+  #[inline]
+  pub fn cursor<'scr, 'buf>(&'scr mut self) -> ScratchVecCursor<'scr, 'buf>
+  where
+    'buf: 'scr,
+  {
+    self.0.clear();
+    ScratchVecCursor { vec: &mut self.0, _lt: PhantomData }
+  }
+
+  #[inline]
+  pub fn cursor_mut<'scr, 'buf>(
+    &'scr mut self,
+  ) -> ScratchVecCursorMut<'scr, 'buf>
+  where
+    'buf: 'scr,
+  {
+    self.0.clear();
+    ScratchVecCursorMut { vec: &mut self.0, _lt: PhantomData }
+  }
+}
+
+pub struct ScratchVecCursor<'scr, 'buf> {
+  vec: &'scr mut Vec<RawSlice, AllocHandle>,
+  _lt: PhantomData<&'scr [BufSlice<'buf>]>,
+}
+
+impl<'scr, 'buf> ScratchVecCursor<'scr, 'buf>
+where
+  'buf: 'scr,
+{
+  #[inline]
+  pub fn reserve(&mut self, count: usize) {
+    self.vec.reserve(count);
+  }
+
+  #[inline]
+  pub fn push(&mut self, bytes: &'buf [u8]) {
+    self
+      .vec
+      .push(RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() });
+  }
+
+  #[inline]
+  pub fn finish(self) -> &'scr [BufSlice<'buf>] {
+    // SAFETY: every element in `self.vec` was pushed from a `'buf` slice with
+    // `'buf: 'scr`, and `RawSlice` matches `BufSlice` layout.
+    unsafe {
+      core::slice::from_raw_parts(self.vec.as_ptr().cast(), self.vec.len())
+    }
+  }
+}
+
+pub struct ScratchVecCursorMut<'scr, 'buf> {
+  vec: &'scr mut Vec<RawSlice, AllocHandle>,
+  _lt: PhantomData<&'scr mut [BufSliceMut<'buf>]>,
+}
+
+impl<'scr, 'buf> ScratchVecCursorMut<'scr, 'buf>
+where
+  'buf: 'scr,
+{
+  #[inline]
+  pub fn reserve(&mut self, count: usize) {
+    self.vec.reserve(count);
+  }
+
+  #[inline]
+  pub fn push(&mut self, bytes: &'buf mut [MaybeUninit<u8>]) {
+    self
+      .vec
+      .push(RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() });
+  }
+
+  #[inline]
+  pub fn finish(self) -> &'scr mut [BufSliceMut<'buf>] {
+    // SAFETY: every element in `self.vec` uniquely borrows a disjoint `'buf`
+    // region with `'buf: 'scr`, and `RawSlice` matches `BufSliceMut` layout.
+    unsafe {
+      core::slice::from_raw_parts_mut(
+        self.vec.as_mut_ptr().cast(),
+        self.vec.len(),
+      )
+    }
+  }
+}
+
+/// Contiguous byte buffer with stable address while pinned inside a driver slot.
 ///
 /// # Safety
 ///
-/// `bufs_mut` yields every region, and they stay at those addresses until the
-/// operation completes. `commit` publishes only the prefix the proof names.
-///
-/// # Example
-///
-/// A header/body pair. The impl is `unsafe` because it promises those
-/// regions stay put for the whole operation:
-///
-/// ```
-/// use lio::{IoBufMut, IoBufMutVec, IoSlicesMut};
-///
-/// struct Frame {
-///   header: Vec<u8>,
-///   body: Vec<u8>,
-/// }
-///
-/// unsafe impl IoBufMutVec for Frame {
-///   fn bufs_mut<'a>(&'a mut self, out: &mut IoSlicesMut<'a>) {
-///     out.push(self.header.as_uninit_mut());
-///     out.push(self.body.as_uninit_mut());
-///   }
-///
-///   fn commit(&mut self, index: usize, initialized: lio::Initialized<'_>) {
-///     let buf = if index == 0 { &mut self.header } else { &mut self.body };
-///     initialized.apply_to_vec(buf);
-///   }
-/// }
-///
-/// let mut frame =
-///   Frame { header: Vec::with_capacity(4), body: Vec::with_capacity(16) };
-/// let mut regions = IoSlicesMut::new();
-/// frame.bufs_mut(&mut regions);
-/// assert_eq!(regions.len(), 2);
-/// ```
-pub unsafe trait IoBufMutVec: Send + Sync + 'static {
-  /// Pushes the writable region of each buffer, in order, as
-  /// [`IoBufMut::as_uninit_mut`] does for a single buffer.
-  fn bufs_mut<'a>(&'a mut self, out: &mut IoSlicesMut<'a>);
+/// `as_slice` must return bytes whose address stays valid while `self` is not
+/// mutated or dropped, and shared borrows must not reallocate or move them.
+pub unsafe trait IoBytes: Sized {
+  fn as_slice(&self) -> &[u8];
+}
 
-  /// Publishes `initialized` as the length of the buffer at `index`.
+/// Contiguous writable buffer with stable address while pinned inside a driver
+/// slot.
+///
+/// # Safety
+///
+/// `as_uninit_mut` must return `capacity()` writable bytes whose address stays
+/// valid while `self` is pinned, and `set_init(len)` is called only after the
+/// first `len` bytes of that region have been initialized (`len <= capacity()`).
+pub unsafe trait IoBytesMut: IoBytes {
+  fn capacity(&self) -> usize;
+
+  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>];
+
+  /// # Safety
   ///
-  /// `index` is the position of that buffer in the most recent
-  /// [`bufs_mut`](IoBufMutVec::bufs_mut) call. The proof describes that
-  /// region.
-  fn commit(&mut self, index: usize, initialized: Initialized<'_>);
+  /// The caller must have initialized at least the first `len` bytes of the
+  /// slice returned by `as_uninit_mut`.
+  unsafe fn set_init(&mut self, len: usize);
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// Single buffer implements vectored traits (a buffer is a 1-element collection)
-// ═══════════════════════════════════════════════════════════════════════════════
+/// Read-only buffer or scatter/gather collection of buffers.
+///
+/// # Safety
+///
+/// Every `BufSlice` returned by `fill_slices` must remain valid at its address
+/// while `self` is held in place without mutation or drop.
+pub unsafe trait IoBuf: Sized {
+  type Scratch: BufScratch;
 
-// SAFETY: the buffer's `IoBuf` promise covers this one-element collection.
-unsafe impl<B: IoBuf> IoBufVec for B {
-  fn buf_count(&self) -> usize {
-    1
-  }
-  fn buf(&self, _i: usize) -> &[u8] {
-    self.as_slice()
+  fn fill_slices<'buf, 'scr>(
+    &'buf self,
+    scratch: &'scr mut Self::Scratch,
+  ) -> &'scr [BufSlice<'buf>]
+  where
+    'buf: 'scr;
+
+  fn total_len(&self) -> usize;
+
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self.total_len() == 0
   }
 }
 
-// SAFETY: the buffer's `IoBufMut` promise covers this one-element collection.
-unsafe impl<B: IoBufMut> IoBufMutVec for B {
-  fn bufs_mut<'a>(&'a mut self, out: &mut IoSlicesMut<'a>) {
-    out.push(self.as_uninit_mut());
-  }
-  fn commit(&mut self, _index: usize, initialized: Initialized<'_>) {
-    IoBufMut::commit(self, initialized);
+/// Writable buffer or scatter/gather collection of buffers.
+///
+/// # Safety
+///
+/// Every `BufSliceMut` returned by `fill_slices_mut` must name disjoint
+/// writable memory that stays at its address while `self` is held in place
+/// without mutation or drop.
+pub unsafe trait IoBufMut: Sized {
+  type Scratch: BufScratch;
+
+  fn fill_slices_mut<'buf, 'scr>(
+    &'buf mut self,
+    scratch: &'scr mut Self::Scratch,
+  ) -> &'scr mut [BufSliceMut<'buf>]
+  where
+    'buf: 'scr;
+
+  fn total_capacity(&self) -> usize;
+
+  /// # Safety
+  ///
+  /// The caller must have initialized `bytes` sequential bytes across the
+  /// slices returned by `fill_slices_mut` (`bytes <= total_capacity()`).
+  unsafe fn set_init(&mut self, bytes: usize);
+}
+
+// SAFETY: `Vec<u8, A>` keeps its heap allocation at a stable address.
+unsafe impl<A: Allocator> IoBytes for Vec<u8, A> {
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    self
   }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// Tuple implementations for IoBufVec/IoBufMutVec
-// ═══════════════════════════════════════════════════════════════════════════════
+// SAFETY: `as_uninit_mut` exposes `0..capacity()`, and `set_len` stays within
+// capacity.
+unsafe impl<A: Allocator> IoBytesMut for Vec<u8, A> {
+  #[inline]
+  fn capacity(&self) -> usize {
+    Vec::capacity(self)
+  }
 
-macro_rules! impl_io_buf_vec_tuple {
+  #[inline]
+  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+    let cap = Vec::capacity(self);
+    // SAFETY: `Vec` owns `cap` writable bytes at `as_mut_ptr()`.
+    unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr().cast(), cap) }
+  }
+
+  #[inline]
+  unsafe fn set_init(&mut self, len: usize) {
+    assert!(len <= Vec::capacity(self), "set_init exceeds Vec capacity");
+    // SAFETY: caller guarantees `len` bytes were initialized, and `len <= cap`.
+    unsafe { self.set_len(len) };
+  }
+}
+
+// SAFETY: `Box<[u8], A>` keeps its heap allocation at a stable address.
+unsafe impl<A: Allocator> IoBytes for Box<[u8], A> {
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    self
+  }
+}
+
+// SAFETY: `Box<[u8], A>` is fully initialized over its entire length.
+unsafe impl<A: Allocator> IoBytesMut for Box<[u8], A> {
+  #[inline]
+  fn capacity(&self) -> usize {
+    self.len()
+  }
+
+  #[inline]
+  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+    let len = self.len();
+    // SAFETY: `Box<[u8], A>` owns `len` initialized writable bytes.
+    unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr().cast(), len) }
+  }
+
+  #[inline]
+  unsafe fn set_init(&mut self, len: usize) {
+    assert!(len <= self.len(), "set_init exceeds Box<[u8]> length");
+  }
+}
+
+// SAFETY: `&'static [u8]` stays valid for `'static`.
+unsafe impl IoBytes for &'static [u8] {
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    self
+  }
+}
+
+// SAFETY: while pinned in a driver slot, `[u8; N]` is not moved.
+unsafe impl<const N: usize> IoBytes for [u8; N] {
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    self
+  }
+}
+
+// SAFETY: `[u8; N]` is fully initialized and stays in place while pinned in a
+// driver slot.
+unsafe impl<const N: usize> IoBytesMut for [u8; N] {
+  #[inline]
+  fn capacity(&self) -> usize {
+    N
+  }
+
+  #[inline]
+  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: `[u8; N]` owns `N` writable bytes in place.
+    unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr().cast(), N) }
+  }
+
+  #[inline]
+  unsafe fn set_init(&mut self, len: usize) {
+    assert!(len <= N, "set_init exceeds [u8; N] length");
+  }
+}
+
+#[derive(Debug)]
+pub struct Slice<B> {
+  buf: B,
+  start: usize,
+  end: usize,
+}
+
+impl<B: IoBytes> Slice<B> {
+  #[inline]
+  pub fn new(buf: B, start: usize, end: usize) -> Self {
+    let len = buf.as_slice().len();
+    assert!(start <= end, "Slice start exceeds end");
+    assert!(end <= len, "Slice end exceeds buffer length");
+    Self { buf, start, end }
+  }
+
+  #[inline]
+  pub fn from_offset(buf: B, start: usize) -> Self {
+    let end = buf.as_slice().len();
+    Self::new(buf, start, end)
+  }
+}
+
+impl<B> Slice<B> {
+  #[inline]
+  pub const fn start(&self) -> usize {
+    self.start
+  }
+
+  #[inline]
+  pub const fn end(&self) -> usize {
+    self.end
+  }
+
+  #[inline]
+  pub fn into_inner(self) -> B {
+    self.buf
+  }
+
+  #[inline]
+  pub fn get_ref(&self) -> &B {
+    &self.buf
+  }
+
+  #[inline]
+  pub fn get_mut(&mut self) -> &mut B {
+    &mut self.buf
+  }
+}
+
+// SAFETY: `Slice<B>` projects a sub-range of `B::as_slice()`.
+unsafe impl<B: IoBytes> IoBytes for Slice<B> {
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    &self.buf.as_slice()[self.start..self.end]
+  }
+}
+
+#[derive(Debug)]
+pub struct SliceMut<B> {
+  buf: B,
+  start: usize,
+  end: usize,
+}
+
+impl<B: IoBytesMut> SliceMut<B> {
+  #[inline]
+  pub fn new(buf: B, start: usize, end: usize) -> Self {
+    let init_len = buf.as_slice().len();
+    let cap = buf.capacity();
+    assert!(start <= init_len, "SliceMut start exceeds initialized length");
+    assert!(start <= end, "SliceMut start exceeds end");
+    assert!(end <= cap, "SliceMut end exceeds buffer capacity");
+    Self { buf, start, end }
+  }
+
+  #[inline]
+  pub fn uninit_tail(buf: B) -> Self {
+    let start = buf.as_slice().len();
+    let end = buf.capacity();
+    Self { buf, start, end }
+  }
+}
+
+impl<B> SliceMut<B> {
+  #[inline]
+  pub const fn start(&self) -> usize {
+    self.start
+  }
+
+  #[inline]
+  pub const fn end(&self) -> usize {
+    self.end
+  }
+
+  #[inline]
+  pub fn into_inner(self) -> B {
+    self.buf
+  }
+}
+
+// SAFETY: `start <= init_len`, so `as_slice()[start..]` is initialized.
+unsafe impl<B: IoBytesMut> IoBytes for SliceMut<B> {
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    let slice = self.buf.as_slice();
+    let end = slice.len().min(self.end);
+    &slice[self.start..end]
+  }
+}
+
+// SAFETY: `start..end` lies within `buf.as_uninit_mut()`, and `start` bytes are
+// already initialized before `start..start + written`.
+unsafe impl<B: IoBytesMut> IoBytesMut for SliceMut<B> {
+  #[inline]
+  fn capacity(&self) -> usize {
+    self.end - self.start
+  }
+
+  #[inline]
+  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+    &mut self.buf.as_uninit_mut()[self.start..self.end]
+  }
+
+  #[inline]
+  unsafe fn set_init(&mut self, len: usize) {
+    assert!(len <= self.end - self.start, "set_init exceeds SliceMut window");
+    // SAFETY: `0..self.start` was already initialized on construction, and the
+    // caller initialized `self.start..self.start + len`.
+    unsafe { self.buf.set_init(self.start + len) };
+  }
+}
+
+// SAFETY: `B: IoBytes` guarantees stable slice memory while pinned.
+unsafe impl<B: IoBytes> IoBuf for B {
+  type Scratch = InlineScratch<1>;
+
+  #[inline]
+  fn fill_slices<'buf, 'scr>(
+    &'buf self,
+    scratch: &'scr mut Self::Scratch,
+  ) -> &'scr [BufSlice<'buf>]
+  where
+    'buf: 'scr,
+  {
+    scratch.one(self.as_slice())
+  }
+
+  #[inline]
+  fn total_len(&self) -> usize {
+    self.as_slice().len()
+  }
+}
+
+// SAFETY: `B: IoBytesMut` guarantees stable writable memory while pinned.
+unsafe impl<B: IoBytesMut> IoBufMut for B {
+  type Scratch = InlineScratch<1>;
+
+  #[inline]
+  fn fill_slices_mut<'buf, 'scr>(
+    &'buf mut self,
+    scratch: &'scr mut Self::Scratch,
+  ) -> &'scr mut [BufSliceMut<'buf>]
+  where
+    'buf: 'scr,
+  {
+    scratch.one_mut(self.as_uninit_mut())
+  }
+
+  #[inline]
+  fn total_capacity(&self) -> usize {
+    IoBytesMut::capacity(self)
+  }
+
+  #[inline]
+  unsafe fn set_init(&mut self, bytes: usize) {
+    // SAFETY: caller guarantees `bytes` bytes were initialized.
+    unsafe { IoBytesMut::set_init(self, bytes) };
+  }
+}
+
+macro_rules! impl_io_buf_tuple {
   ($count:expr, $($idx:tt: $T:ident),+) => {
-    // SAFETY: each element is an `IoBuf`, so its bytes stay put.
-    unsafe impl<$($T: IoBuf),+> IoBufVec for ($($T,)+) {
-      fn buf_count(&self) -> usize { $count }
+    // SAFETY: each element is an `IoBytes`, so its bytes remain stable.
+    unsafe impl<$($T: IoBytes),+> IoBuf for ($($T,)+) {
+      type Scratch = InlineScratch<$count>;
 
-      fn buf(&self, i: usize) -> &[u8] {
-        match i {
-          $($idx => self.$idx.as_slice(),)+
-          _ => panic!("index out of bounds"),
-        }
+      fn fill_slices<'buf, 'scr>(
+        &'buf self,
+        scratch: &'scr mut Self::Scratch,
+      ) -> &'scr [BufSlice<'buf>]
+      where
+        'buf: 'scr,
+      {
+        let mut cur = scratch.cursor();
+        $(cur.push(self.$idx.as_slice());)+
+        cur.finish()
+      }
+
+      fn total_len(&self) -> usize {
+        0 $(+ self.$idx.as_slice().len())+
       }
     }
 
-    // SAFETY: each element is an `IoBufMut`, so its region and `commit` stay honest.
-    unsafe impl<$($T: IoBufMut),+> IoBufMutVec for ($($T,)+) {
-      fn bufs_mut<'a>(&'a mut self, out: &mut IoSlicesMut<'a>) {
-        $(out.push(self.$idx.as_uninit_mut());)+
+    // SAFETY: tuple fields are disjoint `IoBytesMut` buffers.
+    unsafe impl<$($T: IoBytesMut),+> IoBufMut for ($($T,)+) {
+      type Scratch = InlineScratch<$count>;
+
+      fn fill_slices_mut<'buf, 'scr>(
+        &'buf mut self,
+        scratch: &'scr mut Self::Scratch,
+      ) -> &'scr mut [BufSliceMut<'buf>]
+      where
+        'buf: 'scr,
+      {
+        let mut cur = scratch.cursor_mut();
+        $(cur.push(self.$idx.as_uninit_mut());)+
+        cur.finish()
       }
 
-      fn commit(&mut self, index: usize, initialized: Initialized<'_>) {
-        match index {
-          $($idx => IoBufMut::commit(&mut self.$idx, initialized),)+
-          _ => panic!("index out of bounds"),
-        }
+      fn total_capacity(&self) -> usize {
+        0 $(+ IoBytesMut::capacity(&self.$idx))+
+      }
+
+      unsafe fn set_init(&mut self, mut bytes: usize) {
+        $(
+          let cap = IoBytesMut::capacity(&self.$idx);
+          let take = bytes.min(cap);
+          // SAFETY: caller initialized `bytes` sequential bytes across tuple elements.
+          unsafe { IoBytesMut::set_init(&mut self.$idx, take) };
+          bytes -= take;
+        )+
+        assert_eq!(bytes, 0, "set_init exceeds tuple capacity");
       }
     }
   };
 }
 
-impl_io_buf_vec_tuple!(1, 0: B0);
-impl_io_buf_vec_tuple!(2, 0: B0, 1: B1);
-impl_io_buf_vec_tuple!(3, 0: B0, 1: B1, 2: B2);
-impl_io_buf_vec_tuple!(4, 0: B0, 1: B1, 2: B2, 3: B3);
-impl_io_buf_vec_tuple!(5, 0: B0, 1: B1, 2: B2, 3: B3, 4: B4);
-impl_io_buf_vec_tuple!(6, 0: B0, 1: B1, 2: B2, 3: B3, 4: B4, 5: B5);
-impl_io_buf_vec_tuple!(7, 0: B0, 1: B1, 2: B2, 3: B3, 4: B4, 5: B5, 6: B6);
-impl_io_buf_vec_tuple!(8, 0: B0, 1: B1, 2: B2, 3: B3, 4: B4, 5: B5, 6: B6, 7: B7);
+impl_io_buf_tuple!(1, 0: B0);
+impl_io_buf_tuple!(2, 0: B0, 1: B1);
+impl_io_buf_tuple!(3, 0: B0, 1: B1, 2: B2);
+impl_io_buf_tuple!(4, 0: B0, 1: B1, 2: B2, 3: B3);
+impl_io_buf_tuple!(5, 0: B0, 1: B1, 2: B2, 3: B3, 4: B4);
+impl_io_buf_tuple!(6, 0: B0, 1: B1, 2: B2, 3: B3, 4: B4, 5: B5);
+impl_io_buf_tuple!(7, 0: B0, 1: B1, 2: B2, 3: B3, 4: B4, 5: B5, 6: B6);
+impl_io_buf_tuple!(8, 0: B0, 1: B1, 2: B2, 3: B3, 4: B4, 5: B5, 6: B6, 7: B7);
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// Array implementations for IoBufVec/IoBufMutVec (up to 16 elements)
-// ═══════════════════════════════════════════════════════════════════════════════
+// SAFETY: array elements are `IoBytes` whose slices stay stable while pinned.
+unsafe impl<B: IoBytes, const N: usize> IoBuf for [B; N] {
+  type Scratch = InlineScratch<N>;
 
-macro_rules! impl_io_buf_vec_array {
-  ($($n:expr),+) => {
-    $(
-      // SAFETY: each element is an `IoBuf`, so its bytes stay put.
-      unsafe impl<B: IoBuf> IoBufVec for [B; $n] {
-        fn buf_count(&self) -> usize { $n }
-
-        fn buf(&self, i: usize) -> &[u8] {
-          self[i].as_slice()
-        }
-      }
-
-      // SAFETY: each element is an `IoBufMut`, so its region and `commit` stay honest.
-      unsafe impl<B: IoBufMut> IoBufMutVec for [B; $n] {
-        fn bufs_mut<'a>(&'a mut self, out: &mut IoSlicesMut<'a>) {
-          for buf in self {
-            out.push(buf.as_uninit_mut());
-          }
-        }
-
-        fn commit(&mut self, index: usize, initialized: Initialized<'_>) {
-          IoBufMut::commit(&mut self[index], initialized);
-        }
-      }
-    )+
-  };
-}
-
-impl_io_buf_vec_array!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// Vec implementations for IoBufVec/IoBufMutVec (dynamic buffer count)
-// ═══════════════════════════════════════════════════════════════════════════════
-
-// SAFETY: each element is an `IoBuf`, so its bytes stay put.
-unsafe impl<B: IoBuf> IoBufVec for Vec<B> {
-  fn buf_count(&self) -> usize {
-    self.len()
+  fn fill_slices<'buf, 'scr>(
+    &'buf self,
+    scratch: &'scr mut Self::Scratch,
+  ) -> &'scr [BufSlice<'buf>]
+  where
+    'buf: 'scr,
+  {
+    let mut cur = scratch.cursor();
+    for item in self {
+      cur.push(item.as_slice());
+    }
+    cur.finish()
   }
 
-  fn buf(&self, i: usize) -> &[u8] {
-    self[i].as_slice()
+  fn total_len(&self) -> usize {
+    let mut sum = 0;
+    for item in self {
+      sum += item.as_slice().len();
+    }
+    sum
   }
 }
 
-// SAFETY: each element is an `IoBuf`, so its bytes stay put.
-unsafe impl<B: IoBuf> IoBufVec for &'static mut Vec<B> {
-  fn buf_count(&self) -> usize {
-    self.len()
+// SAFETY: array elements are disjoint `IoBytesMut` buffers.
+unsafe impl<B: IoBytesMut, const N: usize> IoBufMut for [B; N] {
+  type Scratch = InlineScratch<N>;
+
+  fn fill_slices_mut<'buf, 'scr>(
+    &'buf mut self,
+    scratch: &'scr mut Self::Scratch,
+  ) -> &'scr mut [BufSliceMut<'buf>]
+  where
+    'buf: 'scr,
+  {
+    let mut cur = scratch.cursor_mut();
+    for item in self {
+      cur.push(item.as_uninit_mut());
+    }
+    cur.finish()
   }
 
-  fn buf(&self, i: usize) -> &[u8] {
-    self[i].as_slice()
+  fn total_capacity(&self) -> usize {
+    let mut sum = 0;
+    for item in self {
+      sum += IoBytesMut::capacity(item);
+    }
+    sum
+  }
+
+  unsafe fn set_init(&mut self, mut bytes: usize) {
+    for item in self {
+      let cap = IoBytesMut::capacity(item);
+      let take = bytes.min(cap);
+      // SAFETY: caller initialized `bytes` sequential bytes across array elements.
+      unsafe { IoBytesMut::set_init(item, take) };
+      bytes -= take;
+    }
+    assert_eq!(bytes, 0, "set_init exceeds array capacity");
   }
 }
 
-// SAFETY: each element is an `IoBufMut`, so its region and `commit` stay honest.
-unsafe impl<B: IoBufMut> IoBufMutVec for Vec<B> {
-  fn bufs_mut<'a>(&'a mut self, out: &mut IoSlicesMut<'a>) {
-    for buf in self {
-      out.push(buf.as_uninit_mut());
+// SAFETY: `Vec` elements remain at stable addresses while `self` is not mutated.
+unsafe impl<B: IoBytes, A: Allocator> IoBuf for Vec<B, A> {
+  type Scratch = ScratchVec;
+
+  fn fill_slices<'buf, 'scr>(
+    &'buf self,
+    scratch: &'scr mut Self::Scratch,
+  ) -> &'scr [BufSlice<'buf>]
+  where
+    'buf: 'scr,
+  {
+    let mut cur = scratch.cursor();
+    cur.reserve(self.len());
+    for item in self {
+      cur.push(item.as_slice());
+    }
+    cur.finish()
+  }
+
+  fn total_len(&self) -> usize {
+    let mut sum = 0;
+    for item in self {
+      sum += item.as_slice().len();
+    }
+    sum
+  }
+}
+
+// SAFETY: `Vec` elements are disjoint `IoBytesMut` buffers while `self` is pinned.
+unsafe impl<B: IoBytesMut, A: Allocator> IoBufMut for Vec<B, A> {
+  type Scratch = ScratchVec;
+
+  fn fill_slices_mut<'buf, 'scr>(
+    &'buf mut self,
+    scratch: &'scr mut Self::Scratch,
+  ) -> &'scr mut [BufSliceMut<'buf>]
+  where
+    'buf: 'scr,
+  {
+    let mut cur = scratch.cursor_mut();
+    cur.reserve(self.len());
+    for item in self {
+      cur.push(item.as_uninit_mut());
+    }
+    cur.finish()
+  }
+
+  fn total_capacity(&self) -> usize {
+    let mut sum = 0;
+    for item in self {
+      sum += IoBytesMut::capacity(item);
+    }
+    sum
+  }
+
+  unsafe fn set_init(&mut self, mut bytes: usize) {
+    for item in self {
+      let cap = IoBytesMut::capacity(item);
+      let take = bytes.min(cap);
+      // SAFETY: caller initialized `bytes` sequential bytes across `Vec` elements.
+      unsafe { IoBytesMut::set_init(item, take) };
+      bytes -= take;
+    }
+    assert_eq!(bytes, 0, "set_init exceeds Vec<B> capacity");
+  }
+}
+
+pub(crate) type ReplenishFn =
+  unsafe fn(ctx: *mut (), group: u16, buf_id: u16, ptr: *mut u8, len: u32);
+
+pub(crate) struct BufPoolInner {
+  ptr: NonNull<u8>,
+  total_len: usize,
+  alloc: AllocHandle,
+  buf_size: u32,
+  count: u16,
+  group: u16,
+  ctx: Cell<*mut ()>,
+  replenish: ReplenishFn,
+}
+
+impl Drop for BufPoolInner {
+  fn drop(&mut self) {
+    if self.total_len > 0
+      && let Ok(layout) = core::alloc::Layout::array::<u8>(self.total_len)
+    {
+      // SAFETY: `ptr` was allocated with `layout` in `self.alloc` and all
+      // `RecvBuf` borrows ended when the last `AllocRc<BufPoolInner>` dropped.
+      unsafe { self.alloc.deallocate(self.ptr, layout) };
     }
   }
+}
 
-  fn commit(&mut self, index: usize, initialized: Initialized<'_>) {
-    IoBufMut::commit(&mut self[index], initialized);
+impl BufPoolInner {
+  pub(crate) fn try_new_in(
+    buf_size: u32,
+    count: u16,
+    group: u16,
+    ctx: *mut (),
+    replenish: ReplenishFn,
+    alloc: AllocHandle,
+  ) -> core::result::Result<Self, core::alloc::AllocError> {
+    let total_len = usize::from(count)
+      .checked_mul(buf_size as usize)
+      .ok_or(core::alloc::AllocError)?;
+    let layout = core::alloc::Layout::array::<u8>(total_len)
+      .map_err(|_| core::alloc::AllocError)?;
+    let ptr = if total_len == 0 {
+      NonNull::dangling()
+    } else {
+      let raw = alloc.allocate(layout)?.cast::<u8>();
+      // SAFETY: `raw` points to `total_len` freshly allocated writable bytes.
+      unsafe { core::ptr::write_bytes(raw.as_ptr(), 0, total_len) };
+      raw
+    };
+    Ok(Self {
+      ptr,
+      total_len,
+      alloc,
+      buf_size,
+      count,
+      group,
+      ctx: Cell::new(ctx),
+      replenish,
+    })
+  }
+
+  #[inline]
+  pub(crate) fn detach(&self) {
+    self.ctx.set(core::ptr::null_mut());
+  }
+
+  #[inline]
+  pub(crate) fn base_ptr(&self) -> *mut u8 {
+    self.ptr.as_ptr()
+  }
+
+  #[inline]
+  pub(crate) fn buf_size(&self) -> u32 {
+    self.buf_size
+  }
+
+  #[inline]
+  pub(crate) fn count(&self) -> u16 {
+    self.count
+  }
+
+  #[inline]
+  pub(crate) fn buf_ptr(&self, buf_id: u16) -> *mut u8 {
+    assert!(buf_id < self.count, "buf_id out of bounds");
+    let offset = usize::from(buf_id) * (self.buf_size as usize);
+    // SAFETY: `buf_id < count` and `total_len == count * buf_size`.
+    unsafe { self.ptr.as_ptr().add(offset) }
+  }
+}
+
+pub struct RecvBuf {
+  pool: AllocRc<BufPoolInner>,
+  buf_id: u16,
+  len: u32,
+  _not_send: PhantomData<*const ()>,
+}
+
+const _: () = assert!(size_of::<RecvBuf>() <= 16);
+
+impl RecvBuf {
+  pub(crate) fn new(
+    pool: AllocRc<BufPoolInner>,
+    buf_id: u16,
+    len: u32,
+  ) -> Self {
+    assert!(buf_id < pool.count, "RecvBuf buf_id out of bounds");
+    assert!(len <= pool.buf_size, "RecvBuf len exceeds buf_size");
+    Self { pool, buf_id, len, _not_send: PhantomData }
+  }
+
+  #[inline]
+  pub fn group(&self) -> u16 {
+    self.pool.group
+  }
+
+  #[inline]
+  pub fn buf_id(&self) -> u16 {
+    self.buf_id
+  }
+}
+
+impl Deref for RecvBuf {
+  type Target = [u8];
+
+  #[inline]
+  fn deref(&self) -> &[u8] {
+    let ptr = self.pool.buf_ptr(self.buf_id).cast_const();
+    // SAFETY: `self` exclusively owns `buf_id`'s `buf_size` region until drop,
+    // and `self.len <= buf_size` bytes were initialized.
+    unsafe { core::slice::from_raw_parts(ptr, self.len as usize) }
+  }
+}
+
+impl AsRef<[u8]> for RecvBuf {
+  #[inline]
+  fn as_ref(&self) -> &[u8] {
+    self
+  }
+}
+
+impl fmt::Debug for RecvBuf {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("RecvBuf")
+      .field("group", &self.pool.group)
+      .field("buf_id", &self.buf_id)
+      .field("len", &self.len)
+      .finish()
+  }
+}
+
+impl Drop for RecvBuf {
+  fn drop(&mut self) {
+    let ctx = self.pool.ctx.get();
+    if !ctx.is_null() {
+      let ptr = self.pool.buf_ptr(self.buf_id);
+      // SAFETY: `ctx` is live until `BufPoolInner::detach` clears it on driver
+      // drop, and `self` exclusively owned `buf_id` until now.
+      unsafe {
+        (self.pool.replenish)(
+          ctx,
+          self.pool.group,
+          self.buf_id,
+          ptr,
+          self.pool.buf_size,
+        );
+      }
+    }
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use super::Initialized;
+  use super::*;
+  use alloc_crate::vec;
 
   #[test]
-  fn proof_sets_the_length_of_its_own_vec() {
-    let mut bytes = vec![9u8; 4];
-    bytes.clear();
-    let proof = Initialized::new(bytes.as_mut_ptr(), bytes.capacity(), 2);
-    proof.apply_to_vec(&mut bytes);
-    assert_eq!(bytes, [9, 9]);
-  }
+  fn single_tuple_array_and_vec_buffers_fill_and_set_init() {
+    assert_eq!(size_of::<InlineScratch<1>>(), 2 * size_of::<usize>());
 
-  #[test]
-  #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic")]
-  fn proof_rejects_a_different_allocation() {
-    let mut owned = vec![1u8, 2, 3];
-    let mut other = vec![0u8; 3];
-    let proof = Initialized::new(owned.as_mut_ptr(), owned.capacity(), 2);
-    let panicked =
-      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        proof.apply_to_vec(&mut other);
-      }));
-    assert!(panicked.is_err());
-    assert_eq!(other, [0, 0, 0]);
+    let mut single: Vec<u8, AllocHandle> =
+      Vec::with_capacity_in(8, AllocHandle::global());
+    let mut s1 = InlineScratch::<1>::default();
+    assert_eq!(single.total_capacity(), 8);
+    {
+      let slices = single.fill_slices_mut(&mut s1);
+      assert_eq!(slices.len(), 1);
+      assert_eq!(slices[0].len(), 8);
+      slices[0].as_uninit_mut()[0].write(b'a');
+      slices[0].as_uninit_mut()[1].write(b'b');
+    }
+    // SAFETY: 2 bytes were written above.
+    unsafe { IoBufMut::set_init(&mut single, 2) };
+    assert_eq!(single.as_slice(), b"ab");
+
+    let mut tail = SliceMut::uninit_tail(single);
+    {
+      let slices = tail.fill_slices_mut(&mut s1);
+      assert_eq!(slices[0].len(), 6);
+      slices[0].as_uninit_mut()[0].write(b'c');
+    }
+    // SAFETY: 1 byte was written into the uninitialized tail above.
+    unsafe { IoBufMut::set_init(&mut tail, 1) };
+    let full = tail.into_inner();
+    assert_eq!(full.as_slice(), b"abc");
+
+    let sub = Slice::new(full, 1, 3);
+    assert_eq!(sub.fill_slices(&mut s1)[0].as_slice(), b"bc");
+
+    let mut tup = (vec![0u8; 2], Vec::with_capacity(4));
+    let mut s2 = InlineScratch::<2>::default();
+    {
+      let slices = tup.fill_slices_mut(&mut s2);
+      assert_eq!(slices.len(), 2);
+      slices[0].as_uninit_mut()[0].write(1);
+      slices[0].as_uninit_mut()[1].write(2);
+      slices[1].as_uninit_mut()[0].write(3);
+      slices[1].as_uninit_mut()[1].write(4);
+      slices[1].as_uninit_mut()[2].write(5);
+    }
+    // SAFETY: 5 bytes were written across both tuple segments above.
+    unsafe { IoBufMut::set_init(&mut tup, 5) };
+    assert_eq!(tup.0, [1, 2]);
+    assert_eq!(tup.1, [3, 4, 5]);
+
+    let dyn_bufs: Vec<Vec<u8>> = (0..20u8).map(|b| vec![b]).collect();
+    let mut sv = ScratchVec::new_in(AllocHandle::global());
+    let slices = dyn_bufs.fill_slices(&mut sv);
+    assert_eq!(slices.len(), 20);
+    assert_eq!(dyn_bufs.total_len(), 20);
   }
 }

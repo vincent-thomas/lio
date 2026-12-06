@@ -63,7 +63,7 @@ impl Command for WcCommand {
           lio::api::FileMode::empty(),
         )
         .with_lio(ctx.lio())
-        .send(),
+        .send_local(),
       );
     }
 
@@ -122,7 +122,7 @@ fn parse_wc_args(args: &[String]) -> io::Result<(WcMode, &[String])> {
 
 fn wc_fd(
   ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
+  fd: &lio::Handle,
 ) -> io::Result<(usize, usize, usize, usize)> {
   let mut buf = vec![0u8; 8192];
   let mut lines = 0usize;
@@ -133,7 +133,7 @@ fn wc_fd(
   let mut in_word = false;
 
   loop {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 
@@ -217,13 +217,13 @@ mod tests {
     let file = io_util::run(
       ctx.lio(),
       api::openat(
-        &lio::api::resource::Resource::cwd(),
+        &lio::DirHandle::cwd(),
         std::ffi::CString::new(path.to_str().unwrap()).unwrap(),
         lio::api::OpenFlags::READ,
         lio::api::FileMode::empty(),
       )
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     )
     .unwrap();
     let counts = wc_fd(&ctx, &file).unwrap();

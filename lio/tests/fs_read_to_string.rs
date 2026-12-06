@@ -7,13 +7,12 @@
 mod common;
 
 use common::{poll_recv, temp_path};
-use lio::{Lio, fs};
-use std::io::ErrorKind;
+use lio::{ErrorKind, Lio, fs};
 
 /// The room of the first read.
 const FIRST_READ: usize = 64 * 1024;
 
-fn read_back(name: &str, contents: &[u8]) -> std::io::Result<String> {
+fn read_back(name: &str, contents: &[u8]) -> lio::Result<String> {
   let mut lio = Lio::new(8).unwrap();
   let path = temp_path(name);
   std::fs::write(&path, contents).unwrap();

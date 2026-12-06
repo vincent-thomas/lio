@@ -60,34 +60,37 @@ enum PingPong<T> {
   Receiving(Io<Recv<ClientConnection, Vec<u8>>>),
 }
 
-impl<T: OpModel<Item = io::Result<TcpStream>>> OpModel for PingPong<T> {
+impl<T: OpModel<Item = lio::Result<TcpStream>>> OpModel for PingPong<T> {
   type Item = io::Result<Vec<u8>>;
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
     loop {
       *self = match self {
         PingPong::Connecting(connect, connector) => {
-          match ready!(connect.poll(cx)) {
+          match ready!(cx, *connect) {
             Ok(tcp) => {
               PingPong::Handshaking(connector.connect("localhost", tcp))
             }
-            Err(err) => return Step::Done(Err(err)),
+            Err(err) => return Step::Done(Err(err.into()), cx),
           }
         }
-        PingPong::Handshaking(handshake) => match ready!(handshake.poll(cx)) {
+        PingPong::Handshaking(handshake) => match ready!(cx, *handshake) {
           Ok(tls) => PingPong::Sending(tls.send(common::CLIENT_PING.to_vec())),
-          Err(err) => return Step::Done(Err(err)),
+          Err(err) => return Step::Done(Err(err), cx),
         },
-        PingPong::Sending(send) => match ready!(send.poll(cx)) {
+        PingPong::Sending(send) => match ready!(cx, *send) {
           (Ok(_), _, tls) => PingPong::Receiving(tls.recv(vec![0; 64])),
-          (Err(err), _, _) => return Step::Done(Err(err)),
+          (Err(err), _, _) => return Step::Done(Err(err), cx),
         },
         PingPong::Receiving(recv) => {
-          let (result, mut buf, _) = ready!(recv.poll(cx));
-          return Step::Done(result.map(|n| {
-            buf.truncate(n);
-            buf
-          }));
+          let (result, mut buf, _) = ready!(cx, *recv);
+          return Step::Done(
+            result.map(|n| {
+              buf.truncate(n);
+              buf
+            }),
+            cx,
+          );
         }
       };
     }

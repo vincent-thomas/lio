@@ -1,0 +1,454 @@
+use core::alloc::{AllocError, Allocator, Layout};
+use core::cell::Cell;
+use core::mem::MaybeUninit;
+use core::ptr::NonNull;
+use core::task::Waker;
+
+use crate::alloc::{AllocDeque, AllocHandle};
+use crate::driver::ops::NO_IDX;
+use crate::model::Cx;
+use crate::slab::{SlabKey, SlotPool};
+
+const TASK_INLINE_WORDS: usize = 24;
+const TASK_INLINE_BYTES: usize = TASK_INLINE_WORDS * size_of::<u64>();
+const TASK_INLINE_ALIGN: usize = align_of::<u64>();
+
+#[repr(C, align(8))]
+pub(crate) struct TaskBlock {
+  inline: [MaybeUninit<u64>; TASK_INLINE_WORDS],
+}
+
+pub(crate) enum TaskStep {
+  Pending,
+  Done,
+}
+
+pub(crate) type TaskPollFn = unsafe fn(*mut u8, Cx<'_>) -> TaskStep;
+pub(crate) type TaskDropFn = unsafe fn(*mut u8);
+
+pub(crate) struct TaskStorage {
+  heap: Option<(NonNull<u8>, Layout)>,
+  drop_fn: Option<TaskDropFn>,
+}
+
+impl TaskStorage {
+  const fn empty() -> Self {
+    Self { heap: None, drop_fn: None }
+  }
+
+  /// # Safety
+  ///
+  /// `inline_block` must belong exclusively to this task slot and not be
+  /// concurrently accessed.
+  pub(crate) unsafe fn init<T: 'static>(
+    &mut self,
+    value: T,
+    inline_block: Option<NonNull<TaskBlock>>,
+    alloc: &AllocHandle,
+  ) -> core::result::Result<*mut T, (AllocError, T)> {
+    assert!(self.drop_fn.is_none(), "TaskStorage already occupied");
+    let layout = Layout::new::<T>();
+    let ptr = if layout.size() == 0 {
+      NonNull::<T>::dangling().as_ptr()
+    } else if layout.size() <= TASK_INLINE_BYTES
+      && layout.align() <= TASK_INLINE_ALIGN
+      && let Some(block) = inline_block
+    {
+      block.as_ptr().cast::<T>()
+    } else {
+      let Ok(raw) = alloc.allocate(layout) else {
+        return Err((AllocError, value));
+      };
+      let base = raw.cast::<u8>();
+      self.heap = Some((base, layout));
+      base.as_ptr().cast::<T>()
+    };
+    // SAFETY: `ptr` is valid, aligned, and uniquely owned for `T`.
+    unsafe { ptr.write(value) };
+    self.drop_fn = Some(drop_task_erased::<T>);
+    Ok(ptr)
+  }
+
+  pub(crate) fn data_ptr(
+    &self,
+    inline_block: Option<NonNull<TaskBlock>>,
+  ) -> *mut u8 {
+    if let Some((heap_ptr, _)) = self.heap {
+      heap_ptr.as_ptr()
+    } else if let Some(block) = inline_block {
+      block.as_ptr().cast::<u8>()
+    } else {
+      NonNull::<u8>::dangling().as_ptr()
+    }
+  }
+
+  /// # Safety
+  ///
+  /// `inline_block` must match the block passed to `init`, and no live borrow
+  /// of the stored value may exist.
+  pub(crate) unsafe fn clear(
+    &mut self,
+    inline_block: Option<NonNull<TaskBlock>>,
+    alloc: &AllocHandle,
+  ) {
+    if let Some(drop_fn) = self.drop_fn.take() {
+      let ptr = self.data_ptr(inline_block);
+      // SAFETY: `ptr` holds the initialized `T` matching `drop_fn`.
+      unsafe { drop_fn(ptr) };
+    }
+    if let Some((heap_ptr, layout)) = self.heap.take() {
+      // SAFETY: `heap_ptr` was allocated in `alloc` with `layout`.
+      unsafe { alloc.deallocate(heap_ptr, layout) };
+    }
+  }
+
+  pub(crate) fn detach_for_drop(
+    &mut self,
+    inline_block: Option<NonNull<TaskBlock>>,
+    alloc: AllocHandle,
+  ) -> DetachedTaskDrop {
+    let ptr = self.data_ptr(inline_block);
+    let drop_fn = self.drop_fn.take();
+    let heap = self.heap.take();
+    DetachedTaskDrop { ptr, drop_fn, heap, alloc }
+  }
+}
+
+pub(crate) struct DetachedTaskDrop {
+  ptr: *mut u8,
+  drop_fn: Option<TaskDropFn>,
+  heap: Option<(NonNull<u8>, Layout)>,
+  alloc: AllocHandle,
+}
+
+impl Drop for DetachedTaskDrop {
+  fn drop(&mut self) {
+    if let Some(drop_fn) = self.drop_fn.take() {
+      // SAFETY: `ptr` owns the initialized `T` matching `drop_fn`, and the task
+      // slot was either copied to heap or kept retired until this guard drops.
+      unsafe { drop_fn(self.ptr) };
+    }
+    if let Some((heap_ptr, layout)) = self.heap.take() {
+      // SAFETY: `heap_ptr` was allocated in `self.alloc` with `layout`.
+      unsafe { self.alloc.deallocate(heap_ptr, layout) };
+    }
+  }
+}
+
+unsafe fn drop_task_erased<T>(ptr: *mut u8) {
+  let typed = if size_of::<T>() == 0 {
+    NonNull::<T>::dangling().as_ptr()
+  } else {
+    ptr.cast::<T>()
+  };
+  // SAFETY: `typed` points to a live `T` (or dangling for ZST).
+  unsafe { core::ptr::drop_in_place(typed) };
+}
+
+pub(crate) enum TaskFlavor {
+  Empty,
+  Managed {
+    poll_fn: TaskPollFn,
+  },
+  ExternalFuture {
+    waker: Option<Waker>,
+  },
+  GroupChild {
+    parent: SlabKey,
+    group_id: u32,
+    prev: u32,
+    next: u32,
+    dirty_next: u32,
+    in_dirty: bool,
+  },
+}
+
+pub(crate) struct TaskSlot {
+  pub(crate) storage: TaskStorage,
+  pub(crate) flavor: TaskFlavor,
+  pub(crate) polling: bool,
+  pub(crate) in_ready: bool,
+  pub(crate) woke_during_poll: bool,
+  pub(crate) cancel_after_poll: bool,
+  pub(crate) in_op_waiters: bool,
+  pub(crate) op_waiter_next: u32,
+  pub(crate) child_dirty_head: u32,
+  pub(crate) child_dirty_tail: u32,
+}
+
+impl TaskSlot {
+  fn new() -> Self {
+    Self {
+      storage: TaskStorage::empty(),
+      flavor: TaskFlavor::Empty,
+      polling: false,
+      in_ready: false,
+      woke_during_poll: false,
+      cancel_after_poll: false,
+      in_op_waiters: false,
+      op_waiter_next: NO_IDX,
+      child_dirty_head: NO_IDX,
+      child_dirty_tail: NO_IDX,
+    }
+  }
+
+  pub(crate) fn reset_flags(&mut self) {
+    self.flavor = TaskFlavor::Empty;
+    self.polling = false;
+    self.in_ready = false;
+    self.woke_during_poll = false;
+    self.cancel_after_poll = false;
+    self.in_op_waiters = false;
+    self.op_waiter_next = NO_IDX;
+    self.child_dirty_head = NO_IDX;
+    self.child_dirty_tail = NO_IDX;
+  }
+}
+
+pub(crate) struct TaskPool {
+  pub(crate) slots: SlotPool<TaskSlot>,
+  blocks_ptr: NonNull<TaskBlock>,
+  blocks_cap: usize,
+  growable: bool,
+  reserved: Cell<u32>,
+  pub(crate) ready: AllocDeque<SlabKey>,
+  pub(crate) pending_wakers: AllocDeque<Waker>,
+  pub(crate) op_waiter_head: u32,
+  pub(crate) op_waiter_tail: u32,
+  pub(crate) cap_waiter: Option<Waker>,
+  alloc: AllocHandle,
+}
+
+impl TaskPool {
+  pub(crate) fn try_new_in(
+    cap: usize,
+    growable: bool,
+    alloc: AllocHandle,
+  ) -> core::result::Result<Self, AllocError> {
+    let slots = SlotPool::try_with_capacity_in(cap, alloc.clone(), |_| {
+      Ok(TaskSlot::new())
+    })?;
+    let ready = AllocDeque::try_with_capacity_in(cap, alloc.clone())?;
+    let pending_wakers = AllocDeque::try_with_capacity_in(cap, alloc.clone())?;
+    let blocks_layout =
+      Layout::array::<TaskBlock>(cap).map_err(|_| AllocError)?;
+    let blocks_ptr = if cap == 0 {
+      NonNull::dangling()
+    } else {
+      alloc.allocate(blocks_layout)?.cast::<TaskBlock>()
+    };
+    Ok(Self {
+      slots,
+      blocks_ptr,
+      blocks_cap: cap,
+      growable,
+      reserved: Cell::new(0),
+      ready,
+      pending_wakers,
+      op_waiter_head: NO_IDX,
+      op_waiter_tail: NO_IDX,
+      cap_waiter: None,
+      alloc,
+    })
+  }
+
+  #[inline]
+  pub(crate) fn is_growable(&self) -> bool {
+    self.growable
+  }
+
+  #[inline]
+  pub(crate) fn fits_inline<T>(&self, slot_idx: u32) -> bool {
+    size_of::<T>() == 0
+      || (size_of::<T>() <= TASK_INLINE_BYTES
+        && align_of::<T>() <= TASK_INLINE_ALIGN
+        && (slot_idx as usize) < self.blocks_cap)
+  }
+
+  #[inline]
+  pub(crate) fn inline_block(
+    &self,
+    slot_idx: u32,
+  ) -> Option<NonNull<TaskBlock>> {
+    let idx = slot_idx as usize;
+    if idx < self.blocks_cap {
+      // SAFETY: `idx < blocks_cap` lies within the `blocks_ptr` allocation.
+      Some(unsafe { NonNull::new_unchecked(self.blocks_ptr.as_ptr().add(idx)) })
+    } else {
+      None
+    }
+  }
+
+  #[inline]
+  pub(crate) fn has_unreserved_slot(&self) -> bool {
+    let res = self.reserved.get() as usize;
+    if res == 0 {
+      self.slots.has_free_slot()
+    } else {
+      self.slots.has_free_slots(res + 1)
+    }
+  }
+
+  #[inline]
+  pub(crate) fn try_reserve_inline<T>(&self) -> bool {
+    if self.reserved.get() != 0 {
+      return false;
+    }
+    let Some(idx) = self.slots.peek_free() else {
+      return false;
+    };
+    if !self.fits_inline::<T>(idx) {
+      return false;
+    }
+    self.reserved.set(1);
+    true
+  }
+
+  #[inline]
+  pub(crate) fn try_reserve(&self) -> bool {
+    if !self.has_unreserved_slot() {
+      return false;
+    }
+    self.reserved.set(self.reserved.get() + 1);
+    true
+  }
+
+  #[inline]
+  pub(crate) fn unreserve(&self) {
+    let cur = self.reserved.get();
+    assert!(cur > 0, "TaskPool::unreserve underflow");
+    self.reserved.set(cur - 1);
+  }
+
+  #[inline]
+  pub(crate) fn alloc_reserved(&mut self) -> (SlabKey, &mut TaskSlot) {
+    self.unreserve();
+    self
+      .slots
+      .allocate()
+      .unwrap_or_else(|| unreachable!("reserved task slot must exist"))
+  }
+
+  pub(crate) fn try_alloc(&mut self) -> Option<(SlabKey, &mut TaskSlot)> {
+    if self.has_unreserved_slot() {
+      return self.slots.allocate();
+    }
+    if !self.growable {
+      return None;
+    }
+    self.slots.grow_and_allocate().ok().flatten()
+  }
+
+  pub(crate) fn prepare_release(
+    &mut self,
+    key: SlabKey,
+  ) -> Option<(u32, DetachedTaskDrop)> {
+    let block = self.inline_block(key.slot());
+    let alloc = self.alloc.clone();
+    let slot = self.slots.get_mut(key)?;
+    assert!(!slot.polling, "cannot release task slot while polling");
+    let guard = slot.storage.detach_for_drop(block, alloc);
+    slot.reset_flags();
+    let _ = self.slots.retire_with(key, |_| ());
+    Some((key.slot(), guard))
+  }
+
+  pub(crate) fn finish_release(&mut self, slot_idx: u32) {
+    self.slots.release(slot_idx);
+    if let Some(waker) = self.cap_waiter.take() {
+      self.pending_wakers.push_back(waker);
+    }
+  }
+
+  pub(crate) fn release_empty(&mut self, key: SlabKey) {
+    if let Some(slot) = self.slots.get_mut(key) {
+      assert!(!slot.polling, "cannot release task slot while polling");
+      slot.reset_flags();
+    }
+    let _ = self.slots.try_remove(key);
+    if let Some(waker) = self.cap_waiter.take() {
+      self.pending_wakers.push_back(waker);
+    }
+  }
+
+  pub(crate) fn push_op_waiter(&mut self, key: SlabKey) {
+    let idx = key.slot();
+    let Some(slot) = self.slots.get_mut(key) else {
+      return;
+    };
+    if slot.in_op_waiters {
+      return;
+    }
+    slot.in_op_waiters = true;
+    slot.op_waiter_next = NO_IDX;
+    if self.op_waiter_tail == NO_IDX {
+      self.op_waiter_head = idx;
+      self.op_waiter_tail = idx;
+    } else {
+      let tail = self.op_waiter_tail;
+      if let Some(tail_key) = self.slots.active_key(tail)
+        && let Some(tail_slot) = self.slots.get_mut(tail_key)
+      {
+        tail_slot.op_waiter_next = idx;
+      }
+      self.op_waiter_tail = idx;
+    }
+  }
+
+  pub(crate) fn pop_op_waiter(&mut self) -> Option<SlabKey> {
+    if self.op_waiter_head == NO_IDX {
+      return None;
+    }
+    let head = self.op_waiter_head;
+    let Some(key) = self.slots.active_key(head) else {
+      self.op_waiter_head = NO_IDX;
+      self.op_waiter_tail = NO_IDX;
+      return None;
+    };
+    let Some(slot) = self.slots.get_mut(key) else {
+      self.op_waiter_head = NO_IDX;
+      self.op_waiter_tail = NO_IDX;
+      return None;
+    };
+    let next = slot.op_waiter_next;
+    slot.in_op_waiters = false;
+    slot.op_waiter_next = NO_IDX;
+    self.op_waiter_head = next;
+    if next == NO_IDX {
+      self.op_waiter_tail = NO_IDX;
+    }
+    Some(key)
+  }
+}
+
+impl Drop for TaskPool {
+  fn drop(&mut self) {
+    let alloc = self.alloc.clone();
+    let blocks_ptr = self.blocks_ptr;
+    let blocks_cap = self.blocks_cap;
+    for idx in 0..self.slots.total_slots() {
+      if let Some(key) = self.slots.active_key(idx)
+        && let Some(slot) = self.slots.get_mut(key)
+      {
+        let block = if (idx as usize) < blocks_cap {
+          // SAFETY: `idx < blocks_cap` is in bounds of `blocks_ptr`.
+          Some(unsafe {
+            NonNull::new_unchecked(blocks_ptr.as_ptr().add(idx as usize))
+          })
+        } else {
+          None
+        };
+        if !slot.polling {
+          // SAFETY: driver is shutting down and `slot` is not mid-poll.
+          unsafe { slot.storage.clear(block, &alloc) };
+        }
+      }
+    }
+    if blocks_cap > 0
+      && let Ok(layout) = Layout::array::<TaskBlock>(blocks_cap)
+    {
+      // SAFETY: `blocks_ptr` was allocated with `layout` in `self.alloc`.
+      unsafe { alloc.deallocate(blocks_ptr.cast::<u8>(), layout) };
+    }
+  }
+}

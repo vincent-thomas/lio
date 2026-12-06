@@ -1,6 +1,6 @@
 use std::io;
 
-use lio::{Lio, api::resource::Resource};
+use lio::{DirHandle, Handle, Lio};
 
 const APP_LIO_CAPACITY: usize = 4096;
 
@@ -17,19 +17,19 @@ impl AppContext {
     &self.lio
   }
 
-  pub fn stdin(&self) -> Resource {
-    Resource::stdin()
+  pub fn stdin(&self) -> Handle {
+    Handle::stdin()
   }
 
-  pub fn stdout(&self) -> Resource {
-    Resource::stdout()
+  pub fn stdout(&self) -> Handle {
+    Handle::stdout()
   }
 
-  pub fn stderr(&self) -> Resource {
-    Resource::stderr()
+  pub fn stderr(&self) -> Handle {
+    Handle::stderr()
   }
 
-  pub fn cwd(&self) -> Resource {
-    Resource::cwd()
+  pub fn cwd(&self) -> DirHandle {
+    DirHandle::cwd()
   }
 }

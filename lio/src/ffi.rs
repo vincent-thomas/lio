@@ -58,14 +58,16 @@ use std::{
 };
 
 use crate::{
-  IoBuf, IoBufMut, Lio,
+  Error, ErrorKind, IoBytes, IoBytesMut, Lio, LioConfig,
   api::{
     self, FileStat, FileType, ReadDirBuf, ShutdownHow, SockDomain, SockProto,
-    SockType, resource::Resource,
+    SockType,
   },
   backend::{
-    impls::sockaddr::std_socketaddr_into_libc, op::is_valid_file_offset,
+    impls::{native::from_raw_fd_val, sockaddr::std_socketaddr_into_libc},
+    sys::is_valid_file_offset,
   },
+  handle::Handle,
 };
 
 #[cfg(unix)]
@@ -117,24 +119,19 @@ unsafe fn handle(ptr: *mut lio_handle_t) -> &'static mut lio_handle_t {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-/// Convert a C `intptr_t` to a borrowed `Resource` (won't close on drop).
-///
-/// # Safety
-///
-/// `fd` must be a valid, open file descriptor that outlives the Resource.
 #[cfg(unix)]
-unsafe fn fd_to_borrowed_resource(fd: libc::intptr_t) -> Resource {
-  // SAFETY: caller guarantees fd is valid and will outlive this Resource
-  // SAFETY: the C caller transferred an open descriptor, or passed a sentinel
-  // the FFI documents. `borrow_raw` does not close it; the FFI owns that.
-  unsafe { Resource::borrow_raw(fd as RawFd) }
+unsafe fn fd_to_borrowed_resource(fd: libc::intptr_t) -> Handle {
+  if fd == libc::AT_FDCWD as libc::intptr_t {
+    Handle::cwd()
+  } else {
+    // SAFETY: caller guarantees `fd` outlives the borrowed `Handle`.
+    unsafe { Handle::borrow_raw(from_raw_fd_val(fd as RawFd)) }
+  }
 }
 
-/// Convert a `Resource` to a C `intptr_t`.
 #[cfg(unix)]
-fn resource_to_fd(r: &Resource) -> libc::intptr_t {
-  use std::os::fd::AsRawFd;
-  r.as_raw_fd() as libc::intptr_t
+fn resource_to_fd(r: &Handle) -> libc::intptr_t {
+  r.try_as_raw_fd().unwrap_or(-1) as libc::intptr_t
 }
 
 /// Allocate `len` zeroed bytes.
@@ -226,7 +223,7 @@ impl CBuf {
 
 // SAFETY: `CBuf` points at caller memory that the C contract keeps in place
 // until the operation completes.
-unsafe impl IoBuf for CBuf {
+unsafe impl IoBytes for CBuf {
   fn as_slice(&self) -> &[u8] {
     // SAFETY: `base` is non-null, and the first `len` bytes are initialized and
     // lent for as long as `self` lives (or `len` is 0).
@@ -234,27 +231,22 @@ unsafe impl IoBuf for CBuf {
   }
 }
 
-// SAFETY: the writable region is the caller buffer. `commit` records the
+// SAFETY: the writable region is the caller buffer; `set_init` records the
 // length the completion proved.
-unsafe impl IoBufMut for CBuf {
+unsafe impl IoBytesMut for CBuf {
+  fn capacity(&self) -> usize {
+    self.cap
+  }
+
   fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
     // SAFETY: `base` is non-null, and `cap` bytes are lent exclusively for as
-    // long as `self` lives (or `cap` is 0). `MaybeUninit<u8>` permits
-    // uninitialized contents.
+    // long as `self` lives (or `cap` is 0).
     unsafe { std::slice::from_raw_parts_mut(self.base().cast(), self.cap) }
   }
 
-  fn commit(&mut self, initialized: crate::Initialized<'_>) {
-    assert!(
-      initialized.len() <= self.cap,
-      "commit length exceeds the C buffer"
-    );
-    assert_eq!(
-      initialized.as_ptr(),
-      self.base(),
-      "initialized proof does not match this C buffer"
-    );
-    self.len = initialized.len();
+  unsafe fn set_init(&mut self, len: usize) {
+    assert!(len <= self.cap, "set_init length exceeds the C buffer");
+    self.len = len;
   }
 }
 
@@ -292,11 +284,9 @@ unsafe fn lend_empty(
   lent
 }
 
-/// Hands a lent buffer back to C with the operation's result: the caller's
-/// pointer and the number of bytes in it that hold data.
 fn return_buf(
   callback: extern "C" fn(libc::c_int, *mut u8, usize),
-  res: std::io::Result<usize>,
+  res: crate::Result<usize>,
   buf: CBuf,
 ) {
   let code = match res {
@@ -448,7 +438,8 @@ fn sockaddr_to_socketaddr(
 /// when done.
 #[unsafe(no_mangle)]
 pub extern "C" fn lio_create(capacity: libc::c_uint) -> *mut lio_handle_t {
-  match Lio::new(capacity as usize) {
+  let cfg = LioConfig::with_capacity(capacity as usize).growable_tasks(true);
+  match Lio::with_config(cfg) {
     Ok(inner) => Box::into_raw(Box::new(lio_handle_t { inner })),
     Err(_) => ptr::null_mut(),
   }
@@ -493,7 +484,7 @@ pub unsafe extern "C" fn lio_tick(lio: *mut lio_handle_t) -> libc::c_int {
 
 // ─── Socket / fd operations ───────────────────────────────────────────────────
 
-fn errno_result(res: std::io::Result<impl Sized>) -> libc::c_int {
+fn errno_result(res: crate::Result<impl Sized>) -> libc::c_int {
   match res {
     Ok(_) => 0,
     Err(e) => -e.raw_os_error().unwrap_or(1),
@@ -733,6 +724,7 @@ pub unsafe extern "C" fn lio_socket(
 
   // SAFETY: caller guarantees lio is valid per fn contract
   api::socket(domain, ty, proto)
+    .os_handle()
     .with_lio(&unsafe { handle(lio) }.inner)
     .when_done(move |res| {
       callback(match res {
@@ -765,8 +757,10 @@ pub unsafe extern "C" fn lio_accept(
   // SAFETY: caller guarantees fd is valid per fn contract
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   // SAFETY: caller guarantees lio is valid per fn contract
-  api::accept(&resource).with_lio(&unsafe { handle(lio) }.inner).when_done(
-    move |res| {
+  api::accept(&resource)
+    .os_handle()
+    .with_lio(&unsafe { handle(lio) }.inner)
+    .when_done(move |res| {
       let (code, addr_ptr) = match res {
         Ok((new_res, addr)) => {
           let fd = resource_to_fd(&new_res);
@@ -783,8 +777,7 @@ pub unsafe extern "C" fn lio_accept(
         }
       };
       callback(code, addr_ptr);
-    },
-  );
+    });
 }
 
 /// Send data on a connected socket.
@@ -816,14 +809,12 @@ pub unsafe extern "C" fn lio_send(
   let Some(flags) = send_flags_from_posix(flags) else {
     return_buf(
       callback,
-      Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
       buf,
     );
     return;
   };
-  // SAFETY: caller guarantees fd is valid per fn contract
   let resource = unsafe { fd_to_borrowed_resource(fd) };
-  // SAFETY: caller guarantees lio is valid per fn contract
   api::send(&resource, buf, Some(flags))
     .with_lio(&unsafe { handle(lio) }.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
@@ -857,14 +848,12 @@ pub unsafe extern "C" fn lio_recv(
   let Some(flags) = recv_flags_from_posix(flags) else {
     return_buf(
       callback,
-      Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
       buf,
     );
     return;
   };
-  // SAFETY: caller guarantees fd is valid per fn contract
   let resource = unsafe { fd_to_borrowed_resource(fd) };
-  // SAFETY: caller guarantees lio is valid per fn contract
   api::recv(&resource, buf, Some(flags))
     .with_lio(&unsafe { handle(lio) }.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
@@ -1049,7 +1038,7 @@ pub unsafe extern "C" fn lio_sendto(
   let Some(socket_addr) = sockaddr_to_socketaddr(addr, addr_len) else {
     return_buf(
       callback,
-      Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
       buf,
     );
     return;
@@ -1057,22 +1046,15 @@ pub unsafe extern "C" fn lio_sendto(
   let Some(flags) = send_flags_from_posix(flags) else {
     return_buf(
       callback,
-      Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
       buf,
     );
     return;
   };
-  // SAFETY: caller guarantees fd is valid per fn contract
   let resource = unsafe { fd_to_borrowed_resource(fd) };
-  // SAFETY: caller guarantees lio is valid per fn contract
-  crate::api::io::Io::from_op(api::ops::Send::new(
-    crate::api::resource::Descriptor::Os(resource.clone()),
-    buf,
-    Some(socket_addr),
-    flags,
-  ))
-  .with_lio(&unsafe { handle(lio) }.inner)
-  .when_done(move |(res, buf)| return_buf(callback, res, buf));
+  api::sendto(&resource, buf, socket_addr, Some(flags))
+    .with_lio(&unsafe { handle(lio) }.inner)
+    .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
 
 /// Open a file relative to a directory fd.
@@ -1110,6 +1092,7 @@ pub unsafe extern "C" fn lio_openat(
   };
   // SAFETY: caller guarantees lio is valid per fn contract
   api::openat(&dir_resource, path_owned, flags, mode)
+    .os_handle()
     .with_lio(&unsafe { handle(lio) }.inner)
     .when_done(move |res| {
       callback(match res {
@@ -1401,19 +1384,15 @@ pub unsafe extern "C" fn lio_readlinkat(
   let Some(path) = (unsafe { cstr_to_owned(path) }) else {
     return_buf(
       callback,
-      Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
       buf,
     );
     return;
   };
   let dir_res = unsafe { fd_to_borrowed_resource(dir_fd) };
-  crate::api::io::Io::from_op(api::ops::ReadlinkAt::new(
-    dir_res.clone(),
-    path,
-    buf,
-  ))
-  .with_lio(&unsafe { handle(lio) }.inner)
-  .when_done(move |(res, buf)| return_buf(callback, res, buf));
+  api::readlinkat(&dir_res, path, buf)
+    .with_lio(&unsafe { handle(lio) }.inner)
+    .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
 
 /// Reads the current working directory into a caller-provided buffer.
@@ -1438,7 +1417,7 @@ pub unsafe extern "C" fn lio_getcwd(
   let Some(buf) = (unsafe { lend_empty(buf, buf_len, callback) }) else {
     return;
   };
-  crate::api::io::Io::from_op(api::ops::GetCwd::new(buf))
+  api::getcwd(buf)
     .with_lio(&unsafe { handle(lio) }.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
@@ -1577,10 +1556,10 @@ pub unsafe extern "C" fn lio_spawn(
     });
 }
 
-fn link_kind_from_ffi(kind: libc::c_int) -> Result<api::ops::LinkKind, ()> {
+fn link_kind_from_ffi(kind: libc::c_int) -> Result<api::LinkKind, ()> {
   match kind {
-    0 => Ok(api::ops::LinkKind::Hard),
-    1 => Ok(api::ops::LinkKind::Soft),
+    0 => Ok(api::LinkKind::Hard),
+    1 => Ok(api::LinkKind::Soft),
     _ => Err(()),
   }
 }
@@ -1975,7 +1954,8 @@ mod buffer_ownership_tests {
   //! touches C memory it does not own at the wrong time.
 
   use super::*;
-  use crate::backend::testing::{Checked, POISON, ScriptedBackend};
+  use crate::backend::checked::Checked;
+  use crate::backend::testing::{POISON, ScriptedBackend};
   use std::sync::Mutex;
 
   /// What a buffer callback reported: result, pointer and length.
@@ -1996,10 +1976,14 @@ mod buffer_ownership_tests {
     Box::into_raw(Box::new(lio_handle_t { inner }))
   }
 
-  /// Completes every in-flight operation with `result` and runs callbacks.
   fn complete_all(lio: *mut lio_handle_t, backend: &ScriptedBackend, n: isize) {
     unsafe { lio_tick(lio) };
-    backend.complete_all(n);
+    let res = if n >= 0 {
+      Ok(n as usize)
+    } else {
+      Err(Error::from_os(ErrorKind::Other, -n as i32))
+    };
+    backend.complete_all(res);
     unsafe { lio_tick(lio) };
   }
 

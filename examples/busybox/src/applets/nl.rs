@@ -45,10 +45,7 @@ impl Command for NlCommand {
   }
 }
 
-fn open_input(
-  ctx: &AppContext,
-  path: Option<&str>,
-) -> io::Result<lio::api::resource::Resource> {
+fn open_input(ctx: &AppContext, path: Option<&str>) -> io::Result<lio::Handle> {
   match path {
     Some(path) => io_util::run(
       ctx.lio(),
@@ -59,7 +56,7 @@ fn open_input(
         lio::api::FileMode::empty(),
       )
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     ),
     None => Ok(ctx.stdin()),
   }
@@ -67,7 +64,7 @@ fn open_input(
 
 fn stream_lines<W>(
   ctx: &AppContext,
-  input: &lio::api::resource::Resource,
+  input: &lio::Handle,
   mut write: W,
 ) -> io::Result<()>
 where
@@ -77,7 +74,7 @@ where
   let mut pending = Vec::new();
 
   loop {
-    let rx = api::read(input, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(input, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
     let n = result?;

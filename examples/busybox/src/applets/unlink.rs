@@ -38,7 +38,7 @@ impl Command for UnlinkCommand {
     })?;
     let mut receiver = api::unlinkat(&ctx.cwd(), cpath, api::UnlinkKind::File)
       .with_lio(ctx.lio())
-      .send();
+      .send_local();
     io_util::run_recv(ctx.lio(), &mut receiver)
   }
 }

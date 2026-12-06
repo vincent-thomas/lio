@@ -4,9 +4,9 @@
 //! `NonNull<u8>`) so sequential allocations through `&mut Arena` never
 //! invalidate raw pointers into earlier allocations in the same arena.
 
-use std::alloc::{AllocError, Allocator, Layout};
-use std::fmt;
-use std::ptr::NonNull;
+use core::alloc::{AllocError, Allocator, Layout};
+use core::fmt;
+use core::ptr::NonNull;
 
 use super::{AllocHandle, dangling_ptr, oom};
 
@@ -39,7 +39,7 @@ impl Default for Arena {
 }
 
 impl Arena {
-  /// Creates an empty arena backed by [`Global`](std::alloc::Global).
+  /// Creates an empty arena backed by [`Global`](alloc_crate::alloc::Global).
   ///
   /// Does not allocate until the first non-zero-sized allocation.
   #[inline]

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use lio::Lio;
 
 /// A connected pair: `(std end, lio end)`.
-fn tcp_pair() -> (TcpStream, lio::api::resource::Resource) {
+fn tcp_pair() -> (TcpStream, lio::Handle) {
   let listener = TcpListener::bind("127.0.0.1:0").unwrap();
   let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
   let (theirs, _) = listener.accept().unwrap();

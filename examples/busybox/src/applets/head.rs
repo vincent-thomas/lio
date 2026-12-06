@@ -1,6 +1,6 @@
 use std::{ffi::CString, io};
 
-use lio::{api, api::resource::Resource};
+use lio::{Handle, api};
 
 use crate::{app::AppContext, command::Command, util::io as io_util};
 
@@ -72,7 +72,7 @@ impl Command for HeadCommand {
           lio::api::FileMode::empty(),
         )
         .with_lio(ctx.lio())
-        .send(),
+        .send_local(),
       );
     }
 
@@ -109,7 +109,7 @@ fn should_print_headers(file_count: usize, quiet: bool, verbose: bool) -> bool {
   }
 }
 
-fn head_fd(ctx: &AppContext, fd: &Resource, mode: HeadMode) -> io::Result<()> {
+fn head_fd(ctx: &AppContext, fd: &Handle, mode: HeadMode) -> io::Result<()> {
   match mode {
     HeadMode::Lines(num_lines) => head_fd_lines(ctx, fd, num_lines),
     HeadMode::Bytes(num_bytes) => head_fd_bytes(ctx, fd, num_bytes),
@@ -118,7 +118,7 @@ fn head_fd(ctx: &AppContext, fd: &Resource, mode: HeadMode) -> io::Result<()> {
 
 fn head_fd_lines(
   ctx: &AppContext,
-  fd: &Resource,
+  fd: &Handle,
   num_lines: usize,
 ) -> io::Result<()> {
   let stdout = ctx.stdout();
@@ -128,7 +128,7 @@ fn head_fd_lines(
   let mut out = Vec::new();
 
   'outer: loop {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 
@@ -165,14 +165,14 @@ fn head_fd_lines(
 
 fn head_fd_bytes(
   ctx: &AppContext,
-  fd: &Resource,
+  fd: &Handle,
   mut remaining: usize,
 ) -> io::Result<()> {
   let stdout = ctx.stdout();
   let mut buf = vec![0u8; 8192];
 
   while remaining > 0 {
-    let rx = api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 

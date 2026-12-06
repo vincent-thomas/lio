@@ -1,87 +1,73 @@
-//! Internal operation types for network I/O.
-//!
-//! This module contains specialized operation types that adapt low-level I/O operations
-//! to work with the high-level [`Socket`] type. These types are
-//! [models](crate::model) and are used internally by the networking API.
-//!
-//! Most users will not need to use these types directly, as they are returned by methods
-//! on [`Socket`], [`TcpListener`], and [`TcpStream`].
-//!
-//! # Available Operations
-//!
-//! - [`Accept`]: Accept operation that returns a [`Socket`] or a [`TcpStream`]
-//! - [`SocketNew`]: Socket creation operation that returns a [`Socket`]
-//! - [`TcpBindListener`]: Socket-create/bind/listen operation that returns a [`TcpListener`]
-//! - [`TcpStreamConnect`]: Socket-create/connect operation that returns a [`TcpStream`]
-//! - [`UdpBindSocket`]: Socket-create/bind operation that returns a [`UdpSocket`]
-//! - [`UdpConnectSocket`]: Socket-create/connect operation that returns a [`UdpSocket`]
-//! - [`BindListener`] / [`StreamConnect`]: generic create/bind/listen and
-//!   create/connect operations, also used for Unix domain sockets
-//! - [`UnixAccept`]: Accept operation that returns a [`UnixStream`]
+use core::marker::PhantomData;
+use core::net::SocketAddr;
 
-use std::{io, marker::PhantomData, net::SocketAddr};
-
-use crate::{
-  api::{
-    ops,
-    resource::{FromResource, Resource},
-  },
-  backend::op::{
-    SockDomain, SockProto, SockType, SocketAddrBuf, socket_addr_into_buf,
-  },
-  model::{Cx, OpModel, Step},
-  net::{Socket, TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream},
-  ready,
+use crate::api::{self, NetAddr, SockDomain, SockProto, SockType, ops};
+use crate::chain::{Chain, StepRun, chain};
+use crate::error::Result;
+use crate::handle::{FromHandle, Handle};
+use crate::model::{Cx, Io, Next, OpModel, OpStream, Step, Transition};
+use crate::net::{
+  Socket, TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream,
 };
+use crate::sync::IntoLeaf;
 
+#[inline]
 fn ip_domain(addr: &SocketAddr) -> SockDomain {
   if addr.is_ipv4() { SockDomain::IPV4 } else { SockDomain::IPV6 }
 }
 
-/// Accept operation that returns the accepted connection as a `T`.
-///
-/// This type wraps the low-level [`Accept`](crate::api::ops::Accept) operation and adapts
-/// its result to return a `T` instead of a raw [`Resource`](crate::api::resource::Resource).
-///
-/// You typically won't create this directly; it's returned by [`Socket::accept()`](crate::net::Socket::accept)
-/// and [`TcpListener::accept()`](crate::net::TcpListener::accept).
 pub struct Accept<T> {
   inner: ops::Accept,
   _stream: PhantomData<fn() -> T>,
 }
 
-/// Accept operation that returns a [`Socket`].
 pub type SocketAccept = Accept<Socket>;
-
-/// Accept operation that returns a [`TcpStream`].
 pub type TcpAccept = Accept<TcpStream>;
 
 impl<T> Accept<T> {
-  pub(crate) fn new(res: Resource) -> Self {
-    Self {
-      inner: ops::Accept::new(crate::api::resource::Descriptor::Os(res)),
-      _stream: PhantomData,
+  pub(crate) fn new(listener: Handle) -> Self {
+    Self { inner: ops::Accept::new(listener), _stream: PhantomData }
+  }
+
+  pub(crate) fn new_os(listener: Handle) -> Self {
+    Self { inner: ops::Accept::new(listener).os_handle(), _stream: PhantomData }
+  }
+}
+
+impl<T: FromHandle + 'static> OpModel for Accept<T> {
+  type Item = Result<(T, SocketAddr)>;
+
+  #[inline]
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
+    let res = crate::ready!(cx, self.inner);
+    Step::Done(res.map(|(h, addr)| (T::from_handle(h), addr)), cx)
+  }
+}
+
+pub struct TcpAcceptMulti {
+  inner: ops::AcceptMulti,
+}
+
+impl TcpAcceptMulti {
+  #[inline]
+  pub(crate) fn new(listener: Handle) -> Self {
+    Self { inner: ops::AcceptMulti::new(listener) }
+  }
+}
+
+impl OpStream for TcpAcceptMulti {
+  type Item = Result<TcpStream>;
+
+  #[inline]
+  fn poll_next<'a>(&mut self, cx: Cx<'a>) -> Next<'a, Self::Item> {
+    match self.inner.poll_next(cx) {
+      Next::Pending(p) => Next::Pending(p),
+      Next::Item(res, cx) => Next::Item(res.map(TcpStream::from_handle), cx),
+      Next::End(cx) => Next::End(cx),
     }
   }
 }
 
-impl<T: FromResource + 'static> OpModel for Accept<T> {
-  type Item = io::Result<(T, SocketAddr)>;
-
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    Step::Done(
-      ready!(self.inner.poll(cx))
-        .map(|(resource, addr)| (T::from_resource(resource), addr)),
-    )
-  }
-}
-
-/// Socket creation operation specialized for [`Socket`].
-///
-/// This type wraps the low-level socket creation operation and adapts its result to
-/// return a [`Socket`] instead of a raw [`Resource`](crate::api::resource::Resource).
-///
-/// You typically won't create this directly; it's returned by [`Socket::new()`](crate::net::Socket::new).
 pub struct SocketNew {
   inner: ops::Socket,
 }
@@ -92,53 +78,89 @@ impl SocketNew {
     ty: SockType,
     proto: SockProto,
   ) -> Self {
-    Self { inner: ops::Socket::new(domain, ty, proto) }
+    Self { inner: ops::Socket::new(domain, ty, proto).os_handle() }
   }
 }
 
 impl OpModel for SocketNew {
-  type Item = io::Result<Socket>;
+  type Item = Result<Socket>;
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    Step::Done(ready!(self.inner.poll(cx)).map(Socket::from_resource))
+  #[inline]
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
+    let res = crate::ready!(cx, self.inner);
+    Step::Done(res.map(Socket::from_handle), cx)
   }
 }
 
-/// Socket-create/bind/listen operation that returns a listener of type `T`.
+crate::op_states! {
+  struct BindListenerCore(BindListenerState) -> Result<Handle> {
+    fields {
+      addr: NetAddr,
+      listens: bool,
+      handle: Option<Handle>,
+    }
+    states(this, cx) {
+      Socket(op: ops::Socket) => {
+        let h = crate::try_ready!(cx, *op);
+        let bind = ops::Bind::new(h.clone(), Ok(this.addr));
+        this.handle = Some(h);
+        Transition::Next(BindListenerState::Bind(bind))
+      }
+      Bind(op: ops::Bind) => {
+        crate::try_ready!(cx, *op);
+        let h = this.handle.as_ref().unwrap_or_else(|| unreachable!()).clone();
+        if !this.listens {
+          Transition::Done(Ok(h))
+        } else {
+          Transition::Next(BindListenerState::Listen(ops::Listen::new(h, 128)))
+        }
+      }
+      Listen(op: ops::Listen) => {
+        crate::try_ready!(cx, *op);
+        let h = this.handle.take().unwrap_or_else(|| unreachable!());
+        Transition::Done(Ok(h))
+      }
+    }
+  }
+}
+
 pub struct BindListener<T> {
-  state: BindListenerState,
-  addr: SocketAddrBuf,
-  /// Whether the bound socket goes on to listen.
-  listens: bool,
-  _listener: PhantomData<fn() -> T>,
+  inner: BindListenerCore,
+  _marker: PhantomData<fn() -> T>,
 }
 
-/// Socket-create/bind/listen operation that returns a [`TcpListener`].
 pub type TcpBindListener = BindListener<TcpListener>;
-
-/// Socket-create/bind operation that returns a [`UdpSocket`].
 pub type UdpBindSocket = BindListener<UdpSocket>;
-
-enum BindListenerState {
-  Socket(ops::Socket),
-  Bind { resource: Resource, bind: ops::Bind },
-  Listen { resource: Resource, listen: ops::Listen },
-}
 
 impl<T> BindListener<T> {
   fn with_addr(
     domain: SockDomain,
     ty: SockType,
     proto: SockProto,
-    addr: SocketAddrBuf,
+    addr: NetAddr,
     listens: bool,
   ) -> Self {
     Self {
-      state: BindListenerState::Socket(ops::Socket::new(domain, ty, proto)),
-      addr,
-      listens,
-      _listener: PhantomData,
+      inner: BindListenerCore::from_parts(
+        BindListenerState::Socket(
+          ops::Socket::new(domain, ty, proto).os_handle(),
+        ),
+        addr,
+        listens,
+        None,
+      ),
+      _marker: PhantomData,
     }
+  }
+}
+
+impl<T: FromHandle + 'static> OpModel for BindListener<T> {
+  type Item = Result<T>;
+
+  #[inline]
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
+    let res = crate::ready!(cx, self.inner);
+    Step::Done(res.map(T::from_handle), cx)
   }
 }
 
@@ -148,14 +170,14 @@ impl TcpBindListener {
       ip_domain(&addr),
       SockType::STREAM,
       SockProto::TCP,
-      socket_addr_into_buf(addr),
+      addr.into(),
       true,
     )
   }
 }
 
 impl BindListener<UnixListener> {
-  pub(crate) fn unix(addr: SocketAddrBuf) -> Self {
+  pub(crate) fn unix(addr: NetAddr) -> Self {
     Self::with_addr(
       SockDomain::UNIX,
       SockType::STREAM,
@@ -172,107 +194,47 @@ impl UdpBindSocket {
       ip_domain(&addr),
       SockType::DGRAM,
       SockProto::DEFAULT,
-      socket_addr_into_buf(addr),
+      addr.into(),
       false,
     )
   }
 }
 
-impl<T: FromResource + 'static> OpModel for BindListener<T> {
-  type Item = io::Result<T>;
+type ConnectChain = Chain<(
+  StepRun<<ops::Socket as IntoLeaf>::State, Result<Handle>>,
+  StepRun<<ops::Connect as IntoLeaf>::State, Result<()>>,
+)>;
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    // Each pass finishes one step and moves to the next: socket, bind, then
-    // listen. The last step returns, so no poll takes more than three.
-    for _ in 0..3 {
-      self.state = match &mut self.state {
-        BindListenerState::Socket(socket) => match ready!(socket.poll(cx)) {
-          Ok(resource) => BindListenerState::Bind {
-            bind: ops::Bind::new(
-              crate::api::resource::Descriptor::Os(resource.clone()),
-              self.addr,
-            ),
-            resource,
-          },
-          Err(err) => return Step::Done(Err(err)),
-        },
-        BindListenerState::Bind { resource, bind } => {
-          match ready!(bind.poll(cx)) {
-            Ok(()) if !self.listens => {
-              return Step::Done(Ok(T::from_resource(resource.clone())));
-            }
-            Ok(()) => BindListenerState::Listen {
-              listen: ops::Listen::new(
-                crate::api::resource::Descriptor::Os(resource.clone()),
-                128,
-              ),
-              resource: resource.clone(),
-            },
-            Err(err) => return Step::Done(Err(err)),
-          }
-        }
-        BindListenerState::Listen { resource, listen } => {
-          let listening = ready!(listen.poll(cx));
-          return Step::Done(
-            listening.map(|()| T::from_resource(resource.clone())),
-          );
-        }
-      };
-    }
-    unreachable!("BindListener went past its listen step");
-  }
-}
-
-/// Socket-create/connect operation that returns a stream of type `T`.
 pub struct StreamConnect<T> {
-  state: ConnectingState,
-  addr: SocketAddrBuf,
+  chain: Io<ConnectChain>,
   _stream: PhantomData<fn() -> T>,
 }
 
-enum ConnectingState {
-  Socket(ops::Socket),
-  Connect { resource: Resource, connect: ops::Connect },
-}
-
-/// Socket-create/connect operation that returns a [`TcpStream`].
 pub type TcpStreamConnect = StreamConnect<TcpStream>;
-
-/// Socket-create/connect operation that returns a [`UdpSocket`].
 pub type UdpConnectSocket = StreamConnect<UdpSocket>;
 
 impl<T> StreamConnect<T> {
-  fn with_addr(
-    domain: SockDomain,
-    ty: SockType,
-    proto: SockProto,
-    addr: SocketAddrBuf,
-  ) -> Self {
-    Self {
-      state: ConnectingState::Socket(ops::Socket::new(domain, ty, proto)),
-      addr,
-      _stream: PhantomData,
-    }
+  fn build_chain(socket_op: Io<ops::Socket>, addr: NetAddr) -> Self {
+    let c = chain().with_handle(socket_op, |sock, builder| {
+      builder.push(api::connect(&sock, addr)).build()
+    });
+    Self { chain: c, _stream: PhantomData }
   }
 }
 
 impl TcpStreamConnect {
   pub(crate) fn new(addr: SocketAddr) -> Self {
-    Self::with_addr(
-      ip_domain(&addr),
-      SockType::STREAM,
-      SockProto::TCP,
-      socket_addr_into_buf(addr),
+    Self::build_chain(
+      api::socket(ip_domain(&addr), SockType::STREAM, SockProto::TCP),
+      addr.into(),
     )
   }
 }
 
 impl StreamConnect<UnixStream> {
-  pub(crate) fn unix(addr: SocketAddrBuf) -> Self {
-    Self::with_addr(
-      SockDomain::UNIX,
-      SockType::STREAM,
-      SockProto::DEFAULT,
+  pub(crate) fn unix(addr: NetAddr) -> Self {
+    Self::build_chain(
+      api::socket(SockDomain::UNIX, SockType::STREAM, SockProto::DEFAULT),
       addr,
     )
   }
@@ -280,69 +242,40 @@ impl StreamConnect<UnixStream> {
 
 impl UdpConnectSocket {
   pub(crate) fn new(addr: SocketAddr) -> Self {
-    Self::with_addr(
-      ip_domain(&addr),
-      SockType::DGRAM,
-      SockProto::DEFAULT,
-      socket_addr_into_buf(addr),
-    )
+    let sock =
+      api::socket(ip_domain(&addr), SockType::DGRAM, SockProto::DEFAULT)
+        .os_handle();
+    Self::build_chain(sock, addr.into())
   }
 }
 
-impl<T: FromResource + 'static> OpModel for StreamConnect<T> {
-  type Item = io::Result<T>;
+impl<T: FromHandle + 'static> OpModel for StreamConnect<T> {
+  type Item = Result<T>;
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    // Each pass finishes one step and moves to the next: socket, then
-    // connect. The last step returns, so no poll takes more than two.
-    for _ in 0..2 {
-      match &mut self.state {
-        ConnectingState::Socket(socket) => match ready!(socket.poll(cx)) {
-          Ok(resource) => {
-            self.state = ConnectingState::Connect {
-              connect: ops::Connect::new(
-                crate::api::resource::Descriptor::Os(resource.clone()),
-                self.addr,
-              ),
-              resource,
-            };
-          }
-          Err(err) => return Step::Done(Err(err)),
-        },
-        ConnectingState::Connect { resource, connect } => {
-          let connected = ready!(connect.poll(cx));
-          return Step::Done(
-            connected.map(|()| T::from_resource(resource.clone())),
-          );
-        }
-      }
-    }
-    unreachable!("StreamConnect went past its connect step");
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
+    let (sock_res, conn_res) = crate::ready!(cx, self.chain);
+    let handle = crate::try_ok!(cx, sock_res);
+    crate::try_ok!(cx, conn_res);
+    Step::Done(Ok(T::from_handle(handle)), cx)
   }
 }
 
-/// Accept operation specialized for [`UnixStream`].
-///
-/// Unix peers are usually unnamed, so the peer address is not reported.
 pub struct UnixAccept {
   inner: ops::AcceptUnix,
 }
 
 impl UnixAccept {
-  pub(crate) fn new(res: Resource) -> Self {
-    Self {
-      inner: ops::AcceptUnix::new(crate::api::resource::Descriptor::Os(res)),
-    }
+  pub(crate) fn new(listener: Handle) -> Self {
+    Self { inner: ops::AcceptUnix::new(listener) }
   }
 }
 
 impl OpModel for UnixAccept {
-  type Item = io::Result<UnixStream>;
+  type Item = Result<UnixStream>;
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
-    Step::Done(
-      ready!(self.inner.poll(cx))
-        .map(|(resource, _peer)| UnixStream::from_resource(resource)),
-    )
+  #[inline]
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
+    let res = crate::ready!(cx, self.inner);
+    Step::Done(res.map(|(h, _peer)| UnixStream::from_handle(h)), cx)
   }
 }

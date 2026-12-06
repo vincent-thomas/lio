@@ -12,7 +12,6 @@
 //! 7. Models: operations combined into bigger ones, with [`OpModel`].
 //! 8. Capacity: what happens when the driver is full.
 
-use lio::ready;
 use std::ffi::CString;
 use std::future::{Future, IntoFuture};
 use std::io;
@@ -23,11 +22,13 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use lio::api::ops::{Read, Write};
-use lio::api::resource::{IntoResource, Resource};
-use lio::api::{self, FileMode, Io, OpenFlags, ShutdownHow};
+use lio::api::{self, FileMode, OpenFlags, ShutdownHow};
 use lio::model::{Cx, Next, OpModel, OpStream, Step};
 use lio::net::{TcpListener, TcpStream};
-use lio::{Lio, fs};
+use lio::{
+  DirHandle, Full, Handle, IntoHandle, Io, Lio, LioConfig, fs, ready,
+  ready_in_stream,
+};
 
 fn main() -> io::Result<()> {
   // ---- 1. The driver -------------------------------------------------------
@@ -111,15 +112,14 @@ fn results(lio: &Lio, dir: &Path) -> io::Result<()> {
 
 fn files_by_operation(lio: &Lio, dir: &Path) -> io::Result<()> {
   block_on(lio, async {
-    // A `Resource` is a file, socket or directory. It closes itself when
-    // its last clone is dropped.
-    let dir = api::openat(
-      &Resource::cwd(),
+    let dir_handle = api::openat(
+      &DirHandle::cwd(),
       c_path(dir),
       OpenFlags::READ | OpenFlags::DIRECTORY,
       mode(0),
     )
     .await?;
+    let dir = DirHandle::try_from_handle(&dir_handle)?;
 
     let flags = OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE;
     let file =
@@ -143,7 +143,9 @@ fn files_by_operation(lio: &Lio, dir: &Path) -> io::Result<()> {
 
     api::renameat(&dir, c"raw.txt".to_owned(), &dir, c"renamed.txt".to_owned())
       .await?;
-    api::unlinkat(&dir, c"renamed.txt".to_owned(), api::UnlinkKind::File).await
+    api::unlinkat(&dir, c"renamed.txt".to_owned(), api::UnlinkKind::File)
+      .await?;
+    Ok(())
   })
 }
 
@@ -222,18 +224,14 @@ fn sockets(lio: &Lio) -> io::Result<()> {
 
 // ---- 7. Models -------------------------------------------------------------
 
-/// Writes all of a buffer, however many writes that takes.
-///
-/// A model is a state machine over operations, the way a future is one over
-/// wake-ups. It holds the operation it is waiting on, and `poll` moves it on.
 struct WriteAll {
-  to: Resource,
+  to: Handle,
   offset: u64,
   write: Io<Write<Vec<u8>>>,
 }
 
 impl WriteAll {
-  fn new(to: &Resource, data: Vec<u8>) -> Self {
+  fn new(to: &Handle, data: Vec<u8>) -> Self {
     let write = api::write_at(to, data, 0);
     Self { to: to.clone(), offset: 0, write }
   }
@@ -242,27 +240,25 @@ impl WriteAll {
 impl OpModel for WriteAll {
   type Item = io::Result<u64>;
 
-  fn poll(&mut self, cx: &mut Cx<'_>) -> Step<Self::Item> {
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
     loop {
-      // `ready!` returns `Step::Pending` until the write has finished.
-      let (result, mut buf) = ready!(self.write.poll(cx));
+      let (result, mut buf) = ready!(cx, self.write);
       let written = match result {
         Ok(written) => written,
-        Err(err) => return Step::Done(Err(err)),
+        Err(err) => return Step::Done(Err(err.into()), cx),
       };
       self.offset += written as u64;
       buf.drain(..written);
       if buf.is_empty() {
-        return Step::Done(Ok(self.offset));
+        return Step::Done(Ok(self.offset), cx);
       }
       self.write = api::write_at(&self.to, buf, self.offset);
     }
   }
 }
 
-/// Reads a file a chunk at a time: an item per chunk, until the file ends.
 struct Chunks {
-  from: Resource,
+  from: Handle,
   offset: u64,
   read: Io<Read<Vec<u8>>>,
   failed: bool,
@@ -271,7 +267,7 @@ struct Chunks {
 impl Chunks {
   const SIZE: usize = 4;
 
-  fn new(from: &Resource) -> Self {
+  fn new(from: &Handle) -> Self {
     let read = api::read_at(from, Vec::<u8>::with_capacity(Self::SIZE), 0);
     Self { from: from.clone(), offset: 0, read, failed: false }
   }
@@ -280,24 +276,22 @@ impl Chunks {
 impl OpStream for Chunks {
   type Item = io::Result<Vec<u8>>;
 
-  fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<Self::Item> {
+  fn poll_next<'a>(&mut self, mut cx: Cx<'a>) -> Next<'a, Self::Item> {
     if self.failed {
-      return Next::End;
+      return Next::End(cx);
     }
-    let (result, chunk) = ready!(self.read.poll(cx));
+    let (result, chunk) = ready_in_stream!(cx, self.read);
     match result {
-      // The end of the file ends the stream.
-      Ok(0) => Next::End,
+      Ok(0) => Next::End(cx),
       Ok(n) => {
         self.offset += n as u64;
         let next = Vec::<u8>::with_capacity(Self::SIZE);
         self.read = api::read_at(&self.from, next, self.offset);
-        Next::Item(Ok(chunk))
+        Next::Item(Ok(chunk), cx)
       }
-      // An error is the last item.
       Err(err) => {
         self.failed = true;
-        Next::Item(Err(err))
+        Next::Item(Err(err.into()), cx)
       }
     }
   }
@@ -314,22 +308,16 @@ fn models(lio: &Lio, dir: &Path) -> io::Result<()> {
 
   block_on(lio, async {
     let (source, copy) = (open("source.txt").await?, open("copy.txt").await?);
-    // The operations in `lio::api` take any resource: here, the files'.
-    let (source, copy) = (source.into_resource(), copy.into_resource());
+    let (source, copy) = (source.into_handle(), copy.into_handle());
 
-    // A model of your own is run through `api::run`, which gives the same
-    // ways to get its result as lio's operations have.
     let written =
       api::run(WriteAll::new(&source, b"0123456789".to_vec())).await?;
     assert_eq!(written, 10);
 
-    // Models nest: lio's own `copy` is one, and so is a join of two.
     let (copied, stat) =
       lio::join!(lio::io::copy(&source, &copy), api::fstat(&source)).await;
     assert_eq!((copied?, stat?.size), (10, 10));
 
-    // Work that produces several items is an `OpStream`. Starting it
-    // gives the handle its items are taken from.
     let mut chunks = api::run_stream(Chunks::new(&copy)).start();
     let mut text = Vec::new();
     while let Some(chunk) = chunks.next().await {
@@ -339,19 +327,13 @@ fn models(lio: &Lio, dir: &Path) -> io::Result<()> {
     io::Result::Ok(())
   })?;
 
-  // `for_each` hands every item to a callback, and gives back a handle that
-  // can stop the model.
   let ticks = api::interval(Duration::from_millis(1));
   let task = ticks.with_lio(lio).for_each(|tick| println!("tick: {tick:?}"));
-  // One tick per run. Dropping the handle would leave the model running:
-  // cancelling stops it here.
   lio.run()?;
   lio.run()?;
   task.cancel();
   Ok(())
 }
-
-// ---- 8. Capacity -----------------------------------------------------------
 
 fn capacity() -> io::Result<()> {
   let small = Lio::new(1)?;
@@ -359,20 +341,30 @@ fn capacity() -> io::Result<()> {
 
   api::sleep(Duration::from_millis(1))
     .with_lio(&small)
-    .send_with(sender.clone());
-  // One operation fills this driver. Check before submitting for strict
-  // backpressure...
+    .try_send_with(sender.clone())
+    .expect("first slot fits");
   assert!(small.is_full());
-  // ...or submit anyway: the operation waits its turn.
-  api::sleep(Duration::from_millis(1)).with_lio(&small).send_with(sender);
-
-  while results.try_iter().count() == 0 {
-    small.run()?;
-  }
+  let rejected = api::sleep(Duration::from_millis(1))
+    .with_lio(&small)
+    .try_send_with(sender.clone());
+  assert!(matches!(rejected, Err(Full(_))));
   while results.try_iter().count() == 0 {
     small.run()?;
   }
   assert!(!small.is_full());
+
+  let growable =
+    Lio::with_config(LioConfig::with_capacity(1).growable_tasks(true))?;
+  api::sleep(Duration::from_millis(1))
+    .with_lio(&growable)
+    .send_with(sender.clone());
+  api::sleep(Duration::from_millis(1)).with_lio(&growable).send_with(sender);
+  while results.try_iter().count() == 0 {
+    growable.run()?;
+  }
+  while results.try_iter().count() == 0 {
+    growable.run()?;
+  }
   Ok(())
 }
 

@@ -3,7 +3,6 @@
 //! buffers, arenas) lives until the backend reports the operation done.
 #![cfg(feature = "backend_impls")]
 
-use lio::ready;
 use std::cell::RefCell;
 use std::future::{Future, IntoFuture};
 use std::sync::Arc;
@@ -11,11 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use lio::api::resource::Resource;
-use lio::api::{IoStream, Items};
-use lio::backend::testing::{Checked, POISON, ScriptedBackend};
-use lio::model::{Cx, Next, OpModel, OpStream};
-use lio::{IoBuf, Lio, api};
+use lio::backend::Checked;
+use lio::backend::testing::{POISON, ScriptedBackend};
+use lio::model::{Cx, Next, OpStream};
+use lio::{
+  Error, ErrorKind, Handle, Io, IoBytes, IoStream, Items, Lio, api,
+  ready_in_stream,
+};
 
 /// A write buffer that reports being dropped. A write owns its buffer, so
 /// the buffer lives exactly as long as the operation's memory does.
@@ -32,7 +33,7 @@ impl Tracked {
 
 // SAFETY: the bytes are a `Vec`'s heap allocation, which stays in place when
 // `Tracked` moves and is not freed before `Tracked` is dropped.
-unsafe impl IoBuf for Tracked {
+unsafe impl IoBytes for Tracked {
   fn as_slice(&self) -> &[u8] {
     &self.bytes
   }
@@ -51,7 +52,7 @@ fn dropped_future_keeps_its_op_alive_until_completion() {
   let dropped = Arc::new(AtomicBool::new(false));
 
   let mut future = Box::pin(
-    api::write(&Resource::stdout(), Tracked::new(&dropped))
+    api::write(&Handle::stdout(), Tracked::new(&dropped))
       .with_lio(&lio)
       .into_future(),
   );
@@ -68,18 +69,17 @@ fn dropped_future_keeps_its_op_alive_until_completion() {
   );
   assert!(lio.is_full(), "its slot stays taken until then");
 
-  backend.complete(id, -1);
+  backend.complete_err(id, Error::new(ErrorKind::Cancelled));
   lio.try_run().unwrap();
   assert!(dropped.load(Ordering::SeqCst), "freed once the backend is done");
   assert!(!lio.is_full());
 }
 
-/// Submits a `Tracked` op, drops its future, then drops the driver.
 fn drop_driver_with_op_in_flight(backend: &ScriptedBackend) -> Arc<AtomicBool> {
   let lio = Lio::new_with_backend(Checked::new(backend.clone()), 1).unwrap();
   let dropped = Arc::new(AtomicBool::new(false));
   let mut future = Box::pin(
-    api::write(&Resource::stdout(), Tracked::new(&dropped))
+    api::write(&Handle::stdout(), Tracked::new(&dropped))
       .with_lio(&lio)
       .into_future(),
   );
@@ -149,8 +149,7 @@ fn dropped_sleep_is_removed_at_once() {
   assert!(!lio.is_full());
 }
 
-/// Yields a value for every nop that completes, forever.
-struct Endless(api::Io<api::ops::Nop>);
+struct Endless(Io<api::ops::Nop>);
 
 impl Endless {
   fn new() -> Self {
@@ -161,10 +160,10 @@ impl Endless {
 impl OpStream for Endless {
   type Item = ();
 
-  fn poll_next(&mut self, cx: &mut Cx<'_>) -> Next<()> {
-    let _ = ready!(self.0.poll(cx));
+  fn poll_next<'a>(&mut self, mut cx: Cx<'a>) -> Next<'a, ()> {
+    let _ = ready_in_stream!(cx, self.0);
     self.0 = api::nop();
-    Next::Item(())
+    Next::Item((), cx)
   }
 }
 
@@ -199,8 +198,7 @@ fn stream_dropped_by_its_wake_up_is_not_resubmitted() {
   lio.try_run().unwrap();
   let id = backend.pushed()[0];
 
-  // The completion wakes the task, which drops the stream mid-delivery.
-  backend.complete(id, 0);
+  backend.complete_ok(id, 0);
   lio.try_run().unwrap();
   assert!(holder.0.borrow().is_none(), "the wake-up dropped the stream");
   assert_eq!(backend.pushed(), vec![id], "no next step is pushed");
@@ -212,7 +210,6 @@ fn stream_dropped_by_its_wake_up_is_not_resubmitted() {
 fn stream_on_the_global_lio_cancels_on_the_driver_it_ran_on() {
   let first = Lio::new(1).unwrap();
   let guard = lio::install_global(first.clone());
-  // Submitted through the global, so on `first`.
   let mut stream = api::interval(Duration::from_secs(3600)).start();
   let mut next = Box::pin(stream.next());
   let mut cx = Context::from_waker(Waker::noop());
@@ -220,7 +217,6 @@ fn stream_on_the_global_lio_cancels_on_the_driver_it_ran_on() {
   drop(next);
   assert!(first.is_full());
 
-  // Another driver becomes the global; its first op gets the same id.
   drop(guard);
   let second = Lio::new(1).unwrap();
   let _guard = lio::install_global(second.clone());
@@ -238,7 +234,7 @@ fn stream_on_the_global_lio_cancels_on_the_driver_it_ran_on() {
 fn read_buffer_receives_the_backends_bytes() {
   let backend = ScriptedBackend::new();
   let lio = Lio::new_with_backend(Checked::new(backend.clone()), 1).unwrap();
-  let stdin = Resource::stdin();
+  let stdin = Handle::stdin();
 
   let mut read =
     Box::pin(api::read(&stdin, vec![0u8; 16]).with_lio(&lio).into_future());
@@ -246,20 +242,20 @@ fn read_buffer_receives_the_backends_bytes() {
   assert!(read.as_mut().poll(&mut cx).is_pending());
   lio.try_run().unwrap();
 
-  backend.complete(backend.pushed()[0], 4);
+  backend.complete_ok(backend.pushed()[0], 4);
   lio.try_run().unwrap();
   let Poll::Ready((result, buf)) = read.as_mut().poll(&mut cx) else {
     panic!("the read completed");
   };
   assert_eq!(result.unwrap(), 4);
-  assert_eq!(buf, vec![POISON; 4]);
+  assert_eq!(&buf[..4], &[POISON; 4]);
 }
 
 #[test]
 fn dropped_read_keeps_its_buffer_until_the_backend_writes_it() {
   let backend = ScriptedBackend::new();
   let lio = Lio::new_with_backend(Checked::new(backend.clone()), 1).unwrap();
-  let stdin = Resource::stdin();
+  let stdin = Handle::stdin();
 
   let mut read =
     Box::pin(api::read(&stdin, vec![0u8; 4096]).with_lio(&lio).into_future());
@@ -268,9 +264,7 @@ fn dropped_read_keeps_its_buffer_until_the_backend_writes_it() {
   lio.try_run().unwrap();
   drop(read);
 
-  // The backend writes the whole buffer as it finishes: under Miri or a
-  // sanitizer, a buffer freed with the future is caught here.
-  backend.complete(backend.pushed()[0], 4096);
+  backend.complete_ok(backend.pushed()[0], 4096);
   lio.try_run().unwrap();
   assert!(!lio.is_full());
 }

@@ -1086,7 +1086,7 @@ impl FileWalker {
         lio::api::FileMode::empty(),
       )
       .with_lio(ctx.lio())
-      .send(),
+      .send_local(),
     )
     .map_err(|err| self.walk_io_error(ignore_path, err))?;
     let bytes = io_util::read_to_bytes_fd(ctx.lio(), &fd)
@@ -1189,8 +1189,8 @@ impl FileWalker {
         inflight = inflight.saturating_sub(1);
         results[idx] = Some(match result {
           Ok(stat) => Ok(Some(stat)),
-          Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-          Err(err) => Err(self.walk_io_error(&paths[idx], err)),
+          Err(err) if err.kind() == lio::ErrorKind::NotFound => Ok(None),
+          Err(err) => Err(self.walk_io_error(&paths[idx], err.into())),
         });
         remaining -= 1;
       }

@@ -27,7 +27,7 @@ impl Command for CksumCommand {
   }
   fn execute(&self, ctx: &AppContext) -> io::Result<()> {
     if self.files.is_empty() {
-      let (crc, len) = cksum_fd(ctx, &lio::api::resource::Resource::stdin())?;
+      let (crc, len) = cksum_fd(ctx, &lio::Handle::stdin())?;
       return io_util::write_all(
         ctx.lio(),
         &ctx.stdout(),
@@ -44,7 +44,7 @@ impl Command for CksumCommand {
           lio::api::FileMode::empty(),
         )
         .with_lio(ctx.lio())
-        .send(),
+        .send_local(),
       )?;
       let (crc, len) = cksum_fd(ctx, &file)?;
       io_util::write_all(
@@ -57,16 +57,13 @@ impl Command for CksumCommand {
   }
 }
 
-fn cksum_fd(
-  ctx: &AppContext,
-  fd: &lio::api::resource::Resource,
-) -> io::Result<(u32, usize)> {
+fn cksum_fd(ctx: &AppContext, fd: &lio::Handle) -> io::Result<(u32, usize)> {
   let mut crc = 0u32;
   let mut len = 0usize;
   let mut buf = vec![0u8; 8192];
 
   loop {
-    let rx = lio::api::read(fd, buf).with_lio(ctx.lio()).send();
+    let rx = lio::api::read(fd, buf).with_lio(ctx.lio()).send_local();
     let (result, returned_buf) = io_util::run(ctx.lio(), rx);
     buf = returned_buf;
 

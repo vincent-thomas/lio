@@ -106,7 +106,7 @@ pub(crate) fn read_link_target(
 ) -> io::Result<String> {
   let target = io_util::run(
     ctx.lio(),
-    lio::fs::read_link(path).with_lio(ctx.lio()).send(),
+    lio::fs::read_link(path).with_lio(ctx.lio()).send_local(),
   )?;
   Ok(target.to_string_lossy().into_owned())
 }

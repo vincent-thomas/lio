@@ -1,100 +1,67 @@
-use std::{io, net::SocketAddr};
+use core::net::SocketAddr;
 
-use crate::{
-  api::{
-    ShutdownHow,
-    io::Io,
-    ops::{Recv, RecvFrom, Send, Shutdown},
-  },
-  buf,
-  net::ops::{UdpBindSocket, UdpConnectSocket},
+use crate::api::{
+  ShutdownHow,
+  ops::{Recv, RecvFrom, Send, SendTo, Shutdown},
 };
+use crate::buf::{IoBuf, IoBufMut};
+use crate::error::Result;
+use crate::model::Io;
+use crate::net::ops::{UdpBindSocket, UdpConnectSocket};
 
 use super::socket::Socket;
 
-/// A UDP socket.
-///
-/// `UdpSocket` supports both connected and unconnected datagram workflows:
-///
-/// - use [`bind`](Self::bind) to receive datagrams and to send with
-///   [`sendto`](Self::sendto)
-/// - use [`connect`](Self::connect) to associate a default peer and then use
-///   [`send`](Self::send) / [`recv`](Self::recv)
-///
-/// Like the rest of lio's I/O surface, operations take ownership of buffers and
-/// return them on completion.
 pub struct UdpSocket(Socket);
 
-resource_newtype!(UdpSocket(Socket));
+handle_newtype!(UdpSocket(Socket));
 
 impl UdpSocket {
-  /// Creates a UDP socket bound to the specified local address.
-  ///
-  /// The returned socket is ready for datagram receive and for explicit-address
-  /// sends via [`sendto`](Self::sendto).
+  #[inline]
   pub fn bind(addr: SocketAddr) -> Io<UdpBindSocket> {
-    Io::from_op(UdpBindSocket::new(addr))
+    Io::new(UdpBindSocket::new(addr))
   }
 
-  /// Creates a UDP socket and connects it to the specified remote address.
-  ///
-  /// A connected UDP socket keeps datagram semantics, but gains a default peer
-  /// so callers can use [`send`](Self::send) and [`recv`](Self::recv) without
-  /// specifying an address on each send.
+  #[inline]
   pub fn connect(addr: SocketAddr) -> Io<UdpConnectSocket> {
-    Io::from_op(UdpConnectSocket::new(addr))
+    Io::new(UdpConnectSocket::new(addr))
   }
 
-  /// Receives one datagram into the provided buffer.
-  ///
-  /// This is most useful on a connected UDP socket where the peer is already
-  /// fixed. If the sender address matters, use [`recvfrom`](Self::recvfrom).
-  pub fn recv<V>(&self, vec: V) -> Io<Recv<V>>
-  where
-    V: buf::IoBufMutVec + std::marker::Send + Sync + 'static,
-  {
-    self.0.recv(vec)
+  #[inline]
+  pub fn recv<B: IoBufMut + 'static>(&self, buf: B) -> Io<Recv<B>> {
+    self.0.recv(buf)
   }
 
-  /// Receives one datagram together with the sender's address.
-  pub fn recvfrom<V>(&self, vec: V) -> Io<RecvFrom<V>>
-  where
-    V: buf::IoBufMutVec + std::marker::Send + Sync + 'static,
-  {
-    self.0.recvfrom(vec)
+  #[inline]
+  pub fn recvfrom<B: IoBufMut + 'static>(&self, buf: B) -> Io<RecvFrom<B>> {
+    self.0.recvfrom(buf)
   }
 
-  /// Sends one datagram from the provided buffer.
-  ///
-  /// This is most useful on a connected UDP socket with a default peer. For
-  /// unconnected use, prefer [`sendto`](Self::sendto).
-  pub fn send<V>(&self, vec: V) -> Io<Send<V>>
-  where
-    V: buf::IoBufVec + std::marker::Send + Sync + 'static,
-  {
-    self.0.send(vec)
+  #[inline]
+  pub fn send<B: IoBuf + 'static>(&self, buf: B) -> Io<Send<B>> {
+    self.0.send(buf)
   }
 
-  /// Sends one datagram to a specific destination address.
-  pub fn sendto<V>(&self, vec: V, addr: SocketAddr) -> Io<Send<V>>
-  where
-    V: buf::IoBufVec + std::marker::Send + Sync + 'static,
-  {
-    self.0.sendto(vec, addr)
+  #[inline]
+  pub fn sendto<B: IoBuf + 'static>(
+    &self,
+    buf: B,
+    addr: SocketAddr,
+  ) -> Io<SendTo<B>> {
+    self.0.sendto(buf, addr)
   }
 
-  /// Shuts down part or all of the socket.
+  #[inline]
   pub fn shutdown(&self, how: ShutdownHow) -> Io<Shutdown> {
     self.0.shutdown(how)
   }
 
-  /// Returns the local address this socket is bound to.
-  pub fn local_addr(&self) -> io::Result<SocketAddr> {
+  #[inline]
+  pub fn local_addr(&self) -> Result<SocketAddr> {
     self.0.local_addr()
   }
 
-  /// Returns the default remote peer for a connected UDP socket.
-  pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+  #[inline]
+  pub fn peer_addr(&self) -> Result<SocketAddr> {
     self.0.peer_addr()
   }
 }

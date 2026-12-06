@@ -402,7 +402,7 @@ fn entry_for_path(
 
 fn flush_ls_output(
   ctx: &AppContext,
-  stdout: &lio::api::resource::Resource,
+  stdout: &lio::Handle,
   out: &mut String,
 ) -> io::Result<()> {
   if out.is_empty() {
