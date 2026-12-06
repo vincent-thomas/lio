@@ -6,8 +6,10 @@ use std::{io, mem, net::SocketAddr, time::Duration};
 use hickory_proto::op::{Edns, Message, MessageType, Query, ResponseCode};
 use lio::{
   BufResult, Chain, Cx, Either, ErrorKind, Handle, Instant, Io, OpModel,
-  Parked, Step, StepRunOf, Timed,
+  Parked, Step,
   api::{self, SockDomain, SockProto, SockType, ops},
+  chain::StepRunOf,
+  model::Timed,
 };
 
 use crate::Error;

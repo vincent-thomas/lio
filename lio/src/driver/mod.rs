@@ -1,3 +1,9 @@
+//! Single-threaded I/O driver, bounded slot configuration, and global installation.
+//!
+//! [`Lio`] owns the [`IoBackend`], pre-allocated operation and task slabs,
+//! registered buffer groups, and a monotonic timer wheel. Progress happens
+//! only inside [`Lio::try_run`], [`Lio::run`], or [`Lio::run_timeout`].
+
 pub(crate) mod ops;
 pub(crate) mod tasks;
 
@@ -28,6 +34,9 @@ use crate::model::{Cx, Io, OpModel};
 use crate::slab::SlabKey;
 use crate::time::{Instant, TimeManager};
 
+/// Returned by non-panicking `try_*` submission APIs when [`Lio`] has no free
+/// task slots and [`LioConfig::growable_tasks`] is `false`, handing the caller's
+/// value back untouched.
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct Full<T>(pub T);
 
@@ -44,6 +53,10 @@ impl<T> Full<T> {
   }
 }
 
+/// Pre-allocated operation and task slot bounds for [`Lio`].
+///
+/// By default (`growable_tasks: false`), slab capacity is fixed at initialization
+/// and never grows on the hot path.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LioConfig {
   pub op_capacity: usize,
@@ -810,6 +823,11 @@ impl fmt::Debug for WeakDriver {
   }
 }
 
+/// Handle to a single-threaded `!Send` I/O driver.
+///
+/// Cloning a `Lio` creates another handle to the same driver on the current
+/// thread. Dropping the last `Lio` cancels in-flight operations and drains
+/// kernel completions before releasing pinned operation memory.
 #[derive(Clone)]
 pub struct Lio {
   pub(crate) inner: AllocRc<RefCell<DriverInner>>,

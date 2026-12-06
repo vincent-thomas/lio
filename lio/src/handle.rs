@@ -1,3 +1,15 @@
+//! Unified resource handles over OS descriptors and ring-local fixed slots.
+//!
+//! [`Handle`] (`!Send`) abstracts over OS descriptors ([`RawHandle`]: Unix `fd`
+//! or Windows `HANDLE`), ring-registered fixed slots ([`FixedSlot`], such as
+//! `io_uring` `IOSQE_FIXED_FILE`), and static sentinels (`stdin`, `stdout`,
+//! `stderr`, `cwd`). In-flight operations retain a clone of their [`Handle`]
+//! inside the driver slot until the kernel posts the terminal completion,
+//! preventing descriptor-reuse races if the caller drops its last clone early.
+//!
+//! Use [`DirHandle`] for `*at` directory bases and [`SharedHandle`] (`Send`) to
+//! move an OS-backed descriptor across threads.
+
 use alloc_crate::sync::Arc;
 use core::cell::{Cell, RefCell};
 use core::fmt;

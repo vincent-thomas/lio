@@ -1,3 +1,5 @@
+//! Platform [`IoBackend`](crate::backend::IoBackend) implementations (`IoUring`, `Poller`, `Iocp`, `Wasi`).
+
 pub(crate) mod errno;
 pub(crate) mod native;
 

@@ -1,3 +1,13 @@
+//! Linked leaf-operation chains (`lio::chain()`).
+//!
+//! A [`Chain`] submits a sequence of leaf operations that return a flat tuple
+//! of step outputs. On `io_uring`, supported steps lower to linked SQEs
+//! (`IOSQE_IO_LINK`, `.hard()` for `IOSQE_IO_HARDLINK`, `.step_timeout(dur)` for
+//! `IORING_OP_LINK_TIMEOUT`), and [`ChainBuilder::with_handle`] allocates
+//! ring-local fixed descriptor slots without touching the OS descriptor table.
+//! On other backends—or when a step or soft link is unsupported natively—the
+//! chain runs sequentially with identical cancellation and error semantics.
+
 use core::cell::RefCell;
 use core::time::Duration;
 
@@ -484,6 +494,8 @@ impl ChainBuilder<()> {
     f(deferred_handle, ChainBuilder { steps: (spec,) })
   }
 
+  /// Binds a descriptor-creating step (`socket`, `openat`, `accept`) and passes
+  /// a deferred [`Handle`] to `f` for subsequent steps in the chain.
   #[inline]
   pub fn with_handle<C, R>(
     self,
@@ -504,12 +516,15 @@ macro_rules! impl_chain_arity {
     $NextL:ident
   ) => {
     impl<$($L: IntoLeaf<Out: ChainOutcome>),+> ChainBuilder<($(StepSpec<$L>,)+)> {
+      /// Continues to the next step even if the preceding step fails
+      /// (`IOSQE_IO_HARDLINK` on `io_uring`).
       #[inline]
       pub fn hard(mut self) -> Self {
         self.steps.$last_idx = self.steps.$last_idx.hard_link();
         self
       }
 
+      /// Attaches a per-step deadline (`IORING_OP_LINK_TIMEOUT` on `io_uring`).
       #[inline]
       pub fn step_timeout(mut self, duration: Duration) -> Self {
         self.steps.$last_idx = self.steps.$last_idx.timeout(duration);

@@ -1,3 +1,5 @@
+//! Deterministic `#![no_std]` [`ScriptedBackend`] for testing models, cancellation, and DMA safety under Miri.
+
 use alloc_crate::vec::Vec;
 use core::cell::RefCell;
 use core::hint::black_box;

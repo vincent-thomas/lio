@@ -1,3 +1,11 @@
+//! `#![no_std]` kernel I/O backend contract ([`IoBackend`]), verifier ([`Checked`]), and implementations.
+//!
+//! [`IoBackend`] has zero OS types in its signature: [`Lio`](crate::Lio) lowers
+//! pinned slot state into [`Submission`] batches (`SysOp<'a>`), reaps [`Cqe`]s
+//! during [`submit`](IoBackend::submit), [`wait`](IoBackend::wait), and
+//! [`cancel`](IoBackend::cancel), and guarantees that any memory borrowed by an
+//! uncompleted [`OpId`] stays pinned in place until its terminal [`Cqe`] arrives.
+
 pub mod checked;
 #[cfg(feature = "backend_impls")]
 pub mod impls;

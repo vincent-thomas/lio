@@ -1,3 +1,5 @@
+//! Portable `#![no_std]` syscall descriptors ([`SysOp`], [`Submission`], [`Cqe`]), capability masks ([`Caps`]), and flags.
+
 use alloc_crate::vec::Vec;
 use core::ffi::CStr;
 use core::fmt;

@@ -1,3 +1,9 @@
+//! Multi-step byte-stream helpers (`copy`, `copy_n`, `read_exact`, `write_all`, and `_at` variants).
+//!
+//! Unlike single-syscall [`api`](crate::api) leaves, these models loop across
+//! short reads and short writes until the requested byte count or EOF is
+//! reached, returning `(Result<...>, B)` with the caller's buffer intact.
+
 use alloc_crate::vec::Vec;
 use core::alloc::Allocator;
 use core::mem::MaybeUninit;

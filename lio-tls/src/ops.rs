@@ -3,7 +3,7 @@
 //! You get these from [`TlsConnector::connect`](crate::TlsConnector::connect),
 //! [`TlsAcceptor::accept`](crate::TlsAcceptor::accept),
 //! [`TlsStream::send`] and [`TlsStream::recv`], wrapped in an
-//! [`Io`](lio::Io).
+//! [`Io`].
 //!
 //! Each holds the stream while it runs and hands it back when it is done.
 //! Polled after that, each panics.
@@ -13,10 +13,9 @@ use std::net::SocketAddr;
 use std::ops::DerefMut;
 
 use lio::api::{self, SockDomain, SockProto, SockType, ops};
+use lio::chain::StepRunOf;
 use lio::net::TcpStream;
-use lio::{
-  AsHandle, BufResult, Chain, Cx, Handle, Io, OpModel, Step, StepRunOf,
-};
+use lio::{AsHandle, BufResult, Chain, Cx, Handle, Io, OpModel, Step};
 use rustls::{ClientConnection, ConnectionCommon, SideData};
 
 use crate::{

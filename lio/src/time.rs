@@ -1,3 +1,8 @@
+//! Monotonic driver [`Instant`], hierarchical timer wheel, and simulated-time controls.
+//!
+//! [`pause`], [`resume`], and [`advance`] freeze and advance a [`Lio`](crate::Lio) driver's
+//! monotonic clock deterministically for tests without sleeping on wall time.
+
 mod clock;
 
 use core::alloc::AllocError;

@@ -1,3 +1,12 @@
+//! State-machine traits ([`OpModel`], [`OpStream`]), linear [`Cx`], and execution wrappers ([`Io`], [`IoStream`]).
+//!
+//! [`OpModel::poll`] takes a move-only [`Cx<'a>`] by value and returns either
+//! [`Step::Pending(Parked<'a>)`](Step::Pending) or [`Step::Done(item, Cx<'a>)`](Step::Done),
+//! enforcing at compile time that a model registers at most one active waiter
+//! per turn. [`Io`] and [`IoStream`] wrap any model so callers can run it via
+//! `.await`, [`.when_done(cb)`](Io::when_done), or channels without coupling the
+//! model to a specific consumption mode.
+
 mod io;
 
 pub use io::{
@@ -146,6 +155,11 @@ pub(crate) enum LazyTask {
   External,
 }
 
+/// Move-only per-turn driver context proving single-waiter discipline.
+///
+/// Only three methods are public (`alloc`, `now`, `waker`); child models receive
+/// `cx` through [`crate::ready!`] or [`OpModel::poll`], which either returns `cx`
+/// on immediate completion or consumes it into [`Parked`].
 pub struct Cx<'a> {
   driver: &'a AllocRc<RefCell<DriverInner>>,
   task_slot: &'a Cell<Option<SlabKey>>,

@@ -58,7 +58,7 @@ use std::{
 };
 
 use crate::{
-  Error, ErrorKind, IoBytes, IoBytesMut, Lio, LioConfig,
+  Error, ErrorKind, Lio, LioConfig,
   api::{
     self, FileStat, FileType, ReadDirBuf, ShutdownHow, SockDomain, SockProto,
     SockType,
@@ -67,6 +67,7 @@ use crate::{
     impls::{native::from_raw_fd_val, sockaddr::std_socketaddr_into_libc},
     sys::is_valid_file_offset,
   },
+  buf::{IoBytes, IoBytesMut},
   handle::Handle,
 };
 

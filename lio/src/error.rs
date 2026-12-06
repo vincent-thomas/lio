@@ -1,3 +1,10 @@
+//! Compact 8-byte `#![no_std]` I/O [`Error`], [`ErrorKind`], and structured [`Reason`].
+//!
+//! [`Error`] is `Copy + Eq` and never allocates on the heap: it packs an
+//! [`ErrorKind`] together with either a non-zero OS `errno`/Win32 code or a
+//! static [`Reason`] tag. With the `std` feature enabled, [`Error`] converts
+//! losslessly into [`std::io::Error`].
+
 use core::fmt;
 use core::num::NonZeroI32;
 

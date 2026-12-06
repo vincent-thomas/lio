@@ -12,11 +12,9 @@ use std::time::Duration;
 
 use lio::backend::Checked;
 use lio::backend::testing::{POISON, ScriptedBackend};
-use lio::model::{Cx, Next, OpStream};
-use lio::{
-  Error, ErrorKind, Handle, Io, IoBytes, IoStream, Items, Lio, api,
-  ready_in_stream,
-};
+use lio::buf::IoBytes;
+use lio::model::{Cx, Items, Next, OpStream};
+use lio::{Error, ErrorKind, Handle, Io, IoStream, Lio, api, ready_in_stream};
 
 /// A write buffer that reports being dropped. A write owns its buffer, so
 /// the buffer lives exactly as long as the operation's memory does.

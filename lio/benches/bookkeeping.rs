@@ -58,11 +58,11 @@ use criterion::{
 use lio::alloc::AllocHandle;
 use lio::backend::sys::{Completions, Cqe, OpId, Submission, SysOp};
 use lio::backend::{Checked, IoBackend};
+use lio::handle::{RawCloseFn, RawHandle};
 use lio::model::{Cx, Next, OpStream};
 use lio::time::Clock;
 use lio::{
-  Error, ErrorKind, Handle, Instant, Io, IoStream, Lio, RawCloseFn, RawHandle,
-  api, ready_in_stream,
+  Error, ErrorKind, Handle, Instant, Io, IoStream, Lio, api, ready_in_stream,
 };
 
 const QUEUE_DEPTHS: [usize; 4] = [1, 32, 256, 1024];

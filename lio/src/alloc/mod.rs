@@ -137,7 +137,7 @@ fn vtable_for<A: Allocator>() -> &'static AllocVTable {
 /// Internal single-threaded, 8-byte type-erased [`Allocator`] handle.
 ///
 /// `None` is the [`Global`] fast path (zero allocation, zero indirection).
-/// `Some(ptr)` points to a refcounted [`ErasedAllocBox`] allocated inside `A`
+/// `Some(ptr)` points to a refcounted `ErasedAllocBox` allocated inside `A`
 /// itself.
 pub struct AllocHandle(Option<NonNull<AllocHeader>>);
 

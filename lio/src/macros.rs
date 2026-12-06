@@ -1,3 +1,5 @@
+/// Polls an [`OpModel`](crate::OpModel) inside `poll`, returning [`Step::Pending`](crate::Step::Pending)
+/// if pending or rebinding `$cx` and evaluating to the completed item.
 #[macro_export]
 macro_rules! ready {
   ($cx:ident, $op:expr) => {
@@ -13,6 +15,8 @@ macro_rules! ready {
   };
 }
 
+/// Polls an [`OpModel`](crate::OpModel) inside [`OpStream::poll_next`](crate::OpStream::poll_next),
+/// returning [`Next::Pending`](crate::Next::Pending) if pending or rebinding `$cx`.
 #[macro_export]
 macro_rules! ready_in_stream {
   ($cx:ident, $op:expr) => {
@@ -28,6 +32,8 @@ macro_rules! ready_in_stream {
   };
 }
 
+/// Polls an [`OpStream`](crate::OpStream) inside [`OpModel::poll`](crate::OpModel::poll),
+/// rebinding `$cx` and evaluating to `Some(item)` or `None` when the stream ends.
 #[macro_export]
 macro_rules! ready_next {
   ($cx:ident, $stream:expr) => {
@@ -47,6 +53,7 @@ macro_rules! ready_next {
   };
 }
 
+/// Like [`ready!`], short-circuiting `Err(e)` into `Step::Done(Err(e.into()), $cx)`.
 #[macro_export]
 macro_rules! try_ready {
   ($cx:ident, $op:expr) => {
@@ -62,6 +69,8 @@ macro_rules! try_ready {
   };
 }
 
+/// Unwraps a `Result` inside [`OpModel::poll`](crate::OpModel::poll), returning
+/// `Step::Done(Err(e.into()), $cx)` on `Err`.
 #[macro_export]
 macro_rules! try_ok {
   ($cx:ident, $res:expr) => {
@@ -77,6 +86,16 @@ macro_rules! try_ok {
   };
 }
 
+/// Generates a zero-copy [`OpModel`](crate::OpModel) state machine whose state
+/// enum holds only the active operation (`max` size across steps rather than `sum`).
+///
+/// Accepts two forms:
+/// - **`steps(self, cx) { Variant(op: OpTy) -> Next => { ... } Final(op: OpTy) => { ... } }`**:
+///   linear pipeline where each non-final arm returns the next step's operation and the
+///   final arm returns `Item`.
+/// - **`states(self, cx) { Variant(op: OpTy) => { ... } ... }`**: arbitrary state graph where
+///   arms return [`Transition::Next`](crate::model::Transition::Next) or
+///   [`Transition::Done`](crate::model::Transition::Done).
 #[macro_export]
 macro_rules! op_states {
   (
@@ -384,6 +403,7 @@ macro_rules! op_states {
   };
 }
 
+/// Variadic shorthand for [`lio::join((a, b, ...))`](fn@crate::join).
 #[macro_export]
 macro_rules! join {
   ($($arm:expr),+ $(,)?) => {
@@ -391,6 +411,7 @@ macro_rules! join {
   };
 }
 
+/// Variadic shorthand for [`lio::select((a, b, ...))`](fn@crate::select).
 #[macro_export]
 macro_rules! select {
   ($($arm:expr),+ $(,)?) => {
