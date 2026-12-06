@@ -12,8 +12,9 @@ use lio::api::{
   self, FileMode, OpenFlags, ShutdownHow, SockDomain, SockProto, SockType,
   UnlinkKind,
 };
+use lio::chain::chain;
 use lio::model::OpModel;
-use lio::{BufResult, DirHandle, ErrorKind, Handle, Lio, Reason};
+use lio::{BufResult, DirHandle, ErrorKind, Handle, Io, Lio, Reason};
 
 fn run_model<M>(lio: &Lio, model: M) -> M::Item
 where
@@ -21,7 +22,7 @@ where
 {
   let out = Rc::new(RefCell::new(None));
   let slot = Rc::clone(&out);
-  let _task = api::run(model).with_lio(lio).when_done(move |item| {
+  let _task = Io::new(model).with_lio(lio).when_done(move |item| {
     *slot.borrow_mut() = Some(item);
   });
   while out.borrow().is_none() {
@@ -112,7 +113,7 @@ fn direct_openat_write_read_fstat_and_drop_close() {
 
   let (ores, fst) = run_model(
     &lio,
-    lio::chain().with_handle(
+    chain().with_handle(
       api::openat(&dir, cstr("hello.txt"), OpenFlags::READ, FileMode::empty()),
       |f, c| c.then(api::fstat(&f)).build(),
     ),
@@ -154,7 +155,7 @@ fn chain_openat_read_and_slot_reuse() {
       BufResult<usize, Vec<u8>>,
     ) = run_model(
       &lio,
-      lio::chain().with_handle(
+      chain().with_handle(
         api::openat(&dir, cstr("a.txt"), OpenFlags::READ, FileMode::empty()),
         |file, c| {
           c.then(api::read_at(&file, Vec::<u8>::with_capacity(64), 0)).build()
@@ -179,7 +180,7 @@ fn chain_openat_error_cancels_read_without_leaking_slots() {
   for _ in 0..600 {
     let (open_res, (read_res, buf)) = run_model(
       &lio,
-      lio::chain().with_handle(
+      chain().with_handle(
         api::openat(
           &dir,
           cstr("does_not_exist.txt"),
@@ -211,7 +212,7 @@ fn chain_read_eisdir_still_releases_slot() {
   for _ in 0..600 {
     let (open_res, (read_res, buf)) = run_model(
       &lio,
-      lio::chain().with_handle(
+      chain().with_handle(
         api::openat(&dir, cstr("subdir"), OpenFlags::READ, FileMode::empty()),
         |file, c| {
           c.then(api::read_at(&file, Vec::<u8>::with_capacity(16), 0)).build()
@@ -235,7 +236,7 @@ fn chain_openat_write_fsync_and_external_wal() {
 
   let (open_res, (write_res, _wbuf), sync_res) = run_model(
     &lio,
-    lio::chain().with_handle(
+    chain().with_handle(
       api::openat(
         &dir,
         cstr("wal.log"),
@@ -265,7 +266,7 @@ fn chain_openat_write_fsync_and_external_wal() {
   .unwrap();
   let ((w2, _), s2) = run_model(
     &lio,
-    lio::chain()
+    chain()
       .push(api::write_at(&wal, b"record-2\n".to_vec(), 9))
       .then(api::fdatasync(&wal))
       .build(),
@@ -288,7 +289,7 @@ fn chain_openat_keep_and_nested_created_fds() {
 
   let (open_res, (r1, buf1)) = run_model(
     &lio,
-    lio::chain().with_handle(
+    chain().with_handle(
       api::openat(&dir, cstr("src.txt"), OpenFlags::READ, FileMode::empty()),
       |file, c| {
         c.then(api::read_at(&file, Vec::<u8>::with_capacity(5), 0)).build()
@@ -301,9 +302,7 @@ fn chain_openat_keep_and_nested_created_fds() {
 
   let ((r2, buf2),) = run_model(
     &lio,
-    lio::chain()
-      .push(api::read_at(&kept, Vec::<u8>::with_capacity(5), 5))
-      .build(),
+    chain().push(api::read_at(&kept, Vec::<u8>::with_capacity(5), 5)).build(),
   );
   drop(kept);
   assert_eq!(r2.unwrap(), 5);
@@ -311,7 +310,7 @@ fn chain_openat_keep_and_nested_created_fds() {
 
   let (oa, ob, (ra, bufa), (wb, _)) = run_model(
     &lio,
-    lio::chain().with_handle(
+    chain().with_handle(
       api::openat(&dir, cstr("src.txt"), OpenFlags::READ, FileMode::empty()),
       |fa, c| {
         c.with_handle(
@@ -347,7 +346,7 @@ fn chain_hard_continues_after_error_unlike_soft_link() {
 
   let (u1, m1) = run_model(
     &lio,
-    lio::chain()
+    chain()
       .push(api::unlinkat(&dir, cstr("missing"), UnlinkKind::File))
       .then(api::mkdirat(
         &dir,
@@ -362,7 +361,7 @@ fn chain_hard_continues_after_error_unlike_soft_link() {
 
   let (u2, m2) = run_model(
     &lio,
-    lio::chain()
+    chain()
       .push(api::unlinkat(&dir, cstr("missing"), UnlinkKind::File))
       .hard()
       .then(api::mkdirat(
@@ -378,7 +377,7 @@ fn chain_hard_continues_after_error_unlike_soft_link() {
 
   let (o1, m3) = run_model(
     &lio,
-    lio::chain().with_handle(
+    chain().with_handle(
       api::openat(&dir, cstr("missing"), OpenFlags::READ, FileMode::empty()),
       |_, c| {
         c.then(api::mkdirat(
@@ -396,7 +395,7 @@ fn chain_hard_continues_after_error_unlike_soft_link() {
 
   let (o2, m4) = run_model(
     &lio,
-    lio::chain().with_handle(
+    chain().with_handle(
       api::openat(&dir, cstr("missing"), OpenFlags::READ, FileMode::empty()),
       |_, c| {
         c.hard()
@@ -423,7 +422,7 @@ fn chain_tcp_accept_recv_and_socket_connect_send() {
 
   let server_out: Rc<RefCell<Option<_>>> = Rc::new(RefCell::new(None));
   let s_slot = Rc::clone(&server_out);
-  let _server = lio::chain()
+  let _server = chain()
     .with_handle(api::accept(&listener), |conn, c| {
       c.then(api::recv(&conn, Vec::<u8>::with_capacity(32), None)).build()
     })
@@ -432,7 +431,7 @@ fn chain_tcp_accept_recv_and_socket_connect_send() {
 
   let client_out: Rc<RefCell<Option<_>>> = Rc::new(RefCell::new(None));
   let c_slot = Rc::clone(&client_out);
-  let _client = lio::chain()
+  let _client = chain()
     .with_handle(
       api::socket(SockDomain::IPV4, SockType::STREAM, SockProto::TCP),
       |sock, c| {
@@ -461,7 +460,7 @@ fn chain_tcp_accept_recv_and_socket_connect_send() {
 
   let ((sres, _), shut_res) = run_model(
     &lio,
-    lio::chain()
+    chain()
       .push(api::send(&server_conn, b"pong".to_vec(), None))
       .then(api::shutdown(&server_conn, ShutdownHow::Write))
       .build(),
@@ -508,7 +507,7 @@ fn chain_step_timeout_fires_and_does_not_fire() {
 
   let ((r_res, buf),) = run_model(
     &lio,
-    lio::chain()
+    chain()
       .push(api::recv(&server, Vec::<u8>::with_capacity(16), None))
       .step_timeout(Duration::from_millis(30))
       .build(),
@@ -521,7 +520,7 @@ fn chain_step_timeout_fires_and_does_not_fire() {
 
   let ((r2, buf2),) = run_model(
     &lio,
-    lio::chain()
+    chain()
       .push(api::recv(&server, Vec::<u8>::with_capacity(16), None))
       .step_timeout(Duration::from_secs(5))
       .build(),
@@ -535,7 +534,7 @@ fn chain_cancel_mid_flight_cleans_up_cleanly() {
   let lio = Lio::new(64).unwrap();
   let (listener, _addr) = bind_loopback_listener(&lio);
 
-  let task = lio::chain()
+  let task = chain()
     .with_handle(api::accept(&listener), |conn, c| {
       c.then(api::recv(&conn, Vec::<u8>::with_capacity(32), None)).build()
     })
@@ -570,7 +569,7 @@ fn accept_multi_handles_multiple_connections() {
     let msg = format!("msg-{i:02}").into_bytes();
     let (conn_res, (send_res, _)) = run_model(
       &lio,
-      lio::chain()
+      chain()
         .push(api::connect(&client, addr))
         .then(api::send(&client, msg, None))
         .build(),
@@ -611,7 +610,7 @@ fn chain_low_capacity_falls_back_cleanly() {
 
   let (open_res, (w_res, _), sync_res) = run_model(
     &lio,
-    lio::chain().with_handle(
+    chain().with_handle(
       api::openat(
         &dir,
         cstr("tiny.txt"),

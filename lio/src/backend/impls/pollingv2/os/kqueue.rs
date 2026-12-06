@@ -53,7 +53,7 @@ struct Armed {
 ///
 /// This type is intentionally `!Send` to ensure it's only used from a single thread.
 /// Interior mutability is provided via `RefCell` for tracking registered fds.
-pub struct OsPoller {
+pub(crate) struct OsPoller {
   kq_fd: OwnedFd,
   /// The registered descriptors, to match epoll's strict add semantics,
   /// each with the filters it is watched with.

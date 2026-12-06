@@ -21,7 +21,9 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use lio::api::ops::{Read, Recv, Send as SendOp, Stat as StatOp, Write};
-use lio::{Cx, Either, Handle, Io, OpModel, Step, Task, api};
+use lio::model::{Cx, OpModel, Step};
+use lio::sync::{Either, select};
+use lio::{Handle, Io, Task, api};
 use wasmtime::component::{
   Destination, ReadBuffer, Source, StreamConsumer, StreamProducer,
   StreamResult, WriteBuffer,
@@ -289,8 +291,7 @@ impl OpModel for FileCopy {
         return Step::Done((), cx);
       }
 
-      match lio::ready!(cx, lio::select((&mut self.writing, &mut self.reading)))
-      {
+      match lio::ready!(cx, select((&mut self.writing, &mut self.reading))) {
         Either::Left((result, mut buf)) => match result {
           Ok(n) if n > 0 && n < buf.len() => {
             self.to_offset += n as u64;
@@ -391,7 +392,7 @@ pub(crate) fn copy_file(
   };
   let done = Rc::new(Cell::new(false));
   let finished = Rc::clone(&done);
-  let task = api::run(copy).when_done(move |()| finished.set(true));
+  let task = Io::new(copy).when_done(move |()| finished.set(true));
   let active =
     (!done.get()).then(|| Local::new(CopyTask { done, task: Some(task) }));
   (ended, active)

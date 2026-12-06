@@ -56,7 +56,7 @@ pub(crate) mod wasi;
 pub use wasi::Wasi;
 
 #[cfg(target_os = "linux")]
-pub type DefaultBackend = IoUring;
+pub(crate) type DefaultBackend = IoUring;
 
 #[cfg(any(
   target_os = "macos",
@@ -68,13 +68,13 @@ pub type DefaultBackend = IoUring;
   target_os = "openbsd",
   target_os = "netbsd"
 ))]
-pub type DefaultBackend = Poller;
+pub(crate) type DefaultBackend = Poller;
 
 #[cfg(windows)]
-pub type DefaultBackend = Iocp;
+pub(crate) type DefaultBackend = Iocp;
 
 #[cfg(target_os = "wasi")]
-pub type DefaultBackend = Wasi;
+pub(crate) type DefaultBackend = Wasi;
 
 pub(crate) fn new_default_driver<
   A: core::alloc::Allocator + Clone + 'static,

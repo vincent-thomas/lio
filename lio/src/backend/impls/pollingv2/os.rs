@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-pub mod epoll;
+pub(crate) mod epoll;
 #[cfg(any(
   target_os = "macos",
   target_os = "ios",
@@ -10,7 +10,7 @@ pub mod epoll;
   target_os = "openbsd",
   target_os = "netbsd"
 ))]
-pub mod kqueue;
+pub(crate) mod kqueue;
 
 /// `timeout` as the kernel takes it, to the nanosecond. One too long to
 /// say is no timeout.

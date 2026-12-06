@@ -26,7 +26,7 @@ use lio::api::{self, FileMode, OpenFlags, ShutdownHow};
 use lio::model::{Cx, Next, OpModel, OpStream, Step};
 use lio::net::{TcpListener, TcpStream};
 use lio::{
-  DirHandle, Full, Handle, IntoHandle, Io, Lio, LioConfig, fs, ready,
+  DirHandle, Full, Handle, IntoHandle, Io, IoStream, Lio, LioConfig, fs, ready,
   ready_in_stream,
 };
 
@@ -311,14 +311,14 @@ fn models(lio: &Lio, dir: &Path) -> io::Result<()> {
     let (source, copy) = (source.into_handle(), copy.into_handle());
 
     let written =
-      api::run(WriteAll::new(&source, b"0123456789".to_vec())).await?;
+      Io::new(WriteAll::new(&source, b"0123456789".to_vec())).await?;
     assert_eq!(written, 10);
 
     let (copied, stat) =
       lio::join!(lio::io::copy(&source, &copy), api::fstat(&source)).await;
     assert_eq!((copied?, stat?.size), (10, 10));
 
-    let mut chunks = api::run_stream(Chunks::new(&copy)).start();
+    let mut chunks = IoStream::new(Chunks::new(&copy)).start();
     let mut text = Vec::new();
     while let Some(chunk) = chunks.next().await {
       text.extend(chunk?);

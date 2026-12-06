@@ -187,7 +187,7 @@ fn stream_dropped_by_its_wake_up_is_not_resubmitted() {
   let holder = Arc::new(DropOnWake(RefCell::new(None)));
   let waker = Waker::from(holder.clone());
   let mut cx = Context::from_waker(&waker);
-  let mut stream = IoStream::from_op(Endless::new()).with_lio(&lio).start();
+  let mut stream = IoStream::new(Endless::new()).with_lio(&lio).start();
   {
     let mut next = Box::pin(stream.next());
     assert!(next.as_mut().poll(&mut cx).is_pending());

@@ -1,9 +1,9 @@
-//! Owned zero-copy I/O buffers and scatter/gather scratch slices.
+//! Owned zero-copy I/O buffers ([`IoBuf`], [`IoBufMut`], [`Slice`], [`SliceMut`], [`RecvBuf`]).
 //!
 //! Read and write operations move an owned [`IoBuf`] or [`IoBufMut`] into the
 //! driver slot while the kernel touches its memory and return it inside
 //! [`BufResult<T, B>`] on completion. Single buffers (`Vec<u8>`, `Box<[u8]>`,
-//! `[u8; N]`, [`Slice`], [`SliceMut`]) use a 16-byte [`InlineScratch<1>`];
+//! `[u8; N]`, [`Slice`], [`SliceMut`]) store their slice descriptor inline;
 //! tuples, fixed arrays, and `Vec`s of [`IoBytes`] / [`IoBytesMut`] perform
 //! vectored scatter/gather I/O automatically.
 
@@ -116,263 +116,277 @@ impl<'a> BufSliceMut<'a> {
   }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct RawSlice {
-  ptr: *mut u8,
-  len: usize,
-}
+mod scratch {
+  use super::*;
 
-const _: () = assert!(size_of::<RawSlice>() == size_of::<BufSlice<'static>>());
-const _: () =
-  assert!(align_of::<RawSlice>() == align_of::<BufSlice<'static>>());
-const _: () =
-  assert!(size_of::<RawSlice>() == size_of::<BufSliceMut<'static>>());
-const _: () =
-  assert!(align_of::<RawSlice>() == align_of::<BufSliceMut<'static>>());
-
-// SAFETY: `RawSlice` cannot be dereferenced outside crate-checked borrows.
-unsafe impl Send for RawSlice {}
-// SAFETY: `RawSlice` has no interior mutability.
-unsafe impl Sync for RawSlice {}
-
-impl RawSlice {
-  pub const EMPTY: Self =
-    Self { ptr: NonNull::<u8>::dangling().as_ptr(), len: 0 };
-}
-
-impl Default for RawSlice {
-  #[inline]
-  fn default() -> Self {
-    Self::EMPTY
+  #[repr(C)]
+  #[derive(Copy, Clone, Debug)]
+  pub struct RawSlice {
+    ptr: *mut u8,
+    len: usize,
   }
-}
 
-pub trait BufScratch: Default {
-  #[inline]
-  fn new_in(alloc: AllocHandle) -> Self {
-    let _ = alloc;
-    Self::default()
+  const _: () =
+    assert!(size_of::<RawSlice>() == size_of::<BufSlice<'static>>());
+  const _: () =
+    assert!(align_of::<RawSlice>() == align_of::<BufSlice<'static>>());
+  const _: () =
+    assert!(size_of::<RawSlice>() == size_of::<BufSliceMut<'static>>());
+  const _: () =
+    assert!(align_of::<RawSlice>() == align_of::<BufSliceMut<'static>>());
+
+  // SAFETY: `RawSlice` cannot be dereferenced outside crate-checked borrows.
+  unsafe impl Send for RawSlice {}
+  // SAFETY: `RawSlice` has no interior mutability.
+  unsafe impl Sync for RawSlice {}
+
+  impl RawSlice {
+    pub const EMPTY: Self =
+      Self { ptr: NonNull::<u8>::dangling().as_ptr(), len: 0 };
   }
-}
 
-#[derive(Debug)]
-pub struct InlineScratch<const N: usize>([RawSlice; N]);
-
-impl<const N: usize> Default for InlineScratch<N> {
-  #[inline]
-  fn default() -> Self {
-    Self([RawSlice::EMPTY; N])
+  impl Default for RawSlice {
+    #[inline]
+    fn default() -> Self {
+      Self::EMPTY
+    }
   }
-}
 
-impl<const N: usize> BufScratch for InlineScratch<N> {}
+  pub trait BufScratch: Default {
+    #[inline]
+    fn new_in(alloc: AllocHandle) -> Self {
+      let _ = alloc;
+      Self::default()
+    }
+  }
 
-impl InlineScratch<1> {
-  #[inline]
-  pub fn one<'buf, 'scr>(
-    &'scr mut self,
-    bytes: &'buf [u8],
-  ) -> &'scr [BufSlice<'buf>]
+  #[derive(Debug)]
+  pub struct InlineScratch<const N: usize>([RawSlice; N]);
+
+  impl<const N: usize> Default for InlineScratch<N> {
+    #[inline]
+    fn default() -> Self {
+      Self([RawSlice::EMPTY; N])
+    }
+  }
+
+  impl<const N: usize> BufScratch for InlineScratch<N> {}
+
+  impl InlineScratch<1> {
+    #[inline]
+    pub fn one<'buf, 'scr>(
+      &'scr mut self,
+      bytes: &'buf [u8],
+    ) -> &'scr [BufSlice<'buf>]
+    where
+      'buf: 'scr,
+    {
+      self.0[0] = RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() };
+      // SAFETY: `RawSlice` and `BufSlice<'buf>` are `#[repr(C)]` `(ptr, len)`
+      // pairs, and `self.0[0]` was just initialized from `bytes` (`'buf: 'scr`).
+      unsafe { core::slice::from_raw_parts(self.0.as_ptr().cast(), 1) }
+    }
+
+    #[inline]
+    pub fn one_mut<'buf, 'scr>(
+      &'scr mut self,
+      bytes: &'buf mut [MaybeUninit<u8>],
+    ) -> &'scr mut [BufSliceMut<'buf>]
+    where
+      'buf: 'scr,
+    {
+      self.0[0] = RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() };
+      // SAFETY: `RawSlice` and `BufSliceMut<'buf>` are `#[repr(C)]` `(ptr, len)`
+      // pairs, and `self.0[0]` uniquely borrows `bytes` for `'scr` (`'buf: 'scr`).
+      unsafe { core::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), 1) }
+    }
+  }
+
+  impl<const N: usize> InlineScratch<N> {
+    #[inline]
+    pub fn cursor<'scr, 'buf>(&'scr mut self) -> ScratchCursor<'scr, 'buf>
+    where
+      'buf: 'scr,
+    {
+      ScratchCursor { slots: &mut self.0, len: 0, _lt: PhantomData }
+    }
+
+    #[inline]
+    pub fn cursor_mut<'scr, 'buf>(
+      &'scr mut self,
+    ) -> ScratchCursorMut<'scr, 'buf>
+    where
+      'buf: 'scr,
+    {
+      ScratchCursorMut { slots: &mut self.0, len: 0, _lt: PhantomData }
+    }
+  }
+
+  pub struct ScratchCursor<'scr, 'buf> {
+    slots: &'scr mut [RawSlice],
+    len: usize,
+    _lt: PhantomData<&'scr [BufSlice<'buf>]>,
+  }
+
+  impl<'scr, 'buf> ScratchCursor<'scr, 'buf>
   where
     'buf: 'scr,
   {
-    self.0[0] = RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() };
-    // SAFETY: `RawSlice` and `BufSlice<'buf>` are `#[repr(C)]` `(ptr, len)`
-    // pairs, and `self.0[0]` was just initialized from `bytes` (`'buf: 'scr`).
-    unsafe { core::slice::from_raw_parts(self.0.as_ptr().cast(), 1) }
+    #[inline]
+    pub fn push(&mut self, bytes: &'buf [u8]) {
+      assert!(self.len < self.slots.len(), "InlineScratch capacity exceeded");
+      self.slots[self.len] =
+        RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() };
+      self.len += 1;
+    }
+
+    #[inline]
+    pub fn finish(self) -> &'scr [BufSlice<'buf>] {
+      // SAFETY: the first `self.len` entries were initialized from `'buf` slices
+      // with `'buf: 'scr`, and `RawSlice` matches `BufSlice` layout.
+      unsafe {
+        core::slice::from_raw_parts(self.slots.as_ptr().cast(), self.len)
+      }
+    }
   }
 
-  #[inline]
-  pub fn one_mut<'buf, 'scr>(
-    &'scr mut self,
-    bytes: &'buf mut [MaybeUninit<u8>],
-  ) -> &'scr mut [BufSliceMut<'buf>]
+  pub struct ScratchCursorMut<'scr, 'buf> {
+    slots: &'scr mut [RawSlice],
+    len: usize,
+    _lt: PhantomData<&'scr mut [BufSliceMut<'buf>]>,
+  }
+
+  impl<'scr, 'buf> ScratchCursorMut<'scr, 'buf>
   where
     'buf: 'scr,
   {
-    self.0[0] = RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() };
-    // SAFETY: `RawSlice` and `BufSliceMut<'buf>` are `#[repr(C)]` `(ptr, len)`
-    // pairs, and `self.0[0]` uniquely borrows `bytes` for `'scr` (`'buf: 'scr`).
-    unsafe { core::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), 1) }
-  }
-}
+    #[inline]
+    pub fn push(&mut self, bytes: &'buf mut [MaybeUninit<u8>]) {
+      assert!(self.len < self.slots.len(), "InlineScratch capacity exceeded");
+      self.slots[self.len] =
+        RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() };
+      self.len += 1;
+    }
 
-impl<const N: usize> InlineScratch<N> {
-  #[inline]
-  pub fn cursor<'scr, 'buf>(&'scr mut self) -> ScratchCursor<'scr, 'buf>
+    #[inline]
+    pub fn finish(self) -> &'scr mut [BufSliceMut<'buf>] {
+      // SAFETY: the first `self.len` entries uniquely borrow disjoint `'buf`
+      // regions with `'buf: 'scr`, and `RawSlice` matches `BufSliceMut` layout.
+      unsafe {
+        core::slice::from_raw_parts_mut(
+          self.slots.as_mut_ptr().cast(),
+          self.len,
+        )
+      }
+    }
+  }
+
+  #[derive(Debug)]
+  pub struct ScratchVec(Vec<RawSlice, AllocHandle>);
+
+  impl Default for ScratchVec {
+    #[inline]
+    fn default() -> Self {
+      Self(Vec::new_in(AllocHandle::global()))
+    }
+  }
+
+  impl BufScratch for ScratchVec {
+    #[inline]
+    fn new_in(alloc: AllocHandle) -> Self {
+      Self(Vec::new_in(alloc))
+    }
+  }
+
+  impl ScratchVec {
+    #[inline]
+    pub fn cursor<'scr, 'buf>(&'scr mut self) -> ScratchVecCursor<'scr, 'buf>
+    where
+      'buf: 'scr,
+    {
+      self.0.clear();
+      ScratchVecCursor { vec: &mut self.0, _lt: PhantomData }
+    }
+
+    #[inline]
+    pub fn cursor_mut<'scr, 'buf>(
+      &'scr mut self,
+    ) -> ScratchVecCursorMut<'scr, 'buf>
+    where
+      'buf: 'scr,
+    {
+      self.0.clear();
+      ScratchVecCursorMut { vec: &mut self.0, _lt: PhantomData }
+    }
+  }
+
+  pub struct ScratchVecCursor<'scr, 'buf> {
+    vec: &'scr mut Vec<RawSlice, AllocHandle>,
+    _lt: PhantomData<&'scr [BufSlice<'buf>]>,
+  }
+
+  impl<'scr, 'buf> ScratchVecCursor<'scr, 'buf>
   where
     'buf: 'scr,
   {
-    ScratchCursor { slots: &mut self.0, len: 0, _lt: PhantomData }
+    #[inline]
+    pub fn reserve(&mut self, count: usize) {
+      self.vec.reserve(count);
+    }
+
+    #[inline]
+    pub fn push(&mut self, bytes: &'buf [u8]) {
+      self
+        .vec
+        .push(RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() });
+    }
+
+    #[inline]
+    pub fn finish(self) -> &'scr [BufSlice<'buf>] {
+      // SAFETY: every element in `self.vec` was pushed from a `'buf` slice with
+      // `'buf: 'scr`, and `RawSlice` matches `BufSlice` layout.
+      unsafe {
+        core::slice::from_raw_parts(self.vec.as_ptr().cast(), self.vec.len())
+      }
+    }
   }
 
-  #[inline]
-  pub fn cursor_mut<'scr, 'buf>(&'scr mut self) -> ScratchCursorMut<'scr, 'buf>
+  pub struct ScratchVecCursorMut<'scr, 'buf> {
+    vec: &'scr mut Vec<RawSlice, AllocHandle>,
+    _lt: PhantomData<&'scr mut [BufSliceMut<'buf>]>,
+  }
+
+  impl<'scr, 'buf> ScratchVecCursorMut<'scr, 'buf>
   where
     'buf: 'scr,
   {
-    ScratchCursorMut { slots: &mut self.0, len: 0, _lt: PhantomData }
-  }
-}
+    #[inline]
+    pub fn reserve(&mut self, count: usize) {
+      self.vec.reserve(count);
+    }
 
-pub struct ScratchCursor<'scr, 'buf> {
-  slots: &'scr mut [RawSlice],
-  len: usize,
-  _lt: PhantomData<&'scr [BufSlice<'buf>]>,
-}
+    #[inline]
+    pub fn push(&mut self, bytes: &'buf mut [MaybeUninit<u8>]) {
+      self
+        .vec
+        .push(RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() });
+    }
 
-impl<'scr, 'buf> ScratchCursor<'scr, 'buf>
-where
-  'buf: 'scr,
-{
-  #[inline]
-  pub fn push(&mut self, bytes: &'buf [u8]) {
-    assert!(self.len < self.slots.len(), "InlineScratch capacity exceeded");
-    self.slots[self.len] =
-      RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() };
-    self.len += 1;
-  }
-
-  #[inline]
-  pub fn finish(self) -> &'scr [BufSlice<'buf>] {
-    // SAFETY: the first `self.len` entries were initialized from `'buf` slices
-    // with `'buf: 'scr`, and `RawSlice` matches `BufSlice` layout.
-    unsafe { core::slice::from_raw_parts(self.slots.as_ptr().cast(), self.len) }
-  }
-}
-
-pub struct ScratchCursorMut<'scr, 'buf> {
-  slots: &'scr mut [RawSlice],
-  len: usize,
-  _lt: PhantomData<&'scr mut [BufSliceMut<'buf>]>,
-}
-
-impl<'scr, 'buf> ScratchCursorMut<'scr, 'buf>
-where
-  'buf: 'scr,
-{
-  #[inline]
-  pub fn push(&mut self, bytes: &'buf mut [MaybeUninit<u8>]) {
-    assert!(self.len < self.slots.len(), "InlineScratch capacity exceeded");
-    self.slots[self.len] =
-      RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() };
-    self.len += 1;
-  }
-
-  #[inline]
-  pub fn finish(self) -> &'scr mut [BufSliceMut<'buf>] {
-    // SAFETY: the first `self.len` entries uniquely borrow disjoint `'buf`
-    // regions with `'buf: 'scr`, and `RawSlice` matches `BufSliceMut` layout.
-    unsafe {
-      core::slice::from_raw_parts_mut(self.slots.as_mut_ptr().cast(), self.len)
+    #[inline]
+    pub fn finish(self) -> &'scr mut [BufSliceMut<'buf>] {
+      // SAFETY: every element in `self.vec` uniquely borrows a disjoint `'buf`
+      // region with `'buf: 'scr`, and `RawSlice` matches `BufSliceMut` layout.
+      unsafe {
+        core::slice::from_raw_parts_mut(
+          self.vec.as_mut_ptr().cast(),
+          self.vec.len(),
+        )
+      }
     }
   }
 }
 
-#[derive(Debug)]
-pub struct ScratchVec(Vec<RawSlice, AllocHandle>);
-
-impl Default for ScratchVec {
-  #[inline]
-  fn default() -> Self {
-    Self(Vec::new_in(AllocHandle::global()))
-  }
-}
-
-impl BufScratch for ScratchVec {
-  #[inline]
-  fn new_in(alloc: AllocHandle) -> Self {
-    Self(Vec::new_in(alloc))
-  }
-}
-
-impl ScratchVec {
-  #[inline]
-  pub fn cursor<'scr, 'buf>(&'scr mut self) -> ScratchVecCursor<'scr, 'buf>
-  where
-    'buf: 'scr,
-  {
-    self.0.clear();
-    ScratchVecCursor { vec: &mut self.0, _lt: PhantomData }
-  }
-
-  #[inline]
-  pub fn cursor_mut<'scr, 'buf>(
-    &'scr mut self,
-  ) -> ScratchVecCursorMut<'scr, 'buf>
-  where
-    'buf: 'scr,
-  {
-    self.0.clear();
-    ScratchVecCursorMut { vec: &mut self.0, _lt: PhantomData }
-  }
-}
-
-pub struct ScratchVecCursor<'scr, 'buf> {
-  vec: &'scr mut Vec<RawSlice, AllocHandle>,
-  _lt: PhantomData<&'scr [BufSlice<'buf>]>,
-}
-
-impl<'scr, 'buf> ScratchVecCursor<'scr, 'buf>
-where
-  'buf: 'scr,
-{
-  #[inline]
-  pub fn reserve(&mut self, count: usize) {
-    self.vec.reserve(count);
-  }
-
-  #[inline]
-  pub fn push(&mut self, bytes: &'buf [u8]) {
-    self
-      .vec
-      .push(RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() });
-  }
-
-  #[inline]
-  pub fn finish(self) -> &'scr [BufSlice<'buf>] {
-    // SAFETY: every element in `self.vec` was pushed from a `'buf` slice with
-    // `'buf: 'scr`, and `RawSlice` matches `BufSlice` layout.
-    unsafe {
-      core::slice::from_raw_parts(self.vec.as_ptr().cast(), self.vec.len())
-    }
-  }
-}
-
-pub struct ScratchVecCursorMut<'scr, 'buf> {
-  vec: &'scr mut Vec<RawSlice, AllocHandle>,
-  _lt: PhantomData<&'scr mut [BufSliceMut<'buf>]>,
-}
-
-impl<'scr, 'buf> ScratchVecCursorMut<'scr, 'buf>
-where
-  'buf: 'scr,
-{
-  #[inline]
-  pub fn reserve(&mut self, count: usize) {
-    self.vec.reserve(count);
-  }
-
-  #[inline]
-  pub fn push(&mut self, bytes: &'buf mut [MaybeUninit<u8>]) {
-    self
-      .vec
-      .push(RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() });
-  }
-
-  #[inline]
-  pub fn finish(self) -> &'scr mut [BufSliceMut<'buf>] {
-    // SAFETY: every element in `self.vec` uniquely borrows a disjoint `'buf`
-    // region with `'buf: 'scr`, and `RawSlice` matches `BufSliceMut` layout.
-    unsafe {
-      core::slice::from_raw_parts_mut(
-        self.vec.as_mut_ptr().cast(),
-        self.vec.len(),
-      )
-    }
-  }
-}
+pub(crate) use scratch::{BufScratch, InlineScratch, ScratchVec};
 
 /// Contiguous byte buffer with stable address while pinned inside a driver slot.
 ///

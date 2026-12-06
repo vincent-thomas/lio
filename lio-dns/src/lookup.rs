@@ -6,7 +6,11 @@ use hickory_proto::{
   op::{Message, Query, ResponseCode},
   rr::{Name, RData, RecordType},
 };
-use lio::{Cx, Io, Join, OpModel, Step, sync::JoinArm};
+use lio::{
+  Io,
+  model::{Cx, OpModel, Step},
+  sync::{Join, join},
+};
 
 use crate::{Error, ResolverConfig, exchange::Exchange};
 
@@ -171,7 +175,7 @@ impl OpModel for Lookup {
   }
 }
 
-type IpJoin = Io<Join<(JoinArm<Lookup>, JoinArm<Lookup>)>>;
+type IpJoin = Io<Join<(Lookup, Lookup)>>;
 
 /// A lookup of a host's addresses, from
 /// [`Resolver::lookup_ip`](crate::Resolver::lookup_ip).
@@ -198,7 +202,7 @@ impl LookupIp {
     }
     let v4 = Lookup::new(Arc::clone(&config), host, RecordType::A);
     let v6 = Lookup::new(config, host, RecordType::AAAA);
-    Self { state: LookupIpState::Asking(Box::new(lio::join((v4, v6)))) }
+    Self { state: LookupIpState::Asking(Box::new(join((v4, v6)))) }
   }
 
   fn known(result: Result<Vec<IpAddr>, Error>) -> Self {

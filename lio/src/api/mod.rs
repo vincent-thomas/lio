@@ -1,43 +1,85 @@
 //! Syscall-shaped leaf I/O constructors.
 //!
-//! Each function builds a cold [`Io`] (or [`IoStream`] for
-//! multishot operations such as [`accept_multi`] and [`recv_multi`]) backed by
-//! a single-syscall [`Atomic`](crate::Atomic) model in [`ops`]. Buffers move
-//! into the operation and return on completion inside [`BufResult`](crate::BufResult).
+//! Each function builds a cold [`Io`] (or [`IoStream`]
+//! for multishot operations such as [`accept_multi`] and [`recv_multi`]) backed
+//! by a single-syscall [`Atomic`](crate::model::Atomic) model in [`ops`]. Buffers
+//! move into the operation and return on completion inside
+//! [`BufResult`](crate::BufResult).
 
 pub mod ops;
-pub mod pid;
+mod pid;
 
 use alloc_crate::vec::Vec;
 use core::time::Duration;
 
 use crate::alloc::AllocHandle;
+use crate::backend::sys::SpawnSpec;
 pub use crate::backend::sys::{
   CPath, DirEntryRef, DirEntryView, FileMode, FileStat, FileTime,
   FileTimeUpdate, FileType, IntoPath, LinkKind, NetAddr, OpenFlags, ReadDirBuf,
-  ReadDirResult, ReadFlags, RecvFlags, SendFlags, ShutdownHow, SockDomain,
-  SockProto, SockType, SpawnSpec, UnlinkKind, WriteFlags,
+  ReadDirIter, ReadFlags, RecvFlags, SendFlags, ShutdownHow, SockDomain,
+  SockProto, SockType, UnlinkKind, WriteFlags,
 };
 use crate::buf::{IoBuf, IoBufMut, IoBytesMut};
-use crate::error::Result;
+use crate::error::{Error, ErrorKind, Reason, Result};
 use crate::handle::{AsDirHandle, AsHandle, IntoHandle};
-pub use crate::model::{
-  DefaultDriver, Io, IoStream, Items, LocalReceiver, OpModel, OpStream, Sender,
-  Task,
-};
-#[cfg(feature = "std")]
-pub use crate::model::{Receiver, StreamReceiver};
-pub use ops::UnixAddr;
+use crate::model::{Io, IoStream};
 pub use pid::Pid;
 
-#[inline]
-pub const fn run<M: OpModel>(model: M) -> Io<M> {
-  Io::new(model)
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct UnixAddr {
+  bytes: [u8; 108],
+  len: u8,
 }
 
-#[inline]
-pub const fn run_stream<S: OpStream>(stream: S) -> IoStream<S> {
-  IoStream::new(stream)
+impl UnixAddr {
+  #[inline]
+  pub const fn unnamed() -> Self {
+    Self { bytes: [0; 108], len: 0 }
+  }
+
+  #[inline]
+  pub const fn is_unnamed(&self) -> bool {
+    self.len == 0
+  }
+
+  #[inline]
+  pub fn as_bytes(&self) -> Option<&[u8]> {
+    (self.len > 0).then(|| &self.bytes[..usize::from(self.len)])
+  }
+
+  #[cfg(feature = "std")]
+  #[inline]
+  pub fn as_pathname(&self) -> Option<&std::path::Path> {
+    let bytes = self.as_bytes()?;
+    #[cfg(feature = "backend_impls")]
+    {
+      crate::backend::impls::bytes_to_path(bytes)
+    }
+    #[cfg(not(feature = "backend_impls"))]
+    {
+      core::str::from_utf8(bytes).ok().map(std::path::Path::new)
+    }
+  }
+
+  pub(crate) fn from_net_addr(addr: Option<NetAddr>) -> Result<Self> {
+    match addr {
+      None => Ok(Self::unnamed()),
+      Some(NetAddr::Unix { path, len }) => {
+        let slice = &path[..usize::from(len)];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        if end == 0 {
+          return Ok(Self::unnamed());
+        }
+        let mut bytes = [0u8; 108];
+        bytes[..end].copy_from_slice(&slice[..end]);
+        Ok(Self { bytes, len: end as u8 })
+      }
+      Some(NetAddr::V4(_) | NetAddr::V6(_)) => {
+        Err(Error::with_reason(ErrorKind::Unsupported, Reason::InvalidAddress))
+      }
+    }
+  }
 }
 
 #[inline]
@@ -210,11 +252,6 @@ pub fn accept(res: &impl AsHandle) -> Io<ops::Accept> {
 }
 
 #[inline]
-pub fn accept_addr(res: &impl AsHandle) -> Io<ops::AcceptAddr> {
-  Io::new(ops::AcceptAddr::new(res.as_handle().clone()))
-}
-
-#[inline]
 pub fn accept_unix(res: &impl AsHandle) -> Io<ops::AcceptUnix> {
   Io::new(ops::AcceptUnix::new(res.as_handle().clone()))
 }
@@ -360,11 +397,6 @@ pub fn readlinkat<B: IoBytesMut + 'static>(
 #[inline]
 pub fn getcwd<B: IoBytesMut + 'static>(buf: B) -> Io<ops::GetCwd<B>> {
   Io::new(ops::GetCwd::new(buf))
-}
-
-#[inline]
-pub fn spawn_spec(spec: SpawnSpec) -> Io<ops::Spawn> {
-  Io::new(ops::Spawn::new(Ok(spec)))
 }
 
 pub fn spawn<P: IntoPath>(

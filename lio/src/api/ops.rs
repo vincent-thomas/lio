@@ -6,7 +6,7 @@ use core::net::SocketAddr;
 use core::time::Duration;
 
 use crate::alloc::AllocHandle;
-use crate::api::Pid;
+use crate::api::{Pid, UnixAddr};
 use crate::backend::sys::{
   CPath, CapFlags, Cqe, FileMode, FileStat, FileTimeUpdate, LinkKind, NetAddr,
   OpMask, OpenFlags, PathOrFd, ReadDirBuf, ReadFlags, RecvFlags, SendFlags,
@@ -24,15 +24,176 @@ use crate::handle::{DirHandle, Handle, OpTarget};
 use crate::model::{
   BuildCtx, Cx, FinishCtx, HandleMode, Io, IoStream, Leaf, MultiStep,
   MultiTicket, Next, OpModel, OpStream, Step, TimedDriverState,
+  TimedStateInner, TimerTicket,
 };
 use crate::sync::IntoLeaf;
+use crate::time::Instant;
 
-pub use crate::model::{Interval, Sleep};
+mod state {
+  use super::*;
+
+  pub struct CloseState {
+    pub(super) handle: Option<Handle>,
+  }
+
+  pub struct SocketState {
+    pub(super) domain: SockDomain,
+    pub(super) ty: SockType,
+    pub(super) proto: SockProto,
+  }
+
+  pub struct AcceptState {
+    pub(super) listener: Handle,
+    pub(super) peer: Option<NetAddr>,
+  }
+
+  pub struct AddrOpState {
+    pub(super) socket: Handle,
+    pub(super) addr: Result<NetAddr>,
+  }
+
+  pub struct ListenState {
+    pub(super) socket: Handle,
+    pub(super) backlog: i32,
+  }
+
+  pub struct ShutdownState {
+    pub(super) socket: Handle,
+    pub(super) how: ShutdownHow,
+  }
+
+  pub struct RecvState<B: IoBufMut> {
+    pub(super) socket: Handle,
+    pub(super) buf: B,
+    pub(super) scratch: Option<B::Scratch>,
+    pub(super) flags: RecvFlags,
+  }
+
+  pub struct RecvFromState<B: IoBufMut> {
+    pub(super) socket: Handle,
+    pub(super) buf: B,
+    pub(super) scratch: Option<B::Scratch>,
+    pub(super) from: Option<NetAddr>,
+    pub(super) flags: RecvFlags,
+  }
+
+  pub struct SendState<B: IoBuf> {
+    pub(super) socket: Handle,
+    pub(super) buf: B,
+    pub(super) scratch: Option<B::Scratch>,
+    pub(super) flags: SendFlags,
+  }
+
+  pub struct SendToState<B: IoBuf> {
+    pub(super) socket: Handle,
+    pub(super) buf: B,
+    pub(super) scratch: Option<B::Scratch>,
+    pub(super) to: Result<NetAddr>,
+    pub(super) flags: SendFlags,
+  }
+
+  pub struct ReadState<B: IoBufMut> {
+    pub(super) file: Handle,
+    pub(super) buf: B,
+    pub(super) scratch: Option<B::Scratch>,
+    pub(super) offset: Option<u64>,
+    pub(super) flags: ReadFlags,
+  }
+
+  pub struct WriteState<B: IoBuf> {
+    pub(super) file: Handle,
+    pub(super) buf: B,
+    pub(super) scratch: Option<B::Scratch>,
+    pub(super) offset: Option<u64>,
+    pub(super) flags: WriteFlags,
+  }
+
+  pub struct FsyncState {
+    pub(super) file: Handle,
+    pub(super) data_only: bool,
+  }
+
+  pub struct FtruncateState {
+    pub(super) file: Handle,
+    pub(super) len: u64,
+  }
+
+  pub struct OpenAtState {
+    pub(super) dir: Result<DirHandle>,
+    pub(super) path: Result<CPath>,
+    pub(super) flags: Result<OpenFlags>,
+    pub(super) mode: FileMode,
+  }
+
+  pub struct StatState {
+    pub(super) target: TargetSpec,
+    pub(super) out: FileStat,
+  }
+
+  pub struct ReadDirState {
+    pub(super) dir: Handle,
+    pub(super) buf: ReadDirBuf,
+  }
+
+  pub struct ReadlinkAtState<B: IoBytesMut> {
+    pub(super) dir: Result<DirHandle>,
+    pub(super) path: Result<CPath>,
+    pub(super) buf: B,
+  }
+
+  pub struct GetCwdState<B: IoBytesMut> {
+    pub(super) buf: B,
+  }
+
+  pub struct MkdirAtState {
+    pub(super) dir: Result<DirHandle>,
+    pub(super) path: Result<CPath>,
+    pub(super) mode: FileMode,
+  }
+
+  pub struct UnlinkAtState {
+    pub(super) dir: Result<DirHandle>,
+    pub(super) path: Result<CPath>,
+    pub(super) kind: UnlinkKind,
+  }
+
+  pub struct RenameAtState {
+    pub(super) old_dir: Result<DirHandle>,
+    pub(super) old_path: Result<CPath>,
+    pub(super) new_dir: Result<DirHandle>,
+    pub(super) new_path: Result<CPath>,
+  }
+
+  pub struct LinkAtState {
+    pub(super) source_dir: Result<DirHandle>,
+    pub(super) source_path: Result<CPath>,
+    pub(super) new_dir: Result<DirHandle>,
+    pub(super) new_path: Result<CPath>,
+    pub(super) kind: LinkKind,
+  }
+
+  pub struct SetTimesState {
+    pub(super) target: TargetSpec,
+    pub(super) accessed: FileTimeUpdate,
+    pub(super) modified: FileTimeUpdate,
+  }
+
+  pub struct SpawnState {
+    pub(super) spec: Result<SpawnSpec>,
+    pub(super) args_ptrs: Vec<&'static CStr, AllocHandle>,
+    pub(super) env_ptrs: Vec<&'static CStr, AllocHandle>,
+  }
+}
+
+use state::*;
 
 macro_rules! impl_leaf_op {
   ($name:ident, $state:ty, $out:ty, $mask:expr) => {
+    impl_leaf_op!(@vis pub, $name, $state, $out, $mask);
+  };
+  (@vis $vis:vis, $name:ident, $state:ty, $out:ty, $mask:expr) => {
     #[must_use = "an operation does nothing until it is run or polled"]
-    pub struct $name(Leaf<$state, $out>);
+    $vis struct $name(Leaf<$state, $out>);
 
     impl OpModel for $name {
       type Item = $out;
@@ -186,21 +347,127 @@ impl Default for Nop {
   }
 }
 
-impl Nop {
+#[must_use = "an operation does nothing until it is run or polled"]
+pub struct Sleep {
+  duration: Duration,
+  ticket: Option<TimerTicket>,
+  cancel_requested: bool,
+}
+
+impl Sleep {
   #[inline]
-  pub fn new() -> Self {
-    Self(Leaf::new((), |(), _| Ok(SysOp::Nop), finish_unit, HandleMode::None))
+  pub(crate) const fn new(duration: Duration) -> Self {
+    Self { duration, ticket: None, cancel_requested: false }
   }
 }
 
-pub struct CloseState {
-  handle: Option<Handle>,
+impl OpModel for Sleep {
+  type Item = Result<()>;
+
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
+    if self.ticket.is_none() {
+      if self.cancel_requested {
+        return Step::Done(Err(Error::cancelled()), cx);
+      }
+      let Some(ticket) = cx.sleep(self.duration) else {
+        return Step::Pending(cx.park());
+      };
+      self.ticket = Some(ticket);
+    }
+    let Some(ticket) = &mut self.ticket else { unreachable!() };
+    ticket.poll(cx)
+  }
+}
+
+impl crate::model::sealed::Sealed for Sleep {
+  type Out = Result<()>;
+
+  fn cancel_inner(&mut self) {
+    self.cancel_requested = true;
+    if let Some(t) = &mut self.ticket {
+      t.cancel();
+    }
+  }
+
+  fn poll_timed<'a>(
+    &mut self,
+    cx: Cx<'a>,
+    duration: Duration,
+    timed: &mut TimedDriverState,
+  ) -> Step<'a, Result<()>> {
+    if let TimedStateInner::Init { cancel_requested: true } = timed.0 {
+      self.cancel_inner();
+    }
+    if duration < self.duration {
+      if self.ticket.is_none() {
+        self.duration = duration;
+      }
+      match self.poll(cx) {
+        Step::Pending(p) => Step::Pending(p),
+        Step::Done(Ok(()), cx) => Step::Done(Err(Error::timed_out()), cx),
+        Step::Done(Err(e), cx) => Step::Done(Err(e), cx),
+      }
+    } else {
+      self.poll(cx)
+    }
+  }
+}
+
+#[must_use = "a stream does nothing until it is started or polled"]
+pub struct Interval {
+  period: Duration,
+  active: Option<TimerTicket>,
+}
+
+impl Interval {
+  #[inline]
+  pub(crate) const fn new(period: Duration) -> Self {
+    Self { period, active: None }
+  }
+
+  #[inline]
+  pub const fn period(&self) -> Duration {
+    self.period
+  }
+}
+
+impl OpStream for Interval {
+  type Item = Result<Instant>;
+
+  fn poll_next<'a>(&mut self, mut cx: Cx<'a>) -> Next<'a, Self::Item> {
+    if self.active.is_none() {
+      let Some(ticket) = cx.sleep(self.period) else {
+        return Next::Pending(cx.park());
+      };
+      self.active = Some(ticket);
+    }
+    let Some(ticket) = &mut self.active else { unreachable!() };
+    match ticket.poll(cx) {
+      Step::Pending(p) => Next::Pending(p),
+      Step::Done(Ok(()), cx) => {
+        self.active = None;
+        let now = cx.now();
+        Next::Item(Ok(now), cx)
+      }
+      Step::Done(Err(_), cx) => {
+        self.active = None;
+        Next::End(cx)
+      }
+    }
+  }
+}
+
+impl Nop {
+  #[inline]
+  pub(crate) fn new() -> Self {
+    Self(Leaf::new((), |(), _| Ok(SysOp::Nop), finish_unit, HandleMode::None))
+  }
 }
 
 impl_leaf_op!(Close, CloseState, Result<()>, OpMask::CLOSE_FIXED);
 
 impl Close {
-  pub fn new(handle: Handle) -> Self {
+  pub(crate) fn new(handle: Handle) -> Self {
     Self(Leaf::new(
       CloseState { handle: Some(handle) },
       build_close,
@@ -237,16 +504,14 @@ fn finish_close(
   cqe.result.map(|_| ())
 }
 
-pub struct SocketState {
-  domain: SockDomain,
-  ty: SockType,
-  proto: SockProto,
-}
-
 impl_leaf_op!(Socket, SocketState, Result<Handle>, OpMask::SOCKET);
 
 impl Socket {
-  pub fn new(domain: SockDomain, ty: SockType, proto: SockProto) -> Self {
+  pub(crate) fn new(
+    domain: SockDomain,
+    ty: SockType,
+    proto: SockProto,
+  ) -> Self {
     Self(Leaf::new(
       SocketState { domain, ty, proto },
       build_socket,
@@ -289,67 +554,6 @@ fn finish_created<S>(
   cqe.result.map(|raw| adopt_created_handle(raw, fh, fctx))
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct UnixAddr {
-  bytes: [u8; 108],
-  len: u8,
-}
-
-impl UnixAddr {
-  #[inline]
-  pub const fn unnamed() -> Self {
-    Self { bytes: [0; 108], len: 0 }
-  }
-
-  #[inline]
-  pub const fn is_unnamed(&self) -> bool {
-    self.len == 0
-  }
-
-  #[inline]
-  pub fn as_bytes(&self) -> Option<&[u8]> {
-    (self.len > 0).then(|| &self.bytes[..usize::from(self.len)])
-  }
-
-  #[cfg(feature = "std")]
-  #[inline]
-  pub fn as_pathname(&self) -> Option<&std::path::Path> {
-    let bytes = self.as_bytes()?;
-    #[cfg(feature = "backend_impls")]
-    {
-      crate::backend::impls::bytes_to_path(bytes)
-    }
-    #[cfg(not(feature = "backend_impls"))]
-    {
-      core::str::from_utf8(bytes).ok().map(std::path::Path::new)
-    }
-  }
-
-  pub fn from_net_addr(addr: Option<NetAddr>) -> Result<Self> {
-    match addr {
-      None => Ok(Self::unnamed()),
-      Some(NetAddr::Unix { path, len }) => {
-        let slice = &path[..usize::from(len)];
-        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        if end == 0 {
-          return Ok(Self::unnamed());
-        }
-        let mut bytes = [0u8; 108];
-        bytes[..end].copy_from_slice(&slice[..end]);
-        Ok(Self { bytes, len: end as u8 })
-      }
-      Some(NetAddr::V4(_) | NetAddr::V6(_)) => {
-        Err(Error::with_reason(ErrorKind::Unsupported, Reason::InvalidAddress))
-      }
-    }
-  }
-}
-
-pub struct AcceptState {
-  listener: Handle,
-  peer: Option<NetAddr>,
-}
-
 fn build_accept<'a>(
   s: &'a mut AcceptState,
   bctx: &BuildCtx<'a>,
@@ -363,6 +567,7 @@ fn build_accept<'a>(
 }
 
 impl_leaf_op!(
+  @vis pub(crate),
   AcceptAddr,
   AcceptState,
   Result<(Handle, Option<NetAddr>)>,
@@ -370,7 +575,7 @@ impl_leaf_op!(
 );
 
 impl AcceptAddr {
-  pub fn new(listener: Handle) -> Self {
+  pub(crate) fn new(listener: Handle) -> Self {
     Self(Leaf::new(
       AcceptState { listener, peer: None },
       build_accept,
@@ -388,14 +593,6 @@ impl AcceptAddr {
   }
 }
 
-impl<D> Io<AcceptAddr, D> {
-  #[inline]
-  pub fn os_handle(mut self) -> Self {
-    self.model_mut().0.set_handle_mode(HandleMode::CreateOs);
-    self
-  }
-}
-
 impl_leaf_op!(
   Accept,
   AcceptState,
@@ -404,7 +601,7 @@ impl_leaf_op!(
 );
 
 impl Accept {
-  pub fn new(listener: Handle) -> Self {
+  pub(crate) fn new(listener: Handle) -> Self {
     Self(Leaf::new(
       AcceptState { listener, peer: None },
       build_accept,
@@ -452,7 +649,7 @@ impl_leaf_op!(
 );
 
 impl AcceptUnix {
-  pub fn new(listener: Handle) -> Self {
+  pub(crate) fn new(listener: Handle) -> Self {
     Self(Leaf::new(
       AcceptState { listener, peer: None },
       build_accept,
@@ -487,15 +684,10 @@ fn finish_accept_unix(
   UnixAddr::from_net_addr(s.peer).map(|peer| (handle, peer))
 }
 
-pub struct AddrOpState {
-  socket: Handle,
-  addr: Result<NetAddr>,
-}
-
 impl_leaf_op!(Connect, AddrOpState, Result<()>, OpMask::CONNECT);
 
 impl Connect {
-  pub fn new(socket: Handle, addr: Result<NetAddr>) -> Self {
+  pub(crate) fn new(socket: Handle, addr: Result<NetAddr>) -> Self {
     Self(Leaf::new(
       AddrOpState { socket, addr },
       |s, bctx| {
@@ -511,7 +703,7 @@ impl Connect {
 impl_leaf_op!(Bind, AddrOpState, Result<()>, OpMask::BIND);
 
 impl Bind {
-  pub fn new(socket: Handle, addr: Result<NetAddr>) -> Self {
+  pub(crate) fn new(socket: Handle, addr: Result<NetAddr>) -> Self {
     Self(Leaf::new(
       AddrOpState { socket, addr },
       |s, bctx| {
@@ -524,15 +716,10 @@ impl Bind {
   }
 }
 
-pub struct ListenState {
-  socket: Handle,
-  backlog: i32,
-}
-
 impl_leaf_op!(Listen, ListenState, Result<()>, OpMask::LISTEN);
 
 impl Listen {
-  pub fn new(socket: Handle, backlog: i32) -> Self {
+  pub(crate) fn new(socket: Handle, backlog: i32) -> Self {
     Self(Leaf::new(
       ListenState { socket, backlog },
       |s, bctx| {
@@ -545,15 +732,10 @@ impl Listen {
   }
 }
 
-pub struct ShutdownState {
-  socket: Handle,
-  how: ShutdownHow,
-}
-
 impl_leaf_op!(Shutdown, ShutdownState, Result<()>, OpMask::SHUTDOWN);
 
 impl Shutdown {
-  pub fn new(socket: Handle, how: ShutdownHow) -> Self {
+  pub(crate) fn new(socket: Handle, how: ShutdownHow) -> Self {
     Self(Leaf::new(
       ShutdownState { socket, how },
       |s, bctx| {
@@ -564,13 +746,6 @@ impl Shutdown {
       HandleMode::None,
     ))
   }
-}
-
-pub struct RecvState<B: IoBufMut> {
-  socket: Handle,
-  buf: B,
-  scratch: Option<B::Scratch>,
-  flags: RecvFlags,
 }
 
 fn build_recv<'a, B: IoBufMut>(
@@ -592,7 +767,7 @@ impl_leaf_op_generic!(
 );
 
 impl<B: IoBufMut + 'static> Recv<B> {
-  pub fn new(socket: Handle, buf: B, flags: RecvFlags) -> Self {
+  pub(crate) fn new(socket: Handle, buf: B, flags: RecvFlags) -> Self {
     Self(Leaf::new(
       RecvState { socket, buf, scratch: None, flags },
       build_recv,
@@ -616,14 +791,6 @@ fn finish_recv<B: IoBufMut>(
   (cqe.result, s.buf)
 }
 
-pub struct RecvFromState<B: IoBufMut> {
-  socket: Handle,
-  buf: B,
-  scratch: Option<B::Scratch>,
-  from: Option<NetAddr>,
-  flags: RecvFlags,
-}
-
 fn build_recv_from<'a, B: IoBufMut>(
   s: &'a mut RecvFromState<B>,
   bctx: &BuildCtx<'a>,
@@ -645,7 +812,7 @@ impl_leaf_op_generic!(
 );
 
 impl<B: IoBufMut + 'static> RecvFrom<B> {
-  pub fn new(socket: Handle, buf: B, flags: RecvFlags) -> Self {
+  pub(crate) fn new(socket: Handle, buf: B, flags: RecvFlags) -> Self {
     Self(Leaf::new(
       RecvFromState { socket, buf, scratch: None, from: None, flags },
       build_recv_from,
@@ -674,13 +841,6 @@ fn finish_recv_from<B: IoBufMut>(
   (cqe.result, s.buf, from)
 }
 
-pub struct SendState<B: IoBuf> {
-  socket: Handle,
-  buf: B,
-  scratch: Option<B::Scratch>,
-  flags: SendFlags,
-}
-
 impl_leaf_op_generic!(
   Send<B: IoBuf>,
   SendState<B>,
@@ -690,7 +850,7 @@ impl_leaf_op_generic!(
 );
 
 impl<B: IoBuf + 'static> Send<B> {
-  pub fn new(socket: Handle, buf: B, flags: SendFlags) -> Self {
+  pub(crate) fn new(socket: Handle, buf: B, flags: SendFlags) -> Self {
     Self(Leaf::new(
       SendState { socket, buf, scratch: None, flags },
       build_send,
@@ -711,14 +871,6 @@ fn build_send<'a, B: IoBuf>(
   Ok(SysOp::Send { fd, bufs, to: None, flags: s.flags })
 }
 
-pub struct SendToState<B: IoBuf> {
-  socket: Handle,
-  buf: B,
-  scratch: Option<B::Scratch>,
-  to: Result<NetAddr>,
-  flags: SendFlags,
-}
-
 impl_leaf_op_generic!(
   SendTo<B: IoBuf>,
   SendToState<B>,
@@ -728,7 +880,7 @@ impl_leaf_op_generic!(
 );
 
 impl<B: IoBuf + 'static> SendTo<B> {
-  pub fn new(
+  pub(crate) fn new(
     socket: Handle,
     buf: B,
     to: Result<NetAddr>,
@@ -755,14 +907,6 @@ fn build_send_to<'a, B: IoBuf>(
   Ok(SysOp::Send { fd, bufs, to, flags: s.flags })
 }
 
-pub struct ReadState<B: IoBufMut> {
-  file: Handle,
-  buf: B,
-  scratch: Option<B::Scratch>,
-  offset: Option<u64>,
-  flags: ReadFlags,
-}
-
 impl_leaf_op_generic!(
   Read<B: IoBufMut>,
   ReadState<B>,
@@ -771,7 +915,7 @@ impl_leaf_op_generic!(
 );
 
 impl<B: IoBufMut + 'static> Read<B> {
-  pub fn new(file: Handle, buf: B, offset: Option<u64>) -> Self {
+  pub(crate) fn new(file: Handle, buf: B, offset: Option<u64>) -> Self {
     Self(Leaf::new(
       ReadState { file, buf, scratch: None, offset, flags: ReadFlags::empty() },
       build_read,
@@ -812,14 +956,6 @@ fn finish_read<B: IoBufMut>(
   (cqe.result, s.buf)
 }
 
-pub struct WriteState<B: IoBuf> {
-  file: Handle,
-  buf: B,
-  scratch: Option<B::Scratch>,
-  offset: Option<u64>,
-  flags: WriteFlags,
-}
-
 impl_leaf_op_generic!(
   Write<B: IoBuf>,
   WriteState<B>,
@@ -834,11 +970,11 @@ fn is_full_write<B: IoBuf>(out: &BufResult<usize, B>) -> bool {
 }
 
 impl<B: IoBuf + 'static> Write<B> {
-  pub fn new(file: Handle, buf: B, offset: Option<u64>) -> Self {
+  pub(crate) fn new(file: Handle, buf: B, offset: Option<u64>) -> Self {
     Self::with_flags(file, buf, offset, WriteFlags::empty())
   }
 
-  pub fn with_flags(
+  pub(crate) fn with_flags(
     file: Handle,
     buf: B,
     offset: Option<u64>,
@@ -870,15 +1006,10 @@ fn build_write<'a, B: IoBuf>(
   Ok(SysOp::Write { fd, bufs, offset: s.offset, flags: s.flags })
 }
 
-pub struct FsyncState {
-  file: Handle,
-  data_only: bool,
-}
-
 impl_leaf_op!(Fsync, FsyncState, Result<()>, OpMask::FSYNC);
 
 impl Fsync {
-  pub fn new(file: Handle, data_only: bool) -> Self {
+  pub(crate) fn new(file: Handle, data_only: bool) -> Self {
     Self(Leaf::new(
       FsyncState { file, data_only },
       |s, bctx| {
@@ -891,15 +1022,10 @@ impl Fsync {
   }
 }
 
-pub struct FtruncateState {
-  file: Handle,
-  len: u64,
-}
-
 impl_leaf_op!(Ftruncate, FtruncateState, Result<()>, OpMask::FTRUNCATE);
 
 impl Ftruncate {
-  pub fn new(file: Handle, len: u64) -> Self {
+  pub(crate) fn new(file: Handle, len: u64) -> Self {
     Self(Leaf::new(
       FtruncateState { file, len },
       |s, bctx| {
@@ -918,17 +1044,10 @@ impl Ftruncate {
   }
 }
 
-pub struct OpenAtState {
-  dir: Result<DirHandle>,
-  path: Result<CPath>,
-  flags: Result<OpenFlags>,
-  mode: FileMode,
-}
-
 impl_leaf_op!(OpenAt, OpenAtState, Result<Handle>, OpMask::OPEN_AT);
 
 impl OpenAt {
-  pub fn new(
+  pub(crate) fn new(
     dir: Result<DirHandle>,
     path: Result<CPath>,
     flags: Result<OpenFlags>,
@@ -971,7 +1090,7 @@ fn build_openat<'a>(
   Ok(SysOp::OpenAt { dir, path, flags, mode: s.mode })
 }
 
-pub enum TargetSpec {
+pub(crate) enum TargetSpec {
   Fd(Handle),
   Path { dir: Result<DirHandle>, path: Result<CPath>, follow_symlinks: bool },
 }
@@ -994,15 +1113,10 @@ fn resolve_target<'a>(
   }
 }
 
-pub struct StatState {
-  target: TargetSpec,
-  out: FileStat,
-}
-
 impl_leaf_op!(Stat, StatState, Result<FileStat>, OpMask::STAT);
 
 impl Stat {
-  pub fn new(target: TargetSpec) -> Self {
+  pub(crate) fn new(target: TargetSpec) -> Self {
     Self(Leaf::new(
       StatState { target, out: FileStat::zeroed() },
       |s, bctx| {
@@ -1018,15 +1132,10 @@ impl Stat {
   }
 }
 
-pub struct ReadDirState {
-  dir: Handle,
-  buf: ReadDirBuf,
-}
-
 impl_leaf_op!(ReadDir, ReadDirState, Result<ReadDirBuf>, OpMask::READ_DIR);
 
 impl ReadDir {
-  pub fn new(dir: Handle, buf: ReadDirBuf) -> Self {
+  pub(crate) fn new(dir: Handle, buf: ReadDirBuf) -> Self {
     Self(Leaf::new(
       ReadDirState { dir, buf },
       |s, bctx| {
@@ -1042,12 +1151,6 @@ impl ReadDir {
   }
 }
 
-pub struct ReadlinkAtState<B: IoBytesMut> {
-  dir: Result<DirHandle>,
-  path: Result<CPath>,
-  buf: B,
-}
-
 impl_leaf_op_generic!(
   ReadlinkAt<B: IoBytesMut>,
   ReadlinkAtState<B>,
@@ -1056,7 +1159,11 @@ impl_leaf_op_generic!(
 );
 
 impl<B: IoBytesMut + 'static> ReadlinkAt<B> {
-  pub fn new(dir: Result<DirHandle>, path: Result<CPath>, buf: B) -> Self {
+  pub(crate) fn new(
+    dir: Result<DirHandle>,
+    path: Result<CPath>,
+    buf: B,
+  ) -> Self {
     Self(Leaf::new(
       ReadlinkAtState { dir, path, buf },
       |s, _| {
@@ -1085,10 +1192,6 @@ fn finish_bytes_mut_readlink<B: IoBytesMut>(
   (cqe.result, s.buf)
 }
 
-pub struct GetCwdState<B: IoBytesMut> {
-  buf: B,
-}
-
 impl_leaf_op_generic!(
   GetCwd<B: IoBytesMut>,
   GetCwdState<B>,
@@ -1097,7 +1200,7 @@ impl_leaf_op_generic!(
 );
 
 impl<B: IoBytesMut + 'static> GetCwd<B> {
-  pub fn new(buf: B) -> Self {
+  pub(crate) fn new(buf: B) -> Self {
     Self(Leaf::new(
       GetCwdState { buf },
       |s, _| {
@@ -1124,16 +1227,10 @@ fn finish_bytes_mut_getcwd<B: IoBytesMut>(
   (cqe.result, s.buf)
 }
 
-pub struct MkdirAtState {
-  dir: Result<DirHandle>,
-  path: Result<CPath>,
-  mode: FileMode,
-}
-
 impl_leaf_op!(MkdirAt, MkdirAtState, Result<()>, OpMask::MKDIR_AT);
 
 impl MkdirAt {
-  pub fn new(
+  pub(crate) fn new(
     dir: Result<DirHandle>,
     path: Result<CPath>,
     mode: FileMode,
@@ -1151,16 +1248,10 @@ impl MkdirAt {
   }
 }
 
-pub struct UnlinkAtState {
-  dir: Result<DirHandle>,
-  path: Result<CPath>,
-  kind: UnlinkKind,
-}
-
 impl_leaf_op!(UnlinkAt, UnlinkAtState, Result<()>, OpMask::UNLINK_AT);
 
 impl UnlinkAt {
-  pub fn new(
+  pub(crate) fn new(
     dir: Result<DirHandle>,
     path: Result<CPath>,
     kind: UnlinkKind,
@@ -1178,17 +1269,10 @@ impl UnlinkAt {
   }
 }
 
-pub struct RenameAtState {
-  old_dir: Result<DirHandle>,
-  old_path: Result<CPath>,
-  new_dir: Result<DirHandle>,
-  new_path: Result<CPath>,
-}
-
 impl_leaf_op!(RenameAt, RenameAtState, Result<()>, OpMask::RENAME_AT);
 
 impl RenameAt {
-  pub fn new(
+  pub(crate) fn new(
     old_dir: Result<DirHandle>,
     old_path: Result<CPath>,
     new_dir: Result<DirHandle>,
@@ -1209,18 +1293,10 @@ impl RenameAt {
   }
 }
 
-pub struct LinkAtState {
-  source_dir: Result<DirHandle>,
-  source_path: Result<CPath>,
-  new_dir: Result<DirHandle>,
-  new_path: Result<CPath>,
-  kind: LinkKind,
-}
-
 impl_leaf_op!(LinkAt, LinkAtState, Result<()>, OpMask::LINK_AT);
 
 impl LinkAt {
-  pub fn new(
+  pub(crate) fn new(
     source_dir: Result<DirHandle>,
     source_path: Result<CPath>,
     new_dir: Result<DirHandle>,
@@ -1248,16 +1324,10 @@ impl LinkAt {
   }
 }
 
-pub struct SetTimesState {
-  target: TargetSpec,
-  accessed: FileTimeUpdate,
-  modified: FileTimeUpdate,
-}
-
 impl_leaf_op!(SetTimes, SetTimesState, Result<()>, OpMask::SET_TIMES);
 
 impl SetTimes {
-  pub fn new(
+  pub(crate) fn new(
     target: TargetSpec,
     accessed: FileTimeUpdate,
     modified: FileTimeUpdate,
@@ -1284,16 +1354,10 @@ impl SetTimes {
   }
 }
 
-pub struct SpawnState {
-  spec: Result<SpawnSpec>,
-  args_ptrs: Vec<&'static CStr, AllocHandle>,
-  env_ptrs: Vec<&'static CStr, AllocHandle>,
-}
-
 impl_leaf_op!(Spawn, SpawnState, Result<Pid>, OpMask::SPAWN);
 
 impl Spawn {
-  pub fn new(spec: Result<SpawnSpec>) -> Self {
+  pub(crate) fn new(spec: Result<SpawnSpec>) -> Self {
     Self(Leaf::new(
       SpawnState {
         spec,
@@ -1375,7 +1439,7 @@ pub struct AcceptMulti {
 }
 
 impl AcceptMulti {
-  pub fn new(listener: Handle) -> Self {
+  pub(crate) fn new(listener: Handle) -> Self {
     Self {
       listener,
       prefer_fixed: true,
@@ -1612,7 +1676,7 @@ pub struct RecvMulti {
 }
 
 impl RecvMulti {
-  pub fn new(socket: Handle, buf_group: u16, flags: RecvFlags) -> Self {
+  pub(crate) fn new(socket: Handle, buf_group: u16, flags: RecvFlags) -> Self {
     Self { socket, buf_group, flags, mode: RecvMultiMode::Idle }
   }
 
@@ -1729,7 +1793,7 @@ mod tests {
   use super::*;
   use crate::Lio;
   use crate::api;
-  use crate::backend::checked::Checked;
+  use crate::backend::Checked;
   use crate::backend::sys::{Caps, CqeFlags, FileTime, OpId};
   use crate::backend::testing::{POISON, ScriptedBackend};
   use alloc_crate::rc::Rc;

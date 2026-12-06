@@ -5,11 +5,12 @@ use std::{io, mem, net::SocketAddr, time::Duration};
 
 use hickory_proto::op::{Edns, Message, MessageType, Query, ResponseCode};
 use lio::{
-  BufResult, Chain, Cx, Either, ErrorKind, Handle, Instant, Io, OpModel,
-  Parked, Step,
+  BufResult, ErrorKind, Handle, Io,
   api::{self, SockDomain, SockProto, SockType, ops},
-  chain::StepRunOf,
-  model::Timed,
+  chain::{Chain, chain},
+  model::{Cx, OpModel, Parked, Step, Timed},
+  sync::{Either, select},
+  time::Instant,
 };
 
 use crate::Error;
@@ -20,10 +21,10 @@ const TCP_RECV: usize = 4096;
 
 type ExchangeChainOp = Io<
   Chain<(
-    StepRunOf<Io<ops::Socket>>,
-    StepRunOf<Io<ops::Connect>>,
-    StepRunOf<Io<ops::Send<Vec<u8>>>>,
-    StepRunOf<Io<ops::Recv<Vec<u8>>>>,
+    Io<ops::Socket>,
+    Io<ops::Connect>,
+    Io<ops::Send<Vec<u8>>>,
+    Io<ops::Recv<Vec<u8>>>,
   )>,
 >;
 
@@ -119,7 +120,7 @@ impl Exchange {
     let bytes = self.bytes.clone();
     let timeout = self.timeout;
     let deadline = cx.now().saturating_add(timeout);
-    let (socket, chain) = lio::chain().with_handle(
+    let (socket, chain) = chain().with_handle(
       api::socket(domain(server), SockType::DGRAM, SockProto::UDP),
       |sock, c| {
         let chain = c
@@ -186,7 +187,7 @@ impl Exchange {
     framed.extend_from_slice(&len.to_be_bytes());
     framed.extend_from_slice(&self.bytes);
     let server = self.server;
-    let (socket, chain) = lio::chain().with_handle(
+    let (socket, chain) = chain().with_handle(
       api::socket(domain(server), SockType::STREAM, SockProto::TCP),
       |sock, c| {
         let chain = c
@@ -264,7 +265,7 @@ impl Exchange {
     mut timer: Option<Io<ops::Sleep>>,
     cx: Cx<'a>,
   ) -> Advance<'a> {
-    let step = lio::select((&mut chain, &mut timer)).poll(cx);
+    let step = select((&mut chain, &mut timer)).poll(cx);
     match step {
       Step::Pending(p) => {
         Advance::Wait(State::TcpChain { socket, chain, timer }, p)
@@ -312,7 +313,7 @@ impl Exchange {
     mut timer: Option<Io<ops::Sleep>>,
     cx: Cx<'a>,
   ) -> Advance<'a> {
-    let step = lio::select((&mut send, &mut timer)).poll(cx);
+    let step = select((&mut send, &mut timer)).poll(cx);
     match step {
       Step::Pending(p) => {
         Advance::Wait(State::TcpSend { socket, send, timer }, p)
@@ -334,7 +335,7 @@ impl Exchange {
     mut timer: Option<Io<ops::Sleep>>,
     cx: Cx<'a>,
   ) -> Advance<'a> {
-    let step = lio::select((&mut recv, &mut timer)).poll(cx);
+    let step = select((&mut recv, &mut timer)).poll(cx);
     match step {
       Step::Pending(p) => {
         Advance::Wait(State::TcpRecv { socket, recv, got, timer }, p)

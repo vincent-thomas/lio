@@ -1005,19 +1005,19 @@ impl Lio {
     !d.ops.slots.has_free_slot() || !d.tasks.has_unreserved_slot()
   }
 
-  pub fn pause_time(&self) {
+  pub(crate) fn pause_time(&self) {
     let mut d = self.inner.borrow_mut();
     let raw = d.backend.now();
     d.time.pause(raw);
   }
 
-  pub fn resume_time(&self) {
+  pub(crate) fn resume_time(&self) {
     let mut d = self.inner.borrow_mut();
     let raw = d.backend.now();
     d.time.resume(raw);
   }
 
-  pub fn advance_time(&self, duration: Duration) {
+  pub(crate) fn advance_time(&self, duration: Duration) {
     let mut d = self.inner.borrow_mut();
     let raw = d.backend.now();
     d.time.advance(raw, duration);

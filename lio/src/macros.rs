@@ -1,4 +1,4 @@
-/// Polls an [`OpModel`](crate::OpModel) inside `poll`, returning [`Step::Pending`](crate::Step::Pending)
+/// Polls an [`OpModel`](crate::model::OpModel) inside `poll`, returning [`Step::Pending`](crate::model::Step::Pending)
 /// if pending or rebinding `$cx` and evaluating to the completed item.
 #[macro_export]
 macro_rules! ready {
@@ -15,8 +15,8 @@ macro_rules! ready {
   };
 }
 
-/// Polls an [`OpModel`](crate::OpModel) inside [`OpStream::poll_next`](crate::OpStream::poll_next),
-/// returning [`Next::Pending`](crate::Next::Pending) if pending or rebinding `$cx`.
+/// Polls an [`OpModel`](crate::model::OpModel) inside [`OpStream::poll_next`](crate::model::OpStream::poll_next),
+/// returning [`Next::Pending`](crate::model::Next::Pending) if pending or rebinding `$cx`.
 #[macro_export]
 macro_rules! ready_in_stream {
   ($cx:ident, $op:expr) => {
@@ -32,7 +32,7 @@ macro_rules! ready_in_stream {
   };
 }
 
-/// Polls an [`OpStream`](crate::OpStream) inside [`OpModel::poll`](crate::OpModel::poll),
+/// Polls an [`OpStream`](crate::model::OpStream) inside [`OpModel::poll`](crate::model::OpModel::poll),
 /// rebinding `$cx` and evaluating to `Some(item)` or `None` when the stream ends.
 #[macro_export]
 macro_rules! ready_next {
@@ -69,7 +69,7 @@ macro_rules! try_ready {
   };
 }
 
-/// Unwraps a `Result` inside [`OpModel::poll`](crate::OpModel::poll), returning
+/// Unwraps a `Result` inside [`OpModel::poll`](crate::model::OpModel::poll), returning
 /// `Step::Done(Err(e.into()), $cx)` on `Err`.
 #[macro_export]
 macro_rules! try_ok {
@@ -86,7 +86,7 @@ macro_rules! try_ok {
   };
 }
 
-/// Generates a zero-copy [`OpModel`](crate::OpModel) state machine whose state
+/// Generates a zero-copy [`OpModel`](crate::model::OpModel) state machine whose state
 /// enum holds only the active operation (`max` size across steps rather than `sum`).
 ///
 /// Accepts two forms:
@@ -111,7 +111,7 @@ macro_rules! op_states {
       }
     }
   ) => {
-    $vis enum $state_enum {
+    enum $state_enum {
       $( $variant($op_ty), )+
     }
 
@@ -123,7 +123,7 @@ macro_rules! op_states {
 
     impl $name {
       #[allow(clippy::too_many_arguments)]
-      $vis fn from_parts(state: $state_enum $(, $field : $fty)*) -> Self {
+      fn from_parts(state: $state_enum $(, $field : $fty)*) -> Self {
         Self { state $(, $field)* }
       }
     }
@@ -173,7 +173,7 @@ macro_rules! op_states {
       }
     }
   ) => {
-    $vis enum $state_enum < $($generics)+ > {
+    enum $state_enum < $($generics)+ > {
       $( $variant($op_ty), )+
     }
 
@@ -185,7 +185,7 @@ macro_rules! op_states {
 
     impl < $($generics)+ > $name < $($args)+ > {
       #[allow(clippy::too_many_arguments)]
-      $vis fn from_parts(
+      fn from_parts(
         state: $state_enum < $($args)+ > $(, $field : $fty)*
       ) -> Self {
         Self { state $(, $field)* }
@@ -403,7 +403,7 @@ macro_rules! op_states {
   };
 }
 
-/// Variadic shorthand for [`lio::join((a, b, ...))`](fn@crate::join).
+/// Variadic shorthand for [`lio::sync::join((a, b, ...))`](crate::sync::join).
 #[macro_export]
 macro_rules! join {
   ($($arm:expr),+ $(,)?) => {
@@ -411,7 +411,7 @@ macro_rules! join {
   };
 }
 
-/// Variadic shorthand for [`lio::select((a, b, ...))`](fn@crate::select).
+/// Variadic shorthand for [`lio::sync::select((a, b, ...))`](crate::sync::select).
 #[macro_export]
 macro_rules! select {
   ($($arm:expr),+ $(,)?) => {

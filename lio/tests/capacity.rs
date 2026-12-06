@@ -177,8 +177,7 @@ fn stream_over_capacity_waits_instead_of_ending() {
     Box::pin(api::nop().with_lio(&lio).into_future());
   assert!(blocker.as_mut().poll(&mut cx).is_pending());
 
-  let mut stream =
-    IoStream::from_op(OneShotStream::new()).with_lio(&lio).start();
+  let mut stream = IoStream::new(OneShotStream::new()).with_lio(&lio).start();
   let mut next = Box::pin(stream.next());
   // Previously this reported `None`, ending the stream early.
   assert!(next.as_mut().poll(&mut cx).is_pending());

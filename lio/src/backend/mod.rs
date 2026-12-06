@@ -6,10 +6,11 @@
 //! [`cancel`](IoBackend::cancel), and guarantees that any memory borrowed by an
 //! uncompleted [`OpId`] stays pinned in place until its terminal [`Cqe`] arrives.
 
-pub mod checked;
+mod checked;
 #[cfg(feature = "backend_impls")]
 pub mod impls;
-pub mod sys;
+pub(crate) mod sys;
+#[doc(hidden)]
 pub mod testing;
 
 use alloc_crate::boxed::Box;
@@ -17,13 +18,13 @@ use core::time::Duration;
 
 use crate::alloc::AllocHandle;
 use crate::error::Result;
-use crate::handle::RawCloseFn;
+pub use crate::handle::{FixedSlot, OpTarget, RawCloseFn, RawHandle};
 use crate::time::Instant;
 
 pub use checked::Checked;
 pub use sys::{
-  BufRings, CapFlags, Caps, Completions, Cqe, CqeFlags, Link, OpId, OpMask,
-  Submission, SysOp,
+  BufRings, CapFlags, Caps, Completions, Cqe, CqeFlags, FILE_OFFSET_MAX, Link,
+  OpId, OpMask, OutMut, PathOrFd, ReadDirResult, SpawnSpec, Submission, SysOp,
 };
 
 pub trait IoBackend {

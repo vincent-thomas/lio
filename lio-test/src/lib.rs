@@ -32,17 +32,16 @@ macro_rules! test_io_backend {
     use __lio_test_lio::{
       ErrorKind, Handle,
       alloc::AllocHandle,
+      api::{
+        FileMode, FileStat, FileTime, FileTimeUpdate, LinkKind, NetAddr,
+        OpenFlags, ReadDirBuf, ReadFlags, RecvFlags, SendFlags, SockDomain,
+        SockProto, SockType, UnlinkKind, WriteFlags,
+      },
       backend::{
-        Checked, IoBackend,
-        sys::{
-          Completions, Cqe, FILE_OFFSET_MAX, FileMode, FileStat, FileTime,
-          FileTimeUpdate, LinkKind, NetAddr, OpId, OpenFlags, PathOrFd,
-          ReadDirBuf, ReadFlags, RecvFlags, SendFlags, SockDomain, SockProto,
-          SockType, Submission, SysOp, UnlinkKind, WriteFlags,
-        },
+        Checked, Completions, Cqe, FILE_OFFSET_MAX, IoBackend, OpId, PathOrFd,
+        RawHandle as LioRawHandle, Submission, SysOp,
       },
       buf::{BufSlice, BufSliceMut},
-      handle::RawHandle as LioRawHandle,
     };
 
     #[derive(Debug)]

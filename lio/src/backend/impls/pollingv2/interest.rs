@@ -4,7 +4,7 @@
 /// - Registering interest (what you want to be notified about)
 /// - Receiving events (what actually happened)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Interest {
+pub(crate) struct Interest {
   bits: u8,
 }
 

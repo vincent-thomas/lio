@@ -94,7 +94,7 @@ impl<T> Receiver<T> {
   }
 }
 
-pub struct LocalSender<T> {
+struct LocalSender<T> {
   slot: AllocRc<Cell<Option<T>>>,
 }
 
@@ -184,9 +184,10 @@ impl fmt::Debug for Task {
 }
 
 #[derive(Copy, Clone, Debug, Default)]
+#[doc(hidden)]
 pub struct DefaultDriver;
 
-pub trait ResolveDriver {
+pub(crate) trait ResolveDriver {
   fn resolve_lio(self) -> Lio;
 }
 
@@ -271,11 +272,6 @@ impl<M> Io<M, DefaultDriver> {
   pub const fn new(model: M) -> Self {
     Self { model, driver: DefaultDriver }
   }
-
-  #[inline]
-  pub const fn from_op(model: M) -> Self {
-    Self::new(model)
-  }
 }
 
 impl<M> Io<M, Lio> {
@@ -321,9 +317,9 @@ impl<M: Atomic, D> Io<M, D> {
 /// use core::time::Duration;
 ///
 /// fn reject_driver_bound_arm(lio: &lio::Lio) {
-///   let a = lio::sleep(Duration::from_millis(1)).with_lio(lio);
-///   let b = lio::sleep(Duration::from_millis(1));
-///   let _ = lio::join((a, b));
+///   let a = lio::api::sleep(Duration::from_millis(1)).with_lio(lio);
+///   let b = lio::api::sleep(Duration::from_millis(1));
+///   let _ = lio::sync::join((a, b));
 /// }
 /// ```
 impl<M: OpModel> OpModel for Io<M, DefaultDriver> {
@@ -991,11 +987,6 @@ impl<S> IoStream<S, DefaultDriver> {
   pub const fn new(stream: S) -> Self {
     Self { stream, driver: DefaultDriver }
   }
-
-  #[inline]
-  pub const fn from_op(stream: S) -> Self {
-    Self::new(stream)
-  }
 }
 
 impl<S> IoStream<S, Lio> {
@@ -1160,6 +1151,7 @@ impl<S> Drop for Items<S> {
   }
 }
 
+#[doc(hidden)]
 pub struct ItemsNextFuture<'s, S> {
   items: &'s mut Items<S>,
 }
@@ -1264,6 +1256,7 @@ impl<S: OpStream> IoStream<S, DefaultDriver> {
   }
 }
 
+#[doc(hidden)]
 pub struct NextFuture<'s, S> {
   stream: &'s mut S,
   lio: Lio,
