@@ -121,178 +121,34 @@ pub fn raw_id(res: &Handle) -> u64 {
   }
 }
 
-// ============================================================================
-// Socket creation and inspection
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SocketKind {
-  Stream,
-  Datagram,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Family {
-  Ipv4,
-  Ipv6,
-  Unix,
-}
-
-#[cfg(unix)]
-fn create_socket(family: Family, kind: SocketKind) -> Handle {
-  use std::os::fd::{FromRawFd, OwnedFd};
-  let domain = match family {
-    Family::Ipv4 => libc::AF_INET,
-    Family::Ipv6 => libc::AF_INET6,
-    Family::Unix => libc::AF_UNIX,
-  };
-  let ty = match kind {
-    SocketKind::Stream => libc::SOCK_STREAM,
-    SocketKind::Datagram => libc::SOCK_DGRAM,
-  };
-  // SAFETY: plain socket creation.
-  let fd = unsafe { libc::socket(domain, ty, 0) };
-  assert!(fd >= 0, "socket() failed: {}", std::io::Error::last_os_error());
-  // SAFETY: `fd` is a fresh descriptor owned by the returned Handle.
-  Handle::from_owned_fd(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-#[cfg(windows)]
-fn create_socket(family: Family, kind: SocketKind) -> Handle {
-  use std::os::windows::io::{FromRawHandle, OwnedHandle};
-  use windows_sys::Win32::Networking::WinSock as ws;
-  drop(std::net::UdpSocket::bind("127.0.0.1:0"));
-  let domain = match family {
-    Family::Ipv4 => ws::AF_INET,
-    Family::Ipv6 => ws::AF_INET6,
-    Family::Unix => ws::AF_UNIX,
-  };
-  let ty = match kind {
-    SocketKind::Stream => ws::SOCK_STREAM,
-    SocketKind::Datagram => ws::SOCK_DGRAM,
-  };
-  // SAFETY: plain socket creation.
-  let socket = unsafe {
-    ws::WSASocketW(
-      domain as i32,
-      ty,
-      0,
-      std::ptr::null(),
-      0,
-      ws::WSA_FLAG_OVERLAPPED | ws::WSA_FLAG_NO_HANDLE_INHERIT,
-    )
-  };
-  assert_ne!(
-    socket,
-    ws::INVALID_SOCKET,
-    "WSASocketW failed: {}",
-    std::io::Error::last_os_error()
-  );
-  // SAFETY: `socket` is fresh and owned by the returned Handle.
-  Handle::from_owned_handle(unsafe {
-    OwnedHandle::from_raw_handle(socket as _)
-  })
+fn create_socket(
+  domain: lio::api::SockDomain,
+  ty: lio::api::SockType,
+) -> Handle {
+  use lio::LioOsExt;
+  let mut lio = Lio::new(8).expect("Lio::new failed");
+  let rx = lio::api::socket(domain, ty, lio::api::SockProto::DEFAULT)
+    .os_handle()
+    .with_lio(&lio)
+    .send_local();
+  poll_local(&mut lio, &rx).expect("socket creation failed")
 }
 
 pub fn unix_stream_socket() -> Handle {
-  create_socket(Family::Unix, SocketKind::Stream)
+  create_socket(lio::api::SockDomain::UNIX, lio::api::SockType::STREAM)
 }
 
 pub fn tcp_socket() -> Handle {
-  create_socket(Family::Ipv4, SocketKind::Stream)
+  create_socket(lio::api::SockDomain::IPV4, lio::api::SockType::STREAM)
 }
 
 pub fn tcp6_socket() -> Handle {
-  create_socket(Family::Ipv6, SocketKind::Stream)
+  create_socket(lio::api::SockDomain::IPV6, lio::api::SockType::STREAM)
 }
 
 pub fn udp_socket() -> Handle {
-  create_socket(Family::Ipv4, SocketKind::Datagram)
+  create_socket(lio::api::SockDomain::IPV4, lio::api::SockType::DGRAM)
 }
-
-pub fn socket_kind(res: &Handle) -> SocketKind {
-  let mut ty: i32 = 0;
-  #[cfg(unix)]
-  {
-    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-    let fd = res.try_as_raw_fd().expect("expected OS fd");
-    // SAFETY: `ty`/`len` are valid output storage for `SO_TYPE`.
-    let rc = unsafe {
-      libc::getsockopt(
-        fd,
-        libc::SOL_SOCKET,
-        libc::SO_TYPE,
-        (&mut ty as *mut i32).cast(),
-        &mut len,
-      )
-    };
-    assert_eq!(rc, 0, "getsockopt: {}", std::io::Error::last_os_error());
-    match ty {
-      libc::SOCK_STREAM => SocketKind::Stream,
-      libc::SOCK_DGRAM => SocketKind::Datagram,
-      other => panic!("unexpected socket type {other}"),
-    }
-  }
-  #[cfg(windows)]
-  {
-    use windows_sys::Win32::Networking::WinSock as ws;
-    let mut len = std::mem::size_of::<i32>() as i32;
-    let h = res.try_as_raw_handle().expect("expected OS handle");
-    // SAFETY: `ty`/`len` are valid output storage for `SO_TYPE`.
-    let rc = unsafe {
-      ws::getsockopt(
-        h as ws::SOCKET,
-        ws::SOL_SOCKET,
-        ws::SO_TYPE,
-        (&mut ty as *mut i32).cast(),
-        &mut len,
-      )
-    };
-    assert_eq!(rc, 0, "getsockopt: {}", std::io::Error::last_os_error());
-    match ty {
-      ws::SOCK_STREAM => SocketKind::Stream,
-      ws::SOCK_DGRAM => SocketKind::Datagram,
-      other => panic!("unexpected socket type {other}"),
-    }
-  }
-}
-
-pub fn set_reuse_addr(res: &Handle) {
-  let on: i32 = 1;
-  #[cfg(unix)]
-  // SAFETY: `on` is a valid `int` option value.
-  let rc = unsafe {
-    let fd = res.try_as_raw_fd().expect("expected OS fd");
-    libc::setsockopt(
-      fd,
-      libc::SOL_SOCKET,
-      libc::SO_REUSEADDR,
-      (&on as *const i32).cast(),
-      std::mem::size_of::<i32>() as libc::socklen_t,
-    )
-  };
-  #[cfg(windows)]
-  // SAFETY: `on` is a valid `int` option value.
-  let rc = unsafe {
-    use windows_sys::Win32::Networking::WinSock as ws;
-    let h = res.try_as_raw_handle().expect("expected OS handle");
-    ws::setsockopt(
-      h as ws::SOCKET,
-      ws::SOL_SOCKET,
-      ws::SO_REUSEADDR,
-      (&on as *const i32).cast(),
-      std::mem::size_of::<i32>() as i32,
-    )
-  };
-  assert_eq!(rc, 0, "setsockopt: {}", std::io::Error::last_os_error());
-}
-
-/// The error code for "the caller's buffer is too small" (`getcwd`):
-/// `ERANGE` on Unix, `ERROR_INSUFFICIENT_BUFFER` on Windows.
-#[cfg(unix)]
-pub const BUFFER_TOO_SMALL: i32 = libc::ERANGE;
-#[cfg(windows)]
-pub const BUFFER_TOO_SMALL: i32 = 122;
 
 // ============================================================================
 // Paths

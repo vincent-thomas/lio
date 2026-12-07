@@ -7,4 +7,4 @@ publish = false
 description = "lio's WASI 0.3 backend driven through lio's own API, as a runnable check"
 
 [dependencies]
-lio = { path = "../../lio", features = ["high"] }
+lio = { path = "../../lio" }

@@ -1,7 +1,7 @@
 //! `fs::read_to_string` reads a whole file, whatever its size: one that fits
 //! the first read, one exactly that size, and one the stat after the first
 //! read has to size.
-#![cfg(feature = "high")]
+#![cfg(feature = "backend_impls")]
 
 #[path = "common.rs"]
 mod common;
@@ -73,14 +73,40 @@ fn read_to_string_reads_a_fifo_on_the_polling_backend() {
 }
 
 #[cfg(unix)]
+fn create_fifo(path: &std::path::Path) {
+  #[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    all(target_os = "android", target_pointer_width = "32"),
+  ))]
+  type ModeT = u16;
+  #[cfg(not(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    all(target_os = "android", target_pointer_width = "32"),
+  )))]
+  type ModeT = u32;
+
+  unsafe extern "C" {
+    fn mkfifo(path: *const std::ffi::c_char, mode: ModeT) -> std::ffi::c_int;
+  }
+
+  let c_path =
+    std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+  // SAFETY: `c_path` is a valid NUL-terminated path for `mkfifo(3)`.
+  let rc = unsafe { mkfifo(c_path.as_ptr(), 0o600) };
+  assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+}
+
+#[cfg(unix)]
 fn read_fifo(mut lio: Lio, backend: &str) {
   use std::io::Write;
 
   let path = temp_path(&format!("read_to_string_fifo_{backend}"));
-  let c_path = common::path_to_cstring(&path);
-  // SAFETY: `c_path` is a NUL-terminated path.
-  assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
-  // More than the first read, so the stat, which says 0, is made too.
+  std::fs::remove_file(&path).ok();
+  create_fifo(&path);
   let expected = text(FIRST_READ * 3 + 7);
   let writer = {
     let (path, expected) = (path.clone(), expected.clone());

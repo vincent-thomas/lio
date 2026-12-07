@@ -7,6 +7,9 @@ license = "MIT"
 repository = "https://github.com/vincent-thomas/lio"
 
 [dependencies]
-lio = { path = "../lio", features = ["high"] }
+lio = { path = "../lio", default-features = false, features = ["std"] }
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 resolv-conf = "0.7.6"
+
+[dev-dependencies]
+lio = { path = "../lio" }

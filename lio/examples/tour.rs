@@ -1,6 +1,6 @@
 //! A tour of lio's public API, one section per idea.
 //!
-//! Run it with `cargo run -p lio --example tour --features high`.
+//! Run it with `cargo run -p lio --example tour`.
 //!
 //! 1. The driver: [`Lio`], and installing it for the thread.
 //! 2. Four ways to get a result: a callback, a channel, your own channel,

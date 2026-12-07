@@ -1,10 +1,31 @@
 use super::common::{
-  SocketKind, as_tcp_stream, local_channel, poll_until_local_recv, raw_id,
-  socket_kind,
+  as_tcp_stream, local_channel, poll_local, poll_until_local_recv, raw_id,
+  temp_path,
 };
 use lio::{Handle, Lio, LioOsExt, api};
+use std::io::Read as _;
+use std::net::{SocketAddr, TcpListener};
 
 type SocketResult = lio::Result<Handle>;
+
+fn assert_stream_socket(
+  lio: &mut Lio,
+  sock: &Handle,
+  addr: impl Into<api::NetAddr>,
+) {
+  let bind_rx = api::bind(sock, addr).with_lio(lio).send_local();
+  poll_local(lio, &bind_rx).expect("stream socket bind failed");
+  let listen_rx = api::listen(sock, 1).with_lio(lio).send_local();
+  poll_local(lio, &listen_rx).expect("stream socket listen failed");
+}
+
+fn assert_dgram_socket(lio: &mut Lio, sock: &Handle) {
+  let listen_rx = api::listen(sock, 1).with_lio(lio).send_local();
+  assert!(
+    poll_local(lio, &listen_rx).is_err(),
+    "datagram socket must reject listen"
+  );
+}
 
 #[test]
 fn test_socket_simple() {
@@ -24,7 +45,8 @@ fn test_socket_simple() {
   let sock = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create TCP IPv4 socket");
 
-  assert_eq!(socket_kind(&sock), SocketKind::Stream);
+  let v4_any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+  assert_stream_socket(&mut lio, &sock, v4_any);
 
   assert!(sock.will_close());
 
@@ -50,7 +72,8 @@ fn test_socket_tcp_ipv4() {
     .expect("Failed to create TCP IPv4 socket");
   let _ = raw_id(&sock);
 
-  assert_eq!(socket_kind(&sock), SocketKind::Stream);
+  let v4_any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+  assert_stream_socket(&mut lio, &sock, v4_any);
 }
 
 #[test]
@@ -72,7 +95,8 @@ fn test_socket_tcp_ipv6() {
     .expect("Failed to create TCP IPv6 socket");
   let _ = raw_id(&sock);
 
-  assert_eq!(socket_kind(&sock), SocketKind::Stream);
+  let v6_any: SocketAddr = "[::1]:0".parse().unwrap();
+  assert_stream_socket(&mut lio, &sock, v6_any);
 }
 
 #[test]
@@ -94,7 +118,7 @@ fn test_socket_udp_ipv4() {
     .expect("Failed to create UDP IPv4 socket");
   let _ = raw_id(&sock);
 
-  assert_eq!(socket_kind(&sock), SocketKind::Datagram);
+  assert_dgram_socket(&mut lio, &sock);
 }
 
 #[test]
@@ -116,7 +140,7 @@ fn test_socket_udp_ipv6() {
     .expect("Failed to create UDP IPv6 socket");
   let _ = raw_id(&sock);
 
-  assert_eq!(socket_kind(&sock), SocketKind::Datagram);
+  assert_dgram_socket(&mut lio, &sock);
 }
 
 #[test]
@@ -157,7 +181,11 @@ fn test_socket_unix_stream() {
   let socket = sock_recv.try_recv().unwrap().unwrap();
   let _ = raw_id(&socket);
 
-  assert_eq!(socket_kind(&socket), SocketKind::Stream);
+  let path = temp_path("us");
+  std::fs::remove_file(&path).ok();
+  let addr = api::NetAddr::unix(path.as_os_str().as_encoded_bytes()).unwrap();
+  assert_stream_socket(&mut lio, &socket, addr);
+  std::fs::remove_file(&path).ok();
 }
 
 // Windows has no AF_UNIX datagram sockets.
@@ -179,7 +207,7 @@ fn test_socket_unix_dgram() {
   let sock = sock_recv.try_recv().unwrap().unwrap();
   let _ = raw_id(&sock);
 
-  assert_eq!(socket_kind(&sock), SocketKind::Datagram);
+  assert_dgram_socket(&mut lio, &sock);
 }
 
 #[test]
@@ -327,15 +355,17 @@ fn test_socket_nonblocking() {
   let sock = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create socket");
 
-  // Set non-blocking mode
-  as_tcp_stream(&sock)
-    .set_nonblocking(true)
-    .expect("Failed to set non-blocking mode");
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let connect_rx = api::connect(&sock, listener.local_addr().unwrap())
+    .with_lio(&lio)
+    .send_local();
+  poll_local(&mut lio, &connect_rx).expect("connect failed");
+  let (_peer, _) = listener.accept().unwrap();
 
-  #[cfg(unix)]
-  {
-    // SAFETY: `sock` is a live descriptor for the duration of the call.
-    let flags = unsafe { libc::fcntl(raw_id(&sock) as i32, libc::F_GETFL, 0) };
-    assert!(flags & libc::O_NONBLOCK != 0);
-  }
+  let mut stream = as_tcp_stream(&sock);
+  stream.set_nonblocking(true).expect("Failed to set non-blocking mode");
+  assert_eq!(
+    stream.read(&mut [0u8; 1]).unwrap_err().kind(),
+    std::io::ErrorKind::WouldBlock
+  );
 }

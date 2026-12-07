@@ -10,7 +10,7 @@ description = "A WASI 0.3 host for wasmtime whose I/O runs on lio"
 [workspace]
 
 [dependencies]
-lio = { path = "../lio", features = ["high"] }
+lio = { path = "../lio" }
 lio-dns = { path = "../lio-dns" }
 wasmtime = { version = "=51.0.0", default-features = false, features = [
   "std",

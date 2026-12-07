@@ -107,8 +107,8 @@ assert_eq!(rx.recv().unwrap(), 42);
 |---|---|---|
 | [`api`] | Syscall-shaped leaf operations (`read_at`, `write_at`, `openat`, `send`, `recv`, `local_addr`, `sleep`, …) and [`api::ops`] models | Core |
 | [`io`] | Multi-step byte-stream helpers (`read_exact`, `write_all`, `copy`) | Core |
-| [`fs`] | [`fs::File`], [`fs::OpenOptions`], [`fs::ReadDir`], `read_to_string` ([`fs::AllocString`]), `write`, `remove_dir_all` | `high` (always present in `lio-core`) |
-| [`net`] | [`net::Socket`], [`net::TcpListener`], [`net::TcpStream`], [`net::UdpSocket`], [`net::UnixStream`] | `high` (always present in `lio-core`) |
+| [`fs`] | [`fs::File`], [`fs::OpenOptions`], [`fs::ReadDir`], `read_to_string` ([`fs::AllocString`]), `write`, `remove_dir_all` | always |
+| [`net`] | [`net::Socket`], [`net::TcpListener`], [`net::TcpStream`], [`net::UdpSocket`], [`net::UnixStream`] | always |
 | [`sync`] | [`sync::join`], [`sync::select`], [`sync::Group`], [`sync::batch`] | Core |
 | [`chain`] | [`chain::chain`], [`chain::ChainBuilder`], linked SQEs & sequential fallback | Core |
 | [`buf`] | [`IoBuf`], [`IoBufMut`], [`buf::IoBytes`], [`buf::Slice`], [`buf::SliceMut`], [`buf::RecvBuf`] | Core |

@@ -2893,14 +2893,12 @@ mod smoke_tests {
   use std::os::fd::AsRawFd;
 
   macro_rules! smoke_test {
-    ($name:ident, $op:expr) => {
-      pastey::paste! {
-        #[test]
-        fn [<smoke_ $name:snake>]() {
-          let mut ring = crate::LioUring::new(2).unwrap();
-          let op = $op;
-          unsafe { ring.push(op.build(), 0x1234) }.unwrap();
-        }
+    ($fn_name:ident, $op:expr) => {
+      #[test]
+      fn $fn_name() {
+        let mut ring = crate::LioUring::new(2).unwrap();
+        let op = $op;
+        unsafe { ring.push(op.build(), 0x1234) }.unwrap();
       }
     };
   }
@@ -3077,47 +3075,47 @@ mod smoke_tests {
     println!("ftruncate result: {}", completion.result());
   }
 
-  smoke_test!(PollRemove, PollRemove::new(0x5678));
-  smoke_test!(TimeoutRemove, TimeoutRemove::new(0x5678));
-  smoke_test!(RecvMsg, RecvMsg::new(0, core::ptr::null_mut()));
-  smoke_test!(SendMsg, SendMsg::new(1, core::ptr::null()));
-  smoke_test!(Madvise, Madvise::new(core::ptr::null_mut(), 0, 0));
-  smoke_test!(Splice, Splice::new(0, -1, 1, -1, 0));
-  smoke_test!(Tee, Tee::new(0, 1, 0));
-  smoke_test!(Shutdown, Shutdown::new(0, 0));
+  smoke_test!(smoke_poll_remove, PollRemove::new(0x5678));
+  smoke_test!(smoke_timeout_remove, TimeoutRemove::new(0x5678));
+  smoke_test!(smoke_recv_msg, RecvMsg::new(0, core::ptr::null_mut()));
+  smoke_test!(smoke_send_msg, SendMsg::new(1, core::ptr::null()));
+  smoke_test!(smoke_madvise, Madvise::new(core::ptr::null_mut(), 0, 0));
+  smoke_test!(smoke_splice, Splice::new(0, -1, 1, -1, 0));
+  smoke_test!(smoke_tee, Tee::new(0, 1, 0));
+  smoke_test!(smoke_shutdown, Shutdown::new(0, 0));
   smoke_test!(
-    RenameAt,
+    smoke_rename_at,
     RenameAt::new(-100, core::ptr::null(), -100, core::ptr::null())
   );
-  smoke_test!(UnlinkAt, UnlinkAt::new(-100, core::ptr::null()));
-  smoke_test!(MkDirAt, MkDirAt::new(-100, core::ptr::null()));
+  smoke_test!(smoke_unlink_at, UnlinkAt::new(-100, core::ptr::null()));
+  smoke_test!(smoke_mk_dir_at, MkDirAt::new(-100, core::ptr::null()));
   smoke_test!(
-    SymlinkAt,
+    smoke_symlink_at,
     SymlinkAt::new(-100, core::ptr::null(), core::ptr::null())
   );
   smoke_test!(
-    LinkAt,
+    smoke_link_at,
     LinkAt::new(-100, core::ptr::null(), -100, core::ptr::null())
   );
   smoke_test!(
-    Statx,
+    smoke_statx,
     Statx::new(-100, core::ptr::null(), core::ptr::null_mut())
   );
   smoke_test!(
-    FGetXattr,
+    smoke_f_get_xattr,
     FGetXattr::new(0, core::ptr::null(), core::ptr::null_mut(), 0)
   );
   smoke_test!(
-    FSetXattr,
+    smoke_f_set_xattr,
     FSetXattr::new(0, core::ptr::null(), core::ptr::null(), 0)
   );
-  smoke_test!(Socket, Socket::new(2, 1, 0));
-  smoke_test!(RecvMulti, RecvMulti::new(0, 0));
-  smoke_test!(AcceptMulti, AcceptMulti::new(0));
-  smoke_test!(FilesUpdate, FilesUpdate::new(core::ptr::null(), 0));
-  smoke_test!(WaitId, WaitId::new(0, 0, 0));
+  smoke_test!(smoke_socket, Socket::new(2, 1, 0));
+  smoke_test!(smoke_recv_multi, RecvMulti::new(0, 0));
+  smoke_test!(smoke_accept_multi, AcceptMulti::new(0));
+  smoke_test!(smoke_files_update, FilesUpdate::new(core::ptr::null(), 0));
+  smoke_test!(smoke_wait_id, WaitId::new(0, 0, 0));
   smoke_test!(
-    GetXattr,
+    smoke_get_xattr,
     GetXattr::new(
       core::ptr::null(),
       core::ptr::null_mut(),
@@ -3126,21 +3124,21 @@ mod smoke_tests {
     )
   );
   smoke_test!(
-    SetXattr,
+    smoke_set_xattr,
     SetXattr::new(core::ptr::null(), core::ptr::null(), core::ptr::null(), 0)
   );
-  smoke_test!(SyncFileRange, SyncFileRange::new(0, 0));
+  smoke_test!(smoke_sync_file_range, SyncFileRange::new(0, 0));
   smoke_test!(
-    ProvideBuffers,
+    smoke_provide_buffers,
     ProvideBuffers::new(core::ptr::null_mut(), 0, 0, 0, 0)
   );
-  smoke_test!(RemoveBuffers, RemoveBuffers::new(0, 0));
-  smoke_test!(SendZc, SendZc::new(1, core::ptr::null(), 0));
-  smoke_test!(SendMsgZc, SendMsgZc::new(1, core::ptr::null()));
-  smoke_test!(LinkTimeout, LinkTimeout::new(core::ptr::null_mut()));
-  smoke_test!(Bind, Bind::new(0, core::ptr::null(), 0));
-  smoke_test!(Listen, Listen::new(0, 0));
-  smoke_test!(UringCmd16, UringCmd16::new(0, 0));
-  smoke_test!(FutexWait, FutexWait::new(core::ptr::null_mut(), 0, 0, 0));
-  smoke_test!(FutexWake, FutexWake::new(core::ptr::null_mut(), 0, 0, 0));
+  smoke_test!(smoke_remove_buffers, RemoveBuffers::new(0, 0));
+  smoke_test!(smoke_send_zc, SendZc::new(1, core::ptr::null(), 0));
+  smoke_test!(smoke_send_msg_zc, SendMsgZc::new(1, core::ptr::null()));
+  smoke_test!(smoke_link_timeout, LinkTimeout::new(core::ptr::null_mut()));
+  smoke_test!(smoke_bind, Bind::new(0, core::ptr::null(), 0));
+  smoke_test!(smoke_listen, Listen::new(0, 0));
+  smoke_test!(smoke_uring_cmd16, UringCmd16::new(0, 0));
+  smoke_test!(smoke_futex_wait, FutexWait::new(core::ptr::null_mut(), 0, 0, 0));
+  smoke_test!(smoke_futex_wake, FutexWake::new(core::ptr::null_mut(), 0, 0, 0));
 }

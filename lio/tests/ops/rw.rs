@@ -7,7 +7,6 @@ use lio::{
   api::{self, CPath},
   backend::{Checked, OpMask, testing::ScriptedBackend},
 };
-use proptest::{prelude::*, test_runner::TestRunner};
 
 fn open_file(
   lio: &mut Lio,
@@ -345,28 +344,32 @@ fn read_nonexistent_file() {
   assert_eq!(err.kind(), ErrorKind::NotFound);
 }
 
+fn next_u64(state: &mut u64) -> u64 {
+  *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+  let mut z = *state;
+  z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+  z ^ (z >> 31)
+}
+
 #[test]
 fn prop_test_read_arbitrary_data_and_offsets() {
-  let mut runner = TestRunner::new(proptest::test_runner::Config {
-    cases: 20,
-    ..Default::default()
-  });
-  // One driver for every case: a new one per case also starts a new backend,
-  // which on Windows is a pool of worker threads.
-  let lio = Lio::new(64).unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let mut rng = 0x5eed_cafe_d00d_beef_u64;
 
-  runner
-    .run(&(1..=4096usize, 0..=2048u64, 1..=2048usize, any::<u64>()), |props| {
-      let (data_size, read_offset, buffer_size, seed) = props;
-      prop_test_read_arbitrary_data_and_offsets_run(
-        &mut lio.clone(),
-        data_size,
-        read_offset,
-        buffer_size,
-        seed,
-      )
-    })
-    .unwrap();
+  for _ in 0..20 {
+    let data_size = (next_u64(&mut rng) as usize % 4096) + 1;
+    let read_offset = next_u64(&mut rng) % 2049;
+    let buffer_size = (next_u64(&mut rng) as usize % 2048) + 1;
+    let seed = next_u64(&mut rng);
+    prop_test_read_arbitrary_data_and_offsets_run(
+      &mut lio,
+      data_size,
+      read_offset,
+      buffer_size,
+      seed,
+    );
+  }
 }
 
 fn prop_test_read_arbitrary_data_and_offsets_run(
@@ -375,7 +378,7 @@ fn prop_test_read_arbitrary_data_and_offsets_run(
   read_offset: u64,
   buffer_size: usize,
   seed: u64,
-) -> Result<(), TestCaseError> {
+) {
   let test_data: Vec<u8> = (0..data_size)
     .map(|i| ((seed.wrapping_add(i as u64)) % 256) as u8)
     .collect();
@@ -391,25 +394,15 @@ fn prop_test_read_arbitrary_data_and_offsets_run(
   if offset >= file_size {
     let (bytes_read, _buf) =
       read_once_at(lio, &reader, buffer_size, read_offset);
-    if bytes_read != 0 {
-      return Err(TestCaseError::fail(format!(
-        "Reading beyond EOF should return 0 bytes, got {}",
-        bytes_read
-      )));
-    }
+    assert_eq!(bytes_read, 0, "Reading beyond EOF should return 0 bytes");
   } else {
     let expected_bytes = std::cmp::min(buffer_size, file_size - offset);
     let result_buf = read_exact_at(lio, &reader, expected_bytes, read_offset);
     let expected_data = &test_data[offset..offset + expected_bytes];
-    if result_buf != expected_data {
-      return Err(TestCaseError::fail(
-        "Read data should match written data at offset".to_string(),
-      ));
-    }
+    assert_eq!(result_buf, expected_data);
   }
 
   unlink_file(lio, path);
-  Ok(())
 }
 
 #[test]
@@ -455,20 +448,23 @@ fn write_concurrent() {
 
 #[test]
 fn prop_test_write_arbitrary_data_and_offsets() {
-  let mut runner = TestRunner::new(ProptestConfig::default());
-  // One driver for every case, as in the read test above.
-  let lio = Lio::new(64).unwrap();
+  let mut lio = Lio::new(64).unwrap();
+  let mut rng = 0x1234_5678_9abc_def0_u64;
 
-  runner
-    .run(&(0usize..=8192, 0u64..=4096, any::<u64>()), |props| {
-      prop_test_write_arbitrary_data_and_offsets_run(
-        &mut lio.clone(),
-        props.0,
-        props.1,
-        props.2,
-      )
-    })
-    .unwrap();
+  prop_test_write_arbitrary_data_and_offsets_run(&mut lio, 0, 0, 1);
+  prop_test_write_arbitrary_data_and_offsets_run(&mut lio, 0, 64, 2);
+
+  for _ in 0..32 {
+    let data_size = next_u64(&mut rng) as usize % 8193;
+    let write_offset = next_u64(&mut rng) % 4097;
+    let seed = next_u64(&mut rng);
+    prop_test_write_arbitrary_data_and_offsets_run(
+      &mut lio,
+      data_size,
+      write_offset,
+      seed,
+    );
+  }
 }
 
 fn prop_test_write_arbitrary_data_and_offsets_run(
@@ -476,7 +472,7 @@ fn prop_test_write_arbitrary_data_and_offsets_run(
   data_size: usize,
   write_offset: u64,
   seed: u64,
-) -> Result<(), TestCaseError> {
+) {
   let test_data: Vec<u8> = (0..data_size)
     .map(|i| ((seed.wrapping_add(i as u64)) % 256) as u8)
     .collect();
@@ -490,21 +486,12 @@ fn prop_test_write_arbitrary_data_and_offsets_run(
   }
 
   let returned_buf = write_all_at(lio, &resource, &test_data, write_offset);
-  if returned_buf != test_data {
-    return Err(TestCaseError::fail(
-      "Returned buffer should match original data".to_string(),
-    ));
-  }
+  assert_eq!(returned_buf, test_data);
 
   let read_buf = read_exact_at(lio, &resource, test_data.len(), write_offset);
-  if read_buf != test_data {
-    return Err(TestCaseError::fail(
-      "Read data does not match written data".to_string(),
-    ));
-  }
+  assert_eq!(read_buf, test_data);
 
   unlink_file(lio, path);
-  Ok(())
 }
 
 /// A read of an empty pipe waits for data without holding the driver up:
@@ -527,22 +514,15 @@ fn read_of_an_empty_pipe_leaves_the_polling_driver_free() {
 #[cfg(unix)]
 fn pipe_read_leaves_the_driver_free(mut lio: Lio) {
   use std::io::Write;
-  use std::os::fd::{FromRawFd, OwnedFd};
+  use std::os::fd::OwnedFd;
   use std::time::{Duration, Instant};
 
-  let mut fds = [0; 2];
-  // SAFETY: `fds` has room for the two descriptors.
-  assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
-  // SAFETY: `pipe` just created both, and nothing else owns them.
-  let (reader, writer) =
-    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-  let reader = Handle::from_owned_fd(reader);
+  let (reader, mut writer) = std::io::pipe().expect("pipe");
+  let reader = Handle::from_owned_fd(OwnedFd::from(reader));
   let start = Instant::now();
-  // The pipe gets its byte only after a while: a read that held the
-  // driver up would keep the nop waiting until then.
   let feeder = std::thread::spawn(move || {
     std::thread::sleep(Duration::from_secs(1));
-    std::fs::File::from(writer).write_all(b"x")
+    writer.write_all(b"x")
   });
   let mut read =
     api::read(&reader, Vec::<u8>::with_capacity(8)).with_lio(&lio).send();

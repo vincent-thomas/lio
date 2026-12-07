@@ -28,9 +28,7 @@ mod handle_os;
 mod io_ext;
 mod path;
 
-pub use lio_core::{api, buf, io, model, sync, time};
-#[cfg(feature = "high")]
-pub use lio_core::{fs, net};
+pub use lio_core::{api, buf, fs, io, model, net, sync, time};
 
 pub use driver::LioOsExt;
 #[cfg(feature = "std")]

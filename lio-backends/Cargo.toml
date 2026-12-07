@@ -27,13 +27,11 @@ lio-uring = { path = "../lio-uring", version = "0.3.1" }
 lio-wasi = { path = "../lio-wasi", version = "0.1.0" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_System_IO",
-  "Win32_System_Threading",
   "Win32_System_Console",
   "Win32_Storage_FileSystem",
   "Win32_Networking_WinSock",
-  "Win32_Security",
   "Win32_Media",
 ] }
