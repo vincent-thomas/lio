@@ -105,15 +105,76 @@ impl DeferredReturns {
 
 struct SharedDeferred {
   dirty: Cell<bool>,
+  active_polls: Cell<u32>,
   queues: RefCell<DeferredReturns>,
+  driver: RefCell<Option<WeakDriver>>,
 }
 
 impl SharedDeferred {
   fn new_in(alloc: AllocHandle) -> Self {
     Self {
       dirty: Cell::new(false),
+      active_polls: Cell::new(0),
       queues: RefCell::new(DeferredReturns::new_in(alloc)),
+      driver: RefCell::new(None),
     }
+  }
+
+  fn new_pair(
+    handle: &AllocHandle,
+  ) -> Result<(AllocRc<Self>, AllocRc<DriverLease>)> {
+    let oom = |_: AllocError| Error::new(ErrorKind::OutOfMemory);
+    let deferred =
+      AllocRc::try_new_in(Self::new_in(handle.clone()), handle.clone())
+        .map_err(oom)?;
+    let deferred_ptr = AllocRc::as_ptr(&deferred).cast_mut().cast::<()>();
+    let lease = AllocRc::try_new_in(
+      DriverLease::new(deferred_ptr, deferred_release_fixed),
+      handle.clone(),
+    )
+    .map_err(oom)?;
+    Ok((deferred, lease))
+  }
+}
+
+pub(crate) struct PollScope(AllocRc<SharedDeferred>);
+
+impl PollScope {
+  #[inline]
+  pub(crate) fn enter(driver: &AllocRc<RefCell<DriverInner>>) -> Self {
+    let deferred = driver.borrow().deferred.clone();
+    Self::enter_deferred(deferred)
+  }
+
+  #[inline]
+  fn enter_deferred(deferred: AllocRc<SharedDeferred>) -> Self {
+    deferred.active_polls.set(deferred.active_polls.get() + 1);
+    Self(deferred)
+  }
+}
+
+impl Drop for PollScope {
+  #[inline]
+  fn drop(&mut self) {
+    let cur = self.0.active_polls.get();
+    self.0.active_polls.set(cur - 1);
+  }
+}
+
+fn flush_deferred_close_now(shared: &SharedDeferred) {
+  let rc = shared.driver.borrow().as_ref().and_then(WeakDriver::upgrade);
+  let Some(rc) = rc else {
+    return;
+  };
+  let has_wakers = if let Ok(mut drv) = rc.try_borrow_mut() {
+    let _scope = PollScope::enter_deferred(drv.deferred.clone());
+    let _ = drv.flush_turn_batch();
+    !drv.tasks.pending_wakers.is_empty()
+  } else {
+    false
+  };
+  if has_wakers {
+    let _ = drain_pending_wakers(&rc);
   }
 }
 
@@ -121,11 +182,16 @@ unsafe fn deferred_release_fixed(ptr: *mut (), slot: FixedSlot, opened: bool) {
   // SAFETY: `ptr` points to a live `SharedDeferred` until detached.
   let shared = unsafe { &*(ptr as *const SharedDeferred) };
   shared.dirty.set(true);
-  let mut d = shared.queues.borrow_mut();
-  if opened {
-    d.fixed_closes.push(slot);
-  } else {
-    d.fixed_unused.push(slot);
+  {
+    let mut d = shared.queues.borrow_mut();
+    if opened {
+      d.fixed_closes.push(slot);
+    } else {
+      d.fixed_unused.push(slot);
+    }
+  }
+  if opened && shared.active_polls.get() == 0 {
+    flush_deferred_close_now(shared);
   }
 }
 
@@ -940,17 +1006,8 @@ impl Lio {
       try_vec_with_capacity_in(config.op_capacity, handle.clone())
         .map_err(oom)?;
     let fired_timers = Vec::new_in(handle.clone());
-    let deferred = AllocRc::try_new_in(
-      SharedDeferred::new_in(handle.clone()),
-      handle.clone(),
-    )
-    .map_err(oom)?;
-    let deferred_ptr = AllocRc::as_ptr(&deferred).cast_mut().cast::<()>();
-    let lease = AllocRc::try_new_in(
-      DriverLease::new(deferred_ptr, deferred_release_fixed),
-      handle.clone(),
-    )
-    .map_err(oom)?;
+    let (deferred, lease) = SharedDeferred::new_pair(&handle)?;
+    let deferred_bind = deferred.clone();
     let rc_alloc = handle.clone();
     let inner = AllocRc::try_new_in(
       RefCell::new(DriverInner {
@@ -974,6 +1031,8 @@ impl Lio {
       rc_alloc,
     )
     .map_err(oom)?;
+    *deferred_bind.driver.borrow_mut() =
+      Some(WeakDriver(AllocRc::downgrade(&inner)));
     Ok(Self { inner, _not_send: PhantomData })
   }
 
@@ -1081,6 +1140,7 @@ impl Lio {
   }
 
   fn drive(&self, timeout: Option<Duration>) -> Result<usize> {
+    let _poll_scope = PollScope::enter(&self.inner);
     let mut progressed = self.step_ready_and_wakers();
     progressed += self.flush_and_drain()?;
     if progressed > 0 {
