@@ -1,10 +1,10 @@
 use std::mem;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use crate::backend::impls::errno::from_os_code;
 use crate::backend::sys::{
   NetAddr, SockDomain, SockProto, SockType, is_supported_socket,
 };
+use crate::errno::from_os_code;
 use crate::error::Result;
 use crate::handle::OpTarget;
 
@@ -115,11 +115,6 @@ pub(crate) fn socket_addr_to_storage(addr: SocketAddr) -> (Storage, SockLen) {
     }
   };
   (storage, len as SockLen)
-}
-
-#[cfg(all(unix, feature = "unstable_ffi"))]
-pub(crate) fn std_socketaddr_into_libc(addr: SocketAddr) -> Storage {
-  socket_addr_to_storage(addr).0
 }
 
 pub(crate) fn net_addr_to_storage(addr: NetAddr) -> Result<(Storage, SockLen)> {
@@ -336,7 +331,7 @@ fn query_sock_name(
 
   #[cfg(unix)]
   {
-    let Ok(fd) = crate::backend::impls::native::target_fd(target) else {
+    let Ok(fd) = crate::native::target_fd(target) else {
       return Err(libc::ENOTSUP);
     };
     // SAFETY: `storage` and `len` are valid output storage for `getsockname`/`getpeername`.
@@ -348,14 +343,14 @@ fn query_sock_name(
       }
     };
     if rc != 0 {
-      return Err(crate::backend::impls::syscall::last_os_error_code());
+      return Err(crate::syscall::last_os_error_code());
     }
   }
   #[cfg(windows)]
   {
     use windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
     use windows_sys::Win32::Networking::WinSock as ws;
-    let Ok(h) = crate::backend::impls::native::target_handle(target) else {
+    let Ok(h) = crate::native::target_handle(target) else {
       return Err(ERROR_NOT_SUPPORTED as i32);
     };
     let s = h as ws::SOCKET;

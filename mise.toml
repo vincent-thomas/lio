@@ -53,7 +53,7 @@ description = "Reject debug_assert!. It is compiled out of release builds."
 run = "scripts/no-debug-assert.sh"
 
 [tasks.no-compound-assert]
-description = "Reject assert!(a && b) and assert!(a || b) in lio-core and lio. Split them (Tiger Style)."
+description = "Reject assert!(a && b) and assert!(a || b) in lio-core, lio-backends, and lio. Split them (Tiger Style)."
 run = "scripts/no-compound-assert.sh"
 
 [tasks.check-core]
@@ -107,12 +107,12 @@ run = "{% if os() == 'linux' %}cargo doc --no-deps --workspace --exclude lio-was
 run_windows = []
 
 [tasks.test-os]
-description = "Library, integration, and doctests for OS-coupled crates (lio, lio-test, lio-tls, lio-dns)."
+description = "Library, integration, and doctests for OS-coupled crates (lio-backends, lio, lio-test, lio-tls, lio-dns)."
 wait_for = ["clippy"]
 env = { RUSTFLAGS = "-Dwarnings" }
 run = [
-  "cargo test -p lio -p lio-tls -p lio-dns --features lio/high --tests",
-  "cargo test --doc -p lio -p lio-test -p lio-tls -p lio-dns{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}",
+  "cargo test -p lio-backends -p lio -p lio-tls -p lio-dns --features lio/high --tests",
+  "cargo test --doc -p lio-backends -p lio -p lio-test -p lio-tls -p lio-dns{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}",
 ]
 
 [tasks.os]
@@ -185,5 +185,5 @@ description = "Bump, tag, and push. Set BUMP to patch, minor, or major. Run test
 run = "scripts/release.sh"
 
 [tasks.publish]
-description = "Create the GitHub release and publish lio-core, lio-uring, then lio. Run release first."
+description = "Create the GitHub release and publish lio-core, lio-uring, lio-backends, then lio. Run release first."
 run = "scripts/publish.sh"

@@ -16,6 +16,12 @@ if [[ "${features_count}" != "0" ]]; then
   exit 1
 fi
 
+backends_features_count="$(jq '.packages[] | select(.name == "lio-backends") | .features | length' <<<"${meta}")"
+if [[ "${backends_features_count}" != "0" ]]; then
+  echo "lio-backends must have zero features (found ${backends_features_count})." >&2
+  exit 1
+fi
+
 src_files=()
 while IFS= read -r file; do
   src_files+=("${file}")

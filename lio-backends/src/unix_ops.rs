@@ -3,11 +3,6 @@ use std::io;
 use std::mem::{self, MaybeUninit};
 use std::os::fd::RawFd;
 
-use crate::backend::impls::native::{
-  file_mode, open_flags, target_fd, to_raw_fd,
-};
-use crate::backend::impls::syscall::neg_errno;
-use crate::backend::impls::unix_stat::file_stat_from_raw;
 use crate::backend::sys::{
   DirEntryRef, FileMode, FileStat, FileTimeUpdate, LinkKind, OpaqueDropFn,
   OpenFlags, PathOrFd, ReadDirBuf, ReadDirResult, ShutdownHow, UnlinkKind,
@@ -15,6 +10,9 @@ use crate::backend::sys::{
 };
 use crate::buf::{BufSlice, BufSliceMut};
 use crate::handle::{OpTarget, RawHandle};
+use crate::native::{file_mode, open_flags, target_fd, to_raw_fd};
+use crate::syscall::neg_errno;
+use crate::unix_stat::file_stat_from_raw;
 
 const _: () = {
   assert!(mem::size_of::<BufSlice<'_>>() == mem::size_of::<libc::iovec>());
@@ -240,7 +238,7 @@ pub(crate) fn getcwd(buf: &BufSliceMut<'_>) -> isize {
   // SAFETY: `buf` points to `buf.len()` writable bytes.
   let ptr = unsafe { libc::getcwd(buf.as_mut_ptr().cast(), buf.len()) };
   if ptr.is_null() {
-    -(crate::backend::impls::syscall::last_os_error_code() as isize)
+    -(crate::syscall::last_os_error_code() as isize)
   } else {
     // SAFETY: `getcwd` writes a NUL-terminated string into `buf` on success.
     let cstr = unsafe { CStr::from_ptr(ptr.cast_const()) };

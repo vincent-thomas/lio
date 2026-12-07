@@ -2,10 +2,8 @@
 mod unix_ext {
   use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
-  use crate::backend::impls::native::{
-    from_raw_fd_val, os_raw_close, to_raw_fd,
-  };
   use crate::handle::SharedHandle;
+  use lio_backends::raw::{from_raw_fd, os_raw_close, to_raw_fd};
   use lio_core::{AsHandle, Error, FromHandle, Handle, Result};
 
   pub trait HandleOsExt: AsHandle + FromHandle + Sized {
@@ -38,7 +36,7 @@ mod unix_ext {
       // SAFETY: caller transfers ownership of `fd`.
       let h = unsafe {
         Handle::from_raw_in(
-          from_raw_fd_val(fd),
+          from_raw_fd(fd),
           os_raw_close(),
           crate::alloc::global(),
         )
@@ -76,7 +74,7 @@ mod unix_ext {
   impl FromRawFd for SharedHandle {
     unsafe fn from_raw_fd(fd: RawFd) -> Self {
       // SAFETY: caller transfers ownership of `fd`.
-      unsafe { Self::from_raw(from_raw_fd_val(fd), os_raw_close()) }
+      unsafe { Self::from_raw(from_raw_fd(fd), os_raw_close()) }
     }
   }
 
@@ -98,10 +96,10 @@ mod windows_ext {
     OwnedSocket, RawHandle as WinRawHandle, RawSocket,
   };
 
-  use crate::backend::impls::native::{
-    from_raw_handle_val, os_raw_close, to_raw_handle,
-  };
   use crate::handle::SharedHandle;
+  use lio_backends::raw::{
+    from_raw_std_handle, os_raw_close, to_raw_std_handle,
+  };
   use lio_core::{AsHandle, Error, FromHandle, Handle, Result};
 
   pub trait HandleOsExt: AsHandle + FromHandle + Sized {
@@ -136,7 +134,7 @@ mod windows_ext {
       self
         .as_handle()
         .raw()
-        .map(|r| to_raw_handle(r).cast())
+        .map(to_raw_std_handle)
         .ok_or_else(Error::unsupported)
     }
 
@@ -145,7 +143,7 @@ mod windows_ext {
       // SAFETY: caller transfers ownership of `h`.
       let handle = unsafe {
         Handle::from_raw_in(
-          from_raw_handle_val(h.cast()),
+          from_raw_std_handle(h),
           os_raw_close(),
           crate::alloc::global(),
         )
@@ -158,7 +156,7 @@ mod windows_ext {
       // SAFETY: caller transfers ownership of `s`.
       let handle = unsafe {
         Handle::from_raw_in(
-          from_raw_handle_val(s as usize as _),
+          from_raw_std_handle(s as usize as WinRawHandle),
           os_raw_close(),
           crate::alloc::global(),
         )
@@ -202,7 +200,7 @@ mod windows_ext {
   impl FromRawHandle for SharedHandle {
     unsafe fn from_raw_handle(h: WinRawHandle) -> Self {
       // SAFETY: caller transfers ownership of `h`.
-      unsafe { Self::from_raw(from_raw_handle_val(h.cast()), os_raw_close()) }
+      unsafe { Self::from_raw(from_raw_std_handle(h), os_raw_close()) }
     }
   }
 
@@ -210,7 +208,10 @@ mod windows_ext {
     unsafe fn from_raw_socket(s: RawSocket) -> Self {
       // SAFETY: caller transfers ownership of `s`.
       unsafe {
-        Self::from_raw(from_raw_handle_val(s as usize as _), os_raw_close())
+        Self::from_raw(
+          from_raw_std_handle(s as usize as WinRawHandle),
+          os_raw_close(),
+        )
       }
     }
   }

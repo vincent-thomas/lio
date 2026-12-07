@@ -1,9 +1,9 @@
-#[cfg(unix)]
-use crate::backend::impls::errno::from_os_code;
 #[cfg(target_os = "linux")]
 use crate::backend::sys::WriteFlags;
 #[cfg(unix)]
 use crate::backend::sys::{FileMode, OpenFlags, RecvFlags, SendFlags};
+#[cfg(unix)]
+use crate::errno::from_os_code;
 #[cfg(any(unix, windows))]
 use crate::error::{Error, Result};
 #[cfg(any(unix, windows))]
@@ -16,7 +16,7 @@ pub(crate) const WINDOWS_CWD: windows_sys::Win32::Foundation::HANDLE =
 
 #[cfg(any(unix, target_os = "wasi"))]
 #[inline]
-pub(crate) fn to_raw_fd(raw: RawHandle) -> std::os::fd::RawFd {
+pub fn to_raw_fd(raw: RawHandle) -> std::os::fd::RawFd {
   match raw {
     RawHandle::CWD => libc::AT_FDCWD,
     RawHandle::INVALID => -1,
@@ -37,6 +37,12 @@ fn next_fd_tag() -> u64 {
       return u64::from(t);
     }
   }
+}
+
+#[cfg(any(unix, target_os = "wasi"))]
+#[inline]
+pub fn from_raw_fd(fd: std::os::fd::RawFd) -> RawHandle {
+  from_raw_fd_val(fd)
 }
 
 #[cfg(any(unix, target_os = "wasi"))]
@@ -101,6 +107,20 @@ pub(crate) fn from_raw_handle_val(
 
 #[cfg(windows)]
 #[inline]
+pub fn to_raw_std_handle(raw: RawHandle) -> std::os::windows::io::RawHandle {
+  to_raw_handle(raw).cast()
+}
+
+#[cfg(windows)]
+#[inline]
+pub fn from_raw_std_handle(
+  handle: std::os::windows::io::RawHandle,
+) -> RawHandle {
+  from_raw_handle_val(handle.cast())
+}
+
+#[cfg(windows)]
+#[inline]
 pub(crate) fn target_handle(
   target: OpTarget,
 ) -> Result<windows_sys::Win32::Foundation::HANDLE> {
@@ -138,7 +158,7 @@ pub(crate) unsafe fn close_os_handle(raw: RawHandle) {
 }
 
 #[inline]
-pub(crate) const fn os_raw_close() -> RawCloseFn {
+pub const fn os_raw_close() -> RawCloseFn {
   // SAFETY: `close_os_handle` releases owned native OS descriptors/handles once.
   unsafe { RawCloseFn::new(close_os_handle) }
 }

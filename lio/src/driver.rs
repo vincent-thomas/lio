@@ -67,7 +67,7 @@ impl LioOsExt for Lio {
     config: LioConfig,
     alloc: A,
   ) -> Result<Self> {
-    crate::backend::impls::new_default_driver(config, alloc)
+    lio_backends::new_default_driver(config, alloc)
   }
 
   #[inline]

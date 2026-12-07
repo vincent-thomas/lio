@@ -10,7 +10,8 @@ are consumed, and which backend is used underneath.
 This repository contains:
 
 - `lio-core`: the zero-dependency, OS-independent `#![no_std]` bookkeeping and state-machine core
-- `lio`: the main cross-platform I/O crate (`std` and OS backends over `lio-core`)
+- `lio-backends`: platform `IoBackend` implementations (`IoUring`, `Poller`, `Iocp`, `Wasi`) over `lio-core`
+- `lio`: the main cross-platform I/O crate (`std` extensions, C FFI, and re-exported `lio-backends` over `lio-core`)
 - `lio-uring`: the Linux `io_uring` backend crate
 
 The project is still evolving, but the direction is stable: stay low-level,

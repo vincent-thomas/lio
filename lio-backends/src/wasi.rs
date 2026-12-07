@@ -27,10 +27,6 @@ use lio_wasi::{
 
 use crate::alloc::AllocHandle;
 use crate::backend::IoBackend;
-use crate::backend::impls::errno::{
-  decode_raw_result, from_os_code, monotonic_now,
-};
-use crate::backend::impls::native::{from_raw_fd_val, os_raw_close, to_raw_fd};
 use crate::backend::sys::{
   Caps, Completions, Cqe, CqeFlags, DirEntryRef, FileStat, FileTime,
   FileTimeUpdate, FileType, Link, LinkKind, NetAddr, OpId, OpenFlags, PathOrFd,
@@ -38,10 +34,12 @@ use crate::backend::sys::{
   SockProto, SockType, Submission, SysOp, UnlinkKind, WriteFlags,
   is_supported_socket, is_valid_file_offset, is_valid_file_time,
 };
+use crate::errno::{decode_raw_result, from_os_code, monotonic_now};
 use crate::error::{Error, Result};
 #[cfg(test)]
 use crate::handle::Handle;
 use crate::handle::{OpTarget, RawCloseFn, RawHandle};
+use crate::native::{from_raw_fd_val, os_raw_close, to_raw_fd};
 use crate::time::Instant;
 
 const TIMER: u64 = u64::MAX;

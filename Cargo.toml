@@ -1,6 +1,6 @@
 [workspace]
-members = ["lio-core", "lio", "examples/wasi", "lio-uring", "lio-wasi", "lio-test", "lio-tls", "lio-dns"]
-default-members = ["lio-core", "lio"]
+members = ["lio-core", "lio-backends", "lio", "examples/wasi", "lio-uring", "lio-wasi", "lio-test", "lio-tls", "lio-dns"]
+default-members = ["lio-core", "lio-backends", "lio"]
 resolver = "3"
 
 [workspace.dependencies]

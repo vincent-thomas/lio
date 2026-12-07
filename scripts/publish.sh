@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Create the GitHub release and publish lio-core, lio-uring, then lio.
+# Create the GitHub release and publish lio-core, lio-uring, lio-backends, then lio.
 # Run `mise run release` first. The version is already committed.
 # This task is the only one that should see the publish tokens.
 
@@ -14,5 +14,7 @@ gh release create "v${version}" --generate-notes
 
 cargo publish -p lio-core
 cargo publish -p lio-uring
+sleep 30
+cargo publish -p lio-backends
 sleep 30
 cargo publish -p lio

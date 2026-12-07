@@ -1,7 +1,6 @@
 #![allow(clippy::unnecessary_safety_comment)]
 
 use super::{Interest, Poller, ReadinessPoll};
-use crate::HandleOsExt;
 use crate::backend::sys::{
   Completions, Cqe, OpId, RecvFlags, Submission, SysOp,
 };
@@ -10,21 +9,27 @@ use crate::buf::BufSliceMut;
 use crate::error::ErrorKind;
 use crate::handle::Handle;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 fn pair(nonblocking: bool) -> (Handle, UnixStream) {
   let (socket, peer) = UnixStream::pair().unwrap();
   socket.set_nonblocking(nonblocking).unwrap();
-  // SAFETY: `socket.into_raw_fd()` transfers ownership to `OwnedFd`.
-  let owned = unsafe { OwnedFd::from_raw_fd(socket.into_raw_fd()) };
-  (Handle::from_owned_fd(owned), peer)
+  // SAFETY: `socket.into_raw_fd()` transfers ownership to `Handle`.
+  let handle = unsafe {
+    Handle::from_raw_in(
+      crate::native::from_raw_fd(socket.into_raw_fd()),
+      crate::native::os_raw_close(),
+      crate::test_alloc(),
+    )
+  };
+  (handle, peer)
 }
 
 fn checked_poller() -> Checked<Poller> {
   let mut io = Checked::new(Poller::new());
-  io.init(16, crate::alloc::global()).unwrap();
+  io.init(16, crate::test_alloc()).unwrap();
   io
 }
 
@@ -34,7 +39,7 @@ fn ready_receive_completes_in_submit_without_parking() {
   peer.write_all(b"hello").unwrap();
   let mut io = checked_poller();
   let mut data = [0u8; 5];
-  let mut out = alloc_crate::vec::Vec::new_in(crate::alloc::global());
+  let mut out = alloc_crate::vec::Vec::new_in(crate::test_alloc());
   {
     let mut slices = [BufSliceMut::from_slice(&mut data)];
     let batch = [Submission::new(
@@ -59,7 +64,7 @@ fn parked_receive_wakes_on_readiness_and_cancel_clears_waiter() {
   let mut io = checked_poller();
   let mut data_a = [0u8; 5];
   let mut data_b = [0u8; 5];
-  let mut out = alloc_crate::vec::Vec::new_in(crate::alloc::global());
+  let mut out = alloc_crate::vec::Vec::new_in(crate::test_alloc());
   {
     let mut s1 = [BufSliceMut::from_slice(&mut data_a)];
     let mut s2 = [BufSliceMut::from_slice(&mut data_b)];
@@ -108,12 +113,10 @@ fn reused_fd_number_registers_under_fresh_owner_key() {
   let kept = sock1.try_clone().unwrap();
   let fd = sock1.as_raw_fd();
   // SAFETY: `sock1` owns `fd` for the duration of this test.
-  let first = unsafe {
-    Handle::borrow_raw(crate::backend::impls::native::from_raw_fd_val(fd))
-  };
+  let first = unsafe { Handle::borrow_raw(crate::native::from_raw_fd_val(fd)) };
   let mut io = checked_poller();
   let mut buf1 = [0u8; 5];
-  let mut out = alloc_crate::vec::Vec::new_in(crate::alloc::global());
+  let mut out = alloc_crate::vec::Vec::new_in(crate::test_alloc());
   {
     let mut s1 = [BufSliceMut::from_slice(&mut buf1)];
     io.submit(
@@ -143,9 +146,8 @@ fn reused_fd_number_registers_under_fresh_owner_key() {
   syscall!(dup2(sock_new.as_raw_fd(), fd)).unwrap();
   drop(sock_new);
   // SAFETY: `fd` now refers to the duplicated socket and remains owned by `sock1`.
-  let second = unsafe {
-    Handle::borrow_raw(crate::backend::impls::native::from_raw_fd_val(fd))
-  };
+  let second =
+    unsafe { Handle::borrow_raw(crate::native::from_raw_fd_val(fd)) };
   let mut buf2 = [0u8; 5];
   {
     let mut s2 = [BufSliceMut::from_slice(&mut buf2)];
@@ -1077,7 +1079,7 @@ macro_rules! test_readiness_poll_contract {
     $(
       #[test]
       fn $name() {
-        $crate::backend::impls::pollingv2::tests::$name($poller)
+        $crate::pollingv2::tests::$name($poller)
           .expect(stringify!($name));
       }
     )*

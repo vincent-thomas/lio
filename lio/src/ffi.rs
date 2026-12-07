@@ -64,12 +64,11 @@ use crate::{
     self, CPath, FileStat, FileType, ReadDirBuf, ShutdownHow, SockDomain,
     SockProto, SockType,
   },
-  backend::{
-    impls::{native::from_raw_fd_val, sockaddr::std_socketaddr_into_libc},
-    sys::is_valid_file_offset,
-  },
+  backend::sys::is_valid_file_offset,
   buf::{IoBytes, IoBytesMut},
 };
+#[cfg(unix)]
+use lio_backends::raw::from_raw_fd;
 
 #[cfg(unix)]
 use std::os::fd::RawFd;
@@ -126,7 +125,7 @@ unsafe fn fd_to_borrowed_resource(fd: libc::intptr_t) -> Handle {
     Handle::cwd()
   } else {
     // SAFETY: caller guarantees `fd` outlives the borrowed `Handle`.
-    unsafe { Handle::borrow_raw(from_raw_fd_val(fd as RawFd)) }
+    unsafe { Handle::borrow_raw(from_raw_fd(fd as RawFd)) }
   }
 }
 
@@ -431,6 +430,62 @@ fn sockaddr_to_socketaddr(
     }
     _ => None,
   }
+}
+
+#[cfg(unix)]
+fn std_socketaddr_into_libc(addr: SocketAddr) -> libc::sockaddr_storage {
+  // SAFETY: `sockaddr_storage` is plain old data; all-zero is valid.
+  let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+  match addr {
+    SocketAddr::V4(v4) => {
+      // SAFETY: `sockaddr_in` is plain old data; all-zero is valid.
+      let mut out: libc::sockaddr_in = unsafe { mem::zeroed() };
+      #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+      ))]
+      {
+        out.sin_len = mem::size_of::<libc::sockaddr_in>() as u8;
+      }
+      out.sin_family = libc::AF_INET as _;
+      out.sin_port = v4.port().to_be();
+      out.sin_addr =
+        libc::in_addr { s_addr: u32::from_ne_bytes(v4.ip().octets()) };
+      // SAFETY: `sockaddr_storage` is large and aligned enough for `sockaddr_in`.
+      unsafe { (&raw mut storage).cast::<libc::sockaddr_in>().write(out) };
+    }
+    SocketAddr::V6(v6) => {
+      // SAFETY: `sockaddr_in6` is plain old data; all-zero is valid.
+      let mut out: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+      #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+      ))]
+      {
+        out.sin6_len = mem::size_of::<libc::sockaddr_in6>() as u8;
+      }
+      out.sin6_family = libc::AF_INET6 as _;
+      out.sin6_port = v6.port().to_be();
+      out.sin6_flowinfo = v6.flowinfo();
+      out.sin6_addr = libc::in6_addr { s6_addr: v6.ip().octets() };
+      out.sin6_scope_id = v6.scope_id();
+      // SAFETY: `sockaddr_storage` is large and aligned enough for `sockaddr_in6`.
+      unsafe { (&raw mut storage).cast::<libc::sockaddr_in6>().write(out) };
+    }
+  }
+  storage
 }
 
 // ─── Lifecycle ───────────────────────────────────────────────────────────────

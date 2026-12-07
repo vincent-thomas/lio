@@ -4,9 +4,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 use std::{io, ptr};
 
-use crate::backend::impls::pollingv2::ReadinessPoll;
-use crate::backend::impls::pollingv2::fd_map::FdMap;
-use crate::backend::impls::pollingv2::interest::Interest;
+use crate::pollingv2::ReadinessPoll;
+use crate::pollingv2::fd_map::FdMap;
+use crate::pollingv2::interest::Interest;
 
 /// Helper to create a kevent struct that works across BSD variants.
 /// FreeBSD has an extra `ext` field that macOS/iOS don't have.

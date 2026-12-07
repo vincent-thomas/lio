@@ -1,0 +1,39 @@
+[package]
+name = "lio-backends"
+version = "0.4.1"
+edition = "2024"
+description = "Platform IoBackend implementations (io_uring, epoll/kqueue Poller, IOCP, WASI 0.3) for lio-core"
+license = "MIT"
+repository = "https://github.com/vincent-thomas/lio"
+documentation = "https://docs.rs/lio-backends"
+keywords = ["async", "io", "io-uring", "kqueue", "iocp"]
+categories = ["asynchronous", "os"]
+authors = ["Vincent Thomas <vincent@v-thomas.com>"]
+readme = "../README.md"
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+lio-core = { path = "../lio-core", version = "0.4.1" }
+
+[target.'cfg(any(unix, target_os = "wasi"))'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lio-uring = { path = "../lio-uring", version = "0.3.1" }
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+lio-wasi = { path = "../lio-wasi", version = "0.1.0" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_IO",
+  "Win32_System_Threading",
+  "Win32_System_Console",
+  "Win32_Storage_FileSystem",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Media",
+] }
