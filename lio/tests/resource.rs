@@ -1,6 +1,7 @@
 mod common;
 
 use common::{file_resource, temp_path};
+use lio::HandleSharedExt;
 
 #[test]
 fn will_close() {

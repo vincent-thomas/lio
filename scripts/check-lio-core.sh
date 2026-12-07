@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+meta="$(cargo metadata --no-deps --format-version 1)"
+
+deps_count="$(jq '[.packages[] | select(.name == "lio-core") | .dependencies[] | select(.kind == null or .kind == "build")] | length' <<<"${meta}")"
+if [[ "${deps_count}" != "0" ]]; then
+  echo "lio-core must have zero dependencies (found ${deps_count})." >&2
+  exit 1
+fi
+
+features_count="$(jq '.packages[] | select(.name == "lio-core") | .features | length' <<<"${meta}")"
+if [[ "${features_count}" != "0" ]]; then
+  echo "lio-core must have zero features (found ${features_count})." >&2
+  exit 1
+fi
+
+src_files=()
+while IFS= read -r file; do
+  src_files+=("${file}")
+done < <(find lio-core/src -name '*.rs' ! -name 'tests.rs' | sort)
+
+forbidden_hits="$(perl -0777 -ne '
+  my $s = $_;
+  $s =~ s{//[^\n]*}{}g;
+  $s =~ s{/\*.*?\*/}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
+  $s =~ s{"(?:\\.|[^"\\])*"}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
+
+  my $out = "";
+  my $i = 0;
+  my $n = length($s);
+  while ($i < $n) {
+    if (substr($s, $i) =~ /\A#\[\s*cfg\s*\(\s*test\s*\)\s*\]/) {
+      my $len = length($&);
+      my $chunk = substr($s, $i, $len);
+      $chunk =~ s/[^\n]/ /g;
+      $out .= $chunk;
+      $i += $len;
+      my $brace = 0;
+      my $bracket = 0;
+      my $saw_brace = 0;
+      while ($i < $n) {
+        my $cc = substr($s, $i, 1);
+        $out .= ($cc eq "\n" ? "\n" : " ");
+        $i++;
+        if ($cc eq "(" || $cc eq "[") { $bracket++; }
+        elsif ($cc eq ")" || $cc eq "]") { $bracket-- if $bracket > 0; }
+        elsif ($cc eq "{") { $brace++; $saw_brace = 1; }
+        elsif ($cc eq "}") {
+          $brace--;
+          last if $saw_brace && $brace == 0 && $bracket == 0;
+        } elsif ($cc eq ";" && !$saw_brace && $brace == 0 && $bracket == 0) {
+          last;
+        }
+      }
+    } else {
+      $out .= substr($s, $i, 1);
+      $i++;
+    }
+  }
+
+  my $line_no = 1;
+  for my $line (split /\n/, $out, -1) {
+    if ($line =~ /\b(std|libc|windows_sys)\b|cfg\s*\([^)]*\b(unix|windows|target_os|target_family)\b|sync::atomic|\bGlobal\b/) {
+      print "$ARGV:$line_no: $&\n";
+    }
+    $line_no++;
+  }
+' "${src_files[@]}")"
+
+if [[ -n "${forbidden_hits}" ]]; then
+  echo "Forbidden OS/std/atomic/Global item in lio-core:" >&2
+  echo "${forbidden_hits}" >&2
+  exit 1
+fi
+
+nm_undef() {
+  if nm --no-llvm-bc -u "$1" 2>/dev/null; then
+    return 0
+  fi
+  nm -u "$1"
+}
+
+target_dir="${CARGO_TARGET_DIR:-target}"
+cargo build -p lio-core
+cargo build -p lio-core --release
+
+for profile in debug release; do
+  rlib="${target_dir}/${profile}/liblio_core.rlib"
+  if [[ ! -f "${rlib}" ]]; then
+    echo "Missing ${rlib}" >&2
+    exit 1
+  fi
+  if alloc_syms="$(nm_undef "${rlib}" | grep -E '_{2,3}rust_(alloc|dealloc|realloc|alloc_zeroed)($|[^a-zA-Z0-9_])')"; then
+    echo "${rlib} references global allocator symbols:" >&2
+    echo "${alloc_syms}" >&2
+    exit 1
+  fi
+done
+
+RUSTFLAGS="-Dwarnings" cargo clippy -p lio-core --all-targets
+RUSTFLAGS="-Dwarnings" cargo clippy -p lio --lib --no-default-features
+RUSTFLAGS="-Dwarnings" cargo clippy -p lio --lib --no-default-features --features std
+RUSTFLAGS="-Dwarnings" cargo clippy -p lio --lib --no-default-features --features high

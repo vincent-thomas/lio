@@ -4,7 +4,7 @@
 mod common;
 
 use common::{poll_recv, temp_path};
-use lio::{ErrorKind, Lio, fs};
+use lio::{ErrorKind, IoStdExt, Lio, LioOsExt, buf::IoBytes, fs};
 
 fn payload(len: usize) -> Vec<u8> {
   (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(7) % 251) as u8).collect()
@@ -12,14 +12,14 @@ fn payload(len: usize) -> Vec<u8> {
 
 fn run_write(
   lio: &mut Lio,
-  path: &std::path::Path,
-  contents: impl Into<Vec<u8>>,
+  file_path: &std::path::Path,
+  contents: impl IoBytes + 'static,
   sync: bool,
 ) -> lio::Result<()> {
   let mut recv = if sync {
-    fs::write_sync(path, contents).with_lio(lio).send()
+    fs::write_sync(lio::path(file_path), contents).with_lio(lio).send()
   } else {
-    fs::write(path, contents).with_lio(lio).send()
+    fs::write(lio::path(file_path), contents).with_lio(lio).send()
   };
   poll_recv(lio, &mut recv)
 }

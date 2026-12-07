@@ -1,14 +1,10 @@
 name: CI
 
-# Pull requests and main run the same mise tasks.
-# A failed task fails the job.
 on:
   push:
     branches: ["main"]
   pull_request:
 
-# A new push to a pull request cancels the run it replaces. Runs on main
-# all finish.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -18,53 +14,53 @@ env:
   RUSTFLAGS: "-Dwarnings"
 
 jobs:
-  no-debug-assert:
-    name: no-debug-assert
+  core:
+    name: core
     runs-on: ubuntu-latest
+    env:
+      MISE_DISABLE_TOOLS: wasmtime,cargo:cargo-mutants,conda:gxx,cmake
     steps:
       - uses: actions/checkout@v7
 
       - uses: ./.github/actions/mise
+        with:
+          disable_tools: wasmtime,cargo:cargo-mutants,conda:gxx,cmake
 
-      - name: no-debug-assert
-        run: mise run no-debug-assert
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: core
 
-      - name: no-compound-assert
-        run: mise run no-compound-assert
-
-  # Licenses, bans, and sources. The graph is the same on every OS, so
-  # once. Advisories run nightly (deep.yaml).
-  deny:
-    name: deny
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/mise
+      - name: core
+        run: mise run core
 
       - name: deny
         run: mise run deny
 
-  ci:
-    name: ci-${{ matrix.os }}
+  os:
+    name: os-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      MISE_DISABLE_TOOLS: wasmtime,cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny,conda:gxx
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: true
+          submodules: ${{ matrix.os == 'ubuntu-latest' }}
 
       - uses: ./.github/actions/mise
+        with:
+          disable_tools: wasmtime,cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny,conda:gxx
 
-      # fmt, check, check-clean, clippy, then test. Each runs once. Windows skips check-clean.
-      - name: ci
-        run: mise run ci
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: os
 
-  # The C ABI, then the C and C++ tests that link it.
-  # Linux uses the mise conda g++. macOS uses the image clang++.
+      - name: os
+        run: mise run os
+
   ffi:
     name: ffi-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -72,32 +68,43 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+    env:
+      MISE_DISABLE_TOOLS: wasmtime,cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: true
+          submodules: ${{ matrix.os == 'ubuntu-latest' }}
 
       - uses: ./.github/actions/mise
+        with:
+          disable_tools: wasmtime,cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ffi
 
       - name: ffi
         run: mise run ffi
 
-  # lio as a WebAssembly component: the tests that build for wasm32-wasip3
-  # and the WASI examples, under wasmtime. mise installs the target and the
-  # runtime.
   wasi:
     name: wasi
     runs-on: ubuntu-latest
+    env:
+      MISE_DISABLE_TOOLS: cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny,conda:gxx,cmake
     steps:
       - uses: actions/checkout@v7
 
       - uses: ./.github/actions/mise
+        with:
+          disable_tools: cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny,conda:gxx,cmake
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasi
 
       - name: wasi
         run: mise run wasi
 
-  # The WASI 0.3 host on lio: unit, integration, guest e2e, WASI examples,
-  # and bench workloads on Linux and macOS.
   wasi-host:
     name: wasi-host-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -105,12 +112,16 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+    env:
+      MISE_DISABLE_TOOLS: wasmtime,cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny,conda:gxx
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: true
+          submodules: ${{ matrix.os == 'ubuntu-latest' }}
 
       - uses: ./.github/actions/mise
+        with:
+          disable_tools: wasmtime,cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny,conda:gxx
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -123,12 +134,13 @@ jobs:
       - name: wasi-host
         run: mise run wasi-host
 
-  # Slow, and still a merge gate: a mutant that survives in the diff fails CI.
   mutants:
     name: mutants
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      MISE_DISABLE_TOOLS: wasmtime,cargo:cargo-deny,conda:gxx
     steps:
       - uses: actions/checkout@v7
         with:
@@ -136,6 +148,8 @@ jobs:
           fetch-depth: 0
 
       - uses: ./.github/actions/mise
+        with:
+          disable_tools: wasmtime,cargo:cargo-deny,conda:gxx
 
       - uses: Swatinem/rust-cache@v2
         with:

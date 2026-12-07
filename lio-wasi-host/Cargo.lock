@@ -954,10 +954,15 @@ name = "lio"
 version = "0.4.1"
 dependencies = [
  "libc",
+ "lio-core",
  "lio-uring",
  "lio-wasi",
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "lio-core"
+version = "0.4.1"
 
 [[package]]
 name = "lio-dns"

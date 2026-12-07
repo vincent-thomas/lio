@@ -1,14 +1,14 @@
-use crate::alloc::AllocHandle;
 #[cfg(unix)]
 use crate::backend::impls::errno::from_os_code;
 #[cfg(target_os = "linux")]
 use crate::backend::sys::WriteFlags;
 #[cfg(unix)]
 use crate::backend::sys::{FileMode, OpenFlags, RecvFlags, SendFlags};
+#[cfg(any(unix, windows))]
 use crate::error::{Error, Result};
 #[cfg(any(unix, windows))]
 use crate::handle::OpTarget;
-use crate::handle::{Handle, RawCloseFn, RawHandle, SharedHandle};
+use crate::handle::{RawCloseFn, RawHandle};
 
 #[cfg(windows)]
 pub(crate) const WINDOWS_CWD: windows_sys::Win32::Foundation::HANDLE =
@@ -141,187 +141,6 @@ pub(crate) unsafe fn close_os_handle(raw: RawHandle) {
 pub(crate) const fn os_raw_close() -> RawCloseFn {
   // SAFETY: `close_os_handle` releases owned native OS descriptors/handles once.
   unsafe { RawCloseFn::new(close_os_handle) }
-}
-
-#[cfg(any(unix, target_os = "wasi"))]
-mod unix_conv {
-  use super::*;
-  use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
-
-  impl Handle {
-    #[inline]
-    pub fn try_as_raw_fd(&self) -> Result<RawFd> {
-      self.raw().map(to_raw_fd).ok_or_else(Error::unsupported)
-    }
-  }
-
-  impl FromRawFd for Handle {
-    unsafe fn from_raw_fd(fd: RawFd) -> Self {
-      // SAFETY: caller transfers ownership of `fd`.
-      unsafe {
-        Self::from_raw_in(
-          from_raw_fd_val(fd),
-          os_raw_close(),
-          AllocHandle::global(),
-        )
-      }
-    }
-  }
-
-  impl FromRawFd for SharedHandle {
-    unsafe fn from_raw_fd(fd: RawFd) -> Self {
-      // SAFETY: caller transfers ownership of `fd`.
-      unsafe { Self::from_raw(from_raw_fd_val(fd), os_raw_close()) }
-    }
-  }
-
-  impl From<OwnedFd> for Handle {
-    fn from(fd: OwnedFd) -> Self {
-      // SAFETY: `into_raw_fd` transfers ownership.
-      unsafe { Self::from_raw_fd(fd.into_raw_fd()) }
-    }
-  }
-
-  impl From<OwnedFd> for SharedHandle {
-    fn from(fd: OwnedFd) -> Self {
-      // SAFETY: `into_raw_fd` transfers ownership.
-      unsafe { Self::from_raw_fd(fd.into_raw_fd()) }
-    }
-  }
-
-  impl From<std::fs::File> for Handle {
-    fn from(f: std::fs::File) -> Self {
-      OwnedFd::from(f).into()
-    }
-  }
-
-  impl From<std::net::TcpStream> for Handle {
-    fn from(s: std::net::TcpStream) -> Self {
-      OwnedFd::from(s).into()
-    }
-  }
-
-  impl From<std::net::TcpListener> for Handle {
-    fn from(s: std::net::TcpListener) -> Self {
-      OwnedFd::from(s).into()
-    }
-  }
-
-  impl From<std::net::UdpSocket> for Handle {
-    fn from(s: std::net::UdpSocket) -> Self {
-      OwnedFd::from(s).into()
-    }
-  }
-}
-
-#[cfg(windows)]
-mod windows_conv {
-  use super::*;
-  use std::os::windows::io::{
-    FromRawHandle, FromRawSocket, IntoRawHandle, IntoRawSocket, OwnedHandle,
-    OwnedSocket, RawHandle as WinRawHandle, RawSocket,
-  };
-
-  impl Handle {
-    #[inline]
-    pub fn try_as_raw_handle(&self) -> Result<WinRawHandle> {
-      self.raw().map(|r| to_raw_handle(r).cast()).ok_or_else(Error::unsupported)
-    }
-  }
-
-  impl FromRawHandle for Handle {
-    unsafe fn from_raw_handle(h: WinRawHandle) -> Self {
-      // SAFETY: caller transfers ownership of `h`.
-      unsafe {
-        Self::from_raw_in(
-          from_raw_handle_val(h.cast()),
-          os_raw_close(),
-          AllocHandle::global(),
-        )
-      }
-    }
-  }
-
-  impl FromRawSocket for Handle {
-    unsafe fn from_raw_socket(s: RawSocket) -> Self {
-      // SAFETY: caller transfers ownership of `s`.
-      unsafe {
-        Self::from_raw_in(
-          from_raw_handle_val(s as usize as _),
-          os_raw_close(),
-          AllocHandle::global(),
-        )
-      }
-    }
-  }
-
-  impl FromRawHandle for SharedHandle {
-    unsafe fn from_raw_handle(h: WinRawHandle) -> Self {
-      // SAFETY: caller transfers ownership of `h`.
-      unsafe { Self::from_raw(from_raw_handle_val(h.cast()), os_raw_close()) }
-    }
-  }
-
-  impl FromRawSocket for SharedHandle {
-    unsafe fn from_raw_socket(s: RawSocket) -> Self {
-      // SAFETY: caller transfers ownership of `s`.
-      unsafe {
-        Self::from_raw(from_raw_handle_val(s as usize as _), os_raw_close())
-      }
-    }
-  }
-
-  impl From<OwnedHandle> for Handle {
-    fn from(h: OwnedHandle) -> Self {
-      // SAFETY: `into_raw_handle` transfers ownership.
-      unsafe { Self::from_raw_handle(h.into_raw_handle()) }
-    }
-  }
-
-  impl From<OwnedSocket> for Handle {
-    fn from(s: OwnedSocket) -> Self {
-      // SAFETY: `into_raw_socket` transfers ownership.
-      unsafe { Self::from_raw_socket(s.into_raw_socket()) }
-    }
-  }
-
-  impl From<OwnedHandle> for SharedHandle {
-    fn from(h: OwnedHandle) -> Self {
-      // SAFETY: `into_raw_handle` transfers ownership.
-      unsafe { Self::from_raw_handle(h.into_raw_handle()) }
-    }
-  }
-
-  impl From<OwnedSocket> for SharedHandle {
-    fn from(s: OwnedSocket) -> Self {
-      // SAFETY: `into_raw_socket` transfers ownership.
-      unsafe { Self::from_raw_socket(s.into_raw_socket()) }
-    }
-  }
-
-  impl From<std::fs::File> for Handle {
-    fn from(f: std::fs::File) -> Self {
-      OwnedHandle::from(f).into()
-    }
-  }
-
-  impl From<std::net::TcpStream> for Handle {
-    fn from(s: std::net::TcpStream) -> Self {
-      OwnedSocket::from(s).into()
-    }
-  }
-
-  impl From<std::net::TcpListener> for Handle {
-    fn from(s: std::net::TcpListener) -> Self {
-      OwnedSocket::from(s).into()
-    }
-  }
-
-  impl From<std::net::UdpSocket> for Handle {
-    fn from(s: std::net::UdpSocket) -> Self {
-      OwnedSocket::from(s).into()
-    }
-  }
 }
 
 #[cfg(unix)]

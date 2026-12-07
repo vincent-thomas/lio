@@ -17,20 +17,24 @@
 //! # Example (Client)
 //!
 //! ```no_run
+//! use lio::{ErrorStdExt, Lio};
 //! use lio::net::TcpStream;
 //! use lio_tls::TlsConnector;
 //! use std::{net::SocketAddr, sync::Arc};
 //!
-//! async fn example() -> std::io::Result<()> {
+//! async fn example(lio: &Lio) -> std::io::Result<()> {
 //!     let connector = TlsConnector::new(Arc::new(client_config()));
 //!     let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
-//!     let tcp = TcpStream::connect(addr).await?;
-//!     let tls = connector.connect("example.com", tcp).await?;
+//!     let tcp = TcpStream::connect(addr)
+//!         .with_lio(lio)
+//!         .await
+//!         .map_err(ErrorStdExt::into_io_error)?;
+//!     let tls = connector.connect("example.com", tcp).with_lio(lio).await?;
 //!
 //!     let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec();
-//!     let (result, _request, tls) = tls.send(request).await;
+//!     let (result, _request, tls) = tls.send(request).with_lio(lio).await;
 //!     result?;
-//!     let (result, buf, _tls) = tls.recv(vec![0u8; 4096]).await;
+//!     let (result, buf, _tls) = tls.recv(vec![0u8; 4096]).with_lio(lio).await;
 //!     let n = result?;
 //!     println!("{}", String::from_utf8_lossy(&buf[..n]));
 //!     Ok(())
@@ -49,9 +53,10 @@
 //! use lio_tls::ClientTlsStream;
 //!
 //! fn ping(lio: &Lio, tls: ClientTlsStream) {
-//!     tls.send(b"ping".to_vec()).with_lio(lio).when_done(|(result, _, tls)| {
+//!     let lio2 = lio.clone();
+//!     tls.send(b"ping".to_vec()).with_lio(lio).when_done(move |(result, _, tls)| {
 //!         if result.is_ok() {
-//!             tls.recv(vec![0; 64]).when_done(|(result, buf, _tls)| {
+//!             tls.recv(vec![0; 64]).with_lio(&lio2).when_done(|(result, buf, _tls)| {
 //!                 if let Ok(n) = result {
 //!                     println!("{}", String::from_utf8_lossy(&buf[..n]));
 //!                 }
@@ -70,7 +75,7 @@ use std::sync::Arc;
 
 use lio::model::{Cx, OpModel, Step};
 use lio::net::TcpStream;
-use lio::{AsHandle, Io, ready};
+use lio::{AsHandle, ErrorStdExt, Io, ready};
 use rustls::{
   ClientConfig, ClientConnection, ConnectionCommon, ServerConfig,
   ServerConnection, SideData,
@@ -243,7 +248,7 @@ where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
 {
-  let n = result.map_err(io::Error::from)?;
+  let n = result.map_err(ErrorStdExt::into_io_error)?;
   if n == 0 {
     return Err(io::Error::new(
       io::ErrorKind::UnexpectedEof,
@@ -290,7 +295,7 @@ where
       if let Some(sending) = &mut self.sending {
         let (result, mut chunk) = ready!(cx, *sending);
         self.sending = None;
-        match tri!(cx, result.map_err(io::Error::from)) {
+        match tri!(cx, result.map_err(ErrorStdExt::into_io_error)) {
           0 => {
             return Step::Done(
               Err(io::Error::new(

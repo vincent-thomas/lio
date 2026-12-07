@@ -1,13 +1,15 @@
 use super::common;
 
 use common::raw_id;
-use lio::{AsDirHandle, DirHandle, ErrorKind, Handle, Lio, api};
-use std::ffi::CString;
+use lio::{
+  AsDirHandle, DirHandle, ErrorKind, Handle, IoStdExt, Lio, LioOsExt, api,
+  api::CPath,
+};
 
 fn open_file(
   lio: &mut Lio,
   dir: &impl AsDirHandle,
-  path: CString,
+  path: CPath,
   flags: lio::api::OpenFlags,
   mode: u32,
 ) -> lio::Result<Handle> {
@@ -17,7 +19,7 @@ fn open_file(
   common::poll_local(lio, &receiver)
 }
 
-fn mkdir(lio: &mut Lio, path: CString) {
+fn mkdir(lio: &mut Lio, path: CPath) {
   let mut receiver =
     api::mkdirat(&DirHandle::cwd(), path, common::file_mode(0o755))
       .with_lio(lio)
@@ -25,7 +27,7 @@ fn mkdir(lio: &mut Lio, path: CString) {
   common::poll_recv(lio, &mut receiver).unwrap();
 }
 
-fn unlink_file(lio: &mut Lio, path: CString) {
+fn unlink_file(lio: &mut Lio, path: CPath) {
   let mut receiver =
     api::unlinkat(&DirHandle::cwd(), path, api::UnlinkKind::File)
       .with_lio(lio)
@@ -86,7 +88,7 @@ fn test_openat_with_directory_fd() {
   .expect("Failed to open directory");
   let dir_handle = DirHandle::try_from_handle(&dir_res).unwrap();
 
-  let file_path = CString::new("child.txt").unwrap();
+  let file_path = CPath::new_in(b"child.txt", lio::alloc::global()).unwrap();
   let fd = open_file(
     &mut lio,
     &dir_handle,
@@ -101,8 +103,11 @@ fn test_openat_with_directory_fd() {
 
   let _ = raw_id(&fd);
 
-  let child_path =
-    CString::new(format!("{}/child.txt", dir_path.to_string_lossy())).unwrap();
+  let child_path = CPath::new_in(
+    format!("{}/child.txt", dir_path.to_string_lossy()).as_bytes(),
+    lio::alloc::global(),
+  )
+  .unwrap();
   unlink_file(&mut lio, child_path);
   drop((fd, dir_res));
   std::fs::remove_dir(dir_path.to_str().unwrap()).unwrap();

@@ -5,6 +5,7 @@
 //! a lio operation, awaited on the thread that drives lio.
 //!
 //! ```no_run
+//! use lio::LioOsExt;
 //! use lio_wasi_host::{Engine, Store, WasiCtx, bindings::Command};
 //! use wasmtime::component::{Component, Linker};
 //!
@@ -71,7 +72,7 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::time::Instant;
 
-use lio::Handle;
+use lio::{Handle, HandleOsExt};
 use wasmtime::component::{HasData, Linker, ResourceTable};
 
 pub use exec::block_on;
@@ -150,7 +151,7 @@ impl WasiCtxBuilder {
     if !dir.metadata()?.is_dir() {
       return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory));
     }
-    let resource = local::Local::new(Handle::from(OwnedFd::from(dir)));
+    let resource = local::Local::new(Handle::from_owned_fd(OwnedFd::from(dir)));
     self.preopens.push((Descriptor::preopen(resource), guest.into()));
     Ok(self)
   }

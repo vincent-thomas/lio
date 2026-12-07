@@ -1,3 +1,4 @@
+use crate::ErrorKindStdExt;
 use crate::error::{Error, ErrorKind};
 use crate::time::Instant;
 
@@ -21,7 +22,9 @@ pub(crate) fn from_os_code(code: i32) -> Error {
     libc::EBADF | libc::ENOTSOCK | libc::EDESTADDRREQ => {
       ErrorKind::InvalidInput
     }
-    _ => ErrorKind::from_std(std::io::Error::from_raw_os_error(code).kind()),
+    _ => ErrorKind::from_io_error_kind(
+      std::io::Error::from_raw_os_error(code).kind(),
+    ),
   };
   Error::from_os(kind, code)
 }
@@ -59,12 +62,14 @@ pub(crate) fn from_os_code(code: i32) -> Error {
     c if c == WAIT_TIMEOUT as i32 || c == ws::WSAETIMEDOUT => {
       ErrorKind::TimedOut
     }
-    _ => ErrorKind::from_std(std::io::Error::from_raw_os_error(code).kind()),
+    _ => ErrorKind::from_io_error_kind(
+      std::io::Error::from_raw_os_error(code).kind(),
+    ),
   };
   Error::from_os(kind, code)
 }
 
-#[cfg(any(target_os = "linux", all(unix, feature = "high")))]
+#[cfg(target_os = "linux")]
 #[inline]
 pub(crate) fn last_os_error() -> Error {
   match std::io::Error::last_os_error().raw_os_error() {

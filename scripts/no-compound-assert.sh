@@ -4,16 +4,16 @@
 # or `||` in the condition of assert!. Write an implication as
 # `if a { assert!(b) }`.
 #
-# Usage: no-compound-assert.sh [pathspec...] (default: lio/)
+# Usage: no-compound-assert.sh [pathspec...] (default: lio-core/ lio/)
 
 set -euo pipefail
 
 paths=("$@")
 if [ "${#paths[@]}" -eq 0 ]; then
-  paths=(lio/)
+  paths=(lio-core/ lio/)
 fi
 
-files=$(git ls-files -- "${paths[@]}" | grep '\.rs$' || true)
+files=$(git ls-files --cached --others --exclude-standard -- "${paths[@]}" | grep '\.rs$' | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done || true)
 if [ -z "${files}" ]; then
   exit 0
 fi

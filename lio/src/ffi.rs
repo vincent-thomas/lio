@@ -58,17 +58,17 @@ use std::{
 };
 
 use crate::{
-  Error, ErrorKind, Lio, LioConfig,
+  Error, ErrorKind, Handle, HandleOsExt, IoStreamStdExt, Lio, LioConfig,
+  LioOsExt,
   api::{
-    self, FileStat, FileType, ReadDirBuf, ShutdownHow, SockDomain, SockProto,
-    SockType,
+    self, CPath, FileStat, FileType, ReadDirBuf, ShutdownHow, SockDomain,
+    SockProto, SockType,
   },
   backend::{
     impls::{native::from_raw_fd_val, sockaddr::std_socketaddr_into_libc},
     sys::is_valid_file_offset,
   },
   buf::{IoBytes, IoBytesMut},
-  handle::Handle,
 };
 
 #[cfg(unix)]
@@ -367,11 +367,14 @@ fn file_stat_to_ffi(stat: FileStat) -> lio_file_stat_t {
   }
 }
 
-unsafe fn cstr_to_owned(ptr: *const libc::c_char) -> Option<std::ffi::CString> {
+unsafe fn cstr_to_owned(ptr: *const libc::c_char) -> Option<CPath> {
   if ptr.is_null() {
     return None;
   }
-  Some(unsafe { std::ffi::CStr::from_ptr(ptr) }.to_owned())
+  Some(CPath::from_cstr_in(
+    unsafe { std::ffi::CStr::from_ptr(ptr) },
+    crate::alloc::global(),
+  ))
 }
 
 /// Decode a C address. Non-null pointers must be readable for addr_len bytes,
@@ -1182,17 +1185,16 @@ pub unsafe extern "C" fn lio_linkat(
   new_path: *const libc::c_char,
   callback: extern "C" fn(libc::c_int),
 ) {
-  if source_path.is_null() || new_path.is_null() {
+  let (Some(source_path_cstr), Some(new_path_cstr)) =
+    (unsafe { cstr_to_owned(source_path) }, unsafe { cstr_to_owned(new_path) })
+  else {
     callback(-libc::EINVAL);
     return;
-  }
+  };
   let Ok(kind) = link_kind_from_ffi(kind) else {
     callback(-libc::EINVAL);
     return;
   };
-  let source_path_cstr =
-    unsafe { std::ffi::CStr::from_ptr(source_path) }.to_owned();
-  let new_path_cstr = unsafe { std::ffi::CStr::from_ptr(new_path) }.to_owned();
   let source_dir_res = unsafe { fd_to_borrowed_resource(source_dir_fd) };
   let new_dir_res = unsafe { fd_to_borrowed_resource(new_dir_fd) };
   api::linkat(
@@ -1453,7 +1455,11 @@ pub unsafe extern "C" fn lio_readdir(
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   api::readdir(
     &resource,
-    ReadDirBuf::with_capacity(raw_capacity, entries_capacity),
+    ReadDirBuf::with_capacity_in(
+      raw_capacity,
+      entries_capacity,
+      crate::alloc::global(),
+    ),
   )
   .with_lio(&unsafe { handle(lio) }.inner)
   .when_done(move |res| match res {
@@ -1519,19 +1525,21 @@ pub unsafe extern "C" fn lio_spawn(
 
   unsafe fn collect_cstr_array(
     ptrs: *const *const libc::c_char,
-  ) -> Option<Vec<std::ffi::CString>> {
+  ) -> Option<Vec<CPath>> {
     if ptrs.is_null() {
       return Some(Vec::new());
     }
     let mut out = Vec::new();
     let mut i = 0;
-    // Bounded by the caller's array, which the contract says ends in null.
     loop {
       let ptr = unsafe { *ptrs.add(i) };
       if ptr.is_null() {
         break;
       }
-      out.push(unsafe { std::ffi::CStr::from_ptr(ptr) }.to_owned());
+      out.push(CPath::from_cstr_in(
+        unsafe { std::ffi::CStr::from_ptr(ptr) },
+        crate::alloc::global(),
+      ));
       i += 1;
     }
     Some(out)
@@ -1995,7 +2003,7 @@ mod buffer_ownership_tests {
       record(&READ, code, buf, len);
     }
 
-    let backend = ScriptedBackend::new();
+    let backend = ScriptedBackend::new_in(crate::alloc::global());
     let lio = scripted_handle(&backend);
     let buf = lio_buf_alloc(4096);
     assert!(!buf.is_null());
@@ -2020,7 +2028,7 @@ mod buffer_ownership_tests {
       record(&DONE, code, buf, len);
     }
 
-    let backend = ScriptedBackend::new();
+    let backend = ScriptedBackend::new_in(crate::alloc::global());
     let lio = scripted_handle(&backend);
 
     // Part of a Rust allocation, a `malloc` allocation, and a stack array.
@@ -2065,7 +2073,7 @@ mod buffer_ownership_tests {
       record(&NEVER, code, buf, len);
     }
 
-    let backend = ScriptedBackend::new();
+    let backend = ScriptedBackend::new_in(crate::alloc::global());
     let lio = scripted_handle(&backend);
     let mut read_buf = vec![0u8; 32];
     let mut write_buf = b"in flight".to_vec();
@@ -2101,7 +2109,7 @@ mod buffer_ownership_tests {
     }
     assert_eq!(take(&DONE), [(-libc::EINVAL, 0, 0), (-libc::EINVAL, 0, 0)]);
 
-    let backend = ScriptedBackend::new();
+    let backend = ScriptedBackend::new_in(crate::alloc::global());
     let lio = scripted_handle(&backend);
     unsafe { lio_read(lio, 0, ptr::null_mut(), 0, on_done) };
     complete_all(lio, &backend, 0);

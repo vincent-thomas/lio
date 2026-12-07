@@ -1,17 +1,18 @@
 //! `wasi:filesystem`, on lio's file operations.
 
 use std::borrow::Cow;
-use std::ffi::CString;
+use std::ffi::CStr;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::local::{IoHandle, Local};
+use lio::ErrorStdExt;
 use lio::api::ops::{OpenAt, ReadDir};
 use lio::api::{
-  self, FileMode, FileStat, FileTime, FileTimeUpdate, FileType, LinkKind,
-  ReadDirBuf, UnlinkKind,
+  self, CPath, FileMode, FileStat, FileTime, FileTimeUpdate, FileType,
+  LinkKind, ReadDirBuf, UnlinkKind,
 };
 use wasmtime::StoreContextMut;
 use wasmtime::component::{
@@ -141,25 +142,24 @@ fn resolve_path(path: &str) -> Result<Cow<'_, str>, ErrorCode> {
 
 /// A guest path as the C string lio takes, refused if it could leave the
 /// directory it is relative to.
-fn path(path: String) -> Result<CString, ErrorCode> {
-  match resolve_path(&path)? {
-    Cow::Borrowed(_) => CString::new(path.into_bytes()),
-    Cow::Owned(resolved) => CString::new(resolved.into_bytes()),
-  }
-  .map_err(|_| ErrorCode::Invalid)
+fn path(path: String) -> Result<CPath, ErrorCode> {
+  let resolved = resolve_path(&path)?;
+  CPath::new_in(resolved.as_bytes(), lio::alloc::global())
+    .map_err(|_| ErrorCode::Invalid)
 }
 
 /// The text a symbolic link a guest makes may store: relative, and with no
 /// `..`. The system resolves it, wherever the link is followed from, so
 /// one with a `..` could leave the directory by way of another link.
-fn link_target(target: String) -> Result<CString, ErrorCode> {
+fn link_target(target: String) -> Result<CPath, ErrorCode> {
   if target.is_empty() {
     return Err(ErrorCode::NoEntry);
   }
   if target.starts_with('/') || target.split('/').any(|part| part == "..") {
     return Err(ErrorCode::NotPermitted);
   }
-  CString::new(target.into_bytes()).map_err(|_| ErrorCode::Invalid)
+  CPath::new_in(target.as_bytes(), lio::alloc::global())
+    .map_err(|_| ErrorCode::Invalid)
 }
 
 fn mode(octal: u32) -> FileMode {
@@ -231,7 +231,7 @@ const NAME_BYTES: usize = 64 * 1024;
 enum Listing {
   /// Opening the directory again, so that the listing has a position of its
   /// own.
-  Opening(Op<OpenAt>),
+  Opening(Op<OpenAt<&'static CStr>>),
   Idle(IoHandle, ReadDirBuf),
   Reading(IoHandle, Op<ReadDir>),
   Ended,
@@ -320,7 +320,11 @@ impl<D> StreamProducer<D> for DirReader {
             return waiting(finish);
           }
           Poll::Ready(Ok(dir)) => {
-            let buf = ReadDirBuf::with_capacity(NAME_BYTES, ENTRIES);
+            let buf = ReadDirBuf::with_capacity_in(
+              NAME_BYTES,
+              ENTRIES,
+              lio::alloc::global(),
+            );
             me.listing = Listing::Idle(Local::new(dir), buf);
           }
           Poll::Ready(Err(error)) => me.end(Err(lio_fs_error(error))),
@@ -573,12 +577,8 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
         }
         Ok(dir) => {
           let flags = api::OpenFlags::READ | api::OpenFlags::DIRECTORY;
-          reader.listing = Listing::Opening(op(api::openat(
-            dir,
-            c".".to_owned(),
-            flags,
-            mode(0),
-          )));
+          reader.listing =
+            Listing::Opening(op(api::openat(dir, c".", flags, mode(0))));
         }
         Err(error) => reader.end(Err(error)),
       }
@@ -929,8 +929,10 @@ impl<T: Send + 'static> types::HostDescriptorWithStore<T> for LioWasi {
       )))
     })?;
     let (a, b) = both.await;
-    let (a, b) =
-      (a.map_err(std::io::Error::from)?, b.map_err(std::io::Error::from)?);
+    let (a, b) = (
+      a.map_err(ErrorStdExt::into_io_error)?,
+      b.map_err(ErrorStdExt::into_io_error)?,
+    );
     Ok(a.dev.is_some() && a.dev == b.dev && a.ino.is_some() && a.ino == b.ino)
   }
 
@@ -995,7 +997,7 @@ mod tests {
   use super::*;
 
   fn resolved(guest: &str) -> Option<String> {
-    path(guest.to_owned()).ok().map(|path| path.into_string().unwrap())
+    path(guest.to_owned()).ok().map(|path| path.to_str().unwrap().to_owned())
   }
 
   #[test]
@@ -1085,6 +1087,7 @@ mod tests {
 
   #[test]
   fn stat_on_real_temp_file_and_dir() {
+    use lio::{HandleOsExt, LioOsExt};
     use std::os::fd::OwnedFd;
 
     let dir = crate::test_util::TempDir::new("fs-stat");
@@ -1092,9 +1095,9 @@ mod tests {
     std::fs::write(&file_path, b"hello world").unwrap();
 
     let file = std::fs::File::open(&file_path).unwrap();
-    let file_res = lio::Handle::from(OwnedFd::from(file));
+    let file_res = lio::Handle::from_owned_fd(OwnedFd::from(file));
     let dir_file = std::fs::File::open(dir.path()).unwrap();
-    let dir_res = lio::Handle::from(OwnedFd::from(dir_file));
+    let dir_res = lio::Handle::from_owned_fd(OwnedFd::from(dir_file));
 
     let lio = lio::Lio::new(16).unwrap();
     let _guard = lio::install_global(lio.clone());

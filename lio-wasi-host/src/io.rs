@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 
 use crate::local::Local;
 use lio::model::OpModel;
-use lio::{Handle, Io};
+use lio::{ErrorStdExt, Handle, HandleOsExt, Io, IoGlobalExt, Lio};
 
 use crate::bindings::wasi::filesystem::types::ErrorCode as FsError;
 use crate::bindings::wasi::sockets::types::ErrorCode as SocketError;
@@ -20,7 +20,7 @@ use crate::bindings::wasi::sockets::types::ErrorCode as SocketError;
 /// the wrapper never has to refuse: it panics if the future is touched
 /// from any other thread.
 pub(crate) struct Op<M: OpModel + Unpin + 'static> {
-  run: Local<<Io<M> as IntoFuture>::IntoFuture>,
+  run: Local<<Io<M, Lio> as IntoFuture>::IntoFuture>,
   /// Expected to finish as soon as it is submitted.
   likely: bool,
   /// The driver was already given its one chance to finish this at once.
@@ -33,7 +33,7 @@ pub(crate) struct Op<M: OpModel + Unpin + 'static> {
 /// the thread.
 pub(crate) fn op<M: OpModel + Unpin + 'static>(io: Io<M>) -> Op<M> {
   Op {
-    run: Local::new(io.into_future()),
+    run: Local::new(io.on_global().into_future()),
     likely: true,
     driven: false,
     tried: false,
@@ -44,7 +44,7 @@ pub(crate) fn op<M: OpModel + Unpin + 'static>(io: Io<M>) -> Op<M> {
 /// pass): its submission is left to share a kernel entry.
 pub(crate) fn op_waits<M: OpModel + Unpin + 'static>(io: Io<M>) -> Op<M> {
   Op {
-    run: Local::new(io.into_future()),
+    run: Local::new(io.on_global().into_future()),
     likely: false,
     driven: false,
     tried: false,
@@ -149,12 +149,12 @@ pub(crate) fn borrowed_fd(handle: &Handle) -> BorrowedFd<'_> {
 
 #[inline]
 pub(crate) fn lio_fs_error(error: lio::Error) -> FsError {
-  fs_error(&error.into())
+  fs_error(&error.into_io_error())
 }
 
 #[inline]
 pub(crate) fn lio_socket_error(error: lio::Error) -> SocketError {
-  socket_error(&error.into())
+  socket_error(&error.into_io_error())
 }
 
 /// The WASI filesystem error closest to an OS error.

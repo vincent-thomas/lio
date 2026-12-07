@@ -10,7 +10,9 @@ use std::{
   time::{Duration, Instant},
 };
 
-use lio::{Lio, install_global};
+use lio::{
+  Io, IoGlobalExt, IoStdExt, Lio, LioOsExt, install_global, model::OpModel,
+};
 use lio_dns::{
   Error, Resolver, ResolverConfig,
   proto::{
@@ -22,9 +24,9 @@ use lio_dns::{
   },
 };
 
-fn block_on<T>(lio: &Lio, fut: impl IntoFuture<Output = T>) -> T {
+fn block_on<M: OpModel>(lio: &Lio, op: Io<M>) -> M::Item {
   let mut cx = Context::from_waker(Waker::noop());
-  let mut fut = Box::pin(fut.into_future());
+  let mut fut = Box::pin(op.on_global().into_future());
   let deadline = Instant::now() + Duration::from_secs(10);
   loop {
     if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {

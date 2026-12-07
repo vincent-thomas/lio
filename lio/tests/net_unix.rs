@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use common::{poll_local, poll_recv};
 use lio::{
-  ErrorKind, Lio, Reason,
+  ErrorKind, IoStdExt, Lio, LioOsExt, Reason,
   net::{UnixListener, UnixStream},
 };
 
@@ -33,12 +33,14 @@ fn stream_round_trip() {
   let path = SocketPath::new("round-trip");
 
   let listener =
-    UnixListener::bind(&path.0).unwrap().with_lio(&lio).send_local();
+    UnixListener::bind(lio::path(&path.0)).unwrap().with_lio(&lio).send_local();
   let listener = poll_local(&mut lio, &listener).unwrap();
 
   let accept = listener.accept().with_lio(&lio).send_local();
-  let connect =
-    UnixStream::connect(&path.0).unwrap().with_lio(&lio).send_local();
+  let connect = UnixStream::connect(lio::path(&path.0))
+    .unwrap()
+    .with_lio(&lio)
+    .send_local();
   let client = poll_local(&mut lio, &connect).unwrap();
   let server = poll_local(&mut lio, &accept).unwrap();
 
@@ -56,10 +58,12 @@ fn bind_fails_when_path_exists() {
   let mut lio = Lio::new(64).unwrap();
   let path = SocketPath::new("addr-in-use");
 
-  let first = UnixListener::bind(&path.0).unwrap().with_lio(&lio).send_local();
+  let first =
+    UnixListener::bind(lio::path(&path.0)).unwrap().with_lio(&lio).send_local();
   let _first = poll_local(&mut lio, &first).unwrap();
 
-  let second = UnixListener::bind(&path.0).unwrap().with_lio(&lio).send_local();
+  let second =
+    UnixListener::bind(lio::path(&path.0)).unwrap().with_lio(&lio).send_local();
   let err = poll_local(&mut lio, &second).err().unwrap();
   assert_eq!(err.kind(), ErrorKind::AddrInUse);
 }
@@ -69,8 +73,10 @@ fn connect_to_missing_path_fails() {
   let mut lio = Lio::new(64).unwrap();
   let path = SocketPath::new("missing");
 
-  let connect =
-    UnixStream::connect(&path.0).unwrap().with_lio(&lio).send_local();
+  let connect = UnixStream::connect(lio::path(&path.0))
+    .unwrap()
+    .with_lio(&lio)
+    .send_local();
   let err = poll_local(&mut lio, &connect).err().unwrap();
   assert_eq!(err.kind(), ErrorKind::NotFound);
 }
@@ -82,7 +88,7 @@ fn accept_unix_returns_the_connection_and_peer_address() {
   let mut lio = Lio::new(64).unwrap();
   let path = SocketPath::new("accept-unix");
   let listener =
-    UnixListener::bind(&path.0).unwrap().with_lio(&lio).send_local();
+    UnixListener::bind(lio::path(&path.0)).unwrap().with_lio(&lio).send_local();
   let listener = poll_local(&mut lio, &listener).unwrap();
 
   let accept = lio::api::accept_unix(&listener).with_lio(&lio).send_local();
@@ -105,7 +111,7 @@ fn accept_on_a_unix_listener_points_to_accept_unix() {
   let mut lio = Lio::new(64).unwrap();
   let path = SocketPath::new("accept-ip-only");
   let listener =
-    UnixListener::bind(&path.0).unwrap().with_lio(&lio).send_local();
+    UnixListener::bind(lio::path(&path.0)).unwrap().with_lio(&lio).send_local();
   let listener = poll_local(&mut lio, &listener).unwrap();
 
   let accept = lio::api::accept(&listener).with_lio(&lio).send_local();

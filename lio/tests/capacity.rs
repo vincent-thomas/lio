@@ -15,21 +15,25 @@ use lio::backend::Checked;
 use lio::backend::testing::ScriptedBackend;
 use lio::model::{Cx, Next, OpStream};
 use lio::{
-  ErrorKind, Full, Io, IoStream, Lio, LioConfig, api, ready_in_stream,
+  ErrorKind, Full, Io, IoStdExt, IoStream, Lio, LioConfig, LioOsExt, api,
+  ready_in_stream,
 };
 
 fn lio_growable(cap: usize) -> Lio {
   Lio::new_with_config(
-    Checked::new(ScriptedBackend::auto(Ok(0))),
+    Checked::new(ScriptedBackend::auto_in(Ok(0), lio::alloc::global())),
     LioConfig::with_capacity(cap).growable_tasks(true),
-    lio::alloc::AllocHandle::global(),
+    lio::alloc::global(),
   )
   .unwrap()
 }
 
 fn lio_bounded(cap: usize) -> Lio {
-  Lio::new_with_backend(Checked::new(ScriptedBackend::auto(Ok(0))), cap)
-    .unwrap()
+  Lio::new_with_backend(
+    Checked::new(ScriptedBackend::auto_in(Ok(0), lio::alloc::global())),
+    cap,
+  )
+  .unwrap()
 }
 
 #[derive(Default)]
@@ -200,7 +204,10 @@ fn stream_over_capacity_waits_instead_of_ending() {
 
 #[test]
 fn zero_capacity_is_rejected() {
-  let err =
-    Lio::new_with_backend(Checked::new(ScriptedBackend::auto(Ok(0))), 0).err();
+  let err = Lio::new_with_backend(
+    Checked::new(ScriptedBackend::auto_in(Ok(0), lio::alloc::global())),
+    0,
+  )
+  .err();
   assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::InvalidInput));
 }

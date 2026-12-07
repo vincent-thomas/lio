@@ -31,68 +31,21 @@ ln -sfn "$ar" "$MISE_TOOL_INSTALL_PATH/.mise-bins/ar"
 [env]
 LIBCLANG_PATH = { value = "{% if os() == 'linux' %}{{ tools.libclang.path }}/lib{% endif %}", tools = true }
 
-# Fetch liburing on `mise install`, including when the tools are already installed.
 [hooks.postinstall]
 run = '''
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if [ -z "${CI:-}" ] && [ "$(uname -s)" = "Linux" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   git submodule sync
   git submodule update --init
 fi
 '''
-run_windows = "git rev-parse --is-inside-work-tree >NUL 2>&1 && git submodule sync && git submodule update --init"
-
-# One command surface. Local and GitHub run these tasks.
-# A failed task fails the job.
-#
-# Pull request and main: no-debug-assert, no-compound-assert, deny (Linux),
-# ci, ffi (Linux and macOS), wasi, wasi-host (Linux and macOS), and
-# mutants-diff (pull requests).
-# ci runs each check once, in this order: fmt, check, check-clean, clippy,
-# then test. lint is fmt, check, and clippy. wait_for puts check-clean
-# between check and clippy, and test after lint, without running those
-# tasks a second time.
-# Windows skips check-clean.
-# Nightly: search, miri, mutants, advisories.
-# Release: test, then release, then publish.
-# Publish tokens are only on the publish step.
+run_windows = "rem"
 
 [tasks.fmt]
-description = "Fail if rustfmt would change a file."
-run = "cargo fmt --check"
-
-[tasks.check]
-description = "Type-check every target. Skip lio-uring off Linux."
-# After fmt when both are in the same run. mise run check does not run fmt.
-wait_for = ["fmt"]
-env = { RUSTFLAGS = "-Dwarnings" }
-run = "cargo check --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}"
-
-[tasks.check-clean]
-description = "On Linux, a second cargo check must compile nothing. Same flags as check."
-# After check when both are in the same run.
-wait_for = ["check"]
-env = { RUSTFLAGS = "-Dwarnings" }
-# Windows starts a TOML command with cmd, which cannot run this bash script.
-# An empty list skips the task there.
-run = "scripts/check-clean.sh"
-run_windows = []
-
-[tasks.clippy]
-description = "Clippy, with the same packages and features as check."
-# After check-clean when both are in the same run, so clippy cannot rebuild
-# between the two checks. mise run clippy does not run check-clean.
-wait_for = ["check-clean"]
-env = { RUSTFLAGS = "-Dwarnings" }
-run = "cargo clippy --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}"
-
-[tasks.test]
-description = "Library and integration tests with high, plus doctests, for lio, lio-tls and lio-dns. Includes this OS's backends."
-# After lint when both are in the same run. mise run test does not run lint.
-wait_for = ["lint"]
-env = { RUSTFLAGS = "-Dwarnings" }
+description = "Fail if rustfmt would change any workspace file."
 run = [
-  "cargo test -p lio -p lio-tls -p lio-dns --features lio/high --tests",
-  "cargo test --doc -p lio -p lio-test -p lio-tls -p lio-dns{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}",
+  "cargo fmt --check",
+  "cargo fmt --manifest-path lio-wasi-host/Cargo.toml --check",
+  "cargo fmt --manifest-path lio-wasi-host/guest/Cargo.toml --check",
 ]
 
 [tasks.no-debug-assert]
@@ -100,17 +53,92 @@ description = "Reject debug_assert!. It is compiled out of release builds."
 run = "scripts/no-debug-assert.sh"
 
 [tasks.no-compound-assert]
-description = "Reject assert!(a && b) and assert!(a || b) in lio. Split them (Tiger Style)."
+description = "Reject assert!(a && b) and assert!(a || b) in lio-core and lio. Split them (Tiger Style)."
 run = "scripts/no-compound-assert.sh"
+
+[tasks.check-core]
+description = "Verify lio-core purity, zero global-allocator symbols, and lio no_std feature isolation."
+wait_for = ["fmt"]
+run = "scripts/check-lio-core.sh"
+
+[tasks.doc-core]
+description = "Build rustdoc for lio-core with broken intra-doc links denied."
+wait_for = ["check-core"]
+env = { RUSTDOCFLAGS = "-Dwarnings" }
+run = "cargo doc --no-deps -p lio-core"
+
+[tasks.test-core]
+description = "Run lio-core unit, zero-global-alloc, unwind-poison, and doctest suites."
+wait_for = ["check-core"]
+env = { RUSTFLAGS = "-Dwarnings" }
+run = [
+  "cargo test -p lio-core --all-targets",
+  "cargo test --doc -p lio-core",
+]
+
+[tasks.core]
+description = "All OS-independent static, purity, rustdoc, and lio-core checks."
+depends = ["fmt", "no-debug-assert", "no-compound-assert", "check-core", "doc-core", "test-core"]
+
+[tasks.check]
+description = "Type-check every workspace target for this OS."
+wait_for = ["fmt"]
+env = { RUSTFLAGS = "-Dwarnings" }
+run = "cargo check --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}"
+
+[tasks.check-clean]
+description = "On Linux, a second cargo check must compile nothing. Same flags as check."
+wait_for = ["check"]
+env = { RUSTFLAGS = "-Dwarnings" }
+run = "scripts/check-clean.sh"
+run_windows = []
+
+[tasks.clippy]
+description = "Clippy on this OS's targets and features."
+wait_for = ["check-clean"]
+env = { RUSTFLAGS = "-Dwarnings" }
+run = "cargo clippy --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}"
+
+[tasks.doc-os]
+description = "On Linux, build rustdoc across all OS-coupled workspace crates with warnings denied."
+wait_for = ["clippy"]
+env = { RUSTDOCFLAGS = "-Dwarnings" }
+run = "{% if os() == 'linux' %}cargo doc --no-deps --workspace --exclude lio-wasi-example --all-features{% else %}true{% endif %}"
+run_windows = []
+
+[tasks.test-os]
+description = "Library, integration, and doctests for OS-coupled crates (lio, lio-test, lio-tls, lio-dns)."
+wait_for = ["clippy"]
+env = { RUSTFLAGS = "-Dwarnings" }
+run = [
+  "cargo test -p lio -p lio-tls -p lio-dns --features lio/high --tests",
+  "cargo test --doc -p lio -p lio-test -p lio-tls -p lio-dns{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}",
+]
+
+[tasks.os]
+description = "OS-dependent build, clean-rebuild, clippy, rustdoc, and backend tests for this OS."
+depends = ["check", "check-clean", "clippy", "doc-os", "test-os"]
+
+[tasks.lint]
+description = "fmt, check, then clippy."
+depends = ["fmt", "check", "clippy"]
+
+[tasks.test]
+description = "Full core and OS test suites."
+depends = ["test-core", "test-os"]
+
+[tasks.ci]
+description = "Full local CI (core + os), running each check once."
+depends = ["core", "os"]
 
 [tasks.mutants-diff]
 description = "Fail if a mutant in the diff survives. CI sets GITHUB_BASE_REF. Locally set BASE."
 run = "scripts/mutants-diff.sh"
 
 [tasks.search]
-description = "Model and lifecycle tests at the nightly sizes."
+description = "lio-core model and lifecycle tests at nightly sizes."
 env = { PROPTEST_CASES = "20000", LIO_LIFECYCLE_DEPTH = "8" }
-run = "cargo test -p lio --release --lib -- model lifecycle"
+run = "cargo test -p lio-core --release --lib -- model lifecycle"
 
 [tasks.miri]
 description = "Core bookkeeping under Miri. Honors SEED, BORROWS, MIRIFLAGS, and SHARD."
@@ -121,11 +149,11 @@ description = "Every core mutant from .cargo/mutants.toml. Set SHARD=k/n for one
 run = "scripts/mutants.sh"
 
 [tasks.ffi]
-description = "Build the C ABI, then compile and run the C and C++ tests. Linux uses the mise g++. macOS uses clang++."
+description = "Build the C ABI, verify lio.h is up to date, and run the C and C++ tests."
 run = "scripts/test-ffi.sh"
 
 [tasks.wasi]
-description = "Run lio's tests that build for wasm32-wasip3, then the lio-wasi examples and the lio WASI example, all under wasmtime."
+description = "Run lio-core and lio tests on 32-bit wasm32-wasip3 plus WASI 0.3 examples under wasmtime."
 run = "scripts/test-wasi.sh"
 
 [tasks.wasi-host]
@@ -133,26 +161,16 @@ description = "Check, test, and run WASI 0.3 guests and bench workloads on lio-w
 env = { RUSTFLAGS = "-Dwarnings" }
 run = "scripts/test-wasi-host.sh"
 
-[tasks.ci]
-description = "Pull-request checks for this OS. fmt, check, and clippy run once through lint. check-clean and test run once too."
-depends = ["check-clean", "lint", "test"]
-
-[tasks.lint]
-description = "fmt, check, then clippy."
-depends = ["fmt", "check", "clippy"]
-
 [tasks.deny]
-description = "Licenses, bans, and sources of the dependency graph. These change only with Cargo.lock, so a failure belongs to the change that caused it."
-# deny.toml names no targets, so the graph is the same on every OS.
-# Pull-request CI runs this once, on Linux.
+description = "Licenses, bans, and sources of the dependency graph."
 run = "cargo deny check licenses bans sources"
 
 [tasks.advisories]
-description = "RustSec advisories against Cargo.lock. The database moves on its own, so this runs nightly, not on pull requests."
+description = "RustSec advisories against Cargo.lock (nightly)."
 run = "cargo deny check advisories"
 
 [tasks.bench]
-description = "Bookkeeping (no kernel I/O), then each real backend"
+description = "Bookkeeping (no kernel I/O), then each real backend."
 run = [
   "cargo bench -p lio --bench bookkeeping",
   "cargo bench -p lio --bench backends",
@@ -167,5 +185,5 @@ description = "Bump, tag, and push. Set BUMP to patch, minor, or major. Run test
 run = "scripts/release.sh"
 
 [tasks.publish]
-description = "Create the GitHub release and publish lio-uring, then lio. Run release first."
+description = "Create the GitHub release and publish lio-core, lio-uring, then lio. Run release first."
 run = "scripts/publish.sh"

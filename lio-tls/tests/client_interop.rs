@@ -6,12 +6,14 @@ use std::{
   thread,
 };
 
-use lio::{Lio, install_global, net::TcpStream};
+use lio::{
+  ErrorStdExt, IoGlobalExt, Lio, LioOsExt, install_global, net::TcpStream,
+};
 use lio_tls::TlsConnector;
 
 #[test]
 fn lio_tls_client_interoperates_with_rustls_server() -> io::Result<()> {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (server_cfg, client_cfg) = common::configs();
 
@@ -32,13 +34,20 @@ fn lio_tls_client_interoperates_with_rustls_server() -> io::Result<()> {
   });
 
   common::block_on(&lio, async {
-    let tcp = TcpStream::connect(addr).await?;
-    let tls = TlsConnector::new(client_cfg).connect("localhost", tcp).await?;
+    let tcp = TcpStream::connect(addr)
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)?;
+    let tls = TlsConnector::new(client_cfg)
+      .connect("localhost", tcp)
+      .on_global()
+      .await?;
 
-    let (result, _, tls) = tls.send(common::CLIENT_PING.to_vec()).await;
+    let (result, _, tls) =
+      tls.send(common::CLIENT_PING.to_vec()).on_global().await;
     assert_eq!(result?, common::CLIENT_PING.len());
 
-    let (result, buf, _tls) = tls.recv(vec![0; 64]).await;
+    let (result, buf, _tls) = tls.recv(vec![0; 64]).on_global().await;
     let n = result?;
     assert_eq!(&buf[..n], common::SERVER_PONG);
     io::Result::Ok(())

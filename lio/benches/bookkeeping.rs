@@ -62,7 +62,9 @@ use lio::backend::{
 };
 use lio::model::{Cx, Next, OpStream};
 use lio::time::{Clock, Instant};
-use lio::{Error, ErrorKind, Handle, Io, IoStream, Lio, api, ready_in_stream};
+use lio::{
+  Error, ErrorKind, Handle, Io, IoStream, Lio, LioOsExt, api, ready_in_stream,
+};
 
 const QUEUE_DEPTHS: [usize; 4] = [1, 32, 256, 1024];
 
@@ -153,8 +155,8 @@ fn no_driver(criterion: &mut Criterion) {
   let mut group = criterion.benchmark_group("bookkeeping/no_driver");
   for depth in QUEUE_DEPTHS {
     let mut backend = Checked::new(BenchBackend::default());
-    backend.init(depth, AllocHandle::global()).unwrap();
-    let mut completed = Vec::with_capacity_in(depth, AllocHandle::global());
+    backend.init(depth, lio::alloc::global()).unwrap();
+    let mut completed = Vec::with_capacity_in(depth, lio::alloc::global());
     let subs: Vec<_> = (0..depth as u32)
       .map(|id| Submission::new(OpId(id), SysOp::Nop))
       .collect();
@@ -434,7 +436,8 @@ fn resubmit(criterion: &mut Criterion) {
 fn timer(criterion: &mut Criterion) {
   let mut group = criterion.benchmark_group("bookkeeping/timer");
   for depth in QUEUE_DEPTHS {
-    let mut clock = Clock::with_capacity(depth);
+    let mut clock =
+      Clock::with_capacity_in(depth, lio::alloc::global()).unwrap();
 
     group.throughput(Throughput::Elements(depth as u64));
     group.bench_with_input(
@@ -457,7 +460,8 @@ fn timer(criterion: &mut Criterion) {
 fn timer_reset(criterion: &mut Criterion) {
   let mut group = criterion.benchmark_group("bookkeeping/timer_reset");
   for depth in QUEUE_DEPTHS {
-    let mut clock = Clock::with_capacity(depth);
+    let mut clock =
+      Clock::with_capacity_in(depth, lio::alloc::global()).unwrap();
 
     group.throughput(Throughput::Elements(depth as u64));
     group.bench_with_input(

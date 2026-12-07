@@ -37,6 +37,9 @@ trap 'rm -rf "${scratch}"' EXIT
 tests=(callbacks capacity global model)
 
 mkdir -p "${scratch}/tests/tmp"
+echo "--- lio-core tests"
+CARGO_TARGET_WASM32_WASIP3_RUNNER="wasmtime run -S p3" \
+  cargo test -p lio-core --target "${target}" --lib --test no_global_alloc
 echo "--- lio tests"
 CARGO_TARGET_WASM32_WASIP3_RUNNER="wasmtime run -S p3 -S inherit-network --dir ${scratch}/tests::/ --env TMPDIR=/tmp" \
   cargo test -p lio --features high --target "${target}" --lib \

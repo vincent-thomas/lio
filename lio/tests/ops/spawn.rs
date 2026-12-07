@@ -1,20 +1,16 @@
 use super::common;
 
-use lio::{Lio, api};
-use std::{ffi::CString, sync::mpsc};
+use lio::{Lio, LioOsExt, api, mpsc_sender};
+use std::sync::mpsc;
 
 use common::poll_until_recv;
 
 /// A shell command that exits successfully, as `(program, argv)`.
-fn exit_zero_command() -> (CString, Vec<CString>) {
-  let cstr = |s: &str| CString::new(s).unwrap();
+fn exit_zero_command() -> (&'static str, Vec<&'static str>) {
   #[cfg(unix)]
-  return (cstr("/bin/sh"), vec![cstr("sh"), cstr("-c"), cstr("exit 0")]);
+  return ("/bin/sh", vec!["sh", "-c", "exit 0"]);
   #[cfg(windows)]
-  return (
-    cstr(r"C:\Windows\System32\cmd.exe"),
-    vec![cstr("cmd"), cstr("/C"), cstr("exit 0")],
-  );
+  return (r"C:\Windows\System32\cmd.exe", vec!["cmd", "/C", "exit 0"]);
 }
 
 #[test]
@@ -23,7 +19,9 @@ fn test_spawn_basic() {
   let (path, argv) = exit_zero_command();
 
   let (sender, receiver) = mpsc::channel();
-  api::spawn(path, argv, None).with_lio(&mut lio).send_with(sender);
+  api::spawn(path, argv, None)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender));
 
   let result = poll_until_recv(&mut lio, &receiver);
   let pid = result.unwrap();
@@ -40,11 +38,13 @@ fn test_spawn_basic() {
 #[test]
 fn test_spawn_missing_path_fails() {
   let mut lio = Lio::new(64).unwrap();
-  let path = CString::new("/definitely/missing/spawn-binary").unwrap();
-  let argv = vec![CString::new("spawn-binary").unwrap()];
+  let path = "/definitely/missing/spawn-binary";
+  let argv = vec!["spawn-binary"];
 
   let (sender, receiver) = mpsc::channel();
-  api::spawn(path, argv, None).with_lio(&mut lio).send_with(sender);
+  api::spawn(path, argv, None)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender));
 
   let result = poll_until_recv(&mut lio, &receiver);
   assert!(result.is_err(), "spawn should fail for a missing executable");

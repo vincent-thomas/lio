@@ -12,9 +12,7 @@
 //! 7. Models: operations combined into bigger ones, with [`OpModel`].
 //! 8. Capacity: what happens when the driver is full.
 
-use std::ffi::CString;
 use std::future::{Future, IntoFuture};
-use std::io;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::mpsc;
@@ -26,11 +24,12 @@ use lio::api::{self, FileMode, OpenFlags, ShutdownHow};
 use lio::model::{Cx, Next, OpModel, OpStream, Step};
 use lio::net::{TcpListener, TcpStream};
 use lio::{
-  DirHandle, Full, Handle, IntoHandle, Io, IoStream, Lio, LioConfig, fs, ready,
-  ready_in_stream,
+  DirHandle, Full, Handle, IntoHandle, Io, IoGlobalExt, IoStdExt, IoStream,
+  IoStreamGlobalExt, Lio, LioConfig, LioOsExt, Result, fs, mpsc_sender, path,
+  ready, ready_in_stream,
 };
 
-fn main() -> io::Result<()> {
+fn main() -> Result<()> {
   // ---- 1. The driver -------------------------------------------------------
 
   // A driver that holds up to 64 operations at once. It does nothing on its
@@ -41,21 +40,21 @@ fn main() -> io::Result<()> {
   api::nop().with_lio(&lio).when_done(|result| println!("nop: {result:?}"));
   lio.run()?;
 
-  // ...or uses the one installed for this thread, until the guard is
-  // dropped. The rest of the tour relies on that.
+  // ...or uses the one installed for this thread via `.on_global()`, until the
+  // guard is dropped. The rest of the tour relies on that.
   let _installed = lio::install_global(lio.clone());
 
   let dir =
     std::env::temp_dir().join(format!("lio-tour-{}", std::process::id()));
-  block_on(&lio, fs::create_dir(c_path(&dir), mode(0o755)))?;
+  block_on(&lio, fs::create_dir(path(&dir), mode(0o755)).on_global())?;
 
   let result = tour(&lio, &dir);
   // Removes what the tour left, a few files at a time.
-  block_on(&lio, fs::remove_dir_all(c_path(&dir)))?;
+  block_on(&lio, fs::remove_dir_all(path(&dir)).on_global())?;
   result
 }
 
-fn tour(lio: &Lio, dir: &Path) -> io::Result<()> {
+fn tour(lio: &Lio, dir: &Path) -> Result<()> {
   results(lio, dir)?;
   files_by_operation(lio, dir)?;
   files_by_type(lio, dir)?;
@@ -67,19 +66,21 @@ fn tour(lio: &Lio, dir: &Path) -> io::Result<()> {
 
 // ---- 2. Four ways to get a result ------------------------------------------
 
-fn results(lio: &Lio, dir: &Path) -> io::Result<()> {
+fn results(lio: &Lio, dir: &Path) -> Result<()> {
   let log = fs::OpenOptions::new().append(true).create(true);
-  let log = block_on(lio, log.open(c_path(&dir.join("log.txt"))))?;
+  let log = block_on(lio, log.open(path(dir.join("log.txt"))).on_global())?;
 
   // A callback, called by the driver's thread when the operation is done.
   // A buffer goes in by value and comes back with the result.
-  api::write(&log, b"callback\n".to_vec()).when_done(|(result, buf)| {
-    println!("callback: wrote {result:?} of {} bytes", buf.len());
-  });
+  api::write(&log, b"callback\n".to_vec()).on_global().when_done(
+    |(result, buf)| {
+      println!("callback: wrote {result:?} of {} bytes", buf.len());
+    },
+  );
   lio.run()?;
 
   // A channel lio makes for you.
-  let mut receiver = api::write(&log, b"channel\n".to_vec()).send();
+  let mut receiver = api::write(&log, b"channel\n".to_vec()).on_global().send();
   let (result, _buf) = loop {
     match receiver.try_recv() {
       Some(done) => break done,
@@ -90,8 +91,8 @@ fn results(lio: &Lio, dir: &Path) -> io::Result<()> {
 
   // A channel of your own, shared by as many operations as you like.
   let (sender, results) = mpsc::channel();
-  api::nop().send_with(sender.clone());
-  api::nop().send_with(sender);
+  api::nop().on_global().send_with(mpsc_sender(sender.clone()));
+  api::nop().on_global().send_with(mpsc_sender(sender));
   // One run may finish several operations: it returns how many.
   let mut finished = 0;
   while finished < 2 {
@@ -102,7 +103,8 @@ fn results(lio: &Lio, dir: &Path) -> io::Result<()> {
   // A future. Any executor will do, as long as something runs the driver:
   // `block_on`, at the end of this file, is a ten-line one.
   block_on(lio, async {
-    let (result, _buf) = api::write(&log, b"future\n".to_vec()).await;
+    let (result, _buf) =
+      api::write(&log, b"future\n".to_vec()).on_global().await;
     println!("future: wrote {} bytes", result?);
     Ok(())
   })
@@ -110,40 +112,41 @@ fn results(lio: &Lio, dir: &Path) -> io::Result<()> {
 
 // ---- 3. Files, operation by operation --------------------------------------
 
-fn files_by_operation(lio: &Lio, dir: &Path) -> io::Result<()> {
+fn files_by_operation(lio: &Lio, dir: &Path) -> Result<()> {
   block_on(lio, async {
     let dir_handle = api::openat(
       &DirHandle::cwd(),
-      c_path(dir),
+      path(dir),
       OpenFlags::READ | OpenFlags::DIRECTORY,
       mode(0),
     )
+    .on_global()
     .await?;
     let dir = DirHandle::try_from_handle(&dir_handle)?;
 
     let flags = OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE;
     let file =
-      api::openat(&dir, c"raw.txt".to_owned(), flags, mode(0o644)).await?;
+      api::openat(&dir, c"raw.txt", flags, mode(0o644)).on_global().await?;
 
     // Several buffers in one operation: a tuple, an array or a `Vec` of
     // them is written, or filled, in order.
     let parts = (b"hello, ".to_vec(), b"lio\n".to_vec());
-    let (written, _parts) = api::write_at(&file, parts, 0).await;
+    let (written, _parts) = api::write_at(&file, parts, 0).on_global().await;
     assert_eq!(written?, 11);
-    api::fsync(&file).await?;
+    api::fsync(&file).on_global().await?;
 
     // A read fills the buffer's spare capacity and sets its length.
     let (read, buf) =
-      api::read_at(&file, Vec::<u8>::with_capacity(64), 0).await;
+      api::read_at(&file, Vec::<u8>::with_capacity(64), 0).on_global().await;
     assert_eq!(read?, 11);
     assert_eq!(buf, b"hello, lio\n");
 
-    let stat = api::fstat(&file).await?;
+    let stat = api::fstat(&file).on_global().await?;
     println!("raw.txt: {} bytes, {:?}", stat.size, stat.file_type);
 
-    api::renameat(&dir, c"raw.txt".to_owned(), &dir, c"renamed.txt".to_owned())
-      .await?;
-    api::unlinkat(&dir, c"renamed.txt".to_owned(), api::UnlinkKind::File)
+    api::renameat(&dir, c"raw.txt", &dir, c"renamed.txt").on_global().await?;
+    api::unlinkat(&dir, c"renamed.txt", api::UnlinkKind::File)
+      .on_global()
       .await?;
     Ok(())
   })
@@ -151,25 +154,30 @@ fn files_by_operation(lio: &Lio, dir: &Path) -> io::Result<()> {
 
 // ---- 4. Files, through `lio::fs` -------------------------------------------
 
-fn files_by_type(lio: &Lio, dir: &Path) -> io::Result<()> {
-  let path = dir.join("notes.txt");
+fn files_by_type(lio: &Lio, dir: &Path) -> Result<()> {
+  let file_path = dir.join("notes.txt");
   block_on(lio, async {
     let file = fs::OpenOptions::new()
       .write(true)
       .create(true)
       .truncate(true)
-      .open(c_path(&path))
+      .open(path(&file_path))
+      .on_global()
       .await?;
-    let (written, _buf) = file.write_at(b"one\ntwo\n".to_vec(), 0).await;
+    let (written, _buf) =
+      file.write_at(b"one\ntwo\n".to_vec(), 0).on_global().await;
     written?;
-    file.sync_all().await?;
-    assert_eq!(file.metadata().await?.size, 8);
+    file.sync_all().on_global().await?;
+    assert_eq!(file.metadata().on_global().await?.size, 8);
 
-    assert_eq!(fs::read_to_string(&path).await?, "one\ntwo\n");
-    assert_eq!(fs::metadata(&path).await?.size, 8);
+    assert_eq!(
+      fs::read_to_string(path(&file_path)).on_global().await?.as_str(),
+      "one\ntwo\n"
+    );
+    assert_eq!(fs::metadata(path(&file_path)).on_global().await?.size, 8);
 
     // The entries were read already: this is an ordinary iterator.
-    for entry in fs::read_dir(dir).await? {
+    for entry in fs::read_dir(path(dir)).on_global().await? {
       println!("in the directory: {:?}", entry?.file_name());
     }
     Ok(())
@@ -178,16 +186,16 @@ fn files_by_type(lio: &Lio, dir: &Path) -> io::Result<()> {
 
 // ---- 5. Time ---------------------------------------------------------------
 
-fn time(lio: &Lio) -> io::Result<()> {
+fn time(lio: &Lio) -> Result<()> {
   // Nothing is in flight: a run with a timeout comes back empty-handed.
   assert_eq!(lio.run_timeout(Duration::from_millis(1))?, 0);
 
   block_on(lio, async {
-    api::sleep(Duration::from_millis(5)).await?;
+    api::sleep(Duration::from_millis(5)).on_global().await?;
 
     // A stream gives its items one at a time, and stops its model when it
     // is dropped.
-    let mut ticks = api::interval(Duration::from_millis(2)).start();
+    let mut ticks = api::interval(Duration::from_millis(2)).on_global().start();
     for _ in 0..3 {
       ticks.next().await.expect("an interval never ends")?;
     }
@@ -197,26 +205,29 @@ fn time(lio: &Lio) -> io::Result<()> {
 
 // ---- 6. Sockets ------------------------------------------------------------
 
-fn sockets(lio: &Lio) -> io::Result<()> {
+fn sockets(lio: &Lio) -> Result<()> {
   block_on(lio, async {
-    let listener = TcpListener::bind(([127, 0, 0, 1], 0).into()).await?;
-    let addr = listener.local_addr()?;
+    let listener =
+      TcpListener::bind(([127, 0, 0, 1], 0).into()).on_global().await?;
+    let addr = listener.local_addr().on_global().await?;
 
     // Accepting and connecting at the same time: every `Io` is a model,
     // and `lio::join!` runs models together until all are done.
     let (accepted, client) =
-      lio::join!(listener.accept(), TcpStream::connect(addr)).await;
+      lio::join!(listener.accept(), TcpStream::connect(addr)).on_global().await;
     let ((server, peer), client) = (accepted?, client?);
     println!("accepted a connection from {peer}");
 
-    let (sent, _buf) = client.send(b"ping".to_vec()).await;
+    let (sent, _buf) = client.send(b"ping".to_vec()).on_global().await;
     assert_eq!(sent?, 4);
-    let (received, buf) = server.recv(Vec::<u8>::with_capacity(16)).await;
+    let (received, buf) =
+      server.recv(Vec::<u8>::with_capacity(16)).on_global().await;
     assert_eq!(received?, 4);
     assert_eq!(buf, b"ping");
 
-    client.shutdown(ShutdownHow::Write).await?;
-    let (received, _buf) = server.recv(Vec::<u8>::with_capacity(16)).await;
+    client.shutdown(ShutdownHow::Write).on_global().await?;
+    let (received, _buf) =
+      server.recv(Vec::<u8>::with_capacity(16)).on_global().await;
     assert_eq!(received?, 0, "the client is done sending");
     Ok(())
   })
@@ -238,14 +249,14 @@ impl WriteAll {
 }
 
 impl OpModel for WriteAll {
-  type Item = io::Result<u64>;
+  type Item = Result<u64>;
 
   fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
     loop {
       let (result, mut buf) = ready!(cx, self.write);
       let written = match result {
         Ok(written) => written,
-        Err(err) => return Step::Done(Err(err.into()), cx),
+        Err(err) => return Step::Done(Err(err), cx),
       };
       self.offset += written as u64;
       buf.drain(..written);
@@ -274,7 +285,7 @@ impl Chunks {
 }
 
 impl OpStream for Chunks {
-  type Item = io::Result<Vec<u8>>;
+  type Item = Result<Vec<u8>>;
 
   fn poll_next<'a>(&mut self, mut cx: Cx<'a>) -> Next<'a, Self::Item> {
     if self.failed {
@@ -291,40 +302,44 @@ impl OpStream for Chunks {
       }
       Err(err) => {
         self.failed = true;
-        Next::Item(Err(err.into()), cx)
+        Next::Item(Err(err), cx)
       }
     }
   }
 }
 
-fn models(lio: &Lio, dir: &Path) -> io::Result<()> {
+fn models(lio: &Lio, dir: &Path) -> Result<()> {
   let open = |name: &str| {
     fs::OpenOptions::new()
       .read(true)
       .write(true)
       .create(true)
-      .open(c_path(&dir.join(name)))
+      .open(path(dir.join(name)))
+      .on_global()
   };
 
   block_on(lio, async {
     let (source, copy) = (open("source.txt").await?, open("copy.txt").await?);
     let (source, copy) = (source.into_handle(), copy.into_handle());
 
-    let written =
-      Io::new(WriteAll::new(&source, b"0123456789".to_vec())).await?;
+    let written = Io::new(WriteAll::new(&source, b"0123456789".to_vec()))
+      .on_global()
+      .await?;
     assert_eq!(written, 10);
 
     let (copied, stat) =
-      lio::join!(lio::io::copy(&source, &copy), api::fstat(&source)).await;
+      lio::join!(lio::io::copy(&source, &copy), api::fstat(&source))
+        .on_global()
+        .await;
     assert_eq!((copied?, stat?.size), (10, 10));
 
-    let mut chunks = IoStream::new(Chunks::new(&copy)).start();
+    let mut chunks = IoStream::new(Chunks::new(&copy)).on_global().start();
     let mut text = Vec::new();
     while let Some(chunk) = chunks.next().await {
       text.extend(chunk?);
     }
     assert_eq!(text, b"0123456789");
-    io::Result::Ok(())
+    Result::Ok(())
   })?;
 
   let ticks = api::interval(Duration::from_millis(1));
@@ -335,18 +350,18 @@ fn models(lio: &Lio, dir: &Path) -> io::Result<()> {
   Ok(())
 }
 
-fn capacity() -> io::Result<()> {
+fn capacity() -> Result<()> {
   let small = Lio::new(1)?;
   let (sender, results) = mpsc::channel();
 
   api::sleep(Duration::from_millis(1))
     .with_lio(&small)
-    .try_send_with(sender.clone())
+    .try_send_with(mpsc_sender(sender.clone()))
     .expect("first slot fits");
   assert!(small.is_full());
   let rejected = api::sleep(Duration::from_millis(1))
     .with_lio(&small)
-    .try_send_with(sender.clone());
+    .try_send_with(mpsc_sender(sender.clone()));
   assert!(matches!(rejected, Err(Full(_))));
   while results.try_iter().count() == 0 {
     small.run()?;
@@ -357,8 +372,10 @@ fn capacity() -> io::Result<()> {
     Lio::with_config(LioConfig::with_capacity(1).growable_tasks(true))?;
   api::sleep(Duration::from_millis(1))
     .with_lio(&growable)
-    .send_with(sender.clone());
-  api::sleep(Duration::from_millis(1)).with_lio(&growable).send_with(sender);
+    .send_with(mpsc_sender(sender.clone()));
+  api::sleep(Duration::from_millis(1))
+    .with_lio(&growable)
+    .send_with(mpsc_sender(sender));
   while results.try_iter().count() == 0 {
     growable.run()?;
   }
@@ -380,11 +397,6 @@ fn block_on<F: IntoFuture>(lio: &Lio, future: F) -> F::Output {
     }
     lio.run().expect("the driver failed");
   }
-}
-
-fn c_path(path: &Path) -> CString {
-  let path = path.to_str().expect("a UTF-8 path");
-  CString::new(path).expect("a path without NUL bytes")
 }
 
 fn mode(octal: u32) -> FileMode {

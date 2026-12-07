@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use lio::{Lio, StreamReceiver, api};
+use lio::{IoStreamStdExt, Lio, LioOsExt, StreamReceiver, api};
 
 fn run_until_recv<T>(
   lio: &mut Lio,

@@ -1,9 +1,7 @@
 #![cfg(all(feature = "high", feature = "backend_impls"))]
 
-use std::ffi::CString;
-
 use lio::{
-  Lio,
+  IoStdExt, Lio, LioOsExt,
   api::{FileTime, FileTimeUpdate},
   fs::OpenOptions,
 };
@@ -19,7 +17,7 @@ fn file_metadata_reads_open_file_metadata() {
 
   let file_rx = OpenOptions::new()
     .read(true)
-    .open(CString::new(temp.path.as_bytes()).unwrap())
+    .open(temp.path.clone())
     .with_lio(&lio)
     .send_local();
   let file = common::poll_local(&mut lio, &file_rx).unwrap();
@@ -45,7 +43,7 @@ fn file_sync_data_set_len_and_set_times() {
   let file_rx = OpenOptions::new()
     .read(true)
     .write(true)
-    .open(CString::new(temp.path.as_bytes()).unwrap())
+    .open(temp.path.clone())
     .with_lio(&lio)
     .send_local();
   let file = common::poll_local(&mut lio, &file_rx).unwrap();

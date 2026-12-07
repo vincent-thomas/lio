@@ -26,6 +26,7 @@ use std::mem::{self, MaybeUninit};
 use std::os::fd::RawFd;
 use std::time::Duration;
 
+use crate::ErrorStdExt;
 use crate::alloc::AllocHandle;
 use crate::backend::IoBackend;
 use crate::backend::impls::errno::{
@@ -1110,6 +1111,14 @@ impl Poller {
           (unix_ops::set_times(*target, *accessed, *modified), false)
         }
       }
+      SysOp::SockName { fd, peer, out } => (
+        crate::backend::impls::sockaddr::exec_sock_name(
+          *fd,
+          *peer,
+          out.as_mut_ptr(),
+        ),
+        false,
+      ),
       SysOp::CloseFixed { .. }
       | SysOp::LinkTimeout { .. }
       | SysOp::RecvMulti { .. } => (-(libc::ENOTSUP as isize), false),
@@ -1676,7 +1685,7 @@ impl Poller {
 
 impl IoBackend for Poller {
   fn init(&mut self, cap: usize, _alloc: AllocHandle) -> Result<()> {
-    self.sys = Some(sys::OsPoller::new().map_err(Error::from)?);
+    self.sys = Some(sys::OsPoller::new().map_err(Error::from_io_error)?);
     self.events = Events::with_capacity(cap.clamp(16, 4096));
     self.parked.clear();
     self.parked.resize_with(cap, || None);
@@ -1739,7 +1748,7 @@ impl IoBackend for Poller {
       panic!("Poller::init must be called before wait");
     };
     look_then_sleep(sys, &mut self.events, &mut self.spin, timeout)
-      .map_err(Error::from)?;
+      .map_err(Error::from_io_error)?;
     for _ in 0..self.events.len() {
       if let Some(ev) = self.events.pop_event() {
         self.wait_event(ev, nonblocking, done);

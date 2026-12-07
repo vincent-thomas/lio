@@ -1,6 +1,6 @@
 use super::common;
 
-use lio::{Lio, api};
+use lio::{IoStdExt, Lio, LioOsExt, api};
 
 #[test]
 fn test_getcwd_basic() {

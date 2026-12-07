@@ -1,6 +1,6 @@
 use super::common;
 
-use lio::{DirHandle, Lio, api};
+use lio::{DirHandle, Lio, LioOsExt, api, mpsc_sender};
 use std::fs;
 use std::sync::mpsc;
 
@@ -21,7 +21,7 @@ fn test_readlinkat_basic() {
   let (sender, receiver) = mpsc::channel();
   api::readlinkat(&cwd, path_to_cstring(&link), vec![0; 512])
     .with_lio(&mut lio)
-    .send_with(sender);
+    .send_with(mpsc_sender(sender));
 
   let (result, buf) = poll_until_recv(&mut lio, &receiver);
   let bytes = result.unwrap();
@@ -41,7 +41,7 @@ fn test_readlinkat_missing_path_fails() {
   let (sender, receiver) = mpsc::channel();
   api::readlinkat(&cwd, path_to_cstring(&link), vec![0; 64])
     .with_lio(&mut lio)
-    .send_with(sender);
+    .send_with(mpsc_sender(sender));
 
   let (result, _buf) = poll_until_recv(&mut lio, &receiver);
   assert!(result.is_err(), "readlinkat should fail for missing path");

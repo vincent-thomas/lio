@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 
+use lio::LioOsExt;
 use lio_wasi_host::bindings::Command;
 use lio_wasi_host::bindings::wasi::sockets::ip_name_lookup::{
   ErrorCode as LookupError, HostWithStore as NameLookupHost,

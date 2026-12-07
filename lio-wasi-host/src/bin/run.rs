@@ -4,6 +4,7 @@ mod common;
 
 use std::process::ExitCode;
 
+use lio::{ErrorStdExt, LioOsExt};
 use lio_wasi_host::bindings::Command;
 use lio_wasi_host::{Engine, Exit, Store, WasiCtx};
 use wasmtime::component::{Component, Linker};
@@ -22,7 +23,7 @@ fn run() -> wasmtime::Result<ExitCode> {
   let args = common::parse().map_err(wasmtime::Error::msg)?;
   let stats = args.stats;
 
-  let lio = lio::Lio::new(4096)?;
+  let lio = lio::Lio::new(4096).map_err(ErrorStdExt::into_io_error)?;
   let _installed = lio::install_global(lio.clone());
 
   let engine = Engine::new(common::config()?)?;

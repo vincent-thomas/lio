@@ -347,7 +347,7 @@ impl Lending {
     // The buffer carries the lease, so the callback needs nothing else.
     let task = start(buf).with_lio(&self.lio).when_done(
       |(result, buf): (lio::Result<usize>, GuestBuf)| {
-        buf.lease.finish(result.map_err(io::Error::from));
+        buf.lease.finish(result.map_err(lio::ErrorStdExt::into_io_error));
         // Gives the range back, and wakes the stream.
         drop(buf);
       },
@@ -621,7 +621,7 @@ impl Drop for GuestBuf {
 mod tests {
   use super::*;
   use crate::test_util::{TempDir, counting_waker, pipe};
-  use lio::{Handle, api};
+  use lio::{Handle, HandleOsExt, LioOsExt, api};
   use std::io::Write;
   use std::os::fd::OwnedFd;
   use std::sync::atomic::Ordering;
@@ -645,7 +645,8 @@ mod tests {
     let store = Store::new(&engine, WasiCtx::builder().build(), &lio, |c| c);
     let lending = Rc::clone(&store.lending);
 
-    let file = Handle::from(OwnedFd::from(std::fs::File::open(&path).unwrap()));
+    let file =
+      Handle::from_owned_fd(OwnedFd::from(std::fs::File::open(&path).unwrap()));
     let mut buf1 = vec![0u8; 32];
     let mut stream1 = StreamLease::default();
     let before = stats();
@@ -706,7 +707,7 @@ mod tests {
   #[test]
   fn blocked_pipe_read_wakes_and_lands_bytes_directly() {
     let (rd_fd, wr_fd) = pipe();
-    let rd = Handle::from(rd_fd);
+    let rd = Handle::from_owned_fd(rd_fd);
     let mut writer = std::fs::File::from(wr_fd);
 
     let lio = Lio::new(32).unwrap();
@@ -750,7 +751,7 @@ mod tests {
   #[test]
   fn lease_poll_finish_cancels_blocked_read() {
     let (rd_fd, _wr_fd) = pipe();
-    let rd = Handle::from(rd_fd);
+    let rd = Handle::from_owned_fd(rd_fd);
 
     let lio = Lio::new(32).unwrap();
     let engine = Engine::new(wasmtime::Config::new()).unwrap();
@@ -783,7 +784,7 @@ mod tests {
   #[test]
   fn store_drop_cancels_blocked_lent_pipe_read_without_hanging() {
     let (rd_fd, _wr_fd) = pipe();
-    let rd = Handle::from(rd_fd);
+    let rd = Handle::from_owned_fd(rd_fd);
 
     // Declare `buf` and `stream` before `store` so `buf` outlives `Store::drop`
     // (which waits until `lent == 0`).

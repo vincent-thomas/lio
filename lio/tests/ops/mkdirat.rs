@@ -1,15 +1,14 @@
 use super::common;
 
-use lio::{DirHandle, ErrorKind, Lio, api};
-use std::ffi::CString;
+use lio::{DirHandle, ErrorKind, IoStdExt, Lio, LioOsExt, api, api::CPath};
 
-fn stat_path(lio: &mut Lio, path: CString) -> lio::Result<lio::api::FileStat> {
+fn stat_path(lio: &mut Lio, path: CPath) -> lio::Result<lio::api::FileStat> {
   let mut receiver =
     api::statat(&DirHandle::cwd(), path, true).with_lio(lio).send();
   common::poll_recv(lio, &mut receiver)
 }
 
-fn mkdir(lio: &mut Lio, path: CString) -> lio::Result<()> {
+fn mkdir(lio: &mut Lio, path: CPath) -> lio::Result<()> {
   let mut receiver =
     api::mkdirat(&DirHandle::cwd(), path, common::file_mode(0o755))
       .with_lio(lio)
@@ -17,7 +16,7 @@ fn mkdir(lio: &mut Lio, path: CString) -> lio::Result<()> {
   common::poll_recv(lio, &mut receiver)
 }
 
-fn unlink_dir(lio: &mut Lio, path: CString) {
+fn unlink_dir(lio: &mut Lio, path: CPath) {
   let mut receiver =
     api::unlinkat(&DirHandle::cwd(), path, api::UnlinkKind::Directory)
       .with_lio(lio)

@@ -17,11 +17,11 @@ use lio::{
 type ReadOp = Io<Read<Vec<u8>>>;
 
 fn scripted(cap: usize) -> (ScriptedBackend, Lio) {
-  let backend = ScriptedBackend::new();
+  let backend = ScriptedBackend::new_in(lio::alloc::global());
   let lio = Lio::new_with_config(
     Checked::new(backend.clone()),
     LioConfig::with_capacity(cap).growable_tasks(true),
-    lio::alloc::AllocHandle::global(),
+    lio::alloc::global(),
   )
   .unwrap();
   (backend, lio)
@@ -72,7 +72,7 @@ fn read_gives_back_the_buffer_with_what_was_written() {
 }
 
 fn in_flight(backend: &ScriptedBackend, mask: OpMask) -> Vec<OpId> {
-  let mut ids = backend.in_flight();
+  let mut ids = backend.in_flight().to_vec();
   ids.retain(|&id| backend.op_meta(id).is_some_and(|m| m.mask == mask));
   ids
 }

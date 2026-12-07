@@ -1,8 +1,7 @@
 use super::common;
 
-use common::{file_resource, open_dir, poll_until_recv};
-use lio::{Lio, api};
-use std::sync::mpsc;
+use common::{file_resource, local_channel, open_dir, poll_until_local_recv};
+use lio::{Lio, LioOsExt, api};
 
 #[test]
 fn test_readdir_basic() {
@@ -22,13 +21,16 @@ fn test_readdir_basic() {
 
   let dir_res = open_dir(&dir);
 
-  let (sender, receiver) = mpsc::channel();
-  api::readdir(&dir_res, lio::api::ReadDirBuf::with_capacity(4096, 32))
-    .with_lio(&mut lio)
-    .send_with(sender);
+  let (sender, receiver) = local_channel();
+  api::readdir(
+    &dir_res,
+    lio::api::ReadDirBuf::with_capacity_in(4096, 32, lio::alloc::global()),
+  )
+  .with_lio(&mut lio)
+  .send_with(sender);
 
   let buf =
-    poll_until_recv(&mut lio, &receiver).expect("readdir should succeed");
+    poll_until_local_recv(&mut lio, &receiver).expect("readdir should succeed");
 
   let names: Vec<Vec<u8>> =
     buf.iter().map(|entry| entry.name.to_vec()).collect();
@@ -71,13 +73,16 @@ fn test_readdir_empty_directory() {
 
   let dir_res = open_dir(&dir);
 
-  let (sender, receiver) = mpsc::channel();
-  api::readdir(&dir_res, lio::api::ReadDirBuf::with_capacity(4096, 8))
-    .with_lio(&mut lio)
-    .send_with(sender);
+  let (sender, receiver) = local_channel();
+  api::readdir(
+    &dir_res,
+    lio::api::ReadDirBuf::with_capacity_in(4096, 8, lio::alloc::global()),
+  )
+  .with_lio(&mut lio)
+  .send_with(sender);
 
   let buf =
-    poll_until_recv(&mut lio, &receiver).expect("readdir should succeed");
+    poll_until_local_recv(&mut lio, &receiver).expect("readdir should succeed");
   assert_eq!(buf.result.entries, 0);
   assert!(buf.iter().next().is_none());
   assert!(buf.result.eof);
@@ -103,13 +108,16 @@ fn test_readdir_small_entries_capacity_truncates() {
 
   let dir_res = open_dir(&dir);
 
-  let (sender, receiver) = mpsc::channel();
-  api::readdir(&dir_res, lio::api::ReadDirBuf::with_capacity(4096, 2))
-    .with_lio(&mut lio)
-    .send_with(sender);
+  let (sender, receiver) = local_channel();
+  api::readdir(
+    &dir_res,
+    lio::api::ReadDirBuf::with_capacity_in(4096, 2, lio::alloc::global()),
+  )
+  .with_lio(&mut lio)
+  .send_with(sender);
 
   let buf =
-    poll_until_recv(&mut lio, &receiver).expect("readdir should succeed");
+    poll_until_local_recv(&mut lio, &receiver).expect("readdir should succeed");
   assert_eq!(buf.result.entries, 2);
   assert!(
     !buf.result.eof,
@@ -145,14 +153,16 @@ fn test_readdir_small_raw_buffer_requires_continuation() {
 
   let dir_res = open_dir(&dir);
 
-  let mut buf = lio::api::ReadDirBuf::with_capacity(192, 32);
+  let mut buf =
+    lio::api::ReadDirBuf::with_capacity_in(192, 32, lio::alloc::global());
   let mut names = std::collections::BTreeSet::new();
   let mut rounds = 0usize;
 
   loop {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = local_channel();
     api::readdir(&dir_res, buf).with_lio(&mut lio).send_with(sender);
-    buf = poll_until_recv(&mut lio, &receiver).expect("readdir should succeed");
+    buf = poll_until_local_recv(&mut lio, &receiver)
+      .expect("readdir should succeed");
     rounds += 1;
     for entry in buf.iter() {
       names.insert(entry.name.to_vec());
@@ -198,13 +208,15 @@ fn test_readdir_continuation_collects_all_entries() {
 
   let dir_res = open_dir(&dir);
 
-  let mut buf = lio::api::ReadDirBuf::with_capacity(256, 2);
+  let mut buf =
+    lio::api::ReadDirBuf::with_capacity_in(256, 2, lio::alloc::global());
   let mut names = std::collections::BTreeSet::new();
 
   loop {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = local_channel();
     api::readdir(&dir_res, buf).with_lio(&mut lio).send_with(sender);
-    buf = poll_until_recv(&mut lio, &receiver).expect("readdir should succeed");
+    buf = poll_until_local_recv(&mut lio, &receiver)
+      .expect("readdir should succeed");
 
     for entry in buf.iter() {
       names.insert(entry.name.to_vec());
@@ -241,12 +253,15 @@ fn test_readdir_non_directory_fd_fails() {
 
   let file_res = file_resource(std::fs::File::open(&path).unwrap());
 
-  let (sender, receiver) = mpsc::channel();
-  api::readdir(&file_res, lio::api::ReadDirBuf::with_capacity(4096, 8))
-    .with_lio(&mut lio)
-    .send_with(sender);
+  let (sender, receiver) = local_channel();
+  api::readdir(
+    &file_res,
+    lio::api::ReadDirBuf::with_capacity_in(4096, 8, lio::alloc::global()),
+  )
+  .with_lio(&mut lio)
+  .send_with(sender);
 
-  let result = poll_until_recv(&mut lio, &receiver);
+  let result = poll_until_local_recv(&mut lio, &receiver);
   assert!(result.is_err(), "readdir should fail on a regular file");
 
   std::fs::remove_file(&path).ok();

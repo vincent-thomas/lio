@@ -6,17 +6,17 @@ Nothing runs in the background: operations make progress only when you call [`Li
 
 ## Quick start
 
-Every operation in [`api`], [`io`], [`fs`], and [`net`] returns an [`Io<M>`] (or [`IoStream<S>`]). Bind it to a driver explicitly with [`.with_lio(&lio)`](Io::with_lio) or scope-install a thread-local default with [`install_global`], then consume it in whichever style fits the caller:
+Every operation in [`api`], [`io`], [`fs`], and [`net`] returns an unbound [`Io<M>`] (or [`IoStream<S>`]). Bind it to a driver explicitly with [`.with_lio(&lio)`](Io::with_lio) — or install a thread-local driver with [`install_global`] and call [`.on_global()`](IoGlobalExt::on_global) — then consume it in whichever style fits the caller:
 
 - **`.await`** — implements [`IntoFuture`](core::future::IntoFuture) for any executor (or manual `poll` loop) without coupling to a specific async runtime.
 - **[`.when_done(cb)`](Io::when_done)** — runs `cb(output)` on the driver thread and returns a [`Task`] handle (dropping [`Task`] detaches; [`Task::cancel`] cancels).
-- **[`.send_local()`](Io::send_local) / [`.send()`](Io::send) / [`.send_with(tx)`](Io::send_with)** — delivers completion to a thread-local [`LocalReceiver`], a cross-thread [`Receiver`], or any custom [`Sender`].
+- **[`.send_local()`](Io::send_local) / [`.send()`](IoStdExt::send) / [`.send_with(tx)`](Io::send_with)** — delivers completion to a thread-local [`LocalReceiver`], a cross-thread [`Receiver`], or any custom [`Sender`].
 
 ```rust
 use core::cell::Cell;
 use core::time::Duration;
 use std::rc::Rc;
-use lio::{Lio, api};
+use lio::{Lio, LioOsExt, api};
 
 let lio = Lio::new(64).unwrap();
 let done = Rc::new(Cell::new(false));
@@ -40,7 +40,7 @@ while !done.get() {
 
 Two ownership rules keep in-flight kernel DMA safe even when operations are cancelled or dropped mid-flight:
 
-1. **Unified `!Send` [`Handle`]:** Wraps either an OS descriptor (`fd` / `HANDLE`) or a driver-managed ring slot ([`FixedSlot`](backend::FixedSlot), such as `io_uring` `IOSQE_FIXED_FILE`) behind non-atomic reference counting in the driver's allocator. High-level types (`fs::File`, `net::TcpStream`, `net::UdpSocket`) use [`Handle`] transparently without separate `*_direct` APIs. Use [`DirHandle`] (`DirHandle::cwd()`) for `*at` path operations and [`SharedHandle`] (`Send`) to transfer an OS handle across threads.
+1. **Unified `!Send` [`Handle`]:** Wraps either an OS descriptor (`fd` / `HANDLE`) or a driver-managed ring slot ([`FixedSlot`](backend::FixedSlot), such as `io_uring` `IOSQE_FIXED_FILE`) behind non-atomic reference counting in the driver's allocator. High-level types (`fs::File`, `net::TcpStream`, `net::UdpSocket`) use [`Handle`] transparently without separate `*_direct` APIs. Use [`DirHandle`] (`DirHandle::cwd()`) for `*at` path operations, [`SendHandle`] (`Send`, zero-alloc move-only) or [`SharedHandle`] (`Arc`-backed `Clone + Send`) to transfer an OS handle across threads, and [`HandleOsExt`] to bridge `std` descriptors and handles.
 2. **Move-in, move-back buffers:** Read and write operations take ownership of buffers implementing [`IoBuf`] or [`IoBufMut`] (`Vec<u8>`, `Box<[u8]>`, `[u8; N]`, [`Slice`](buf::Slice) / [`SliceMut`](buf::SliceMut), or tuples/arrays/`Vec`s of buffers for vectored I/O) and return `(Result<usize>, B)` ([`BufResult`]) when the kernel finishes touching the memory.
 
 ### State machines: [`OpModel`](model::OpModel), linear [`Cx`](model::Cx), and [`op_states!`]
@@ -60,7 +60,7 @@ Sequential state machines use [`op_states!`] and [`ready!`] / [`try_ready!`], wh
 
 ```rust
 use core::time::Duration;
-use lio::{Io, Lio, api::{self, ops::Sleep}, op_states, ready};
+use lio::{Io, Lio, LioOsExt, api::{self, ops::Sleep}, op_states, ready};
 
 op_states! {
   struct TwoSleeps(TwoSleepsState) -> u32 {
@@ -96,26 +96,26 @@ assert_eq!(rx.recv().unwrap(), 42);
 - **[`sync::join`] / [`join!`]:** Polls `2..=8` models concurrently and drives **all** arms to completion so no arm's partial progress or owned buffer is silently discarded.
 - **[`sync::select`] / [`select!`] / [`sync::select_stream`]:** Polls `2..=8` `&mut Option<M>` arms in one turn, clears the winning slot to `None`, and leaves losing arms intact in their `Option` slots for the next turn or explicit cancellation.
 - **[`sync::Group`]:** Dynamic `0..N` concurrent child models as an [`OpStream`](model::OpStream) with $O(1)$ intrusive wakeup per completion and structured cancellation of remaining children on drop.
-- **[`sync::batch`] & [`chain::chain`]:** [`sync::batch`] submits independent leaf operations in a single backend batch; [`chain::chain`] links dependent operations (`IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK` + ring-local fixed descriptors via [`ChainBuilder::with_handle`](chain::ChainBuilder::with_handle) on `io_uring`, with transparent sequential fallback elsewhere).
+- **[`sync::batch`] & [`chain::chain`]:** [`sync::batch`] submits independent leaf operations in a single backend batch; [`chain::chain`] links dependent operations (`IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK` + ring-local fixed descriptors via [`ChainGlobalExt::with_handle`](chain::ChainGlobalExt::with_handle) on `io_uring`, with transparent sequential fallback elsewhere).
 - **Atomic timeouts and cancellation ([`model::Atomic`]):** `.timeout(dur)` and `.cancel()` exist **only** on single-syscall [`Atomic`](model::Atomic) leaves (and `.step_timeout(dur)` per step on [`chain::chain`]), never on arbitrary multi-step state machines. Calling `.cancel()` requests kernel cancellation while keeping the operation's slot alive so the next poll still returns `(Err(Cancelled) | Ok(n), buf)` with the buffer and any raced bytes intact.
 
 ## Crate layout and feature flags
 
-Root items (`lio::*`) cover the driver ([`Lio`], [`LioConfig`], [`Full`], [`install_global`]), handles ([`Handle`], [`DirHandle`], [`SharedHandle`]), execution & completion wrappers ([`Io`], [`IoStream`], [`Task`], [`LocalReceiver`], [`Receiver`], [`StreamReceiver`], [`Sender`]), buffer traits ([`IoBuf`], [`IoBufMut`], [`BufResult`]), and [`Error`] / [`Result`]. Everything else lives in a single canonical module:
+`lio` re-exports [`lio_core`] and adds OS [`backend::impls`], [`alloc::global`], [`LioOsExt`], [`install_global`] / [`IoGlobalExt`], [`HandleOsExt`], [`SharedHandle`], [`ErrorStdExt`], [`OsPath`] / [`path`], [`IoStdExt`] / [`MpscSender`], and the `unstable_ffi` C ABI. Root items (`lio::*`) cover the driver, handles, execution & completion wrappers, buffer traits, and [`Error`] / [`Result`]. Everything else lives in a single canonical module:
 
 | Module | Purpose | Feature |
 |---|---|---|
-| [`api`] | Syscall-shaped leaf operations (`read_at`, `write_at`, `openat`, `send`, `recv`, `sleep`, …) and [`api::ops`] models | Core |
+| [`api`] | Syscall-shaped leaf operations (`read_at`, `write_at`, `openat`, `send`, `recv`, `local_addr`, `sleep`, …) and [`api::ops`] models | Core |
 | [`io`] | Multi-step byte-stream helpers (`read_exact`, `write_all`, `copy`) | Core |
-| [`fs`] | [`fs::File`], [`fs::OpenOptions`], [`fs::ReadDir`], `read_to_string`, `write`, `remove_dir_all` | `high` (default) |
-| [`net`] | [`net::Socket`], [`net::TcpListener`], [`net::TcpStream`], [`net::UdpSocket`], [`net::UnixStream`] | `high` (default) |
+| [`fs`] | [`fs::File`], [`fs::OpenOptions`], [`fs::ReadDir`], `read_to_string` ([`fs::AllocString`]), `write`, `remove_dir_all` | `high` (always present in `lio-core`) |
+| [`net`] | [`net::Socket`], [`net::TcpListener`], [`net::TcpStream`], [`net::UdpSocket`], [`net::UnixStream`] | `high` (always present in `lio-core`) |
 | [`sync`] | [`sync::join`], [`sync::select`], [`sync::Group`], [`sync::batch`] | Core |
 | [`chain`] | [`chain::chain`], [`chain::ChainBuilder`], linked SQEs & sequential fallback | Core |
 | [`buf`] | [`IoBuf`], [`IoBufMut`], [`buf::IoBytes`], [`buf::Slice`], [`buf::SliceMut`], [`buf::RecvBuf`] | Core |
 | [`model`] | [`model::OpModel`], [`model::OpStream`], [`model::Cx`], [`model::Step`], [`model::Next`], [`model::Atomic`] | Core |
 | [`time`] | Monotonic [`time::Instant`] and simulated-time controls ([`time::pause`], [`time::resume`], [`time::advance`]) | Core |
 | [`backend`] | [`backend::IoBackend`], [`backend::Checked`], [`backend::SysOp`], OS [`backend::impls`] | Core (`impls` requires `backend_impls`, default) |
-| [`alloc`] | [`alloc::AllocHandle`] over `core::alloc::Allocator` | Core |
+| [`alloc`] | [`alloc::AllocHandle`] and [`alloc::StaticAlloc`] over `core::alloc::Allocator` (plus [`alloc::global`] under `std`) | Core |
 | `ffi` | C ABI (`lio_t`) | `unstable_ffi` |
 
-Disable default features (`default-features = false`) for a pure `#![no_std]` + `alloc` build against custom [`IoBackend`](backend::IoBackend) and `Allocator` implementations.
+Depend directly on `lio-core` (or disable `lio`'s default features with `default-features = false`) for a pure `#![no_std]` build with zero OS dependencies and zero global-allocator references.

@@ -4,7 +4,7 @@ use super::common::{
   TcpPair, as_tcp_stream, poll_recv, poll_until_recv, setup_tcp_pair,
   socket_resource,
 };
-use lio::{Handle, Lio, api};
+use lio::{Handle, IoStdExt, Lio, LioOsExt, api, mpsc_sender};
 use std::io::Read;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc;
@@ -93,7 +93,7 @@ fn multiple() {
     let (sender_send, receiver_send) = mpsc::channel();
     api::sendto(&sender, data, receiver_addr, None)
       .with_lio(&mut lio)
-      .send_with(sender_send);
+      .send_with(mpsc_sender(sender_send));
 
     let (bytes_sent, returned_buf) = poll_until_recv(&mut lio, &receiver_send);
     let bytes_sent = bytes_sent.expect("sendto failed");
@@ -118,7 +118,7 @@ fn with_flags() {
   let (sender_send, receiver_send) = mpsc::channel();
   api::sendto(&sender, data, receiver_addr, Some(api::SendFlags::DONTROUTE))
     .with_lio(&mut lio)
-    .send_with(sender_send);
+    .send_with(mpsc_sender(sender_send));
 
   let (bytes_sent, returned_buf) = poll_until_recv(&mut lio, &receiver_send);
   let bytes_sent = bytes_sent.expect("sendto with flags failed");

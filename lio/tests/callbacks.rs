@@ -14,7 +14,7 @@ use std::time::Duration;
 use lio::alloc::AllocHandle;
 use lio::backend::{Completions, Cqe, OpId, RawCloseFn, Submission};
 use lio::time::Instant;
-use lio::{Lio, api};
+use lio::{IoGlobalExt, Lio, LioOsExt, api};
 
 /// Runs the loop until `done` is set, failing after a generous deadline.
 fn run_until(lio: &Lio, done: &Cell<bool>) {
@@ -389,7 +389,7 @@ fn nested_run_through_the_global_lio_routes_the_rest() {
   // Submitted through the global; driven through the handle that was
   // installed, which is the same driver.
   let (nested, seen) = (lio.clone(), second_ran.clone());
-  api::nop().when_done(move |_| {
+  api::nop().on_global().when_done(move |_| {
     for _ in 0..3 {
       if seen.get() {
         return;
@@ -399,7 +399,7 @@ fn nested_run_through_the_global_lio_routes_the_rest() {
     panic!("the nested runs never routed the second completion");
   });
   let set = second_ran.clone();
-  api::nop().when_done(move |_| set.set(true));
+  api::nop().on_global().when_done(move |_| set.set(true));
 
   lio.try_run().unwrap();
   assert!(second_ran.get());

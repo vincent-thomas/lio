@@ -2,7 +2,7 @@ use super::common::{
   local_channel, poll_until_local_recv, poll_until_recv, raw_id,
   socket_resource,
 };
-use lio::{Handle, Lio, api};
+use lio::{Handle, Lio, LioOsExt, api, mpsc_sender};
 use std::future::IntoFuture;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -39,7 +39,7 @@ fn basic() {
   let (sender_recv, receiver_recv) = mpsc::channel();
   api::recv(&accepted_fd, vec![0u8; 4], None)
     .with_lio(&mut lio)
-    .send_with(sender_recv);
+    .send_with(mpsc_sender(sender_recv));
   let (res, buf) = poll_until_recv(&mut lio, &receiver_recv);
   assert_eq!(res.expect("recv failed"), 4);
   assert_eq!(&buf[..4], b"ping");

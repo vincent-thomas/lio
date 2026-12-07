@@ -1,11 +1,12 @@
 use super::common;
 
-use lio::{DirHandle, ErrorKind, Handle, Lio, api};
-use std::ffi::CString;
+use lio::{
+  DirHandle, ErrorKind, Handle, IoStdExt, Lio, LioOsExt, api, api::CPath,
+};
 
 fn open_file(
   lio: &mut Lio,
-  path: CString,
+  path: CPath,
   flags: lio::api::OpenFlags,
   mode: u32,
 ) -> Handle {
@@ -16,7 +17,7 @@ fn open_file(
   common::poll_local(lio, &receiver).unwrap()
 }
 
-fn mkdir(lio: &mut Lio, path: CString) {
+fn mkdir(lio: &mut Lio, path: CPath) {
   let mut receiver =
     api::mkdirat(&DirHandle::cwd(), path, common::file_mode(0o755))
       .with_lio(lio)
@@ -24,7 +25,7 @@ fn mkdir(lio: &mut Lio, path: CString) {
   common::poll_recv(lio, &mut receiver).unwrap();
 }
 
-fn stat_path(lio: &mut Lio, path: CString) -> lio::Result<lio::api::FileStat> {
+fn stat_path(lio: &mut Lio, path: CPath) -> lio::Result<lio::api::FileStat> {
   let mut receiver =
     api::statat(&DirHandle::cwd(), path, true).with_lio(lio).send();
   common::poll_recv(lio, &mut receiver)

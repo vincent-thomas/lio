@@ -21,7 +21,7 @@ use std::io;
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 
-use lio::{Handle, api};
+use lio::{ErrorStdExt, Handle, IoGlobalExt, api};
 
 use crate::lend::{Stat, bump};
 use crate::local::Local;
@@ -198,7 +198,7 @@ impl Gathered {
     bump(Stat::Flushes);
     let me = Rc::clone(self);
     // The task runs whether or not its handle is kept.
-    let _task = api::write_at(&self.file, buf, at).when_done(
+    let _task = api::write_at(&self.file, buf, at).on_global().when_done(
       move |(written, mut buf): (lio::Result<usize>, Vec<u8>)| {
         match written {
           Ok(n) if n > 0 && n < buf.len() => {
@@ -208,7 +208,7 @@ impl Gathered {
           }
           Ok(n) if n == buf.len() => {}
           Ok(_) => me.failed(io::Error::from(io::ErrorKind::WriteZero)),
-          Err(error) => me.failed(error.into()),
+          Err(error) => me.failed(error.into_io_error()),
         }
         me.returned(buf);
       },
@@ -308,8 +308,8 @@ mod tests {
   use super::*;
   use crate::exec::block_on;
   use crate::test_util::{TempDir, counting_waker};
-  use lio::Lio;
   use lio::backend::testing::ScriptedBackend;
+  use lio::{HandleOsExt, Lio, LioOsExt};
   use std::fs::OpenOptions;
   use std::os::fd::OwnedFd;
   use std::sync::atomic::Ordering;
@@ -322,7 +322,7 @@ mod tests {
       .truncate(true)
       .open(path)
       .unwrap();
-    Handle::from(OwnedFd::from(file))
+    Handle::from_owned_fd(OwnedFd::from(file))
   }
 
   #[test]
@@ -409,7 +409,7 @@ mod tests {
   fn is_full_backpressure_wakes_waker_and_tracks_is_writing() {
     // Use `ScriptedBackend` so the first flush deterministically stays in
     // flight on both macOS (kqueue) and Linux (io_uring).
-    let backend = ScriptedBackend::new();
+    let backend = ScriptedBackend::new_in(lio::alloc::global());
     let lio = Lio::new_with_backend(backend.clone(), 16).unwrap();
     let _installed = lio::install_global(lio.clone());
 
@@ -457,7 +457,7 @@ mod tests {
 
     // Open read-only so `write_at` fails with `EBADF`.
     let ro = std::fs::File::open(&path).unwrap();
-    let g = Gathered::new(Handle::from(OwnedFd::from(ro)), 0);
+    let g = Gathered::new(Handle::from_owned_fd(OwnedFd::from(ro)), 0);
     g.push(0, b"nope");
     block_on(&lio, settled()).unwrap();
     let err = g.take_error();
@@ -467,7 +467,7 @@ mod tests {
 
     // Error delivered to `end()`.
     let ro = std::fs::File::open(&path).unwrap();
-    let g = Gathered::new(Handle::from(OwnedFd::from(ro)), 0);
+    let g = Gathered::new(Handle::from_owned_fd(OwnedFd::from(ro)), 0);
     let reported: Rc<Cell<Option<io::Error>>> = Rc::new(Cell::new(None));
     let done = Rc::new(Cell::new(false));
     let r = Rc::clone(&reported);

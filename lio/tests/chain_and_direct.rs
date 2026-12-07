@@ -3,7 +3,6 @@
 mod common;
 
 use std::cell::RefCell;
-use std::ffi::CString;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
@@ -12,9 +11,9 @@ use lio::api::{
   self, FileMode, OpenFlags, ShutdownHow, SockDomain, SockProto, SockType,
   UnlinkKind,
 };
-use lio::chain::chain;
+use lio::chain::{ChainGlobalExt, chain};
 use lio::model::OpModel;
-use lio::{BufResult, DirHandle, ErrorKind, Handle, Io, Lio, Reason};
+use lio::{BufResult, DirHandle, ErrorKind, Handle, Io, Lio, LioOsExt, Reason};
 
 fn run_model<M>(lio: &Lio, model: M) -> M::Item
 where
@@ -46,8 +45,8 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
   dir
 }
 
-fn cstr(s: &str) -> CString {
-  CString::new(s).unwrap()
+fn cstr(s: &'static str) -> &'static str {
+  s
 }
 
 fn open_dir_resource(path: &std::path::Path) -> DirHandle {

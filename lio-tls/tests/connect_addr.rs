@@ -9,7 +9,7 @@ use std::{
 };
 
 use lio::{
-  Lio,
+  ErrorStdExt, IoGlobalExt, Lio, LioOsExt,
   backend::{Checked, OpMask, testing::ScriptedBackend},
   install_global,
 };
@@ -36,21 +36,24 @@ impl Write for OneByteIo {
 
 #[test]
 fn connect_addr_completes_handshake_and_ping_pong() -> io::Result<()> {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (server_cfg, client_cfg) = common::configs();
   let (addr, server) = common::spawn_ping_pong_server(server_cfg)?;
 
   common::block_on(&lio, async {
-    let tls =
-      TlsConnector::new(client_cfg).connect_addr("localhost", addr).await?;
+    let tls = TlsConnector::new(client_cfg)
+      .connect_addr("localhost", addr)
+      .on_global()
+      .await?;
     let _transport = tls.transport();
     assert!(!tls.connection().is_handshaking());
 
-    let (result, _, tls) = tls.send(common::CLIENT_PING.to_vec()).await;
+    let (result, _, tls) =
+      tls.send(common::CLIENT_PING.to_vec()).on_global().await;
     assert_eq!(result?, common::CLIENT_PING.len());
 
-    let (result, buf, _tls) = tls.recv(vec![0; 64]).await;
+    let (result, buf, _tls) = tls.recv(vec![0; 64]).on_global().await;
     let n = result?;
     assert_eq!(&buf[..n], common::SERVER_PONG);
     io::Result::Ok(())
@@ -61,7 +64,7 @@ fn connect_addr_completes_handshake_and_ping_pong() -> io::Result<()> {
 
 #[test]
 fn connect_addr_large_payload_round_trip() -> io::Result<()> {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (server_cfg, client_cfg) = common::configs();
   let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
@@ -84,15 +87,17 @@ fn connect_addr_large_payload_round_trip() -> io::Result<()> {
   });
 
   common::block_on(&lio, async {
-    let tls =
-      TlsConnector::new(client_cfg).connect_addr("localhost", addr).await?;
-    let (result, payload, mut tls) = tls.send(payload).await;
+    let tls = TlsConnector::new(client_cfg)
+      .connect_addr("localhost", addr)
+      .on_global()
+      .await?;
+    let (result, payload, mut tls) = tls.send(payload).on_global().await;
     assert_eq!(result?, payload.len());
 
     let mut got = Vec::with_capacity(payload.len());
     let mut buf = vec![0; 8192];
     while got.len() < payload.len() {
-      let (result, back, back_tls) = tls.recv(buf).await;
+      let (result, back, back_tls) = tls.recv(buf).on_global().await;
       let n = result?;
       assert!(n > 0);
       got.extend_from_slice(&back[..n]);
@@ -107,8 +112,9 @@ fn connect_addr_large_payload_round_trip() -> io::Result<()> {
 
 #[test]
 fn connect_addr_rejects_invalid_dns_name_without_io() -> io::Result<()> {
-  let backend = ScriptedBackend::new();
-  let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8)?;
+  let backend = ScriptedBackend::new_in(lio::alloc::global());
+  let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8)
+    .map_err(ErrorStdExt::into_io_error)?;
   let (_, client_cfg) = common::configs();
   let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
 
@@ -119,7 +125,7 @@ fn connect_addr_rejects_invalid_dns_name_without_io() -> io::Result<()> {
     .with_lio(&lio)
     .when_done(move |res| *sink.borrow_mut() = Some(res));
 
-  lio.try_run()?;
+  lio.try_run().map_err(ErrorStdExt::into_io_error)?;
   assert!(backend.pushed().is_empty());
   let err = match done.borrow_mut().take().unwrap() {
     Ok(_) => panic!("connect_addr unexpectedly succeeded"),
@@ -131,7 +137,7 @@ fn connect_addr_rejects_invalid_dns_name_without_io() -> io::Result<()> {
 
 #[test]
 fn connect_addr_reports_connection_refused() -> io::Result<()> {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (_, client_cfg) = common::configs();
 
@@ -140,7 +146,10 @@ fn connect_addr_reports_connection_refused() -> io::Result<()> {
   drop(listener);
 
   let err = match common::block_on(&lio, async {
-    TlsConnector::new(client_cfg).connect_addr("localhost", addr).await
+    TlsConnector::new(client_cfg)
+      .connect_addr("localhost", addr)
+      .on_global()
+      .await
   }) {
     Ok(_) => panic!("connect_addr unexpectedly succeeded"),
     Err(err) => err,
@@ -151,7 +160,7 @@ fn connect_addr_reports_connection_refused() -> io::Result<()> {
 
 #[test]
 fn connect_addr_handles_fragmented_server_handshake() -> io::Result<()> {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (server_cfg, client_cfg) = common::configs();
 
@@ -173,11 +182,14 @@ fn connect_addr_handles_fragmented_server_handshake() -> io::Result<()> {
   });
 
   common::block_on(&lio, async {
-    let tls =
-      TlsConnector::new(client_cfg).connect_addr("localhost", addr).await?;
-    let (result, _, tls) = tls.send(common::CLIENT_PING.to_vec()).await;
+    let tls = TlsConnector::new(client_cfg)
+      .connect_addr("localhost", addr)
+      .on_global()
+      .await?;
+    let (result, _, tls) =
+      tls.send(common::CLIENT_PING.to_vec()).on_global().await;
     result?;
-    let (result, buf, _tls) = tls.recv(vec![0; 64]).await;
+    let (result, buf, _tls) = tls.recv(vec![0; 64]).on_global().await;
     assert_eq!(&buf[..result?], common::SERVER_PONG);
     io::Result::Ok(())
   })?;
@@ -187,8 +199,9 @@ fn connect_addr_handles_fragmented_server_handshake() -> io::Result<()> {
 
 #[test]
 fn connect_addr_resumes_after_short_client_hello_send() -> io::Result<()> {
-  let backend = ScriptedBackend::new();
-  let lio = Lio::new_with_backend(Checked::new(backend.clone()), 16)?;
+  let backend = ScriptedBackend::new_in(lio::alloc::global());
+  let lio = Lio::new_with_backend(Checked::new(backend.clone()), 16)
+    .map_err(ErrorStdExt::into_io_error)?;
   let (_, client_cfg) = common::configs();
   let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
 
@@ -199,21 +212,21 @@ fn connect_addr_resumes_after_short_client_hello_send() -> io::Result<()> {
     .with_lio(&lio)
     .when_done(move |res| *sink.borrow_mut() = Some(res));
 
-  lio.try_run()?;
+  lio.try_run().map_err(ErrorStdExt::into_io_error)?;
   let sock_id = backend.in_flight()[0];
   assert_eq!(backend.op_meta(sock_id).map(|m| m.mask), Some(OpMask::SOCKET));
   backend.complete_ok(sock_id, 42);
-  lio.try_run()?;
+  lio.try_run().map_err(ErrorStdExt::into_io_error)?;
 
   let conn_id = backend.in_flight()[0];
   assert_eq!(backend.op_meta(conn_id).map(|m| m.mask), Some(OpMask::CONNECT));
   backend.complete_ok(conn_id, 0);
-  lio.try_run()?;
+  lio.try_run().map_err(ErrorStdExt::into_io_error)?;
 
   let first_send = backend.in_flight()[0];
   assert_eq!(backend.op_meta(first_send).map(|m| m.mask), Some(OpMask::SEND));
   backend.complete_ok(first_send, 1);
-  lio.try_run()?;
+  lio.try_run().map_err(ErrorStdExt::into_io_error)?;
 
   let next_id = backend.in_flight()[0];
   assert_eq!(backend.op_meta(next_id).map(|m| m.mask), Some(OpMask::SEND));
@@ -224,12 +237,12 @@ fn connect_addr_resumes_after_short_client_hello_send() -> io::Result<()> {
     match backend.op_meta(id).map(|m| m.mask) {
       Some(OpMask::SEND) => {
         backend.complete_ok(id, 1);
-        lio.try_run()?;
+        lio.try_run().map_err(ErrorStdExt::into_io_error)?;
       }
       Some(OpMask::RECV) => {
         saw_recv = true;
         backend.complete_ok(id, 0);
-        lio.try_run()?;
+        lio.try_run().map_err(ErrorStdExt::into_io_error)?;
         break;
       }
       other => panic!("unexpected op: {other:?}"),

@@ -1,0 +1,19 @@
+[package]
+name = "lio-core"
+version = "0.4.1"
+edition = "2024"
+description = "OS-independent, zero-dependency no_std async I/O bookkeeping core for lio"
+license = "MIT"
+repository = "https://github.com/vincent-thomas/lio"
+documentation = "https://docs.rs/lio-core"
+keywords = ["async", "io", "no-std", "embedded"]
+categories = ["asynchronous", "no-std"]
+authors = ["Vincent Thomas <vincent@v-thomas.com>"]
+readme = "../README.md"
+
+[features]
+
+[dependencies]
+
+[dev-dependencies]
+proptest = { version = "1.4", default-features = false, features = ["std"] }
