@@ -79,19 +79,20 @@ unsafe impl Allocator for TrackingAlloc {
   }
 
   unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+    assert!(layout.size() > 0, "unexpected zero-sized deallocation");
     {
       let mut stats = self.stats.borrow_mut();
       stats.total_deallocs += 1;
-      if layout.size() > 0 {
-        let addr = ptr.as_ptr() as usize;
-        let recorded = stats
-          .live
-          .remove(&addr)
-          .expect("deallocating an address that is not live");
-        assert_eq!(recorded, layout, "deallocate layout mismatch");
-        stats.live_bytes -= layout.size();
-      }
+      let addr = ptr.as_ptr() as usize;
+      let recorded = stats
+        .live
+        .remove(&addr)
+        .expect("deallocating an address that is not live");
+      assert_eq!(recorded, layout, "deallocate layout mismatch");
+      stats.live_bytes -= layout.size();
     }
+    // SAFETY: `ptr` is uniquely owned here and valid for `layout.size()` bytes.
+    unsafe { ptr.as_ptr().write_bytes(0xDD, layout.size()) };
     // SAFETY: `ptr` was allocated by `Global` with `layout`.
     unsafe { Global.deallocate(ptr, layout) };
   }
@@ -741,4 +742,228 @@ fn lio_driver_and_ops_use_custom_allocator_and_free_everything() {
     assert!(res.is_err());
     assert_eq!(fstats.borrow().live_bytes, 0);
   }
+
+  let (u_alloc, u_stats) = TrackingAlloc::new();
+  let u_handle = AllocHandle::new(u_alloc).unwrap();
+  let base_bytes = u_stats.borrow().live_bytes;
+  let rc1 = AllocRc::new_in(42usize, u_handle.clone());
+  assert!(u_stats.borrow().live_bytes > base_bytes);
+  assert_eq!(AllocRc::try_unwrap(rc1).unwrap(), 42);
+  assert_eq!(u_stats.borrow().live_bytes, base_bytes);
+  let rc2 = AllocRc::new_in(99usize, u_handle);
+  let weak2 = AllocRc::downgrade(&rc2);
+  assert_eq!(AllocRc::try_unwrap(rc2).unwrap(), 99);
+  assert!(u_stats.borrow().live_bytes > 0);
+  assert!(weak2.upgrade().is_none());
+  drop(weak2);
+  assert_eq!(u_stats.borrow().live_bytes, 0);
+}
+
+#[test]
+fn inline_task_and_op_blocks_run_with_zero_heap_allocations() {
+  use crate::Lio;
+  use crate::backend::Checked;
+  use crate::backend::sys::{OpId, SysOp};
+  use crate::backend::testing::ScriptedBackend;
+  use crate::model::{Cx, HandleMode, Io, Leaf, OpModel, Step};
+  use core::future::{Future, IntoFuture};
+
+  struct ZstModel;
+  impl OpModel for ZstModel {
+    type Item = u64;
+    fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, u64> {
+      Step::Done(7, cx)
+    }
+  }
+
+  let (alloc, stats) = TrackingAlloc::new();
+  let backend = ScriptedBackend::new();
+  let lio =
+    Lio::new_with_allocator(Checked::new(backend.clone()), 2, alloc).unwrap();
+  let base_allocs = stats.borrow().total_allocs;
+  stats.borrow_mut().fail_after = Some(base_allocs);
+
+  let zst_out = Rc::new(Cell::new(0u64));
+  let z2 = Rc::clone(&zst_out);
+  Io::on(ZstModel, lio.clone()).when_done(move |v| z2.set(v));
+  assert_eq!(zst_out.get(), 7);
+
+  let boundary_leaf = || {
+    Leaf::new(
+      [5u64; 16],
+      |arr, _| {
+        assert_eq!(arr[15], 5);
+        Ok(SysOp::Nop)
+      },
+      |cqe, arr, _, _| cqe.result.unwrap() + arr[0] as usize,
+      HandleMode::None,
+    )
+  };
+  let got = Rc::new(Cell::new(0usize));
+  let g2 = Rc::clone(&got);
+  Io::on(boundary_leaf(), lio.clone()).when_done(move |v| g2.set(v));
+  backend.complete_ok(OpId(0), 3);
+  lio.try_run().unwrap();
+  assert_eq!(got.get(), 8);
+
+  let mut fut =
+    core::pin::pin!(Io::on(boundary_leaf(), lio.clone()).into_future());
+  let mut tcx = core::task::Context::from_waker(core::task::Waker::noop());
+  assert!(fut.as_mut().poll(&mut tcx).is_pending());
+  backend.complete_ok(OpId(0), 4);
+  lio.try_run().unwrap();
+  assert_eq!(fut.as_mut().poll(&mut tcx), core::task::Poll::Ready(9));
+  assert_eq!(stats.borrow().total_allocs, base_allocs);
+  stats.borrow_mut().fail_after = None;
+}
+
+#[test]
+fn custom_alloc_handles_in_cx_and_build_ctx_and_oversized_spills() {
+  use crate::backend::Checked;
+  use crate::backend::sys::SysOp;
+  use crate::backend::testing::ScriptedBackend;
+  use crate::model::{Cx, HandleMode, Io, Leaf, OpModel, Step};
+  use crate::{Lio, LioConfig};
+
+  #[repr(align(16))]
+  struct OverAlignedTask(bool, [u64; 2]);
+  impl OpModel for OverAlignedTask {
+    type Item = u64;
+    fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, u64> {
+      assert!(cx.alloc().0.is_some());
+      if !self.0 {
+        self.0 = true;
+        let _ = cx.waker();
+        return Step::Pending(cx.park());
+      }
+      let b = try_box_in(self.1[0], cx.alloc()).unwrap();
+      Step::Done(*b, cx)
+    }
+  }
+
+  struct OversizedTask([u64; 25]);
+  impl OpModel for OversizedTask {
+    type Item = u64;
+    fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, u64> {
+      if self.0[0] == 0 {
+        self.0[0] = 1;
+        let _ = cx.waker();
+        return Step::Pending(cx.park());
+      }
+      Step::Done(self.0[24], cx)
+    }
+  }
+
+  let (alloc, stats) = TrackingAlloc::new();
+  let cfg =
+    LioConfig { op_capacity: 2, task_capacity: 1, growable_tasks: true };
+  let backend = ScriptedBackend::auto(Ok(1));
+  let lio = Lio::new_with_config(Checked::new(backend), cfg, alloc).unwrap();
+
+  let before = stats.borrow().total_allocs;
+  let b_lio = try_box_in(11u64, lio.alloc()).unwrap();
+  assert_eq!(stats.borrow().total_allocs, before + 1);
+  drop(b_lio);
+
+  let cur_allocs = stats.borrow().total_allocs;
+  stats.borrow_mut().fail_after = Some(cur_allocs);
+  assert!(
+    Io::on(OverAlignedTask(false, [42, 0]), lio.clone())
+      .try_when_done(|_| {})
+      .is_err()
+  );
+  assert!(
+    Io::on(OversizedTask([0; 25]), lio.clone()).try_when_done(|_| {}).is_err()
+  );
+  stats.borrow_mut().fail_after = None;
+
+  assert_eq!(lio.block_on(OverAlignedTask(true, [42, 0])).unwrap(), 42);
+  let big_leaf = Leaf::new(
+    [9u64; 17],
+    |arr, bctx| {
+      assert!(bctx.alloc().0.is_some());
+      let tmp = try_box_in(arr[16], bctx.alloc()).unwrap();
+      assert_eq!(*tmp, 9);
+      Ok(SysOp::Nop)
+    },
+    |cqe, arr, _, _| cqe.result.unwrap() + arr[16] as usize,
+    HandleMode::None,
+  );
+  assert_eq!(lio.block_on(Io::new(big_leaf)).unwrap(), 10);
+}
+
+#[test]
+fn growable_task_spill_detached_recv_buf_and_stuck_backend_drop() {
+  use crate::backend::sys::{CapFlags, Caps, CqeFlags, OpId, SysOp};
+  use crate::backend::testing::ScriptedBackend;
+  use crate::model::{Cx, HandleMode, Io, Leaf, OpModel, Step};
+  use crate::{Lio, LioConfig};
+
+  struct ParkOnce(bool, [u64; 2]);
+  impl OpModel for ParkOnce {
+    type Item = u64;
+    fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, u64> {
+      if !self.0 {
+        self.0 = true;
+        let _ = cx.waker();
+        return Step::Pending(cx.park());
+      }
+      Step::Done(self.1[0], cx)
+    }
+  }
+
+  let (alloc, stats) = TrackingAlloc::new();
+  let caps = Caps { flags: CapFlags::RECV_MULTI, ..Caps::NONE };
+  let scripted = ScriptedBackend::new().with_caps(caps);
+  let cfg =
+    LioConfig { op_capacity: 4, task_capacity: 1, growable_tasks: true };
+  let lio = Lio::new_with_config(scripted.clone(), cfg, alloc).unwrap();
+  lio.register_buf_group(5, 8, 1).unwrap();
+
+  let t0 = Io::on(ParkOnce(false, [1, 2]), lio.clone()).when_done(|_| {});
+  let before_t1 = stats.borrow().total_allocs;
+  let t1 = Io::on(ParkOnce(false, [3, 4]), lio.clone()).when_done(|_| {});
+  assert!(stats.borrow().total_allocs > before_t1);
+  assert!(t1.cancel());
+  let cap_now = stats.borrow().total_allocs;
+  stats.borrow_mut().fail_after = Some(cap_now);
+  assert!(
+    Io::on(ParkOnce(false, [5, 6]), lio.clone()).try_when_done(|_| {}).is_err()
+  );
+  stats.borrow_mut().fail_after = None;
+
+  let deferred_keepalive = lio.inner.borrow().deferred.clone();
+  let recv_leaf = Leaf::new(
+    (),
+    |(), _| Ok(SysOp::Nop),
+    |cqe, (), _, fctx| fctx.resolve_recv_buf(5, cqe).unwrap(),
+    HandleMode::None,
+  );
+  let rx = Io::on(recv_leaf, lio.clone()).send_local();
+  scripted.complete_with_flags(OpId(0), Ok(4), CqeFlags::HAS_BUF_ID, 0);
+  let held_buf = rx.recv().unwrap();
+  drop((t0, t1, lio, scripted));
+  deferred_keepalive.dirty.set(false);
+  drop(held_buf);
+  assert!(!deferred_keepalive.dirty.get());
+  drop(deferred_keepalive);
+  assert_eq!(stats.borrow().live_bytes, 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "leaks on purpose, which Miri's leak check reports")]
+fn stuck_backend_drop_leaks_pinned_op_pool_and_frees_replacement() {
+  use crate::Lio;
+  use crate::backend::sys::SysOp;
+  use crate::backend::testing::ScriptedBackend;
+  use crate::model::{HandleMode, Io, Leaf};
+
+  let (s_alloc, _) = TrackingAlloc::new();
+  let backend = ScriptedBackend::new();
+  backend.set_stuck(true);
+  let s_lio = Lio::new_with_allocator(backend, 2, s_alloc).unwrap();
+  let nop =
+    Leaf::new((), |(), _| Ok(SysOp::Nop), |_, (), _, _| (), HandleMode::None);
+  let _ = Io::on(nop, s_lio.clone()).when_done(|()| {});
+  drop(s_lio);
 }

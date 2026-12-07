@@ -54,6 +54,7 @@ struct Script {
   ready: AllocDeque<Cqe>,
   rings: Vec<RingGroup, AllocHandle>,
   auto: Option<Result<usize>>,
+  bytes_read: usize,
   stuck: bool,
   no_poison: bool,
 }
@@ -70,6 +71,7 @@ impl Script {
       ready: AllocDeque::new_in(alloc.clone()),
       rings: Vec::new_in(alloc.clone()),
       auto: None,
+      bytes_read: 0,
       stuck: false,
       no_poison: false,
       alloc,
@@ -77,18 +79,18 @@ impl Script {
   }
 
   fn stop_cancelled(&mut self) {
-    let mut i = 0;
-    while i < self.in_flight.len() {
-      let id = self.in_flight[i].meta.id;
+    let old =
+      core::mem::replace(&mut self.in_flight, Vec::new_in(self.alloc.clone()));
+    for rec in old {
+      let id = rec.meta.id;
       if self.cancelled.contains(&id) {
-        let rec = self.in_flight.remove(i);
         if !self.no_poison {
           // SAFETY: `rec` was still in flight, so the driver kept its memory pinned.
-          unsafe { touch_op(&rec, false) };
+          unsafe { touch_op(&rec, false, &mut self.bytes_read) };
         }
         self.ready.push_back(Cqe::err(id, Error::cancelled()));
       } else {
-        i += 1;
+        self.in_flight.push(rec);
       }
     }
   }
@@ -145,17 +147,13 @@ impl ScriptedBackend {
     self.inner.borrow_mut().stuck = stuck;
   }
 
-  pub fn set_now(&self, now: Instant) {
-    self.inner.borrow_mut().now = now;
-  }
-
-  pub fn advance_clock(&self, duration: Duration) {
-    let mut s = self.inner.borrow_mut();
-    s.now = s.now.saturating_add(duration);
-  }
-
   pub fn capacity(&self) -> Option<usize> {
     self.inner.borrow().init
+  }
+
+  #[cfg(test)]
+  pub(crate) fn bytes_read(&self) -> usize {
+    self.inner.borrow().bytes_read
   }
 
   pub fn pushed(&self) -> alloc_crate::vec::Vec<OpId> {
@@ -215,14 +213,17 @@ impl ScriptedBackend {
     let no_poison = s.no_poison;
     if flags.contains(CqeFlags::MORE) {
       if !no_poison {
+        let sr = &mut *s;
         // SAFETY: `pos` is in flight, so its DMA regions remain valid.
-        unsafe { touch_op(&s.in_flight[pos], result.is_ok()) };
+        unsafe {
+          touch_op(&sr.in_flight[pos], result.is_ok(), &mut sr.bytes_read)
+        };
       }
     } else {
       let rec = s.in_flight.remove(pos);
       if !no_poison {
         // SAFETY: `rec` was in flight until this terminal completion.
-        unsafe { touch_op(&rec, result.is_ok()) };
+        unsafe { touch_op(&rec, result.is_ok(), &mut s.bytes_read) };
       }
     }
     s.ready.push_back(Cqe { id, result, flags, aux });
@@ -380,13 +381,14 @@ fn record_fs_or_spawn(op: &SysOp<'_>, rec: &mut RecordedOp) {
   }
 }
 
-unsafe fn touch_op(rec: &RecordedOp, ok: bool) {
+unsafe fn touch_op(rec: &RecordedOp, ok: bool, bytes_read: &mut usize) {
   for &(ptr, len) in &rec.reads {
     if len > 0 {
       // SAFETY: `ptr..ptr + len` is kept valid while the operation is in flight.
       let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
       black_box(slice[0]);
       black_box(slice[len - 1]);
+      *bytes_read += len;
     }
   }
   for &(ptr, len) in &rec.writes {
@@ -504,7 +506,7 @@ impl IoBackend for ScriptedBackend {
         let rec = record_submission(sub, alloc.clone());
         if !no_poison {
           // SAFETY: `sub` borrows memory valid during `submit` and until CQE.
-          unsafe { touch_op(&rec, false) };
+          unsafe { touch_op(&rec, false, &mut s.bytes_read) };
         }
         s.pushed.push(sub.id);
         s.in_flight.push(rec);
@@ -540,10 +542,11 @@ impl IoBackend for ScriptedBackend {
         return Ok(());
       }
       s.stop_cancelled();
-      if s.ready.is_empty()
-        && let Some(dur) = timeout
-      {
-        s.now = s.now.saturating_add(dur);
+      if s.ready.is_empty() {
+        match timeout {
+          Some(dur) => s.now = s.now.saturating_add(dur),
+          None => return Err(Error::new(ErrorKind::WouldBlock)),
+        }
       }
     }
     while let Some(cqe) = s.ready.pop_front() {

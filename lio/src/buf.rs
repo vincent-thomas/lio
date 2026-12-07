@@ -145,32 +145,26 @@ mod scratch {
       Self { ptr: NonNull::<u8>::dangling().as_ptr(), len: 0 };
   }
 
-  impl Default for RawSlice {
-    #[inline]
-    fn default() -> Self {
-      Self::EMPTY
-    }
-  }
-
-  pub trait BufScratch: Default {
-    #[inline]
-    fn new_in(alloc: AllocHandle) -> Self {
-      let _ = alloc;
-      Self::default()
-    }
+  pub trait BufScratch {
+    fn new_in(alloc: AllocHandle) -> Self;
   }
 
   #[derive(Debug)]
   pub struct InlineScratch<const N: usize>([RawSlice; N]);
 
-  impl<const N: usize> Default for InlineScratch<N> {
+  impl<const N: usize> InlineScratch<N> {
     #[inline]
-    fn default() -> Self {
+    pub const fn new() -> Self {
       Self([RawSlice::EMPTY; N])
     }
   }
 
-  impl<const N: usize> BufScratch for InlineScratch<N> {}
+  impl<const N: usize> BufScratch for InlineScratch<N> {
+    #[inline]
+    fn new_in(_alloc: AllocHandle) -> Self {
+      Self::new()
+    }
+  }
 
   impl InlineScratch<1> {
     #[inline]
@@ -284,13 +278,6 @@ mod scratch {
   #[derive(Debug)]
   pub struct ScratchVec(Vec<RawSlice, AllocHandle>);
 
-  impl Default for ScratchVec {
-    #[inline]
-    fn default() -> Self {
-      Self(Vec::new_in(AllocHandle::global()))
-    }
-  }
-
   impl BufScratch for ScratchVec {
     #[inline]
     fn new_in(alloc: AllocHandle) -> Self {
@@ -300,22 +287,28 @@ mod scratch {
 
   impl ScratchVec {
     #[inline]
-    pub fn cursor<'scr, 'buf>(&'scr mut self) -> ScratchVecCursor<'scr, 'buf>
+    pub fn cursor<'scr, 'buf>(
+      &'scr mut self,
+      cap: usize,
+    ) -> ScratchVecCursor<'scr, 'buf>
     where
       'buf: 'scr,
     {
       self.0.clear();
+      self.0.reserve(cap);
       ScratchVecCursor { vec: &mut self.0, _lt: PhantomData }
     }
 
     #[inline]
     pub fn cursor_mut<'scr, 'buf>(
       &'scr mut self,
+      cap: usize,
     ) -> ScratchVecCursorMut<'scr, 'buf>
     where
       'buf: 'scr,
     {
       self.0.clear();
+      self.0.reserve(cap);
       ScratchVecCursorMut { vec: &mut self.0, _lt: PhantomData }
     }
   }
@@ -329,11 +322,6 @@ mod scratch {
   where
     'buf: 'scr,
   {
-    #[inline]
-    pub fn reserve(&mut self, count: usize) {
-      self.vec.reserve(count);
-    }
-
     #[inline]
     pub fn push(&mut self, bytes: &'buf [u8]) {
       self
@@ -360,11 +348,6 @@ mod scratch {
   where
     'buf: 'scr,
   {
-    #[inline]
-    pub fn reserve(&mut self, count: usize) {
-      self.vec.reserve(count);
-    }
-
     #[inline]
     pub fn push(&mut self, bytes: &'buf mut [MaybeUninit<u8>]) {
       self
@@ -886,8 +869,7 @@ unsafe impl<B: IoBytes, A: Allocator> IoBuf for Vec<B, A> {
   where
     'buf: 'scr,
   {
-    let mut cur = scratch.cursor();
-    cur.reserve(self.len());
+    let mut cur = scratch.cursor(self.len());
     for item in self {
       cur.push(item.as_slice());
     }
@@ -914,8 +896,7 @@ unsafe impl<B: IoBytesMut, A: Allocator> IoBufMut for Vec<B, A> {
   where
     'buf: 'scr,
   {
-    let mut cur = scratch.cursor_mut();
-    cur.reserve(self.len());
+    let mut cur = scratch.cursor_mut(self.len());
     for item in self {
       cur.push(item.as_uninit_mut());
     }
@@ -958,9 +939,7 @@ pub(crate) struct BufPoolInner {
 
 impl Drop for BufPoolInner {
   fn drop(&mut self) {
-    if self.total_len > 0
-      && let Ok(layout) = core::alloc::Layout::array::<u8>(self.total_len)
-    {
+    if let Ok(layout) = core::alloc::Layout::array::<u8>(self.total_len) {
       // SAFETY: `ptr` was allocated with `layout` in `self.alloc` and all
       // `RecvBuf` borrows ended when the last `AllocRc<BufPoolInner>` dropped.
       unsafe { self.alloc.deallocate(self.ptr, layout) };
@@ -980,18 +959,16 @@ impl BufPoolInner {
     let total_len = usize::from(count)
       .checked_mul(buf_size as usize)
       .ok_or(core::alloc::AllocError)?;
+    if total_len == 0 {
+      return Err(core::alloc::AllocError);
+    }
     let layout = core::alloc::Layout::array::<u8>(total_len)
       .map_err(|_| core::alloc::AllocError)?;
-    let ptr = if total_len == 0 {
-      NonNull::dangling()
-    } else {
-      let raw = alloc.allocate(layout)?.cast::<u8>();
-      // SAFETY: `raw` points to `total_len` freshly allocated writable bytes.
-      unsafe { core::ptr::write_bytes(raw.as_ptr(), 0, total_len) };
-      raw
-    };
+    let raw = alloc.allocate(layout)?.cast::<u8>();
+    // SAFETY: `raw` points to `total_len` freshly allocated writable bytes.
+    unsafe { core::ptr::write_bytes(raw.as_ptr(), 0, total_len) };
     Ok(Self {
-      ptr,
+      ptr: raw,
       total_len,
       alloc,
       buf_size,
@@ -1114,15 +1091,97 @@ impl Drop for RecvBuf {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use alloc_crate::format;
+  use alloc_crate::rc::Rc;
   use alloc_crate::vec;
+  use core::alloc::{AllocError, Layout};
+
+  #[derive(Clone)]
+  struct CountingAlloc(Rc<Cell<usize>>);
+
+  // SAFETY: forwards directly to `Global` while tracking live allocations.
+  unsafe impl Allocator for CountingAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+      let ptr = alloc_crate::alloc::Global.allocate(layout)?;
+      self.0.set(self.0.get() + 1);
+      Ok(ptr)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+      self.0.set(self.0.get() - 1);
+      // SAFETY: `ptr` and `layout` came from `Global::allocate` above.
+      unsafe { alloc_crate::alloc::Global.deallocate(ptr, layout) };
+    }
+  }
 
   #[test]
-  fn single_tuple_array_and_vec_buffers_fill_and_set_init() {
+  fn buf_slice_and_primitive_io_bytes_contracts() {
+    let empty = BufSlice::empty();
+    assert_eq!(empty.len(), 0);
+    assert!(empty.is_empty());
+    assert!(!empty.as_ptr().is_null());
+    assert_eq!(empty.as_slice(), b"");
+
+    let two = BufSlice::new(b"xy");
+    assert_eq!(two.len(), 2);
+    assert!(!two.is_empty());
+    assert_eq!(two.as_ptr(), b"xy".as_ptr());
+    assert_eq!(two.as_slice(), b"xy");
+
+    let mut empty_m = BufSliceMut::empty();
+    assert_eq!(empty_m.len(), 0);
+    assert!(empty_m.is_empty());
+    assert!(!empty_m.as_mut_ptr().is_null());
+    assert!(empty_m.as_uninit_mut().is_empty());
+
+    let mut bytes = [9u8, 8u8];
+    let raw_ptr = bytes.as_mut_ptr();
+    let mut sm = BufSliceMut::from_slice(&mut bytes);
+    assert_eq!(sm.len(), 2);
+    assert!(!sm.is_empty());
+    assert_eq!(sm.as_mut_ptr(), raw_ptr);
+    sm.as_uninit_mut()[1].write(7);
+    assert_eq!(bytes, [9, 7]);
+
+    let mut uninit = [MaybeUninit::<u8>::uninit(); 3];
+    let mut su = BufSliceMut::from_uninit(&mut uninit);
+    assert_eq!(su.len(), 3);
+    assert!(!su.is_empty());
+    su.as_uninit_mut()[2].write(5);
+    // SAFETY: index 2 was written above.
+    assert_eq!(unsafe { uninit[2].assume_init() }, 5);
+
+    let static_bytes: &'static [u8] = b"hello";
+    assert!(!IoBuf::is_empty(&static_bytes));
+    assert_eq!(IoBytes::as_slice(&static_bytes), b"hello");
+    let empty_static: &'static [u8] = b"";
+    assert!(IoBuf::is_empty(&empty_static));
+
+    let mut boxed: Box<[u8]> = vec![1u8, 2, 3].into_boxed_slice();
+    assert_eq!(IoBytes::as_slice(&boxed), &[1, 2, 3]);
+    assert_eq!(IoBytesMut::capacity(&boxed), 3);
+    IoBytesMut::as_uninit_mut(&mut boxed)[1].write(9);
+    // SAFETY: `Box<[u8]>` is initialized over its entire length.
+    unsafe { IoBytesMut::set_init(&mut boxed, 3) };
+    assert_eq!(&*boxed, &[1, 9, 3]);
+
+    let mut arr = [4u8, 5, 6];
+    assert_eq!(IoBytes::as_slice(&arr), &[4, 5, 6]);
+    assert_eq!(IoBytesMut::capacity(&arr), 3);
+    IoBytesMut::as_uninit_mut(&mut arr)[0].write(8);
+    // SAFETY: `[u8; 3]` is initialized over all 3 elements.
+    unsafe { IoBytesMut::set_init(&mut arr, 3) };
+    assert_eq!(arr, [8, 5, 6]);
+  }
+
+  #[test]
+  fn single_slice_and_slice_mut_projections() {
     assert_eq!(size_of::<InlineScratch<1>>(), 2 * size_of::<usize>());
 
     let mut single: Vec<u8, AllocHandle> =
       Vec::with_capacity_in(8, AllocHandle::global());
-    let mut s1 = InlineScratch::<1>::default();
+    let mut s1 = InlineScratch::<1>::new();
+    assert!(IoBuf::is_empty(&single));
     assert_eq!(single.total_capacity(), 8);
     {
       let slices = single.fill_slices_mut(&mut s1);
@@ -1133,24 +1192,51 @@ mod tests {
     }
     // SAFETY: 2 bytes were written above.
     unsafe { IoBufMut::set_init(&mut single, 2) };
-    assert_eq!(single.as_slice(), b"ab");
+    assert!(!IoBuf::is_empty(&single));
+    assert_eq!(single.total_len(), 2);
+    assert_eq!(single.fill_slices(&mut s1)[0].as_slice(), b"ab");
 
     let mut tail = SliceMut::uninit_tail(single);
-    {
-      let slices = tail.fill_slices_mut(&mut s1);
-      assert_eq!(slices[0].len(), 6);
-      slices[0].as_uninit_mut()[0].write(b'c');
+    assert_eq!(tail.start(), 2);
+    assert_eq!(tail.end(), 8);
+    assert_eq!(IoBytes::as_slice(&tail), b"");
+    assert_eq!(IoBytesMut::capacity(&tail), 6);
+    tail.fill_slices_mut(&mut s1)[0].as_uninit_mut()[0].write(b'c');
+    tail.fill_slices_mut(&mut s1)[0].as_uninit_mut()[1].write(b'd');
+    // SAFETY: 2 bytes were written into the uninitialized tail above.
+    unsafe { IoBufMut::set_init(&mut tail, 2) };
+    let mut full = tail.into_inner();
+    assert_eq!(full.as_slice(), b"abcd");
+    full.reserve(4);
+
+    let mut win = SliceMut::new(full, 2, 5);
+    assert_eq!(win.start(), 2);
+    assert_eq!(win.end(), 5);
+    assert_eq!(IoBytes::as_slice(&win), b"cd");
+    assert_eq!(IoBytesMut::capacity(&win), 3);
+    for (idx, b) in (*b"xyz").into_iter().enumerate() {
+      IoBytesMut::as_uninit_mut(&mut win)[idx].write(b);
     }
-    // SAFETY: 1 byte was written into the uninitialized tail above.
-    unsafe { IoBufMut::set_init(&mut tail, 1) };
-    let full = tail.into_inner();
-    assert_eq!(full.as_slice(), b"abc");
+    // SAFETY: 3 bytes were written across `2..5`.
+    unsafe { IoBytesMut::set_init(&mut win, 3) };
+    let updated = win.into_inner();
+    assert_eq!(updated.as_slice(), b"abxyz");
 
-    let sub = Slice::new(full, 1, 3);
-    assert_eq!(sub.fill_slices(&mut s1)[0].as_slice(), b"bc");
+    let mut sub = Slice::from_offset(updated, 2);
+    assert_eq!(sub.start(), 2);
+    assert_eq!(sub.end(), 5);
+    assert_eq!(sub.get_ref().as_slice(), b"abxyz");
+    sub.get_mut()[2] = b'X';
+    assert_eq!(IoBytes::as_slice(&sub), b"Xyz");
+    let back = sub.into_inner();
+    assert_eq!(back.as_slice(), b"abXyz");
+  }
 
+  #[test]
+  fn tuple_array_and_vec_vectored_buffers() {
     let mut tup = (vec![0u8; 2], Vec::with_capacity(4));
-    let mut s2 = InlineScratch::<2>::default();
+    let mut s2 = InlineScratch::<2>::new();
+    assert_eq!(tup.total_capacity(), 6);
     {
       let slices = tup.fill_slices_mut(&mut s2);
       assert_eq!(slices.len(), 2);
@@ -1162,13 +1248,134 @@ mod tests {
     }
     // SAFETY: 5 bytes were written across both tuple segments above.
     unsafe { IoBufMut::set_init(&mut tup, 5) };
-    assert_eq!(tup.0, [1, 2]);
-    assert_eq!(tup.1, [3, 4, 5]);
+    assert_eq!(tup.total_len(), 5);
+    let r_tup = tup.fill_slices(&mut s2);
+    assert_eq!(r_tup.len(), 2);
+    assert_eq!(r_tup[0].as_slice(), &[1, 2]);
+    assert_eq!(r_tup[1].as_slice(), &[3, 4, 5]);
 
-    let dyn_bufs: Vec<Vec<u8>> = (0..20u8).map(|b| vec![b]).collect();
-    let mut sv = ScratchVec::new_in(AllocHandle::global());
-    let slices = dyn_bufs.fill_slices(&mut sv);
-    assert_eq!(slices.len(), 20);
-    assert_eq!(dyn_bufs.total_len(), 20);
+    let mut arr = [Vec::<u8>::with_capacity(2), Vec::<u8>::with_capacity(3)];
+    assert_eq!(arr.total_capacity(), 5);
+    {
+      let slices = arr.fill_slices_mut(&mut s2);
+      assert_eq!(slices.len(), 2);
+      slices[0].as_uninit_mut()[0].write(10);
+      slices[0].as_uninit_mut()[1].write(20);
+      slices[1].as_uninit_mut()[0].write(30);
+      slices[1].as_uninit_mut()[1].write(40);
+    }
+    // SAFETY: 4 bytes were written sequentially across array elements.
+    unsafe { IoBufMut::set_init(&mut arr, 4) };
+    assert_eq!(arr.total_len(), 4);
+    let r_arr = arr.fill_slices(&mut s2);
+    assert_eq!(r_arr.len(), 2);
+    assert_eq!(r_arr[0].as_slice(), &[10, 20]);
+    assert_eq!(r_arr[1].as_slice(), &[30, 40]);
+
+    let live = Rc::new(Cell::new(0));
+    let handle = AllocHandle::new(CountingAlloc(live.clone())).unwrap();
+    let mut sv = ScratchVec::new_in(handle);
+    let mut dyn_bufs =
+      vec![Vec::<u8>::with_capacity(2), Vec::<u8>::with_capacity(3)];
+    assert_eq!(dyn_bufs.total_capacity(), 5);
+    {
+      let slices = dyn_bufs.fill_slices_mut(&mut sv);
+      assert_eq!(live.get(), 2);
+      assert_eq!(slices.len(), 2);
+      slices[0].as_uninit_mut()[0].write(7);
+      slices[0].as_uninit_mut()[1].write(8);
+      slices[1].as_uninit_mut()[0].write(9);
+      slices[1].as_uninit_mut()[1].write(10);
+    }
+    // SAFETY: 4 bytes were written sequentially across `Vec` elements.
+    unsafe { IoBufMut::set_init(&mut dyn_bufs, 4) };
+    assert_eq!(dyn_bufs.total_len(), 4);
+    let r_vec = dyn_bufs.fill_slices(&mut sv);
+    assert_eq!(r_vec.len(), 2);
+    assert_eq!(r_vec[0].as_slice(), &[7, 8]);
+    assert_eq!(r_vec[1].as_slice(), &[9, 10]);
+    drop(sv);
+    assert_eq!(live.get(), 0);
+  }
+
+  unsafe fn record_replenish(
+    ctx: *mut (),
+    group: u16,
+    buf_id: u16,
+    ptr: *mut u8,
+    len: u32,
+  ) {
+    // SAFETY: `ctx` points to `Cell<(u16, u16, *mut u8, u32, usize)>` on stack.
+    let slot =
+      unsafe { &*(ctx as *const Cell<(u16, u16, *mut u8, u32, usize)>) };
+    let prev = slot.get();
+    slot.set((group, buf_id, ptr, len, prev.4 + 1));
+  }
+
+  #[test]
+  fn buf_pool_and_recv_buf_lifecycle() {
+    let live = Rc::new(Cell::new(0));
+    let alloc = AllocHandle::new(CountingAlloc(live.clone())).unwrap();
+    assert!(
+      BufPoolInner::try_new_in(
+        0,
+        4,
+        1,
+        core::ptr::null_mut(),
+        record_replenish,
+        alloc.clone()
+      )
+      .is_err()
+    );
+    assert!(
+      BufPoolInner::try_new_in(
+        4,
+        0,
+        1,
+        core::ptr::null_mut(),
+        record_replenish,
+        alloc.clone()
+      )
+      .is_err()
+    );
+
+    let recorded = Cell::new((0u16, 0u16, core::ptr::null_mut(), 0u32, 0usize));
+    let ctx_ptr = (&raw const recorded).cast_mut().cast::<()>();
+    let raw_pool = BufPoolInner::try_new_in(
+      4,
+      3,
+      7,
+      ctx_ptr,
+      record_replenish,
+      alloc.clone(),
+    )
+    .unwrap();
+    assert_eq!(raw_pool.buf_size(), 4);
+    assert_eq!(raw_pool.count(), 3);
+    assert!(!raw_pool.base_ptr().is_null());
+    let pool = AllocRc::try_new_in(raw_pool, alloc).unwrap();
+    let p2 = pool.buf_ptr(2);
+    assert_eq!(p2, pool.base_ptr().wrapping_add(8));
+    // SAFETY: `p2` points to 4 writable bytes in `buf_id == 2`.
+    unsafe { core::ptr::copy_nonoverlapping(b"wxyz".as_ptr(), p2, 4) };
+
+    let rbuf = RecvBuf::new(pool.clone(), 2, 4);
+    assert_eq!(rbuf.group(), 7);
+    assert_eq!(rbuf.buf_id(), 2);
+    assert_eq!(&*rbuf, b"wxyz");
+    assert_eq!(rbuf.as_ref(), b"wxyz");
+    let dbg = format!("{rbuf:?}");
+    assert!(dbg.contains("RecvBuf"));
+    assert!(dbg.contains('7'));
+    drop(rbuf);
+    assert_eq!(recorded.get(), (7, 2, p2, 4, 1));
+
+    pool.detach();
+    let detached_buf = RecvBuf::new(pool.clone(), 2, 2);
+    assert_eq!(&*detached_buf, b"wx");
+    drop(detached_buf);
+    assert_eq!(recorded.get().4, 1);
+    drop(pool);
+    assert_eq!(live.get(), 0);
   }
 }

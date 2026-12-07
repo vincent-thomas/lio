@@ -103,9 +103,14 @@ fn parked_receive_wakes_on_readiness_and_cancel_clears_waiter() {
 
 #[test]
 fn reused_fd_number_registers_under_fresh_owner_key() {
-  let (first, mut old_peer) = pair(true);
-  let fd = first.try_as_raw_fd().unwrap();
-  let kept = first.try_duplicate().unwrap();
+  let (sock1, mut old_peer) = UnixStream::pair().unwrap();
+  sock1.set_nonblocking(true).unwrap();
+  let kept = sock1.try_clone().unwrap();
+  let fd = sock1.as_raw_fd();
+  // SAFETY: `sock1` owns `fd` for the duration of this test.
+  let first = unsafe {
+    Handle::borrow_raw(crate::backend::impls::native::from_raw_fd_val(fd))
+  };
   let mut io = checked_poller();
   let mut buf1 = [0u8; 5];
   let mut out = alloc_crate::vec::Vec::new_in(AllocHandle::global());
@@ -132,17 +137,15 @@ fn reused_fd_number_registers_under_fresh_owner_key() {
   out.clear();
 
   let old_key = io.inner().registrations.get(&fd).unwrap().key;
-  drop(first);
 
   let (sock_new, mut new_peer) = UnixStream::pair().unwrap();
   sock_new.set_nonblocking(true).unwrap();
-  let raw_new = sock_new.into_raw_fd();
-  if raw_new != fd {
-    syscall!(dup2(raw_new, fd)).unwrap();
-    let _ = syscall!(close(raw_new));
-  }
-  // SAFETY: `fd` holds the duplicated socket descriptor owned by this test.
-  let second = Handle::from(unsafe { OwnedFd::from_raw_fd(fd) });
+  syscall!(dup2(sock_new.as_raw_fd(), fd)).unwrap();
+  drop(sock_new);
+  // SAFETY: `fd` now refers to the duplicated socket and remains owned by `sock1`.
+  let second = unsafe {
+    Handle::borrow_raw(crate::backend::impls::native::from_raw_fd_val(fd))
+  };
   let mut buf2 = [0u8; 5];
   {
     let mut s2 = [BufSliceMut::from_slice(&mut buf2)];
@@ -169,6 +172,7 @@ fn reused_fd_number_registers_under_fresh_owner_key() {
   assert_eq!(out, [Cqe::ok(OpId(1), 5)]);
   assert_eq!(&buf2, b"fresh");
   drop(kept);
+  drop(sock1);
 }
 
 /// A connected pair of nonblocking Unix stream sockets.

@@ -76,10 +76,10 @@ impl Instant {
 
   #[inline]
   pub const fn saturating_add(self, duration: Duration) -> Self {
-    let add_ns = duration.as_nanos();
-    let add_u64 =
-      if add_ns > u64::MAX as u128 { u64::MAX } else { add_ns as u64 };
-    Self(self.0.saturating_add(add_u64))
+    match self.checked_add(duration) {
+      Some(ns) => ns,
+      None => Self(u64::MAX),
+    }
   }
 
   #[inline]
@@ -250,10 +250,7 @@ impl TimeManager {
   }
 
   pub(crate) fn advance(&mut self, raw_now: Instant, duration: Duration) {
-    let current = self.sample(raw_now);
-    let next = current.saturating_add(duration);
-    self.cached_now = next;
-    self.clock.advance_to(next.as_nanos() / NANOS_PER_MS);
+    let next = self.sample(raw_now).saturating_add(duration);
     match &mut self.state {
       TimeState::Paused { logical_ns } => *logical_ns = next.as_nanos(),
       TimeState::Running { base_raw_ns, base_logical_ns } => {
@@ -261,12 +258,55 @@ impl TimeManager {
         *base_logical_ns = next.as_nanos();
       }
     }
+    self.sample(raw_now);
   }
 }
 
 #[cfg(test)]
 mod unit_tests {
   use super::*;
+
+  #[test]
+  fn instant_arithmetic_and_saturation() {
+    let t10 = Instant::from_nanos(10);
+    let t25 = Instant::from_nanos(25);
+    assert_eq!(t10.as_nanos(), 10);
+    assert_eq!(t25.checked_duration_since(t10), Some(Duration::from_nanos(15)));
+    assert_eq!(t10.checked_duration_since(t10), Some(Duration::ZERO));
+    assert_eq!(t10.checked_duration_since(t25), None);
+    assert_eq!(t10.saturating_duration_since(t25), Duration::ZERO);
+    assert_eq!(t25 - t10, Duration::from_nanos(15));
+    assert_eq!(t25.remaining(t10), Duration::from_nanos(15));
+    assert_eq!(t10.remaining(t25), Duration::ZERO);
+
+    assert_eq!(
+      t10.checked_add(Duration::from_nanos(5)),
+      Some(Instant::from_nanos(15))
+    );
+    assert_eq!(
+      Instant::from_nanos(u64::MAX).checked_add(Duration::from_nanos(1)),
+      None
+    );
+    assert_eq!(
+      Instant::ZERO.checked_add(Duration::from_nanos(u64::MAX)),
+      Some(Instant::from_nanos(u64::MAX))
+    );
+    assert_eq!(t10.checked_add(Duration::new(1 << 35, 0)), None);
+    assert_eq!(t10.checked_add(Duration::MAX), None);
+    assert_eq!(t10 + Duration::from_nanos(5), Instant::from_nanos(15));
+    assert_eq!(
+      t10.saturating_add(Duration::new(1 << 35, 0)),
+      Instant::from_nanos(u64::MAX)
+    );
+    assert_eq!(
+      t10.saturating_add(Duration::MAX),
+      Instant::from_nanos(u64::MAX)
+    );
+    assert_eq!(
+      Instant::from_duration(Duration::new(2, 345)),
+      Instant::from_nanos(2_000_000_345)
+    );
+  }
 
   #[test]
   fn instant_and_time_manager_track_running_and_paused_time() {
@@ -276,15 +316,39 @@ mod unit_tests {
       AllocHandle::global(),
     )
     .unwrap();
+    assert!(tm.is_empty());
+    assert_eq!(tm.cached_now(), Instant::ZERO);
+    assert_eq!(
+      tm.wait_timeout(
+        Instant::from_nanos(1_000),
+        Some(Duration::from_millis(9))
+      ),
+      Some(Duration::from_millis(9))
+    );
+    assert_eq!(tm.next_deadline(Instant::from_nanos(1_000)), None);
+
     assert_eq!(
       tm.sample(Instant::from_nanos(5_000_000 + 1_000)).as_nanos(),
       5_000_000
     );
+    assert_eq!(tm.cached_now().as_nanos(), 5_000_000);
 
     tm.schedule(
       1,
       Instant::from_nanos(5_000_000 + 1_000),
       Duration::from_millis(10),
+    );
+    assert!(!tm.is_empty());
+    assert_eq!(
+      tm.wait_timeout(Instant::from_nanos(5_000_000 + 1_000), None),
+      Some(Duration::from_millis(10))
+    );
+    assert_eq!(
+      tm.wait_timeout(
+        Instant::from_nanos(5_000_000 + 1_000),
+        Some(Duration::from_millis(3))
+      ),
+      Some(Duration::from_millis(3))
     );
     assert!(
       tm.poll_expired(Instant::from_nanos(10_000_000 + 1_000)).next().is_none()
@@ -292,18 +356,49 @@ mod unit_tests {
 
     tm.pause(Instant::from_nanos(10_000_000 + 1_000));
     assert!(tm.is_paused());
+    assert_eq!(tm.next_deadline(Instant::from_nanos(99_000_000)), None);
     assert!(tm.poll_expired(Instant::from_nanos(99_000_000)).next().is_none());
 
     tm.advance(Instant::from_nanos(99_000_000), Duration::from_millis(5));
+    assert_eq!(
+      tm.next_deadline(Instant::from_nanos(99_000_000)),
+      Some(Duration::ZERO)
+    );
     let fired: alloc_crate::vec::Vec<_> =
       tm.poll_expired(Instant::from_nanos(99_000_000)).collect();
     assert_eq!(fired, alloc_crate::vec![1]);
 
     tm.resume(Instant::from_nanos(100_000_000));
     assert!(!tm.is_paused());
+    tm.advance(Instant::from_nanos(101_000_000), Duration::from_millis(2));
     assert_eq!(
       tm.sample(Instant::from_nanos(102_000_000)).as_nanos(),
-      17_000_000
+      19_000_000
     );
+    tm.schedule(2, Instant::from_nanos(102_000_000), Duration::ZERO);
+    assert!(tm.remove(2));
+    assert!(!tm.remove(2));
+
+    tm.schedule(3, Instant::from_nanos(102_000_000), Duration::from_millis(4));
+    let fired3: alloc_crate::vec::Vec<_> =
+      tm.poll_expired(Instant::from_nanos(110_000_000)).collect();
+    assert_eq!(fired3, alloc_crate::vec![3]);
+  }
+
+  #[test]
+  fn public_pause_advance_and_resume_drive_lio_clock() {
+    let lio = crate::Lio::new_with_backend(
+      crate::backend::testing::ScriptedBackend::new(),
+      4,
+    )
+    .unwrap();
+    pause(&lio);
+    lio.run_timeout(Duration::from_millis(10)).unwrap();
+    assert_eq!(lio.now(), Instant::ZERO);
+    advance(&lio, Duration::from_millis(25));
+    assert_eq!(lio.now(), Instant::from_nanos(25_000_000));
+    resume(&lio);
+    lio.run_timeout(Duration::from_millis(10)).unwrap();
+    assert_eq!(lio.now(), Instant::from_nanos(35_000_000));
   }
 }

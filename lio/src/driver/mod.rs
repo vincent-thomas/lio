@@ -103,8 +103,8 @@ impl DeferredReturns {
   }
 }
 
-struct SharedDeferred {
-  dirty: Cell<bool>,
+pub(crate) struct SharedDeferred {
+  pub(crate) dirty: Cell<bool>,
   active_polls: Cell<u32>,
   queues: RefCell<DeferredReturns>,
   driver: RefCell<Option<WeakDriver>>,
@@ -166,16 +166,11 @@ fn flush_deferred_close_now(shared: &SharedDeferred) {
   let Some(rc) = rc else {
     return;
   };
-  let has_wakers = if let Ok(mut drv) = rc.try_borrow_mut() {
+  if let Ok(mut drv) = rc.try_borrow_mut() {
     let _scope = PollScope::enter_deferred(drv.deferred.clone());
     let _ = drv.flush_turn_batch();
-    !drv.tasks.pending_wakers.is_empty()
-  } else {
-    false
-  };
-  if has_wakers {
-    let _ = drain_pending_wakers(&rc);
   }
+  let _ = drain_pending_wakers(&rc);
 }
 
 unsafe fn deferred_release_fixed(ptr: *mut (), slot: FixedSlot, opened: bool) {
@@ -221,7 +216,7 @@ pub(crate) struct DriverInner {
   pub(crate) completions: Vec<Cqe, AllocHandle>,
   fired_timers: Vec<u32, AllocHandle>,
   pub(crate) lease: AllocRc<DriverLease>,
-  deferred: AllocRc<SharedDeferred>,
+  pub(crate) deferred: AllocRc<SharedDeferred>,
   pub(crate) next_group_id: u32,
   pub(crate) immediate_completions: bool,
   pub(crate) alloc: AllocHandle,
@@ -234,19 +229,11 @@ impl DriverInner {
   }
 
   #[inline]
-  pub(crate) fn has_deferred(&self) -> bool {
-    self.deferred.dirty.get() || self.fixed.has_pending_close()
-  }
-
-  #[inline]
   pub(crate) fn set_cap_waiter(&mut self, waker: Waker) {
     self.tasks.cap_waiter = Some(waker);
   }
 
   pub(crate) fn drain_deferred(&mut self) {
-    if !self.has_deferred() {
-      return;
-    }
     if self.deferred.dirty.replace(false) {
       let mut d = self.deferred.queues.borrow_mut();
       while let Some(slot) = d.fixed_unused.pop() {
@@ -265,9 +252,7 @@ impl DriverInner {
         d.buf_returns.clear();
       }
     }
-    if self.fixed.has_pending_close() {
-      self.stage_pending_fixed_closes();
-    }
+    self.stage_pending_fixed_closes();
   }
 
   fn stage_pending_fixed_closes(&mut self) {
@@ -358,9 +343,7 @@ impl DriverInner {
   }
 
   pub(crate) fn flush_turn_batch(&mut self) -> Result<usize> {
-    if self.has_deferred() {
-      self.drain_deferred();
-    }
+    self.drain_deferred();
     if self.turn_batch.is_empty() {
       return Ok(0);
     }
@@ -722,12 +705,10 @@ impl DriverInner {
             }
           }
         }
-        OpKind::Multi { in_backend, cancelled, terminal, .. } => {
-          if !*cancelled && terminal.is_none() {
+        OpKind::Multi { in_backend, cancelled, .. } => {
+          if !*cancelled && *in_backend {
             *cancelled = true;
-            if *in_backend {
-              cancel_id = Some(OpId(key.slot()));
-            }
+            cancel_id = Some(OpId(key.slot()));
           }
         }
         OpKind::Timer { fired, cancelled, .. } => {
@@ -848,7 +829,7 @@ impl Drop for DriverInner {
       }
     });
     if any_stuck {
-      let replacement = OpPool::try_new_in(0, AllocHandle::global())
+      let replacement = OpPool::try_new_in(0, self.alloc.clone())
         .unwrap_or_else(|_| {
           unreachable!("zero-capacity OpPool never allocates")
         });
@@ -858,7 +839,6 @@ impl Drop for DriverInner {
       // SAFETY: all in-flight operations retired; drop backend before freeing
       // pinned state memory.
       unsafe { core::mem::ManuallyDrop::drop(&mut self.backend) };
-      self.ops.drop_all_states();
     }
   }
 }
@@ -1152,10 +1132,7 @@ impl Lio {
       let mut d = self.inner.borrow_mut();
       let had_immediate =
         core::mem::replace(&mut d.immediate_completions, false);
-      let wait_dur = if had_immediate
-        || !d.tasks.ready.is_empty()
-        || !d.tasks.pending_wakers.is_empty()
-      {
+      let wait_dur = if had_immediate {
         Some(Duration::ZERO)
       } else if d.time.is_empty() {
         timeout
@@ -1182,17 +1159,8 @@ impl Lio {
   }
 
   fn flush_and_drain(&self) -> Result<usize> {
-    let (count, has_wakers) = {
-      let mut d = self.inner.borrow_mut();
-      let c = if d.turn_batch.is_empty() && !d.has_deferred() {
-        0
-      } else {
-        d.flush_turn_batch()?
-      };
-      (c, !d.tasks.pending_wakers.is_empty())
-    };
-    let woken = if has_wakers { drain_pending_wakers(&self.inner) } else { 0 };
-    Ok(count + woken)
+    let count = self.inner.borrow_mut().flush_turn_batch()?;
+    Ok(count + drain_pending_wakers(&self.inner))
   }
 
   pub(crate) fn step_ready_and_wakers(&self) -> usize {
@@ -1210,10 +1178,7 @@ impl Lio {
       let next = {
         let mut d = self.inner.borrow_mut();
         let Some(key) = d.tasks.ready.pop_front() else {
-          if woken == 0 {
-            break;
-          }
-          continue;
+          break;
         };
         let block = d.tasks.inline_block(key.slot());
         let now = d.time.cached_now();
@@ -1268,7 +1233,7 @@ impl Lio {
             slot.polling = false;
             if slot.cancel_after_poll {
               cancel_now = true;
-            } else if slot.woke_during_poll && !slot.in_ready {
+            } else if slot.woke_during_poll {
               slot.woke_during_poll = false;
               slot.in_ready = true;
               requeue = true;
@@ -1304,12 +1269,16 @@ impl Lio {
       unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
     let mut cx = Context::from_waker(&waker);
     let mut fut = core::pin::pin!(fut.into_future());
+    #[cfg(test)]
+    let mut turns = 0u32;
     loop {
       if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
         let _ = self.flush_and_drain()?;
         return Ok(out);
       }
-      self.run()?;
+      let _ = self.run()?;
+      #[cfg(test)]
+      test_budget::step(&mut turns);
     }
   }
 }
@@ -1345,14 +1314,9 @@ pub(crate) fn retire_finished_managed_slot(
     slot.polling = false;
     (cancelled, d.tasks.prepare_release(key))
   };
-  let mut has_wakers = false;
   if let Some((slot_idx, guard)) = detached {
     drop(guard);
-    let mut d = driver.borrow_mut();
-    d.tasks.finish_release(slot_idx);
-    has_wakers = !d.tasks.pending_wakers.is_empty();
-  }
-  if has_wakers {
+    driver.borrow_mut().tasks.finish_release(slot_idx);
     let _ = drain_pending_wakers(driver);
   }
   cancelled
@@ -1465,3 +1429,11 @@ pub use global::{GlobalLioGuard, install_global, uninstall_global};
 
 #[cfg(feature = "std")]
 pub(crate) use global::current_global;
+
+#[cfg(test)]
+pub(crate) mod test_budget {
+  pub(crate) fn step(turns: &mut u32) {
+    *turns += 1;
+    assert!(*turns < 4096, "driver loop exceeded test turn budget");
+  }
+}

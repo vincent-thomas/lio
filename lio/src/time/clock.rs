@@ -587,6 +587,7 @@ impl Clock {
     if head == NIL {
       return;
     }
+    assert!(!self.levels[level].is_marked(slot));
     // End the list at its last timer, so that the walk ends at `NIL`.
     let tail = self.timers[head as usize].prev;
     self.timers[tail as usize].next = NIL;

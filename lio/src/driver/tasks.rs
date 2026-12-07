@@ -82,26 +82,6 @@ impl TaskStorage {
     }
   }
 
-  /// # Safety
-  ///
-  /// `inline_block` must match the block passed to `init`, and no live borrow
-  /// of the stored value may exist.
-  pub(crate) unsafe fn clear(
-    &mut self,
-    inline_block: Option<NonNull<TaskBlock>>,
-    alloc: &AllocHandle,
-  ) {
-    if let Some(drop_fn) = self.drop_fn.take() {
-      let ptr = self.data_ptr(inline_block);
-      // SAFETY: `ptr` holds the initialized `T` matching `drop_fn`.
-      unsafe { drop_fn(ptr) };
-    }
-    if let Some((heap_ptr, layout)) = self.heap.take() {
-      // SAFETY: `heap_ptr` was allocated in `alloc` with `layout`.
-      unsafe { alloc.deallocate(heap_ptr, layout) };
-    }
-  }
-
   pub(crate) fn detach_for_drop(
     &mut self,
     inline_block: Option<NonNull<TaskBlock>>,
@@ -232,11 +212,7 @@ impl TaskPool {
     let pending_wakers = AllocDeque::try_with_capacity_in(cap, alloc.clone())?;
     let blocks_layout =
       Layout::array::<TaskBlock>(cap).map_err(|_| AllocError)?;
-    let blocks_ptr = if cap == 0 {
-      NonNull::dangling()
-    } else {
-      alloc.allocate(blocks_layout)?.cast::<TaskBlock>()
-    };
+    let blocks_ptr = alloc.allocate(blocks_layout)?.cast::<TaskBlock>();
     Ok(Self {
       slots,
       blocks_ptr,
@@ -250,11 +226,6 @@ impl TaskPool {
       cap_waiter: None,
       alloc,
     })
-  }
-
-  #[inline]
-  pub(crate) fn is_growable(&self) -> bool {
-    self.growable
   }
 
   #[inline]
@@ -281,12 +252,7 @@ impl TaskPool {
 
   #[inline]
   pub(crate) fn has_unreserved_slot(&self) -> bool {
-    let res = self.reserved.get() as usize;
-    if res == 0 {
-      self.slots.has_free_slot()
-    } else {
-      self.slots.has_free_slots(res + 1)
-    }
+    self.slots.has_free_slots(self.reserved.get() as usize + 1)
   }
 
   #[inline]
@@ -423,32 +389,11 @@ impl TaskPool {
 
 impl Drop for TaskPool {
   fn drop(&mut self) {
-    let alloc = self.alloc.clone();
-    let blocks_ptr = self.blocks_ptr;
-    let blocks_cap = self.blocks_cap;
-    for idx in 0..self.slots.total_slots() {
-      if let Some(key) = self.slots.active_key(idx)
-        && let Some(slot) = self.slots.get_mut(key)
-      {
-        let block = if (idx as usize) < blocks_cap {
-          // SAFETY: `idx < blocks_cap` is in bounds of `blocks_ptr`.
-          Some(unsafe {
-            NonNull::new_unchecked(blocks_ptr.as_ptr().add(idx as usize))
-          })
-        } else {
-          None
-        };
-        if !slot.polling {
-          // SAFETY: driver is shutting down and `slot` is not mid-poll.
-          unsafe { slot.storage.clear(block, &alloc) };
-        }
-      }
-    }
-    if blocks_cap > 0
-      && let Ok(layout) = Layout::array::<TaskBlock>(blocks_cap)
-    {
+    if let Ok(layout) = Layout::array::<TaskBlock>(self.blocks_cap) {
       // SAFETY: `blocks_ptr` was allocated with `layout` in `self.alloc`.
-      unsafe { alloc.deallocate(blocks_ptr.cast::<u8>(), layout) };
+      unsafe {
+        self.alloc.deallocate(self.blocks_ptr.cast::<u8>(), layout);
+      }
     }
   }
 }

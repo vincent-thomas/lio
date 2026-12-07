@@ -458,7 +458,7 @@ impl<M> Group<M> {
   }
 
   fn push_local_ready(&mut self, d: &mut crate::driver::DriverInner, idx: u32) {
-    if self.ready_tail == NO_IDX {
+    if self.ready_head == NO_IDX {
       self.ready_head = idx;
       self.ready_tail = idx;
     } else {
@@ -474,17 +474,19 @@ impl<M> Group<M> {
   }
 
   fn unlink_child(&mut self, d: &mut crate::driver::DriverInner, idx: u32) {
-    let (prev, next) = {
+    let (prev, next, parent, in_dirty) = {
       let Some(k) = d.tasks.slots.active_key(idx) else {
         return;
       };
       let Some(slot) = d.tasks.slots.get(k) else {
         return;
       };
-      let TaskFlavor::GroupChild { prev, next, .. } = slot.flavor else {
+      let TaskFlavor::GroupChild { prev, next, parent, in_dirty, .. } =
+        slot.flavor
+      else {
         return;
       };
-      (prev, next)
+      (prev, next, parent, in_dirty)
     };
     if prev == NO_IDX {
       self.head = next;
@@ -502,7 +504,64 @@ impl<M> Group<M> {
     {
       *nprev = prev;
     }
+    if in_dirty
+      && !remove_from_dirty_list(
+        &mut d.tasks.slots,
+        &mut self.ready_head,
+        &mut self.ready_tail,
+        idx,
+      )
+      && let Some(ps) = d.tasks.slots.get(parent)
+    {
+      let (mut ph, mut pt) = (ps.child_dirty_head, ps.child_dirty_tail);
+      if remove_from_dirty_list(&mut d.tasks.slots, &mut ph, &mut pt, idx)
+        && let Some(pm) = d.tasks.slots.get_mut(parent)
+      {
+        pm.child_dirty_head = ph;
+        pm.child_dirty_tail = pt;
+      }
+    }
   }
+}
+
+fn remove_from_dirty_list(
+  slots: &mut crate::slab::SlotPool<crate::driver::tasks::TaskSlot>,
+  head: &mut u32,
+  tail: &mut u32,
+  target: u32,
+) -> bool {
+  let mut prev = NO_IDX;
+  let mut cur = *head;
+  for _ in 0..slots.total_slots() {
+    if cur == NO_IDX {
+      break;
+    }
+    let next = slots
+      .active_key(cur)
+      .and_then(|k| slots.get(k))
+      .and_then(|s| match s.flavor {
+        TaskFlavor::GroupChild { dirty_next, .. } => Some(dirty_next),
+        _ => None,
+      })
+      .unwrap_or(NO_IDX);
+    if cur == target {
+      if prev == NO_IDX {
+        *head = next;
+      } else if let Some(pk) = slots.active_key(prev)
+        && let Some(ps) = slots.get_mut(pk)
+        && let TaskFlavor::GroupChild { dirty_next, .. } = &mut ps.flavor
+      {
+        *dirty_next = next;
+      }
+      if next == NO_IDX {
+        *tail = prev;
+      }
+      return true;
+    }
+    prev = cur;
+    cur = next;
+  }
+  false
 }
 
 impl<M: OpModel + 'static> Group<M> {
@@ -517,9 +576,6 @@ impl<M: OpModel + 'static> Group<M> {
       self.group_id = d.next_group_id;
       d.next_group_id = d.next_group_id.wrapping_add(1).max(1);
       self.driver = WeakDriver::from_rc(cx.driver());
-    }
-    if !d.tasks.has_unreserved_slot() && !d.tasks.is_growable() {
-      return Err(Full(model));
     }
     let alloc = d.alloc.clone();
     let Some((key, _)) = d.tasks.try_alloc() else {
@@ -672,9 +728,6 @@ impl<M: OpModel + 'static> Group<M> {
       *in_dirty = false;
       *parent = parent_key;
       self.ready_head = next;
-      if next == NO_IDX {
-        self.ready_tail = NO_IDX;
-      }
       if *group_id != self.group_id {
         continue;
       }
@@ -698,7 +751,7 @@ impl<M: OpModel + 'static> OpStream for Group<M> {
       return Next::End(cx);
     }
     self.absorb_parent_dirty(&cx);
-    let max_polls = (self.len as usize).saturating_mul(4).max(1);
+    let max_polls = self.len;
     for _ in 0..max_polls {
       let Some((child_key, model_ptr)) = self.pop_ready_child(&cx) else {
         break;
@@ -726,25 +779,7 @@ impl<M: OpModel + 'static> OpStream for Group<M> {
         return Next::Item(item, cx);
       }
     }
-    if self.len == 0 {
-      Next::End(cx)
-    } else {
-      let parent_key = cx.task_key();
-      let has_more_ready = {
-        let d = cx.driver().borrow();
-        let parent_dirty = d
-          .tasks
-          .slots
-          .get(parent_key)
-          .is_some_and(|s| s.child_dirty_head != NO_IDX);
-        self.ready_head != NO_IDX || parent_dirty
-      };
-      let mut cx = cx;
-      if has_more_ready {
-        cx.waker().wake();
-      }
-      Next::Pending(cx.park())
-    }
+    if self.len == 0 { Next::End(cx) } else { Next::Pending(cx.park()) }
   }
 }
 
@@ -786,7 +821,7 @@ impl<M> Drop for Group<M> {
     let Some(rc) = self.driver.upgrade() else {
       return;
     };
-    loop {
+    for _ in 0..self.len {
       let detached = {
         let mut d = rc.borrow_mut();
         let idx = self.head;
@@ -1137,7 +1172,7 @@ mod tests {
   impl MockRead {
     fn new(fd: &Handle, cap: usize) -> Self {
       Self(Leaf::new(
-        (fd.clone(), Vec::with_capacity(cap), InlineScratch::default()),
+        (fd.clone(), Vec::with_capacity(cap), InlineScratch::new()),
         |(h, b, scr), bctx: &BuildCtx<'_>| {
           let target = bctx.check_target(h)?;
           let bufs = b.fill_slices_mut(scr);
@@ -1356,5 +1391,467 @@ mod tests {
     let (s_res2, (r_res2, _)) = lio_s.block_on(c_seq).unwrap();
     assert!(!s_res2.unwrap().is_fixed());
     assert_eq!(r_res2.unwrap(), 3);
+  }
+
+  struct MockAccept(Leaf<(), Result<(Handle, u32)>>);
+
+  impl MockAccept {
+    fn new() -> Self {
+      Self(Leaf::new(
+        (),
+        |(), _| {
+          Ok(SysOp::Accept {
+            fd: crate::handle::OpTarget::Os(crate::handle::RawHandle(3)),
+            peer: None,
+          })
+        },
+        |cqe, (), fixed, fctx| {
+          let raw = cqe.result?;
+          let h = fixed.unwrap_or_else(|| fctx.adopt_raw_handle(raw));
+          Ok((h, 99))
+        },
+        HandleMode::CreateAutoFixed,
+      ))
+    }
+  }
+
+  impl IntoLeaf for MockAccept {
+    type State = ();
+    type Out = Result<(Handle, u32)>;
+    fn into_leaf(self) -> Leaf<(), Self::Out> {
+      self.0
+    }
+  }
+
+  impl ChainOp for MockAccept {
+    const MASK: OpMask = OpMask::ACCEPT;
+  }
+
+  struct MockRecvFrom(Leaf<(), (Result<usize>, [u8; 2], u16)>);
+
+  impl MockRecvFrom {
+    fn new() -> Self {
+      Self(Leaf::new(
+        (),
+        |(), _| Ok(SysOp::Nop),
+        |cqe, (), _, _| (cqe.result, [1, 2], 7),
+        HandleMode::None,
+      ))
+    }
+  }
+
+  impl IntoLeaf for MockRecvFrom {
+    type State = ();
+    type Out = (Result<usize>, [u8; 2], u16);
+    fn into_leaf(self) -> Leaf<(), Self::Out> {
+      self.0
+    }
+  }
+
+  impl ChainOp for MockRecvFrom {
+    const MASK: OpMask = OpMask::NOP;
+  }
+
+  #[test]
+  fn batch_vec_and_chain_sequential_abort_and_hard_links() {
+    let backend = ScriptedBackend::new();
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8).unwrap();
+    let fd = Handle::stdin();
+
+    let empty_out = lio.block_on(batch(Vec::<MockRead>::new())).unwrap();
+    assert!(empty_out.is_empty());
+
+    let bv_rx = join((
+      batch(vec![MockRead::new(&fd, 4), MockRead::new(&fd, 4)]),
+      MockRead::new(&fd, 4),
+    ))
+    .with_lio(&lio)
+    .send_local();
+    assert_eq!(backend.in_flight(), [OpId(0), OpId(1), OpId(2)]);
+    backend.complete_ok(OpId(0), 2);
+    backend.complete_ok(OpId(2), 1);
+    lio.try_run().unwrap();
+    assert!(bv_rx.try_recv().is_none());
+    backend.complete_ok(OpId(1), 3);
+    let (bv_out, (side_res, _)) = bv_rx.recv().unwrap();
+    assert_eq!(side_res.unwrap(), 1);
+    assert_eq!(bv_out[0].0.unwrap(), 2);
+    assert_eq!(bv_out[1].0.unwrap(), 3);
+
+    let seq_chain = chain()
+      .with_handle(Io::new(MockAccept::new()), |accepted, c| {
+        c.push(Io::new(MockRead::new(&accepted, 4)))
+          .push(MockRecvFrom::new())
+          .hard()
+          .push(MockSocket::new())
+          .build()
+      })
+      .with_lio(&lio)
+      .send_local();
+    backend.complete_ok(backend.in_flight()[0], 10);
+    lio.try_run().unwrap();
+    backend
+      .complete_err(backend.in_flight()[0], Error::new(ErrorKind::BrokenPipe));
+    lio.try_run().unwrap();
+    backend.complete_ok(backend.in_flight()[0], 11);
+    let (acc_r, (rd_r, _), (rf_r, _, tag), sock_r) = seq_chain.recv().unwrap();
+    assert_eq!(acc_r.unwrap().1, 99);
+    assert_eq!(rd_r.unwrap_err().kind(), ErrorKind::BrokenPipe);
+    assert_eq!(rf_r.unwrap_err().kind(), ErrorKind::Cancelled);
+    assert_eq!(tag, 7);
+    assert!(sock_r.is_ok());
+  }
+
+  #[test]
+  fn chain_sequential_outcomes_abort_soft_and_continue_hard() {
+    let backend = ScriptedBackend::new();
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8).unwrap();
+    let fd = Handle::stdin();
+
+    let ok_seq = chain()
+      .push(MockRecvFrom::new())
+      .push(MockRead::new(&fd, 2))
+      .push(MockSocket::new())
+      .build()
+      .with_lio(&lio)
+      .send_local();
+    for _ in 0..3 {
+      backend.complete_ok(backend.in_flight()[0], 1);
+      lio.try_run().unwrap();
+    }
+    let ((r_a, _, _), (r_b, _), r_c) = ok_seq.recv().unwrap();
+    assert!(r_a.is_ok());
+    assert!(r_b.is_ok());
+    assert!(r_c.is_ok());
+
+    let fail_res_and_3tuple = chain()
+      .push(MockSocket::new())
+      .push(MockRead::new(&fd, 2))
+      .hard()
+      .push(MockRecvFrom::new())
+      .push(MockSocket::new())
+      .build()
+      .with_lio(&lio)
+      .send_local();
+    backend
+      .complete_err(backend.in_flight()[0], Error::new(ErrorKind::NotFound));
+    lio.try_run().unwrap();
+    backend
+      .complete_err(backend.in_flight()[0], Error::new(ErrorKind::BrokenPipe));
+    let (s_err, (rd_aborted, _), (rf_err, _, _), s2_aborted) =
+      fail_res_and_3tuple.recv().unwrap();
+    assert_eq!(s_err.unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(rd_aborted.unwrap_err().kind(), ErrorKind::Cancelled);
+    assert_eq!(rf_err.unwrap_err().kind(), ErrorKind::BrokenPipe);
+    assert_eq!(s2_aborted.unwrap_err().kind(), ErrorKind::Cancelled);
+  }
+
+  #[test]
+  fn chain_native_capability_gates_and_timeout_resolution() {
+    let check_links = |caps: Caps,
+                       op_cap: usize|
+     -> Vec<crate::backend::sys::Link> {
+      let b = ScriptedBackend::new().with_caps(caps);
+      let lio = Lio::new_with_backend(Checked::new(b.clone()), op_cap).unwrap();
+      let _t = chain()
+        .with_handle(MockSocket::new(), |s1, c| {
+          c.hard().with_handle(MockSocket::new(), |s2, c2| {
+            c2.hard()
+              .push(MockRead::new(&s1, 2))
+              .step_timeout(Duration::from_millis(10))
+              .push(MockRead::new(&s2, 2))
+              .build()
+          })
+        })
+        .with_lio(&lio)
+        .when_done(|_| {});
+      b.in_flight().into_iter().map(|id| b.op_meta(id).unwrap().link).collect()
+    };
+
+    let full_caps = Caps {
+      flags: CapFlags::LINKED_SQES | CapFlags::FIXED_FILES,
+      max_chain_len: 5,
+      chain_ops: OpMask::SOCKET | OpMask::READ | OpMask::LINK_TIMEOUT,
+      hard_only_chain_ops: OpMask::SOCKET,
+      fixed_files: 2,
+      ..Caps::NONE
+    };
+    assert_eq!(
+      check_links(full_caps, 8),
+      [
+        crate::backend::sys::Link::Hard,
+        crate::backend::sys::Link::Hard,
+        crate::backend::sys::Link::Soft,
+        crate::backend::sys::Link::Soft,
+        crate::backend::sys::Link::None,
+      ]
+    );
+    assert_eq!(
+      check_links(Caps { flags: CapFlags::FIXED_FILES, ..full_caps }, 8).len(),
+      1
+    );
+    assert_eq!(
+      check_links(
+        Caps { chain_ops: OpMask::SOCKET | OpMask::READ, ..full_caps },
+        8
+      )
+      .len(),
+      1
+    );
+    assert_eq!(
+      check_links(
+        Caps {
+          hard_only_chain_ops: OpMask::SOCKET | OpMask::READ,
+          ..full_caps
+        },
+        8
+      )
+      .len(),
+      1
+    );
+    assert_eq!(check_links(Caps { max_chain_len: 4, ..full_caps }, 8).len(), 1);
+    assert_eq!(check_links(full_caps, 4).len(), 1);
+    assert_eq!(check_links(Caps { fixed_files: 1, ..full_caps }, 8).len(), 1);
+    assert_eq!(
+      check_links(Caps { flags: CapFlags::LINKED_SQES, ..full_caps }, 8).len(),
+      1
+    );
+  }
+
+  #[test]
+  fn chain_native_link_timeout_maps_cancelled_op_to_timed_out() {
+    let fd = Handle::stdin();
+    let full_caps = Caps {
+      flags: CapFlags::LINKED_SQES | CapFlags::FIXED_FILES,
+      max_chain_len: 5,
+      chain_ops: OpMask::SOCKET | OpMask::READ | OpMask::LINK_TIMEOUT,
+      hard_only_chain_ops: OpMask::SOCKET,
+      fixed_files: 2,
+      ..Caps::NONE
+    };
+    let b_ht = ScriptedBackend::new().with_caps(full_caps);
+    let lio_ht = Lio::new_with_backend(Checked::new(b_ht.clone()), 8).unwrap();
+    let _t_ht = chain()
+      .push(MockSocket::new())
+      .hard()
+      .step_timeout(Duration::from_millis(10))
+      .push(MockRead::new(&fd, 2))
+      .build()
+      .with_lio(&lio_ht)
+      .when_done(|_| {});
+    assert_eq!(b_ht.in_flight().len(), 2);
+
+    let b_last = ScriptedBackend::new().with_caps(full_caps);
+    let lio_last =
+      Lio::new_with_backend(Checked::new(b_last.clone()), 8).unwrap();
+    let _t_last = chain()
+      .push(MockRead::new(&fd, 2))
+      .push(MockSocket::new())
+      .build()
+      .with_lio(&lio_last)
+      .when_done(|_| {});
+    assert_eq!(b_last.in_flight().len(), 2);
+
+    let b = ScriptedBackend::new().with_caps(full_caps);
+    let lio = Lio::new_with_backend(Checked::new(b.clone()), 8).unwrap();
+    let rx = chain()
+      .push(MockRead::new(&fd, 4))
+      .hard()
+      .push(MockRead::new(&fd, 4))
+      .step_timeout(Duration::from_millis(10))
+      .build()
+      .with_lio(&lio)
+      .send_local();
+    assert_eq!(b.in_flight(), [OpId(0), OpId(1), OpId(2)]);
+    b.complete_ok(OpId(0), 2);
+    lio.try_run().unwrap();
+    b.complete_err(OpId(1), Error::cancelled());
+    b.complete_err(OpId(2), Error::timed_out());
+    let ((r0, _), (r1, _)) = rx.recv().unwrap();
+    assert_eq!(r0.unwrap(), 2);
+    assert_eq!(r1.unwrap_err().kind(), ErrorKind::TimedOut);
+  }
+
+  #[test]
+  fn group_len_capacity_cancel_middle_and_two_groups_in_one_task() {
+    let cfg = crate::driver::LioConfig {
+      op_capacity: 8,
+      task_capacity: 2,
+      growable_tasks: false,
+    };
+    let b_cap = ScriptedBackend::new();
+    let lio_cap = Lio::new_with_config(
+      Checked::new(b_cap.clone()),
+      cfg,
+      alloc_crate::alloc::Global,
+    )
+    .unwrap();
+
+    struct CapProbe;
+    impl OpModel for CapProbe {
+      type Item = (bool, usize, alloc_crate::string::String);
+      fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
+        let mut g = Group::default();
+        assert!(g.is_empty());
+        assert_eq!(g.len(), 0);
+        let fd = Handle::stdin();
+        let _ = g.try_push(&mut cx, MockRead::new(&fd, 2)).unwrap();
+        assert!(!g.is_empty());
+        assert_eq!(g.len(), 1);
+        let full = g.try_push(&mut cx, MockRead::new(&fd, 2)).is_err();
+        let dbg = alloc_crate::format!("{g:?}");
+        Step::Done((full, g.len(), dbg), cx)
+      }
+    }
+    let (was_full, len1, dbg) = lio_cap.block_on(CapProbe).unwrap();
+    assert!(was_full);
+    assert_eq!(len1, 1);
+    assert!(dbg.contains("Group"));
+  }
+
+  #[test]
+  fn group_cancel_middle_and_two_groups_in_one_task() {
+    let b = ScriptedBackend::new();
+    let lio = Lio::new_with_backend(Checked::new(b.clone()), 16).unwrap();
+    struct DualGroups {
+      ga: Group<MockRead>,
+      gb: Group<MockRead>,
+      init: bool,
+      sum: usize,
+    }
+    impl OpModel for DualGroups {
+      type Item = usize;
+      fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, usize> {
+        if !self.init {
+          self.init = true;
+          let fd = Handle::stdin();
+          let c0 = self.ga.push(&mut cx, MockRead::new(&fd, 4));
+          let c1 = self.ga.push(&mut cx, MockRead::new(&fd, 4));
+          let c2 = self.ga.push(&mut cx, MockRead::new(&fd, 4));
+          let _ = (c0, c2);
+          assert!(self.ga.cancel(c1));
+          assert_eq!(self.ga.len(), 2);
+          self.gb.push(&mut cx, MockRead::new(&fd, 4));
+          self.gb.push(&mut cx, MockRead::new(&fd, 4));
+          let _ = self.ga.poll_next(cx.reborrow());
+          let _ = self.gb.poll_next(cx.reborrow());
+        }
+        while !self.ga.is_empty() || !self.gb.is_empty() {
+          match crate::ready!(cx, select((&mut self.ga, &mut self.gb))) {
+            Either::Left((r, _)) | Either::Right((r, _)) => {
+              self.sum += r.unwrap()
+            }
+          }
+        }
+        assert_eq!(self.ga.len(), 0);
+        assert_eq!(self.gb.len(), 0);
+        Step::Done(self.sum, cx)
+      }
+    }
+    let rx = Io::on(
+      DualGroups { ga: Group::new(), gb: Group::new(), init: false, sum: 0 },
+      lio.clone(),
+    )
+    .send_local();
+    let ids = b.in_flight();
+    assert_eq!(ids.len(), 4);
+    b.complete_ok(ids[2], 1);
+    b.complete_ok(ids[3], 2);
+    b.complete_ok(ids[0], 3);
+    b.complete_ok(ids[1], 4);
+    assert_eq!(rx.recv().unwrap(), 10);
+  }
+
+  #[test]
+  fn group_tail_cancel_updates_tail_before_reuse() {
+    let b = ScriptedBackend::new();
+    let lio = Lio::new_with_backend(Checked::new(b.clone()), 16).unwrap();
+
+    struct TailDropCheck(Group<MockRead>, Group<MockRead>, bool);
+    impl OpModel for TailDropCheck {
+      type Item = ();
+      fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, ()> {
+        if !self.2 {
+          self.2 = true;
+          let fd = Handle::stdin();
+          let _c0 = self.0.push(&mut cx, MockRead::new(&fd, 4));
+          let tail = self.0.push(&mut cx, MockRead::new(&fd, 4));
+          assert!(self.0.cancel(tail));
+          let _steal_slot = self.1.push(&mut cx, MockRead::new(&fd, 4));
+          let _c_after = self.0.push(&mut cx, MockRead::new(&fd, 4));
+          let _ = self.0.poll_next(cx.reborrow());
+        }
+        Step::Pending(cx.park())
+      }
+    }
+    let t_drop =
+      Io::on(TailDropCheck(Group::new(), Group::new(), false), lio.clone())
+        .when_done(|()| {});
+    assert_eq!(b.in_flight().len(), 2);
+    assert!(t_drop.cancel());
+    assert_eq!(b.cancelled().len(), 2);
+    b.complete_all(Err(Error::cancelled()));
+    lio.try_run().unwrap();
+  }
+
+  #[test]
+  fn group_parent_dirty_cancel_preserves_remaining_dirty_list() {
+    let b = ScriptedBackend::new();
+    let lio = Lio::new_with_backend(Checked::new(b.clone()), 16).unwrap();
+
+    struct ParentDirtyCancel {
+      ga: Group<MockRead>,
+      gb: Group<MockRead>,
+      seeded: bool,
+      target: Option<ChildId>,
+      sum: usize,
+    }
+    impl OpModel for ParentDirtyCancel {
+      type Item = usize;
+      fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, usize> {
+        let fd = Handle::stdin();
+        if !self.seeded {
+          self.seeded = true;
+          let t = self.ga.push(&mut cx, MockRead::new(&fd, 4));
+          let _keep = self.ga.push(&mut cx, MockRead::new(&fd, 4));
+          self.target = Some(t);
+          let _ = self.ga.poll_next(cx.reborrow());
+          return Step::Pending(cx.park());
+        }
+        if let Some(t) = self.target.take() {
+          assert!(self.ga.cancel(t));
+          self.gb.push(&mut cx, MockRead::new(&fd, 4));
+          let _ = self.gb.poll_next(cx.reborrow());
+        }
+        while !self.ga.is_empty() || !self.gb.is_empty() {
+          match crate::ready!(cx, select((&mut self.ga, &mut self.gb))) {
+            Either::Left((r, _)) | Either::Right((r, _)) => {
+              self.sum += r.unwrap();
+            }
+          }
+        }
+        Step::Done(self.sum, cx)
+      }
+    }
+    let rx = Io::on(
+      ParentDirtyCancel {
+        ga: Group::new(),
+        gb: Group::new(),
+        seeded: false,
+        target: None,
+        sum: 0,
+      },
+      lio.clone(),
+    )
+    .send_local();
+    let ids = b.in_flight();
+    assert_eq!(ids.len(), 2);
+    b.complete_ok(ids[0], 2);
+    b.complete_ok(ids[1], 3);
+    lio.try_run().unwrap();
+    let rem = b.in_flight();
+    assert_eq!(rem.len(), 1);
+    b.complete_ok(rem[0], 4);
+    assert_eq!(rx.recv().unwrap(), 7);
   }
 }

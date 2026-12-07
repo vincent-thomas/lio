@@ -117,6 +117,8 @@ impl<T> LocalReceiver<T> {
   }
 
   pub fn recv(self) -> Result<T> {
+    #[cfg(test)]
+    let mut turns = 0u32;
     loop {
       if let Some(val) = self.slot.take() {
         return Ok(val);
@@ -124,7 +126,9 @@ impl<T> LocalReceiver<T> {
       if AllocRc::strong_count(&self.slot) == 1 {
         return Err(Error::with_reason(ErrorKind::BrokenPipe, Reason::Closed));
       }
-      self.lio.run()?;
+      let _ = self.lio.run()?;
+      #[cfg(test)]
+      crate::driver::test_budget::step(&mut turns);
     }
   }
 }
@@ -456,9 +460,6 @@ where
     let mut d = lio.inner.borrow_mut();
     let alloc = d.alloc.clone();
     let now = d.time.cached_now();
-    if !d.tasks.has_unreserved_slot() && !d.tasks.is_growable() {
-      return Err(Full((model, sender)));
-    }
     let Some((key, slot)) = d.tasks.try_alloc() else {
       return Err(Full((model, sender)));
     };
@@ -488,17 +489,13 @@ impl Drop for LazySpawnGuard<'_> {
         }
       }
       Some(key) => {
-        let mut has_wakers = false;
         if let Ok(mut d) = self.driver.try_borrow_mut() {
           if let Some(slot) = d.tasks.slots.get_mut(key) {
             slot.polling = false;
           }
           d.tasks.release_empty(key);
-          has_wakers = !d.tasks.pending_wakers.is_empty();
         }
-        if has_wakers {
-          let _ = drain_pending_wakers(self.driver);
-        }
+        let _ = drain_pending_wakers(self.driver);
       }
     }
   }
@@ -548,7 +545,7 @@ where
           &alloc,
           &mut cell,
           &mut guard.armed,
-          attempt + 1 < MAX_INLINE_POLLS,
+          has_repoll_budget(attempt),
         ) {
           now = next_now;
           continue;
@@ -572,11 +569,9 @@ where
   M: OpModel + 'static,
   S: Sender<M::Item> + 'static,
 {
-  let has_wakers = {
+  {
     let mut d = lio.inner.borrow_mut();
-    if !d.turn_batch.is_empty() || d.has_deferred() {
-      let _ = d.flush_turn_batch();
-    }
+    let _ = d.flush_turn_batch();
     let now = d.time.cached_now();
     let block = d.tasks.inline_block(key.slot());
     let Some(slot) = d.tasks.slots.get_mut(key) else { unreachable!() };
@@ -591,45 +586,24 @@ where
     assert!(res.is_ok(), "inline TaskStorage::init cannot fail");
     *guard_armed = false;
     slot.polling = false;
-    if slot.woke_during_poll && !slot.in_ready {
+    if slot.woke_during_poll {
       slot.woke_during_poll = false;
       slot.in_ready = true;
       d.tasks.ready.push_back(key);
     }
-    !d.tasks.pending_wakers.is_empty()
-  };
-  if has_wakers {
-    let _ = drain_pending_wakers(&lio.inner);
   }
+  let _ = drain_pending_wakers(&lio.inner);
   None
 }
 
 #[inline]
 fn finish_unmaterialized_poll(lio: &Lio) {
-  let dirty = {
-    let d = lio.inner.borrow();
-    d.tasks.unreserve();
-    !d.turn_batch.is_empty()
-      || d.has_deferred()
-      || !d.tasks.pending_wakers.is_empty()
-  };
-  if dirty {
-    flush_unmaterialized_slow(lio);
-  }
-}
-
-#[cold]
-fn flush_unmaterialized_slow(lio: &Lio) {
-  let has_wakers = {
+  {
     let mut d = lio.inner.borrow_mut();
-    if !d.turn_batch.is_empty() || d.has_deferred() {
-      let _ = d.flush_turn_batch();
-    }
-    !d.tasks.pending_wakers.is_empty()
-  };
-  if has_wakers {
-    let _ = drain_pending_wakers(&lio.inner);
+    d.tasks.unreserve();
+    let _ = d.flush_turn_batch();
   }
+  let _ = drain_pending_wakers(&lio.inner);
 }
 
 fn ensure_lazy_key(
@@ -654,20 +628,15 @@ fn ensure_lazy_key(
 }
 
 fn finish_inline_spawn_done(lio: &Lio, key: SlabKey) {
-  let has_wakers = {
+  {
     let mut d = lio.inner.borrow_mut();
-    if !d.turn_batch.is_empty() || d.has_deferred() {
-      let _ = d.flush_turn_batch();
-    }
+    let _ = d.flush_turn_batch();
     if let Some(slot) = d.tasks.slots.get_mut(key) {
       slot.polling = false;
     }
     d.tasks.release_empty(key);
-    !d.tasks.pending_wakers.is_empty()
-  };
-  if has_wakers {
-    let _ = drain_pending_wakers(&lio.inner);
   }
+  let _ = drain_pending_wakers(&lio.inner);
 }
 
 fn spawn_managed_boxed<M, S>(
@@ -716,16 +685,8 @@ where
 impl Lio {
   pub(crate) fn finish_initial_spawn(&self, key: SlabKey, step: TaskStep) {
     self.finish_managed_poll(key, step);
-    let has_wakers = {
-      let mut d = self.inner.borrow_mut();
-      if !d.turn_batch.is_empty() || d.has_deferred() {
-        let _ = d.flush_turn_batch();
-      }
-      !d.tasks.pending_wakers.is_empty()
-    };
-    if has_wakers {
-      let _ = drain_pending_wakers(&self.inner);
-    }
+    let _ = self.inner.borrow_mut().flush_turn_batch();
+    let _ = drain_pending_wakers(&self.inner);
   }
 }
 
@@ -759,6 +720,11 @@ impl<M: Atomic> IoFuture<M> {
 }
 
 const MAX_INLINE_POLLS: usize = 64;
+
+#[inline]
+const fn has_repoll_budget(attempt: usize) -> bool {
+  attempt + 1 < MAX_INLINE_POLLS
+}
 
 struct ExternalPollGuard<'a> {
   driver: &'a AllocRc<core::cell::RefCell<crate::driver::DriverInner>>,
@@ -860,11 +826,9 @@ fn after_external_pending(
   repoll_budget_left: bool,
 ) -> Option<crate::time::Instant> {
   let mut old_waker = None;
-  let (repoll_now, has_wakers) = {
+  let repoll_now = {
     let mut d = lio.inner.borrow_mut();
-    if !d.turn_batch.is_empty() || d.has_deferred() {
-      let _ = d.flush_turn_batch();
-    }
+    let _ = d.flush_turn_batch();
     let now = d.time.cached_now();
     let mut repoll = None;
     if let Some(slot) = d.tasks.slots.get_mut(key) {
@@ -890,10 +854,10 @@ fn after_external_pending(
         }
       }
     }
-    (repoll, !d.tasks.pending_wakers.is_empty())
+    repoll
   };
   drop(old_waker);
-  if repoll_now.is_none() && has_wakers {
+  if repoll_now.is_none() {
     let _ = drain_pending_wakers(&lio.inner);
   }
   repoll_now
@@ -901,11 +865,9 @@ fn after_external_pending(
 
 fn finish_external_ready(lio: &Lio, key: SlabKey, release: bool) {
   let mut old_waker = None;
-  let has_wakers = {
+  {
     let mut d = lio.inner.borrow_mut();
-    if !d.turn_batch.is_empty() || d.has_deferred() {
-      let _ = d.flush_turn_batch();
-    }
+    let _ = d.flush_turn_batch();
     if let Some(slot) = d.tasks.slots.get_mut(key) {
       slot.polling = false;
       if release
@@ -917,12 +879,65 @@ fn finish_external_ready(lio: &Lio, key: SlabKey, release: bool) {
     if release {
       d.tasks.release_empty(key);
     }
-    !d.tasks.pending_wakers.is_empty()
-  };
-  drop(old_waker);
-  if has_wakers {
-    let _ = drain_pending_wakers(&lio.inner);
   }
+  drop(old_waker);
+  let _ = drain_pending_wakers(&lio.inner);
+}
+
+enum ExternalStep<T> {
+  Pending,
+  Ready { val: T, keep_slot: bool },
+}
+
+fn poll_external<T>(
+  lio: &Lio,
+  task_key: &mut Option<SlabKey>,
+  cx: &mut Context<'_>,
+  mut step_fn: impl FnMut(Cx<'_>) -> ExternalStep<T>,
+) -> Poll<T> {
+  let Some((init_key, mut now, alloc)) =
+    begin_external_poll(lio, task_key, cx.waker())
+  else {
+    return Poll::Pending;
+  };
+  let task_slot = Cell::new(init_key);
+  let mut reset =
+    ExternalPollGuard::enter(&lio.inner, &task_slot, init_key.is_some());
+  for attempt in 0..MAX_INLINE_POLLS {
+    let lcx = Cx::new_lazy(
+      &lio.inner,
+      &task_slot,
+      LazyTask::External,
+      now,
+      alloc.clone(),
+    );
+    match step_fn(lcx) {
+      ExternalStep::Pending => {
+        let key = ensure_lazy_key(lio, &task_slot, LazyTask::External);
+        *task_key = Some(key);
+        let budget = has_repoll_budget(attempt);
+        match after_external_pending(lio, key, cx.waker(), budget) {
+          Some(next_now) => now = next_now,
+          None => {
+            reset.armed = false;
+            return Poll::Pending;
+          }
+        }
+      }
+      ExternalStep::Ready { val, keep_slot } => {
+        reset.armed = false;
+        match task_slot.get() {
+          None => finish_unmaterialized_poll(lio),
+          Some(key) => {
+            *task_key = if keep_slot { Some(key) } else { None };
+            finish_external_ready(lio, key, !keep_slot);
+          }
+        }
+        return Poll::Ready(val);
+      }
+    }
+  }
+  unreachable!()
 }
 
 impl<M: OpModel> Future for IoFuture<M> {
@@ -933,55 +948,18 @@ impl<M: OpModel> Future for IoFuture<M> {
     cx: &mut Context<'_>,
   ) -> Poll<Self::Output> {
     assert!(!self.done, "IoFuture polled after completion");
-    let this = &mut *self;
-    let Some((init_key, mut now, alloc)) =
-      begin_external_poll(&this.lio, &mut this.task_key, cx.waker())
-    else {
-      return Poll::Pending;
-    };
-    let task_slot = Cell::new(init_key);
-    let mut reset =
-      ExternalPollGuard::enter(&this.lio.inner, &task_slot, init_key.is_some());
-    for attempt in 0..MAX_INLINE_POLLS {
-      let model = this.model.as_mut().unwrap_or_else(|| unreachable!());
-      let lcx = Cx::new_lazy(
-        &this.lio.inner,
-        &task_slot,
-        LazyTask::External,
-        now,
-        alloc.clone(),
-      );
-      match model.poll(lcx) {
-        Step::Pending(_) => {
-          let key = ensure_lazy_key(&this.lio, &task_slot, LazyTask::External);
-          this.task_key = Some(key);
-          match after_external_pending(
-            &this.lio,
-            key,
-            cx.waker(),
-            attempt + 1 < MAX_INLINE_POLLS,
-          ) {
-            Some(next_now) => now = next_now,
-            None => {
-              reset.armed = false;
-              return Poll::Pending;
-            }
-          }
-        }
+    let Self { model, lio, task_key, done } = &mut *self;
+    poll_external(lio, task_key, cx, |lcx| {
+      let m = model.as_mut().unwrap_or_else(|| unreachable!());
+      match m.poll(lcx) {
+        Step::Pending(_) => ExternalStep::Pending,
         Step::Done(val, _) => {
-          this.done = true;
-          this.model = None;
-          this.task_key = None;
-          reset.armed = false;
-          match task_slot.get() {
-            None => finish_unmaterialized_poll(&this.lio),
-            Some(key) => finish_external_ready(&this.lio, key, true),
-          }
-          return Poll::Ready(val);
+          *done = true;
+          *model = None;
+          ExternalStep::Ready { val, keep_slot: false }
         }
       }
-    }
-    unreachable!()
+    })
   }
 }
 
@@ -1182,71 +1160,23 @@ impl<S: OpStream> Future for ItemsNextFuture<'_, S> {
     mut self: Pin<&mut Self>,
     cx: &mut Context<'_>,
   ) -> Poll<Self::Output> {
-    let items = &mut *self.items;
-    if items.stream.is_none() {
+    let Items { stream, lio, task_key } = &mut *self.items;
+    if stream.is_none() {
       return Poll::Ready(None);
     }
-    let Some((init_key, mut now, alloc)) =
-      begin_external_poll(&items.lio, &mut items.task_key, cx.waker())
-    else {
-      return Poll::Pending;
-    };
-    let task_slot = Cell::new(init_key);
-    let mut reset = ExternalPollGuard::enter(
-      &items.lio.inner,
-      &task_slot,
-      init_key.is_some(),
-    );
-    for attempt in 0..MAX_INLINE_POLLS {
-      let stream = items.stream.as_mut().unwrap_or_else(|| unreachable!());
-      let lcx = Cx::new_lazy(
-        &items.lio.inner,
-        &task_slot,
-        LazyTask::External,
-        now,
-        alloc.clone(),
-      );
-      match stream.poll_next(lcx) {
-        Next::Pending(_) => {
-          let key = ensure_lazy_key(&items.lio, &task_slot, LazyTask::External);
-          items.task_key = Some(key);
-          match after_external_pending(
-            &items.lio,
-            key,
-            cx.waker(),
-            attempt + 1 < MAX_INLINE_POLLS,
-          ) {
-            Some(next_now) => now = next_now,
-            None => {
-              reset.armed = false;
-              return Poll::Pending;
-            }
-          }
-        }
+    poll_external(lio, task_key, cx, |lcx| {
+      let s = stream.as_mut().unwrap_or_else(|| unreachable!());
+      match s.poll_next(lcx) {
+        Next::Pending(_) => ExternalStep::Pending,
         Next::Item(val, _) => {
-          reset.armed = false;
-          match task_slot.get() {
-            None => finish_unmaterialized_poll(&items.lio),
-            Some(key) => {
-              items.task_key = Some(key);
-              finish_external_ready(&items.lio, key, false);
-            }
-          }
-          return Poll::Ready(Some(val));
+          ExternalStep::Ready { val: Some(val), keep_slot: true }
         }
         Next::End(_) => {
-          items.stream = None;
-          items.task_key = None;
-          reset.armed = false;
-          match task_slot.get() {
-            None => finish_unmaterialized_poll(&items.lio),
-            Some(key) => finish_external_ready(&items.lio, key, true),
-          }
-          return Poll::Ready(None);
+          *stream = None;
+          ExternalStep::Ready { val: None, keep_slot: false }
         }
       }
-    }
-    unreachable!()
+    })
   }
 }
 
@@ -1288,61 +1218,14 @@ impl<S: OpStream> Future for NextFuture<'_, S> {
     mut self: Pin<&mut Self>,
     cx: &mut Context<'_>,
   ) -> Poll<Self::Output> {
-    let this = &mut *self;
-    let Some((init_key, mut now, alloc)) =
-      begin_external_poll(&this.lio, &mut this.task_key, cx.waker())
-    else {
-      return Poll::Pending;
-    };
-    let task_slot = Cell::new(init_key);
-    let mut reset =
-      ExternalPollGuard::enter(&this.lio.inner, &task_slot, init_key.is_some());
-    for attempt in 0..MAX_INLINE_POLLS {
-      let lcx = Cx::new_lazy(
-        &this.lio.inner,
-        &task_slot,
-        LazyTask::External,
-        now,
-        alloc.clone(),
-      );
-      match this.stream.poll_next(lcx) {
-        Next::Pending(_) => {
-          let key = ensure_lazy_key(&this.lio, &task_slot, LazyTask::External);
-          this.task_key = Some(key);
-          match after_external_pending(
-            &this.lio,
-            key,
-            cx.waker(),
-            attempt + 1 < MAX_INLINE_POLLS,
-          ) {
-            Some(next_now) => now = next_now,
-            None => {
-              reset.armed = false;
-              return Poll::Pending;
-            }
-          }
-        }
-        Next::Item(val, _) => {
-          this.task_key = None;
-          reset.armed = false;
-          match task_slot.get() {
-            None => finish_unmaterialized_poll(&this.lio),
-            Some(key) => finish_external_ready(&this.lio, key, true),
-          }
-          return Poll::Ready(Some(val));
-        }
-        Next::End(_) => {
-          this.task_key = None;
-          reset.armed = false;
-          match task_slot.get() {
-            None => finish_unmaterialized_poll(&this.lio),
-            Some(key) => finish_external_ready(&this.lio, key, true),
-          }
-          return Poll::Ready(None);
-        }
+    let Self { stream, lio, task_key } = &mut *self;
+    poll_external(lio, task_key, cx, |lcx| match stream.poll_next(lcx) {
+      Next::Pending(_) => ExternalStep::Pending,
+      Next::Item(val, _) => {
+        ExternalStep::Ready { val: Some(val), keep_slot: false }
       }
-    }
-    unreachable!()
+      Next::End(_) => ExternalStep::Ready { val: None, keep_slot: false },
+    })
   }
 }
 
