@@ -10,13 +10,13 @@ completions, and provide type-safe abstractions — nothing more.
   `std` traits, uses zero `core::sync::atomic` primitives, and contains zero references to
   `alloc::alloc::Global` (`__rust_alloc` / `__rust_dealloc` / `__rust_realloc` must never
   appear in `liblio_core.rlib`).
-- **All actual I/O** (syscalls, kernel submissions, polling) belongs in `lio`'s `IoBackend`
-  implementations (`lio/src/backend/impls/`). The `IoBackend` trait and `SysOp` data types
-  in `lio-core/src/backend/sys.rs` define the contract surface; they hold data, not
-  platform code.
+- **All actual I/O** (syscalls, kernel submissions, polling) belongs in `lio-backends`
+  (`lio-backends/src/`, re-exported as `lio::backend::impls` when `backend_impls` is
+  enabled). The `IoBackend` trait and `SysOp` data types in `lio-core/src/backend/sys.rs`
+  define the contract surface; they hold data, not platform code.
 - **No `libc`**, no `windows-sys`, no `cfg(target_os)` or `cfg(unix)` conditional code
-  shall appear in `lio-core` or outside `lio/src/backend/impls/` (and `lio/src/ffi.rs`,
-  `lio/src/handle.rs`, `lio/src/path.rs` where `lio` bridges `std` and C FFI).
+  shall appear in `lio-core`; `lio` itself carries no direct `lio-uring`, `lio-wasi`, or
+  `windows-sys` dependency (and enables `libc` only under `unstable_ffi`).
 - **Allocation** routes strictly through `AllocHandle` (`StaticAlloc<A>`, `AllocRc`,
   `AllocDeque`), allowing custom `core::alloc::Allocator` backends for drivers and
   operations; `lio::alloc::global()` lives in `lio`, never `lio-core`.
@@ -29,12 +29,12 @@ explicit extension traits and `backend/impls/`:
 - `Handle`, `DirHandle`, and zero-alloc move-only `SendHandle` in `lio-core` store opaque
   `RawHandle` / `FixedSlot` values and trait-free close hooks (`RawCloseFn`). `lio` adds
   `Arc`-backed `SharedHandle` (`HandleSharedExt`) and `std` descriptor/handle conversions
-  (`HandleOsExt`) backed by `lio/src/backend/impls/native.rs`. On WASI the raw value is an
-  id in the WASI backend's resource table, not an OS descriptor.
+  (`HandleOsExt`) backed by `lio_backends::raw`. On WASI the raw value is an id in the
+  WASI backend's resource table, not an OS descriptor.
 - `OsPath` (`lio::path`), `CPathStdExt`, `ErrorStdExt`, `LioOsExt`, `IoGlobalExt`, and
   `IoStdExt` (`MpscSender`) bridge `std` types in `lio` without adding OS or `std` trait
   impls to `lio-core`.
-- Unit-test fixtures for OS backends live inside `lio/src/backend/impls/` or `lio/tests/`.
+- Unit-test fixtures for OS backends live inside `lio-backends/src/` or `lio/tests/`.
 
 New code must keep it that way: OS primitives and `std` bridges belong in `lio`, while
 `lio-core` stays pure `#![no_std]` data and state machines.
@@ -106,9 +106,9 @@ known gaps are listed at the end.
 
 ### Enforced by CI
 
-- `mise run core` runs all OS-independent checks once on Linux: `fmt` (across workspace and `lio-wasi-host`), `no-debug-assert`, `no-compound-assert` (in `lio-core/` and `lio/`), `check-core` (`lio-core` zero-dep/zero-feature/zero-OS purity, zero `__rust_alloc` / `__rust_dealloc` / `__rust_realloc` symbols, and `lio` `#![no_std]` feature isolation), `doc-core`, and `test-core` (`lio-core` unit, zero-global-alloc, unwind-poison, and doctests).
-- `mise run os` runs per-OS backend and ecosystem checks (`lio`, `lio-uring` on Linux, `lio-test`, `lio-tls`, `lio-dns`) across Linux, macOS, and Windows without repeating `fmt` or `lio-core` tests.
-- `clippy::too_many_lines` is denied in `lio-core` and `lio` at 70 (`clippy.toml`).
+- `mise run core` runs all OS-independent checks once on Linux: `fmt` (across workspace and `lio-wasi-host`), `no-debug-assert`, `no-compound-assert` (in `lio-core/`, `lio-backends/`, and `lio/`), `check-core` (`lio-core` zero-dep/zero-feature/zero-OS purity, zero `__rust_alloc` / `__rust_dealloc` / `__rust_realloc` symbols, and `lio` `#![no_std]` feature isolation), `doc-core`, and `test-core` (`lio-core` unit, zero-global-alloc, unwind-poison, and doctests).
+- `mise run os` runs per-OS backend and ecosystem checks (`lio-backends`, `lio`, `lio-uring` on Linux, `lio-test`, `lio-tls`, `lio-dns`) across Linux, macOS, and Windows without repeating `fmt` or `lio-core` tests.
+- `clippy::too_many_lines` is denied in `lio-core`, `lio-backends`, and `lio` at 70 (`clippy.toml`).
 
 ### Known gaps in existing code
 

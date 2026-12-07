@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Tests on WASI, under wasmtime.
 #
-# 1. lio's own tests that build for wasm32-wasip3: the library tests, which
-#    include the WASI backend's (lio/src/backend/impls/wasi/tests.rs), and
-#    the integration tests that do not build fixtures from std descriptors.
+# 1. lio-core, lio-backends (lio-backends/src/wasi/tests.rs), and lio tests
+#    that build for wasm32-wasip3 without std descriptor fixtures.
 # 2. The lio-wasi examples, which assert what each operation did and use
 #    nothing but lio-wasi for I/O, and examples/wasi, which drives the
 #    backend through lio's own API.
@@ -40,6 +39,9 @@ mkdir -p "${scratch}/tests/tmp"
 echo "--- lio-core tests"
 CARGO_TARGET_WASM32_WASIP3_RUNNER="wasmtime run -S p3" \
   cargo test -p lio-core --target "${target}" --lib --test no_global_alloc
+echo "--- lio-backends tests"
+CARGO_TARGET_WASM32_WASIP3_RUNNER="wasmtime run -S p3 -S inherit-network --dir ${scratch}/tests::/ --env TMPDIR=/tmp" \
+  cargo test -p lio-backends --target "${target}" --lib
 echo "--- lio tests"
 CARGO_TARGET_WASM32_WASIP3_RUNNER="wasmtime run -S p3 -S inherit-network --dir ${scratch}/tests::/ --env TMPDIR=/tmp" \
   cargo test -p lio --features high --target "${target}" --lib \

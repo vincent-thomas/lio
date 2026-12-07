@@ -26,31 +26,30 @@ use std::mem::{self, MaybeUninit};
 use std::os::fd::RawFd;
 use std::time::Duration;
 
-use crate::ErrorStdExt;
 use crate::alloc::AllocHandle;
 use crate::backend::IoBackend;
-use crate::backend::impls::errno::{
-  decode_raw_result, from_os_code, monotonic_now,
-};
-use crate::backend::impls::native::{
-  from_raw_fd_val, os_raw_close, recv_flags, send_flags, to_raw_fd,
-};
-use crate::backend::impls::pollingv2::interest::Interest;
-use crate::backend::impls::sockaddr::{
-  self, SockLen, Storage, net_addr_from_storage, net_addr_to_storage,
-};
-use crate::backend::impls::syscall::neg_errno;
-use crate::backend::impls::unix_ops::{self, as_iovecs, as_iovecs_mut};
-use crate::backend::impls::unix_stat::file_type_from_dirent_dtype;
 use crate::backend::sys::{
   CapFlags, Caps, Completions, Cqe, CqeFlags, DirEntryRef, Link, NetAddr, OpId,
   OpaqueDrop, OpaqueDropFn, ReadDirResult, RecvFlags, SendFlags, Submission,
   SysOp, WriteFlags, is_valid_file_offset, is_valid_file_time,
 };
 use crate::buf::{BufSlice, BufSliceMut};
+use crate::errno::{
+  decode_raw_result, from_io_error, from_os_code, monotonic_now,
+};
 use crate::error::{Error, Result};
 use crate::handle::{OpTarget, RawCloseFn, RawHandle};
+use crate::native::{
+  from_raw_fd_val, os_raw_close, recv_flags, send_flags, to_raw_fd,
+};
+use crate::pollingv2::interest::Interest;
+use crate::sockaddr::{
+  self, SockLen, Storage, net_addr_from_storage, net_addr_to_storage,
+};
+use crate::syscall::neg_errno;
 use crate::time::Instant;
+use crate::unix_ops::{self, as_iovecs, as_iovecs_mut};
+use crate::unix_stat::file_type_from_dirent_dtype;
 
 pub(crate) trait ReadinessPoll {
   type NativeEvent;
@@ -616,7 +615,7 @@ impl Poller {
         iovecs.as_ptr(),
         iovecs.len() as i32,
         off.unwrap_or(-1),
-        crate::backend::impls::native::write_flags(flags),
+        crate::native::write_flags(flags),
       ))
     }
     #[cfg(not(target_os = "linux"))]
@@ -1111,14 +1110,9 @@ impl Poller {
           (unix_ops::set_times(*target, *accessed, *modified), false)
         }
       }
-      SysOp::SockName { fd, peer, out } => (
-        crate::backend::impls::sockaddr::exec_sock_name(
-          *fd,
-          *peer,
-          out.as_mut_ptr(),
-        ),
-        false,
-      ),
+      SysOp::SockName { fd, peer, out } => {
+        (crate::sockaddr::exec_sock_name(*fd, *peer, out.as_mut_ptr()), false)
+      }
       SysOp::CloseFixed { .. }
       | SysOp::LinkTimeout { .. }
       | SysOp::RecvMulti { .. } => (-(libc::ENOTSUP as isize), false),
@@ -1685,7 +1679,7 @@ impl Poller {
 
 impl IoBackend for Poller {
   fn init(&mut self, cap: usize, _alloc: AllocHandle) -> Result<()> {
-    self.sys = Some(sys::OsPoller::new().map_err(Error::from_io_error)?);
+    self.sys = Some(sys::OsPoller::new().map_err(from_io_error)?);
     self.events = Events::with_capacity(cap.clamp(16, 4096));
     self.parked.clear();
     self.parked.resize_with(cap, || None);
@@ -1748,7 +1742,7 @@ impl IoBackend for Poller {
       panic!("Poller::init must be called before wait");
     };
     look_then_sleep(sys, &mut self.events, &mut self.spin, timeout)
-      .map_err(Error::from_io_error)?;
+      .map_err(from_io_error)?;
     for _ in 0..self.events.len() {
       if let Some(ev) = self.events.pop_event() {
         self.wait_event(ev, nonblocking, done);

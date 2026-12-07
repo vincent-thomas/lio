@@ -9,3 +9,4 @@ result
 # `mise run mutants-diff` writes pr.diff. Both mutant tasks write mutants.out.
 /pr.diff
 /mutants.out
+/mutants.out.old

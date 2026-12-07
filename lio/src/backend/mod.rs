@@ -1,5 +1,24 @@
 #[cfg(feature = "backend_impls")]
-pub mod impls;
+pub mod impls {
+  #[cfg(target_os = "linux")]
+  pub use lio_backends::IoUring;
+  #[cfg(windows)]
+  pub use lio_backends::Iocp;
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd"
+  ))]
+  pub use lio_backends::Poller;
+  #[cfg(target_os = "wasi")]
+  pub use lio_backends::Wasi;
+}
 
 #[allow(unused_imports)]
 pub(crate) mod sys {

@@ -101,7 +101,7 @@ assert_eq!(rx.recv().unwrap(), 42);
 
 ## Crate layout and feature flags
 
-`lio` re-exports [`lio_core`] and adds OS [`backend::impls`], [`alloc::global`], [`LioOsExt`], [`install_global`] / [`IoGlobalExt`], [`HandleOsExt`], [`SharedHandle`], [`ErrorStdExt`], [`OsPath`] / [`path`], [`IoStdExt`] / [`MpscSender`], and the `unstable_ffi` C ABI. Root items (`lio::*`) cover the driver, handles, execution & completion wrappers, buffer traits, and [`Error`] / [`Result`]. Everything else lives in a single canonical module:
+`lio` re-exports [`lio_core`] and [`lio_backends`] (as [`backend::impls`]), adding [`alloc::global`], [`LioOsExt`], [`install_global`] / [`IoGlobalExt`], [`HandleOsExt`], [`SharedHandle`], [`ErrorStdExt`], [`OsPath`] / [`path`], [`IoStdExt`] / [`MpscSender`], and the `unstable_ffi` C ABI. Root items (`lio::*`) cover the driver, handles, execution & completion wrappers, buffer traits, and [`Error`] / [`Result`]. Everything else lives in a single canonical module:
 
 | Module | Purpose | Feature |
 |---|---|---|

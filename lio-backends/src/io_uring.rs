@@ -17,20 +17,6 @@ use lio_uring::{
 
 use crate::alloc::AllocHandle;
 use crate::backend::IoBackend;
-use crate::backend::impls::errno::{
-  decode_raw_result, from_os_code, last_os_error, monotonic_now,
-};
-use crate::backend::impls::native::{
-  file_mode, from_raw_fd_val, open_flags, os_raw_close, recv_flags, send_flags,
-  to_raw_fd, write_flags,
-};
-use crate::backend::impls::sockaddr::{
-  self, SockLen, Storage, net_addr_from_storage, net_addr_to_storage,
-};
-use crate::backend::impls::unix_ops;
-use crate::backend::impls::unix_stat::{
-  file_type_from_dirent_dtype, file_type_from_mode,
-};
 use crate::backend::sys::{
   BufRings, CapFlags, Caps, Completions, Cqe, CqeFlags, DirEntryRef, FileStat,
   FileTime, Link, LinkKind, NetAddr, OpId, OpMask, OpaqueDrop, OpaqueDropFn,
@@ -38,9 +24,21 @@ use crate::backend::sys::{
   UnlinkKind, is_valid_file_offset, is_valid_file_time,
 };
 use crate::buf::{BufSlice, BufSliceMut};
+use crate::errno::{
+  decode_raw_result, from_os_code, last_os_error, monotonic_now,
+};
 use crate::error::{Error, Result};
 use crate::handle::{OpTarget, RawCloseFn};
+use crate::native::{
+  file_mode, from_raw_fd_val, open_flags, os_raw_close, recv_flags, send_flags,
+  to_raw_fd, write_flags,
+};
+use crate::sockaddr::{
+  self, SockLen, Storage, net_addr_from_storage, net_addr_to_storage,
+};
 use crate::time::Instant;
+use crate::unix_ops;
+use crate::unix_stat::{file_type_from_dirent_dtype, file_type_from_mode};
 
 const STATX_ATIME: u32 = 0x0000_0020;
 const STATX_MTIME: u32 = 0x0000_0040;
@@ -759,14 +757,9 @@ impl IoUring {
       SysOp::Spawn { program, args, env } => {
         (unix_ops::spawn(program, args, *env), false)
       }
-      SysOp::SockName { fd, peer, out } => (
-        crate::backend::impls::sockaddr::exec_sock_name(
-          *fd,
-          *peer,
-          out.as_mut_ptr(),
-        ),
-        false,
-      ),
+      SysOp::SockName { fd, peer, out } => {
+        (crate::sockaddr::exec_sock_name(*fd, *peer, out.as_mut_ptr()), false)
+      }
       other => Self::run_fallback_op(other),
     }
   }

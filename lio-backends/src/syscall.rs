@@ -24,7 +24,7 @@ macro_rules! syscall {
       if res != -1 {
         res as isize
       } else {
-        let err = $crate::backend::impls::syscall::last_os_error_code();
+        let err = $crate::syscall::last_os_error_code();
         -(err as isize)
       }
     }
