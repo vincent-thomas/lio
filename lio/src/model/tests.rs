@@ -580,22 +580,19 @@ fn counting_waker(
   struct Counters(*const AtomicUsize, *const AtomicUsize);
   static VTABLE: core::task::RawWakerVTable = core::task::RawWakerVTable::new(
     |p| {
-      // SAFETY: `p` came from `Arc::into_raw` on `Counters`.
+      // SAFETY: `p` came from `Rc::into_raw` on `Counters`.
       let c = unsafe { &*(p as *const Counters) };
       // SAFETY: `c.1` points to `clones` for the duration of the test.
       unsafe { &*c.1 }.fetch_add(1, Ordering::SeqCst);
-      // SAFETY: `p` is a live `Arc<Counters>` pointer.
-      unsafe {
-        alloc_crate::sync::Arc::increment_strong_count(p as *const Counters)
-      };
+      // SAFETY: `p` is a live `Rc<Counters>` pointer.
+      unsafe { Rc::increment_strong_count(p as *const Counters) };
       core::task::RawWaker::new(p, &VTABLE)
     },
     |p| {
-      // SAFETY: `wake` consumes one `Arc<Counters>` refcount.
-      let arc =
-        unsafe { alloc_crate::sync::Arc::from_raw(p as *const Counters) };
-      // SAFETY: `arc.0` points to `wakes` for the duration of the test.
-      unsafe { &*arc.0 }.fetch_add(1, Ordering::SeqCst);
+      // SAFETY: `wake` consumes one `Rc<Counters>` refcount.
+      let rc = unsafe { Rc::from_raw(p as *const Counters) };
+      // SAFETY: `rc.0` points to `wakes` for the duration of the test.
+      unsafe { &*rc.0 }.fetch_add(1, Ordering::SeqCst);
     },
     |p| {
       // SAFETY: `p` points to a live `Counters`.
@@ -604,14 +601,13 @@ fn counting_waker(
       unsafe { &*c.0 }.fetch_add(1, Ordering::SeqCst);
     },
     |p| {
-      // SAFETY: `drop` consumes one `Arc<Counters>` refcount.
-      unsafe { drop(alloc_crate::sync::Arc::from_raw(p as *const Counters)) };
+      // SAFETY: `drop` consumes one `Rc<Counters>` refcount.
+      unsafe { drop(Rc::from_raw(p as *const Counters)) };
     },
   );
-  let raw = alloc_crate::sync::Arc::into_raw(alloc_crate::sync::Arc::new(
-    Counters(wakes as *const _, clones as *const _),
-  ));
-  // SAFETY: `VTABLE` manages `Arc<Counters>` refcounts and upholds `RawWaker`.
+  let raw =
+    Rc::into_raw(Rc::new(Counters(wakes as *const _, clones as *const _)));
+  // SAFETY: `VTABLE` manages `Rc<Counters>` refcounts and upholds `RawWaker`.
   unsafe {
     core::task::Waker::from_raw(core::task::RawWaker::new(raw.cast(), &VTABLE))
   }
@@ -1741,16 +1737,18 @@ fn receiver_timeouts_self_cancel_batch_offset_and_unwind_guards() {
   let ((r1, _), (r2, _)) = batch_rx.recv().unwrap();
   assert_eq!((r1.unwrap(), r2.unwrap()), (1, 2));
 
-  let mut mpsc_tmo =
-    mock_read(&fd, Vec::<u8>::with_capacity(2)).with_lio(&slow_lio).send();
-  assert!(mpsc_tmo.recv_timeout(Duration::from_millis(2)).is_none());
-  drop(slow_lio);
-  let t0 = std::time::Instant::now();
-  assert!(mpsc_tmo.recv_timeout(Duration::from_millis(12)).is_none());
-  assert!(t0.elapsed() >= Duration::from_millis(10));
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let mut mpsc_tmo =
+      mock_read(&fd, Vec::<u8>::with_capacity(2)).with_lio(&slow_lio).send();
+    assert!(mpsc_tmo.recv_timeout(Duration::from_millis(2)).is_none());
+    drop(slow_lio);
+    let t0 = std::time::Instant::now();
+    assert!(mpsc_tmo.recv_timeout(Duration::from_millis(12)).is_none());
+    assert!(t0.elapsed() >= Duration::from_millis(10));
+  }
 
   verify_self_cancel();
-  verify_unwind_guards();
 }
 
 fn verify_self_cancel() {
@@ -1817,7 +1815,9 @@ fn verify_self_cancel() {
   assert!(after.get());
 }
 
-fn verify_unwind_guards() {
+#[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic")]
+fn poll_unwind_guards_release_reserved_and_active_task_slots() {
   let cfg =
     LioConfig { op_capacity: 4, task_capacity: 1, growable_tasks: false };
   let lio = Lio::new_with_config(
