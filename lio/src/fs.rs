@@ -271,12 +271,15 @@ impl OpenOptions {
   }
 
   pub fn open(self, path: impl IntoPath) -> Io<ops::OpenFile> {
-    Io::new(ops::OpenFile::new(api_ops::OpenAt::new(
-      Ok(DirHandle::cwd()),
-      path.into_cpath(),
-      self.flags(),
-      self.mode,
-    )))
+    Io::new(ops::OpenFile::new(
+      api_ops::OpenAt::new(
+        Ok(DirHandle::cwd()),
+        path.into_cpath(),
+        self.flags(),
+        self.mode,
+      )
+      .os_handle(),
+    ))
   }
 
   fn flags(&self) -> Result<OpenFlags> {
@@ -1062,7 +1065,8 @@ pub fn read<P: AsRef<Path>>(path: P) -> Io<ops::ReadBytes> {
     path.as_ref().into_cpath(),
     Ok(OpenFlags::READ),
     FileMode::empty(),
-  );
+  )
+  .os_handle();
   Io::new(ops::ReadBytes::new(open))
 }
 
@@ -1103,8 +1107,9 @@ mod tests {
   use super::*;
   use crate::Lio;
   use crate::backend::Checked;
-  use crate::backend::sys::OpMask;
+  use crate::backend::sys::{CapFlags, Caps, OpMask};
   use crate::backend::testing::ScriptedBackend;
+  use crate::handle::AsHandle;
 
   #[test]
   fn open_options_validation_and_rejection_without_io() {
@@ -1171,5 +1176,33 @@ mod tests {
 
     let nul = lio.block_on(write("bad\0path", b"x")).unwrap().unwrap_err();
     assert_eq!(nul.reason(), Some(Reason::InteriorNul));
+  }
+
+  #[test]
+  fn open_options_and_fs_read_request_os_handles_on_fixed_file_backends() {
+    let caps =
+      Caps { flags: CapFlags::FIXED_FILES, fixed_files: 4, ..Caps::NONE };
+    let backend = ScriptedBackend::new().with_caps(caps);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8).unwrap();
+
+    let file_rx = OpenOptions::new()
+      .read(true)
+      .open("meta.bin")
+      .with_lio(&lio)
+      .send_local();
+    assert_eq!(
+      backend.op_meta(backend.in_flight()[0]).unwrap().target_slot,
+      None
+    );
+    backend.complete_ok(backend.in_flight()[0], 7);
+    let file = file_rx.recv().unwrap().unwrap();
+    assert!(!file.as_handle().is_fixed());
+
+    let read_rx = read("big.bin").with_lio(&lio).send_local();
+    assert_eq!(
+      backend.op_meta(backend.in_flight()[0]).unwrap().target_slot,
+      None
+    );
+    drop(read_rx);
   }
 }
