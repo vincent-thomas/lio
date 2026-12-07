@@ -61,11 +61,11 @@ description = "Fail if rustfmt would change a file."
 run = "cargo fmt --check"
 
 [tasks.check]
-description = "Type-check every target. Skip lio-uring off Linux. Skip busybox on Windows."
+description = "Type-check every target. Skip lio-uring off Linux."
 # After fmt when both are in the same run. mise run check does not run fmt.
 wait_for = ["fmt"]
 env = { RUSTFLAGS = "-Dwarnings" }
-run = "cargo check --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() == 'windows' %} --exclude busybox --features lio/high{% else %} --all-features{% endif %}"
+run = "cargo check --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}"
 
 [tasks.check-clean]
 description = "On Linux, a second cargo check must compile nothing. Same flags as check."
@@ -83,7 +83,7 @@ description = "Clippy, with the same packages and features as check."
 # between the two checks. mise run clippy does not run check-clean.
 wait_for = ["check-clean"]
 env = { RUSTFLAGS = "-Dwarnings" }
-run = "cargo clippy --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() == 'windows' %} --exclude busybox --features lio/high{% else %} --all-features{% endif %}"
+run = "cargo clippy --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}"
 
 [tasks.test]
 description = "Library and integration tests with high, plus doctests, for lio, lio-tls and lio-dns. Includes this OS's backends."
