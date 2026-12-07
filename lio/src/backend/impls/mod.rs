@@ -55,27 +55,6 @@ pub(crate) mod wasi;
 #[cfg(target_os = "wasi")]
 pub use wasi::Wasi;
 
-#[cfg(target_os = "linux")]
-pub(crate) type DefaultBackend = IoUring;
-
-#[cfg(any(
-  target_os = "macos",
-  target_os = "ios",
-  target_os = "tvos",
-  target_os = "watchos",
-  target_os = "freebsd",
-  target_os = "dragonfly",
-  target_os = "openbsd",
-  target_os = "netbsd"
-))]
-pub(crate) type DefaultBackend = Poller;
-
-#[cfg(windows)]
-pub(crate) type DefaultBackend = Iocp;
-
-#[cfg(target_os = "wasi")]
-pub(crate) type DefaultBackend = Wasi;
-
 pub(crate) fn new_default_driver<
   A: core::alloc::Allocator + Clone + 'static,
 >(
@@ -95,9 +74,26 @@ pub(crate) fn new_default_driver<
       }
     }
   }
-  #[cfg(not(target_os = "linux"))]
+  #[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd"
+  ))]
   {
-    crate::driver::Lio::new_with_config(DefaultBackend::new(), config, alloc)
+    crate::driver::Lio::new_with_config(Poller::new(), config, alloc)
+  }
+  #[cfg(windows)]
+  {
+    crate::driver::Lio::new_with_config(Iocp::new(), config, alloc)
+  }
+  #[cfg(target_os = "wasi")]
+  {
+    crate::driver::Lio::new_with_config(Wasi::new(), config, alloc)
   }
 }
 
