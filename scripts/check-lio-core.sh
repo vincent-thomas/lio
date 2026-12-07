@@ -22,6 +22,38 @@ if [[ "${backends_features_count}" != "0" ]]; then
   exit 1
 fi
 
+test_deps_count="$(jq '[.packages[] | select(.name == "lio-test") | .dependencies[] | select(.kind == null or .kind == "build")] | length' <<<"${meta}")"
+if [[ "${test_deps_count}" != "0" ]]; then
+  echo "lio-test must have zero dependencies (found ${test_deps_count})." >&2
+  exit 1
+fi
+
+test_files=()
+while IFS= read -r file; do
+  test_files+=("${file}")
+done < <(find lio-test/src -name '*.rs' | sort)
+
+test_forbidden_hits="$(perl -0777 -ne '
+  my $s = $_;
+  $s =~ s{//[^\n]*}{}g;
+  $s =~ s{/\*.*?\*/}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
+  $s =~ s{"(?:\\.|[^"\\])*"}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
+
+  my $line_no = 1;
+  for my $line (split /\n/, $s, -1) {
+    if ($line =~ /\b(libc|windows_sys|HandleOsExt)\b|std\s*::\s*os\s*::|cfg\s*!\s*\(|cfg\s*\([^)]*\b(unix|windows|target_os|target_family)\b/) {
+      print "$ARGV:$line_no: $&\n";
+    }
+    $line_no++;
+  }
+' "${test_files[@]}")"
+
+if [[ -n "${test_forbidden_hits}" ]]; then
+  echo "Forbidden OS-specific item in lio-test:" >&2
+  echo "${test_forbidden_hits}" >&2
+  exit 1
+fi
+
 src_files=()
 while IFS= read -r file; do
   src_files+=("${file}")
@@ -108,4 +140,3 @@ done
 RUSTFLAGS="-Dwarnings" cargo clippy -p lio-core --all-targets
 RUSTFLAGS="-Dwarnings" cargo clippy -p lio --lib --no-default-features
 RUSTFLAGS="-Dwarnings" cargo clippy -p lio --lib --no-default-features --features std
-RUSTFLAGS="-Dwarnings" cargo clippy -p lio --lib --no-default-features --features high

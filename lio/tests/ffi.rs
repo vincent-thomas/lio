@@ -202,29 +202,21 @@ fn run_test_with_compiler(test_name: &str, compiler: &str, lang: &str) {
   let _ = std::fs::remove_file(&output_binary);
 }
 
-/// Generate C and C++ test functions for an FFI test.
 macro_rules! ffi_test {
-  ($name:ident) => {
-    pastey::paste! {
-        #[test]
-        fn [<$name _c>]() {
-            run_c_test(stringify!($name));
-        }
+  ($name:ident, $c_fn:ident, $cpp_fn:ident) => {
+    #[test]
+    fn $c_fn() {
+      run_c_test(stringify!($name));
+    }
 
-        #[test]
-        fn [<$name _cpp>]() {
-            run_cpp_test(stringify!($name));
-        }
+    #[test]
+    fn $cpp_fn() {
+      run_cpp_test(stringify!($name));
     }
   };
 }
 
-// ffi_test!(test_lifecycle);
-ffi_test!(test_sleep);
-// ffi_test!(test_socket_ops);
-ffi_test!(test_send_recv);
-// ffi_test!(test_nop);
-ffi_test!(test_connect);
-// ffi_test!(test_udp_ops);
-ffi_test!(test_openat);
-// ffi_test!(test_fs_ops);
+ffi_test!(test_sleep, test_sleep_c, test_sleep_cpp);
+ffi_test!(test_send_recv, test_send_recv_c, test_send_recv_cpp);
+ffi_test!(test_connect, test_connect_c, test_connect_cpp);
+ffi_test!(test_openat, test_openat_c, test_openat_cpp);

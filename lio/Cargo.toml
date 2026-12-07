@@ -20,7 +20,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["std", "backend_impls"]
 std = []
 unstable_ffi = ["std", "backend_impls", "dep:libc", "dep:cbindgen"]
-high = ["std"]
 backend_impls = ["std", "dep:lio-backends"]
 
 [dependencies]
@@ -32,19 +31,7 @@ libc = { workspace = true, optional = true }
 cbindgen = { version = "0.29", default-features = false, optional = true }
 
 [dev-dependencies]
-pastey = { version = "0.1" }
-proptest = { version = "1.4", default-features = false, features = ["std"] }
 lio-test = { path = "../lio-test" }
-
-[target.'cfg(unix)'.dev-dependencies]
-libc = { workspace = true }
-
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.59", features = [
-  "Win32_Foundation",
-  "Win32_System_IO",
-  "Win32_Networking_WinSock",
-] }
 
 # The benchmarks do not run on WASI: criterion needs threads there.
 [target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
@@ -54,7 +41,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "io-
 
 [[example]]
 name = "tour"
-required-features = ["high", "backend_impls"]
+required-features = ["backend_impls"]
 
 [[example]]
 name = "curl"

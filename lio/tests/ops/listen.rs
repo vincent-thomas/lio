@@ -1,10 +1,26 @@
-use super::common::{self, poll_until_recv};
-#[cfg(target_os = "linux")]
-use lio::HandleOsExt;
-use lio::{Lio, LioOsExt, api, mpsc_sender};
-use std::{net::SocketAddr, sync::mpsc};
+use super::common::{self, poll_local, poll_until_recv};
+use lio::{Handle, Lio, LioOsExt, api, mpsc_sender};
+use std::{
+  net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
+  sync::mpsc,
+};
 
-#[cfg(target_os = "linux")]
+fn assert_listening(lio: &mut Lio, sock: &Handle) {
+  let mut addr = common::get_bound_addr(sock);
+  if addr.ip().is_unspecified() {
+    let loopback = if addr.is_ipv4() {
+      Ipv4Addr::LOCALHOST.into()
+    } else {
+      Ipv6Addr::LOCALHOST.into()
+    };
+    addr.set_ip(loopback);
+  }
+  let _client =
+    TcpStream::connect(addr).expect("listening socket must accept connections");
+  let accept_rx = api::accept(sock).with_lio(lio).send_local();
+  poll_local(lio, &accept_rx).expect("accept failed");
+}
+
 #[test]
 fn test_listen_basic() {
   let mut lio = Lio::new(64).unwrap();
@@ -27,28 +43,9 @@ fn test_listen_basic() {
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen on socket");
 
-  // Verify socket is in listening state by checking it accepts connections
-  unsafe {
-    let mut accept_val: i32 = 0;
-    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-    let res = libc::getsockopt(
-      sock.try_as_raw_fd().unwrap(),
-      libc::SOL_SOCKET,
-      libc::SO_ACCEPTCONN,
-      &mut accept_val as *mut _ as *mut libc::c_void,
-      &mut len,
-    );
-    assert_ne!(res, -1);
-    assert_eq!(
-      accept_val,
-      1,
-      "Socket should be in listening state {:?}",
-      std::io::Error::last_os_error()
-    );
-  }
+  assert_listening(&mut lio, &sock);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn test_listen_with_backlog() {
   let mut lio = Lio::new(64).unwrap();
@@ -64,7 +61,6 @@ fn test_listen_with_backlog() {
 
   poll_until_recv(&mut lio, &receiver_unit).expect("Failed to bind socket");
 
-  // Listen with custom backlog
   api::listen(&sock, 10)
     .with_lio(&mut lio)
     .send_with(mpsc_sender(sender_unit.clone()));
@@ -72,22 +68,9 @@ fn test_listen_with_backlog() {
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen with backlog 10");
 
-  // Verify listening state
-  unsafe {
-    let mut accept_val: i32 = 0;
-    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-    libc::getsockopt(
-      sock.try_as_raw_fd().unwrap(),
-      libc::SOL_SOCKET,
-      libc::SO_ACCEPTCONN,
-      &mut accept_val as *mut _ as *mut libc::c_void,
-      &mut len,
-    );
-    assert_eq!(accept_val, 1);
-  }
+  assert_listening(&mut lio, &sock);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn test_listen_large_backlog() {
   let mut lio = Lio::new(64).unwrap();
@@ -103,7 +86,6 @@ fn test_listen_large_backlog() {
 
   poll_until_recv(&mut lio, &receiver_unit).expect("Failed to bind socket");
 
-  // Listen with large backlog
   api::listen(&sock, 1024)
     .with_lio(&mut lio)
     .send_with(mpsc_sender(sender_unit.clone()));
@@ -111,19 +93,7 @@ fn test_listen_large_backlog() {
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen with large backlog");
 
-  // Verify listening state
-  unsafe {
-    let mut accept_val: i32 = 0;
-    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-    libc::getsockopt(
-      sock.try_as_raw_fd().unwrap(),
-      libc::SOL_SOCKET,
-      libc::SO_ACCEPTCONN,
-      &mut accept_val as *mut _ as *mut libc::c_void,
-      &mut len,
-    );
-    assert_eq!(accept_val, 1);
-  }
+  assert_listening(&mut lio, &sock);
 }
 
 #[test]
@@ -134,18 +104,13 @@ fn test_listen_without_bind() {
 
   let (sender_l, receiver_l) = mpsc::channel::<lio::Result<()>>();
 
-  // Try to listen without binding first
   api::listen(&sock, 128)
     .with_lio(&mut lio)
     .send_with(mpsc_sender(sender_l.clone()));
 
   let _ = poll_until_recv(&mut lio, &receiver_l);
-
-  // On most systems this will succeed (bind to INADDR_ANY:0)
-  // but behavior may vary by platform
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn test_listen_ipv6() {
   let mut lio = Lio::new(64).unwrap();
@@ -169,19 +134,7 @@ fn test_listen_ipv6() {
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen on IPv6 socket");
 
-  // Verify listening state
-  unsafe {
-    let mut accept_val: i32 = 0;
-    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-    libc::getsockopt(
-      sock.try_as_raw_fd().unwrap(),
-      libc::SOL_SOCKET,
-      libc::SO_ACCEPTCONN,
-      &mut accept_val as *mut _ as *mut libc::c_void,
-      &mut len,
-    );
-    assert_eq!(accept_val, 1);
-  }
+  assert_listening(&mut lio, &sock);
 }
 
 #[test]
@@ -201,7 +154,6 @@ fn test_listen_on_udp() {
 
   let (sender_l, receiver_l) = mpsc::channel::<lio::Result<()>>();
 
-  // Try to listen on UDP socket (should fail)
   api::listen(&sock, 128)
     .with_lio(&mut lio)
     .send_with(mpsc_sender(sender_l.clone()));
@@ -235,17 +187,13 @@ fn test_listen_twice() {
 
   let (sender_l2, receiver_l2) = mpsc::channel::<lio::Result<()>>();
 
-  // Try to listen again on the same socket
   api::listen(&sock, 256)
     .with_lio(&mut lio)
     .send_with(mpsc_sender(sender_l2.clone()));
 
   let _ = poll_until_recv(&mut lio, &receiver_l2);
-
-  // Behavior may vary - some systems allow it, some don't
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn test_listen_zero_backlog() {
   let mut lio = Lio::new(64).unwrap();
@@ -261,7 +209,6 @@ fn test_listen_zero_backlog() {
 
   poll_until_recv(&mut lio, &receiver_unit).expect("Failed to bind socket");
 
-  // Listen with backlog of 0 (system may adjust to minimum)
   api::listen(&sock, 0)
     .with_lio(&mut lio)
     .send_with(mpsc_sender(sender_unit.clone()));
@@ -269,19 +216,7 @@ fn test_listen_zero_backlog() {
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen with backlog 0");
 
-  // Verify listening state
-  unsafe {
-    let mut accept_val: i32 = 0;
-    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-    libc::getsockopt(
-      sock.try_as_raw_fd().unwrap(),
-      libc::SOL_SOCKET,
-      libc::SO_ACCEPTCONN,
-      &mut accept_val as *mut _ as *mut libc::c_void,
-      &mut len,
-    );
-    assert_eq!(accept_val, 1);
-  }
+  assert_listening(&mut lio, &sock);
 }
 
 #[test]
@@ -297,10 +232,8 @@ fn test_listen_after_close() {
 
   poll_until_recv(&mut lio, &receiver_bind).expect("Failed to bind socket");
 
-  // Close the socket.
   drop(sock);
 
-  // Try to listen on closed socket using invalid fd
   let (sender_l, receiver_l) = mpsc::channel();
   api::listen(&common::invalid_resource(), 128)
     .with_lio(&mut lio)
@@ -311,12 +244,10 @@ fn test_listen_after_close() {
   assert!(result.is_err(), "Listen should fail on closed socket");
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn test_listen_concurrent() {
   let mut lio = Lio::new(64).unwrap();
 
-  // Test listening on multiple sockets concurrently
   let sockets: Vec<_> = (0..10).map(|_| common::tcp_socket()).collect();
 
   let (sender_bind, receiver_bind) = mpsc::channel::<lio::Result<()>>();
@@ -344,23 +275,11 @@ fn test_listen_concurrent() {
     poll_until_recv(&mut lio, &receiver_listen).expect("Failed to listen");
   }
 
-  for sock in sockets {
-    unsafe {
-      let mut accept_val: i32 = 0;
-      let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-      libc::getsockopt(
-        sock.try_as_raw_fd().unwrap(),
-        libc::SOL_SOCKET,
-        libc::SO_ACCEPTCONN,
-        &mut accept_val as *mut _ as *mut libc::c_void,
-        &mut len,
-      );
-      assert_eq!(accept_val, 1);
-    }
+  for sock in &sockets {
+    assert_listening(&mut lio, sock);
   }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn test_listen_on_all_interfaces() {
   let mut lio = Lio::new(64).unwrap();
@@ -368,7 +287,6 @@ fn test_listen_on_all_interfaces() {
   let (sender_unit, receiver_unit) = mpsc::channel::<lio::Result<()>>();
   let sock = common::tcp_socket();
 
-  // Bind to 0.0.0.0 (all interfaces)
   let addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
 
   api::bind(&sock, addr)
@@ -385,17 +303,5 @@ fn test_listen_on_all_interfaces() {
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen on all interfaces");
 
-  // Verify listening state
-  unsafe {
-    let mut accept_val: i32 = 0;
-    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-    libc::getsockopt(
-      sock.try_as_raw_fd().unwrap(),
-      libc::SOL_SOCKET,
-      libc::SO_ACCEPTCONN,
-      &mut accept_val as *mut _ as *mut libc::c_void,
-      &mut len,
-    );
-    assert_eq!(accept_val, 1);
-  }
+  assert_listening(&mut lio, &sock);
 }

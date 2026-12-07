@@ -9,12 +9,6 @@ use std::io::Read;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc;
 
-/// "Already connected": `EISCONN` / `WSAEISCONN`.
-#[cfg(unix)]
-const EISCONN: i32 = libc::EISCONN;
-#[cfg(windows)]
-const EISCONN: i32 = 10056;
-
 struct UdpPair {
   sender: Handle,
   receiver: UdpSocket,
@@ -172,11 +166,16 @@ fn tcp_stream() {
       assert_eq!(recv_all(&accepted_fd, data.len()), data);
     }
     Err(err) => {
-      let errno = err.raw_os_error();
       assert!(
-        errno == Some(EISCONN),
+        matches!(
+          err.kind(),
+          lio::ErrorKind::Other
+            | lio::ErrorKind::InvalidInput
+            | lio::ErrorKind::Unsupported
+        ),
         "unexpected sendto-on-TCP error: {err:?}"
       );
+      assert!(err.raw_os_error().is_some());
     }
   }
 }

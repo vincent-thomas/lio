@@ -1,4 +1,4 @@
-#![cfg(all(feature = "high", feature = "backend_impls"))]
+#![cfg(feature = "backend_impls")]
 
 use lio::{
   IoStdExt, Lio, LioOsExt,

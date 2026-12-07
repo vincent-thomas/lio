@@ -1,4 +1,4 @@
-#![cfg(all(feature = "high", feature = "backend_impls", unix))]
+#![cfg(all(feature = "backend_impls", unix))]
 
 mod common;
 

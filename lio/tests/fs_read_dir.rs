@@ -1,5 +1,5 @@
 #![allow(clippy::expect_fun_call)]
-#![cfg(all(feature = "high", feature = "backend_impls"))]
+#![cfg(feature = "backend_impls")]
 
 #[path = "common.rs"]
 mod common;

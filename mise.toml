@@ -84,7 +84,7 @@ depends = ["fmt", "no-debug-assert", "no-compound-assert", "check-core", "doc-co
 description = "Type-check every workspace target for this OS."
 wait_for = ["fmt"]
 env = { RUSTFLAGS = "-Dwarnings" }
-run = "cargo check --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}"
+run = "cargo check --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() != 'windows' %} --all-features{% endif %}"
 
 [tasks.check-clean]
 description = "On Linux, a second cargo check must compile nothing. Same flags as check."
@@ -97,7 +97,7 @@ run_windows = []
 description = "Clippy on this OS's targets and features."
 wait_for = ["check-clean"]
 env = { RUSTFLAGS = "-Dwarnings" }
-run = "cargo clippy --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}"
+run = "cargo clippy --workspace --all-targets{% if os() != 'linux' %} --exclude lio-uring{% endif %}{% if os() != 'windows' %} --all-features{% endif %}"
 
 [tasks.doc-os]
 description = "On Linux, build rustdoc across all OS-coupled workspace crates with warnings denied."
@@ -111,8 +111,8 @@ description = "Library, integration, and doctests for OS-coupled crates (lio-bac
 wait_for = ["clippy"]
 env = { RUSTFLAGS = "-Dwarnings" }
 run = [
-  "cargo test -p lio-backends -p lio -p lio-tls -p lio-dns --features lio/high --tests",
-  "cargo test --doc -p lio-backends -p lio -p lio-test -p lio-tls -p lio-dns{% if os() == 'windows' %} --features lio/high{% else %} --all-features{% endif %}",
+  "cargo test -p lio-backends -p lio -p lio-tls -p lio-dns --tests",
+  "cargo test --doc -p lio-backends -p lio -p lio-test -p lio-tls -p lio-dns{% if os() != 'windows' %} --all-features{% endif %}",
 ]
 
 [tasks.os]

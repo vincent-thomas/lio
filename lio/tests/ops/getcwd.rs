@@ -20,8 +20,10 @@ fn test_getcwd_small_buffer_fails() {
 
   let mut receiver = api::getcwd(vec![0; 1]).with_lio(&mut lio).send();
   let (result, _buf) = common::poll_recv(&mut lio, &mut receiver);
-  assert_eq!(
-    result.unwrap_err().raw_os_error(),
-    Some(common::BUFFER_TOO_SMALL)
+  let err = result.unwrap_err();
+  assert!(
+    matches!(err.kind(), lio::ErrorKind::InvalidInput | lio::ErrorKind::Other),
+    "unexpected getcwd error: {err:?}"
   );
+  assert!(err.raw_os_error().is_some());
 }

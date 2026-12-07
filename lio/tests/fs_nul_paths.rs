@@ -1,6 +1,6 @@
 //! A path with an interior NUL byte cannot be passed to the OS. Like
 //! `std::fs`, `lio::fs` reports that as `InvalidInput` instead of panicking.
-#![cfg(all(feature = "high", feature = "backend_impls"))]
+#![cfg(feature = "backend_impls")]
 
 #[path = "common.rs"]
 mod common;

@@ -5,8 +5,9 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-lio = { path = "../lio", features = ["high"] }
-rustls = { version = "0.23.46", features = ["aws-lc-rs"] }
+lio = { path = "../lio", default-features = false, features = ["std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
 
 [dev-dependencies]
+lio = { path = "../lio" }
 rcgen = "0.13"

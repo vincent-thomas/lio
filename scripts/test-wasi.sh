@@ -44,7 +44,7 @@ CARGO_TARGET_WASM32_WASIP3_RUNNER="wasmtime run -S p3 -S inherit-network --dir $
   cargo test -p lio-backends --target "${target}" --lib
 echo "--- lio tests"
 CARGO_TARGET_WASM32_WASIP3_RUNNER="wasmtime run -S p3 -S inherit-network --dir ${scratch}/tests::/ --env TMPDIR=/tmp" \
-  cargo test -p lio --features high --target "${target}" --lib \
+  cargo test -p lio --target "${target}" --lib \
   "${tests[@]/#/--test=}"
 
 run() {

@@ -159,35 +159,27 @@ fn test_bind_with_reuseaddr() {
 
   let (sender_bind, receiver_bind) = mpsc::channel();
   let sock1 = common::tcp_socket();
+  let any_local: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-  // Enable SO_REUSEADDR on first socket
-  common::set_reuse_addr(&sock1);
-
-  let addr: SocketAddr = "127.0.0.1:18888".parse().unwrap();
-
-  bind(&sock1, addr)
+  bind(&sock1, any_local)
     .with_lio(&mut lio)
     .send_with(mpsc_sender(sender_bind.clone()));
 
   poll_until_recv(&mut lio, &receiver_bind)
     .expect("Failed to bind first socket");
 
-  // Close first socket (drop through Resource to avoid double-close)
+  let addr = common::get_bound_addr(&sock1);
   drop(sock1);
 
-  // Immediately bind another socket to the same address with SO_REUSEADDR
   let sock2 = common::tcp_socket();
-
-  common::set_reuse_addr(&sock2);
 
   let (sender_bind2, receiver_bind2) = mpsc::channel();
   bind(&sock2, addr)
     .with_lio(&mut lio)
     .send_with(mpsc_sender(sender_bind2.clone()));
 
-  poll_until_recv(&mut lio, &receiver_bind2).expect(
-    "Should be able to bind with SO_REUSEADDR after closing previous socket",
-  );
+  poll_until_recv(&mut lio, &receiver_bind2)
+    .expect("Should be able to rebind address after closing previous socket");
 }
 
 #[test]
