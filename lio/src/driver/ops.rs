@@ -35,18 +35,15 @@ impl PinnedState {
   pub(crate) unsafe fn store<S: 'static>(
     &mut self,
     value: S,
-    inline_block: Option<NonNull<OpBlock>>,
+    inline_block: NonNull<OpBlock>,
     alloc: &AllocHandle,
   ) -> *mut S {
     assert!(self.drop_fn.is_none(), "PinnedState already occupied");
     let layout = Layout::new::<S>();
     let ptr = if layout.size() == 0 {
       NonNull::<S>::dangling().as_ptr()
-    } else if layout.size() <= INLINE_BYTES
-      && layout.align() <= INLINE_ALIGN
-      && let Some(block) = inline_block
-    {
-      block.as_ptr().cast::<S>()
+    } else if layout.size() <= INLINE_BYTES && layout.align() <= INLINE_ALIGN {
+      inline_block.as_ptr().cast::<S>()
     } else {
       let Ok(raw) = alloc.allocate(layout) else {
         crate::alloc::oom(layout);
@@ -62,16 +59,10 @@ impl PinnedState {
   }
 
   #[inline]
-  pub(crate) fn raw_ptr(
-    &self,
-    inline_block: Option<NonNull<OpBlock>>,
-  ) -> *mut u8 {
-    if let Some((ptr, _)) = self.heap {
-      ptr.as_ptr()
-    } else if let Some(block) = inline_block {
-      block.as_ptr().cast::<u8>()
-    } else {
-      NonNull::<u8>::dangling().as_ptr()
+  pub(crate) fn raw_ptr(&self, inline_block: NonNull<OpBlock>) -> *mut u8 {
+    match self.heap {
+      Some((ptr, _)) => ptr.as_ptr(),
+      None => inline_block.as_ptr().cast::<u8>(),
     }
   }
 
@@ -81,7 +72,7 @@ impl PinnedState {
   /// `inline_block`.
   pub(crate) unsafe fn take<S: 'static>(
     &mut self,
-    inline_block: Option<NonNull<OpBlock>>,
+    inline_block: NonNull<OpBlock>,
     alloc: &AllocHandle,
   ) -> S {
     assert!(self.drop_fn.is_some(), "PinnedState::take on empty slot");
@@ -106,7 +97,7 @@ impl PinnedState {
   /// value.
   pub(crate) unsafe fn drop_stored(
     &mut self,
-    inline_block: Option<NonNull<OpBlock>>,
+    inline_block: NonNull<OpBlock>,
     alloc: &AllocHandle,
   ) {
     if let Some(drop_fn) = self.drop_fn.take() {
@@ -218,13 +209,10 @@ impl OpPool {
   }
 
   #[inline]
-  pub(crate) fn inline_block(&self, slot_idx: u32) -> Option<NonNull<OpBlock>> {
-    let idx = slot_idx as usize;
-    if idx < self.blocks_cap {
-      // SAFETY: `idx < blocks_cap` is within the `blocks_ptr` allocation.
-      Some(unsafe { NonNull::new_unchecked(self.blocks_ptr.as_ptr().add(idx)) })
-    } else {
-      None
+  pub(crate) fn inline_block(&self, slot_idx: u32) -> NonNull<OpBlock> {
+    // SAFETY: `self.slots` never grows beyond `blocks_ptr`'s capacity.
+    unsafe {
+      NonNull::new_unchecked(self.blocks_ptr.as_ptr().add(slot_idx as usize))
     }
   }
 
@@ -245,14 +233,12 @@ impl OpPool {
 
   pub(crate) fn alloc_slot(
     &mut self,
-  ) -> Option<(SlabKey, Option<NonNull<OpBlock>>, &mut OpSlot)> {
+  ) -> Option<(SlabKey, NonNull<OpBlock>, &mut OpSlot)> {
+    let blocks_ptr = self.blocks_ptr;
     let (key, slot) = self.slots.allocate()?;
-    let idx = key.slot() as usize;
-    let block = if idx < self.blocks_cap {
-      // SAFETY: `idx < blocks_cap` is within `blocks_ptr`.
-      Some(unsafe { NonNull::new_unchecked(self.blocks_ptr.as_ptr().add(idx)) })
-    } else {
-      None
+    // SAFETY: `self.slots` never grows beyond `blocks_ptr`'s capacity.
+    let block = unsafe {
+      NonNull::new_unchecked(blocks_ptr.as_ptr().add(key.slot() as usize))
     };
     Some((key, block, slot))
   }
@@ -266,29 +252,6 @@ impl OpPool {
       slot.batch_remaining = 0;
     }
     let _ = self.slots.try_remove(key);
-  }
-
-  pub(crate) fn drop_all_states(&mut self) {
-    let alloc = self.alloc.clone();
-    let blocks_ptr = self.blocks_ptr;
-    let blocks_cap = self.blocks_cap;
-    for idx in 0..self.slots.total_slots() {
-      if let Some(key) = self.slots.active_key(idx)
-        && let Some(slot) = self.slots.get_mut(key)
-      {
-        let block = if (idx as usize) < blocks_cap {
-          // SAFETY: `idx < blocks_cap` is within `blocks_ptr`.
-          Some(unsafe {
-            NonNull::new_unchecked(blocks_ptr.as_ptr().add(idx as usize))
-          })
-        } else {
-          None
-        };
-        // SAFETY: called only after all backend operations retired.
-        unsafe { slot.state.drop_stored(block, &alloc) };
-        slot.kind = OpKind::Empty;
-      }
-    }
   }
 }
 
@@ -356,11 +319,6 @@ impl FixedTable {
   #[inline]
   pub(crate) fn pop_pending_close(&mut self) -> Option<FixedSlot> {
     self.pending_closes.pop()
-  }
-
-  #[inline]
-  pub(crate) fn has_pending_close(&self) -> bool {
-    !self.pending_closes.is_empty()
   }
 }
 

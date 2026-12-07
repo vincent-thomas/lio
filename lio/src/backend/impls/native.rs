@@ -1,8 +1,6 @@
 use crate::alloc::AllocHandle;
 #[cfg(unix)]
 use crate::backend::impls::errno::from_os_code;
-#[cfg(all(test, unix))]
-use crate::backend::impls::errno::last_os_error;
 #[cfg(target_os = "linux")]
 use crate::backend::sys::WriteFlags;
 #[cfg(unix)]
@@ -143,27 +141,6 @@ pub(crate) unsafe fn close_os_handle(raw: RawHandle) {
 pub(crate) const fn os_raw_close() -> RawCloseFn {
   // SAFETY: `close_os_handle` releases owned native OS descriptors/handles once.
   unsafe { RawCloseFn::new(close_os_handle) }
-}
-
-#[cfg(all(test, unix))]
-impl Handle {
-  pub(crate) fn try_duplicate(&self) -> Result<Self> {
-    let raw = self.raw().ok_or_else(Error::unsupported)?;
-    let fd = to_raw_fd(raw);
-    // SAFETY: `dup` safely rejects invalid fds with `EBADF`.
-    let duped = unsafe { libc::dup(fd) };
-    if duped < 0 {
-      return Err(last_os_error());
-    }
-    // SAFETY: `duped` is a newly duplicated OS descriptor owned by the caller.
-    Ok(unsafe {
-      Self::from_raw_in(
-        from_raw_fd_val(duped),
-        os_raw_close(),
-        AllocHandle::global(),
-      )
-    })
-  }
 }
 
 #[cfg(any(unix, target_os = "wasi"))]

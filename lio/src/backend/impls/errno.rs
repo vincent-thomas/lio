@@ -64,7 +64,7 @@ pub(crate) fn from_os_code(code: i32) -> Error {
   Error::from_os(kind, code)
 }
 
-#[cfg(any(target_os = "linux", all(unix, feature = "high"), all(test, unix)))]
+#[cfg(any(target_os = "linux", all(unix, feature = "high")))]
 #[inline]
 pub(crate) fn last_os_error() -> Error {
   match std::io::Error::last_os_error().raw_os_error() {

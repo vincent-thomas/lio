@@ -764,6 +764,29 @@ mod tests {
     pool.release(spent.slot());
   }
 
+  #[test]
+  fn get_and_total_slots_reflect_generation_occupancy_and_spares() {
+    let mut pool: SlotPool<u32> = SlotPool::with_capacity(2, |_| Ok(0));
+    let (k0, s0) = pool.allocate().unwrap();
+    *s0 = 77;
+    let (k1, s1) = pool.allocate().unwrap();
+    *s1 = 88;
+    assert_eq!(pool.total_slots(), 2);
+    assert_eq!(pool.get(k0), Some(&77));
+    let wrong_gen =
+      SlabKey { slot: k0.slot(), generation: k0.generation() + 1 };
+    assert_eq!(pool.get(wrong_gen), None);
+    pool.retire_with(k0, |_| ()).unwrap();
+    assert_eq!(pool.get(k0), None);
+    assert_eq!(pool.get(wrong_gen), None);
+    let (k2, s2) = pool.grow_and_allocate().unwrap().unwrap();
+    *s2 = 99;
+    assert_eq!(pool.total_slots(), 3);
+    assert_eq!(pool.get(k2), Some(&99));
+    assert_eq!(pool.get(k1), Some(&88));
+    pool.release(k0.slot());
+  }
+
   /// Random step sequences against a reference model of the pool.
   mod model {
     use super::*;

@@ -645,6 +645,7 @@ impl AsDirHandle for &Handle {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use alloc_crate::format;
   use core::sync::atomic::{AtomicUsize, Ordering};
 
   static CLOSED: AtomicUsize = AtomicUsize::new(0);
@@ -653,25 +654,174 @@ mod tests {
     CLOSED.fetch_add(raw.0 as usize, Ordering::SeqCst);
   }
 
+  unsafe fn record_fixed(ptr: *mut (), slot: FixedSlot, opened: bool) {
+    // SAFETY: `ptr` points to a live `Cell<(u32, bool, usize)>` on the stack.
+    let out = unsafe { &*(ptr as *const Cell<(u32, bool, usize)>) };
+    out.set((slot.as_raw(), opened, out.get().2 + 1));
+  }
+
   #[test]
-  fn static_os_fixed_and_shared_handles_manage_lifetimes() {
+  fn static_os_and_shared_handles_manage_lifetimes_and_traits() {
     CLOSED.store(0, Ordering::SeqCst);
-    let cwd = DirHandle::cwd();
-    assert_eq!(cwd.raw(), RawHandle::CWD);
-    assert!(!cwd.as_handle().will_close());
+    assert_eq!(RawHandle::CWD.0, u64::MAX);
+    assert_eq!(RawHandle::INVALID.0, u64::MAX - 1);
+    assert_eq!(RawHandle::STDIN.0, u64::MAX - 2);
+    assert_eq!(RawHandle::STDOUT.0, u64::MAX - 3);
+    assert_eq!(RawHandle::STDERR.0, u64::MAX - 4);
+    assert!(RawHandle::STDERR.is_sentinel());
+    assert!(!RawHandle(RawHandle::STDERR.0 - 1).is_sentinel());
 
     // SAFETY: `record_close` records the handle id without side effects.
     let close = unsafe { RawCloseFn::new(record_close) };
+    assert_eq!(close, close);
+    assert_ne!(close, RawCloseFn::noop());
+    assert_eq!(format!("{close:?}"), "RawCloseFn");
+    // SAFETY: sentinels must be ignored by `RawCloseFn::call`.
+    unsafe { close.call(RawHandle::STDERR) };
+    assert_eq!(CLOSED.load(Ordering::SeqCst), 0);
+
+    assert_eq!(Handle::cwd().raw(), Some(RawHandle::CWD));
+    assert_eq!(Handle::stdin().raw(), Some(RawHandle::STDIN));
+    assert_eq!(Handle::stdout().raw(), Some(RawHandle::STDOUT));
+    assert_eq!(Handle::stderr().raw(), Some(RawHandle::STDERR));
+    assert_eq!(Handle::invalid().raw(), Some(RawHandle::INVALID));
+  }
+
+  #[test]
+  fn os_and_shared_handles_manage_lifetimes_and_traits() {
+    CLOSED.store(0, Ordering::SeqCst);
+    // SAFETY: `record_close` records the handle id without side effects.
+    let close = unsafe { RawCloseFn::new(record_close) };
+    let st = Handle::stdin();
+    let _st2 = st.clone();
+    assert_eq!(st.count(), 1);
+    assert!(!st.is_fixed());
+    assert_eq!(st.fixed_slot(), None);
+    assert!(format!("{st:?}").contains("Handle::Static"));
+    let st_back = st.into_shared().unwrap().into_local().unwrap();
+    assert!(!st_back.will_close());
+
     // SAFETY: `RawHandle(7)` is a synthetic handle paired with `record_close`.
     let h = unsafe {
       Handle::from_raw_in(RawHandle(7), close, AllocHandle::global())
     };
+    assert_eq!(h.target(), OpTarget::Os(RawHandle(7)));
+    assert_eq!(h.raw(), Some(RawHandle(7)));
+    assert_eq!(h.fixed_slot(), None);
+    assert_eq!(h.count(), 1);
     assert!(h.will_close());
+    assert!(format!("{h:?}").contains("Handle::Os"));
+    let h_dup = h.clone();
+    assert_eq!(h.count(), 2);
+    assert!(!h.will_close());
+    let (busy_err, h) = h.into_shared().unwrap_err();
+    assert_eq!(busy_err.kind(), ErrorKind::ResourceBusy);
+    drop(h_dup);
+
     let shared = h.into_shared().unwrap();
+    assert_eq!(shared.raw(), RawHandle(7));
+    assert!(format!("{shared:?}").contains("SharedHandle"));
+    let s_dup = shared.clone();
+    let (s_err, shared) = shared.into_local().unwrap_err();
+    assert_eq!(s_err.kind(), ErrorKind::ResourceBusy);
+    drop(s_dup);
     assert_eq!(CLOSED.load(Ordering::SeqCst), 0);
     let back = shared.into_local().unwrap();
-    assert!(back.will_close());
+    let dir = <&Handle as AsDirHandle>::to_dir_handle(&&back).unwrap();
+    assert_eq!(dir.raw(), RawHandle(7));
+    assert!(format!("{dir:?}").contains("DirHandle"));
+    assert_eq!(
+      <&DirHandle as AsDirHandle>::to_dir_handle(&&dir).unwrap().raw(),
+      RawHandle(7)
+    );
+    assert_eq!(dir.to_dir_handle().unwrap().raw(), RawHandle(7));
+    assert_eq!(back.to_dir_handle().unwrap().raw(), RawHandle(7));
+    assert_eq!(AsHandle::as_handle(&dir).raw(), Some(RawHandle(7)));
+    assert_eq!(AsHandle::as_handle(&&dir).raw(), Some(RawHandle(7)));
+    assert_eq!(AsHandle::as_handle(&&back).raw(), Some(RawHandle(7)));
+    let back2 = Handle::from_handle(dir.into_handle()).into_handle();
     drop(back);
+    assert_eq!(CLOSED.load(Ordering::SeqCst), 0);
+    drop(back2);
     assert_eq!(CLOSED.load(Ordering::SeqCst), 7);
+
+    // SAFETY: `RawHandle(5)` is synthetic and paired with `record_close`.
+    let sh2 = unsafe { SharedHandle::from_raw(RawHandle(5), close) };
+    drop(sh2);
+    assert_eq!(CLOSED.load(Ordering::SeqCst), 12);
+  }
+
+  #[test]
+  fn fixed_and_deferred_handles_track_lease_and_state() {
+    let state = Cell::new((0u32, false, 0usize));
+    let ptr = (&raw const state).cast_mut().cast::<()>();
+    let other: u8 = 0;
+    let foreign_ptr = (&raw const other).cast::<()>();
+    let lease = AllocRc::new_in(
+      DriverLease::new(ptr, record_fixed),
+      AllocHandle::global(),
+    );
+    assert!(lease.matches(ptr));
+    assert!(!lease.matches(foreign_ptr));
+
+    // SAFETY: test slot index 3.
+    let slot3 = unsafe { FixedSlot::from_raw(3) };
+    let fh =
+      Handle::from_fixed_in(slot3, false, lease.clone(), AllocHandle::global());
+    assert!(fh.is_fixed());
+    assert_eq!(fh.raw(), None);
+    assert_eq!(fh.fixed_slot(), Some(slot3));
+    assert_eq!(fh.target(), OpTarget::Fixed(slot3));
+    assert!(!fh.will_close());
+    assert!(format!("{fh:?}").contains("Handle::Fixed"));
+    assert!(fh.to_dir_handle().is_err());
+    assert_eq!(fh.checked_target(ptr).unwrap(), OpTarget::Fixed(slot3));
+    assert_eq!(
+      fh.checked_target(foreign_ptr).unwrap_err().reason(),
+      Some(Reason::ForeignDriver)
+    );
+    fh.mark_fixed_opened(true);
+    assert!(fh.will_close());
+    let fh_clone = fh.clone();
+    assert_eq!(fh.count(), 2);
+    assert!(!fh.will_close());
+    drop(fh_clone);
+    let (ferr, fh) = fh.into_shared().unwrap_err();
+    assert_eq!(ferr.kind(), ErrorKind::Unsupported);
+    drop(fh);
+    assert_eq!(state.get(), (3, true, 1));
+
+    // SAFETY: test slot index 4.
+    let slot4 = unsafe { FixedSlot::from_raw(4) };
+    let (def, def_slot) = Handle::deferred_in(AllocHandle::global());
+    assert_eq!(def.target(), OpTarget::Os(RawHandle::INVALID));
+    assert_eq!(def.count(), 1);
+    assert!(!def.is_fixed());
+    assert!(!def.will_close());
+    assert_eq!(format!("{def:?}"), "Handle::Deferred");
+    assert_eq!(
+      def.checked_target(ptr).unwrap_err().reason(),
+      Some(Reason::Closed)
+    );
+    let inner =
+      Handle::from_fixed_in(slot4, true, lease.clone(), AllocHandle::global());
+    *def_slot.borrow_mut() = Some(inner);
+    assert!(def.is_fixed());
+    assert_eq!(def.fixed_slot(), Some(slot4));
+    assert_eq!(def.target(), OpTarget::Fixed(slot4));
+    assert!(def.will_close());
+    def.mark_closed_in_ring();
+    assert!(!def.will_close());
+    assert_eq!(
+      def.checked_target(ptr).unwrap_err().reason(),
+      Some(Reason::Closed)
+    );
+    let (derr, def) = def.into_shared().unwrap_err();
+    assert_eq!(derr.kind(), ErrorKind::Unsupported);
+    lease.detach();
+    assert!(!lease.matches(ptr));
+    drop(def);
+    drop(def_slot);
+    assert_eq!(state.get().2, 1);
   }
 }

@@ -435,6 +435,64 @@ mod std_conv {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use alloc_crate::format;
+
+  const ALL_KINDS: [ErrorKind; 40] = [
+    ErrorKind::NotFound,
+    ErrorKind::PermissionDenied,
+    ErrorKind::ConnectionRefused,
+    ErrorKind::ConnectionReset,
+    ErrorKind::HostUnreachable,
+    ErrorKind::NetworkUnreachable,
+    ErrorKind::ConnectionAborted,
+    ErrorKind::NotConnected,
+    ErrorKind::AddrInUse,
+    ErrorKind::AddrNotAvailable,
+    ErrorKind::NetworkDown,
+    ErrorKind::BrokenPipe,
+    ErrorKind::AlreadyExists,
+    ErrorKind::WouldBlock,
+    ErrorKind::NotADirectory,
+    ErrorKind::IsADirectory,
+    ErrorKind::DirectoryNotEmpty,
+    ErrorKind::ReadOnlyFilesystem,
+    ErrorKind::StaleNetworkFileHandle,
+    ErrorKind::InvalidInput,
+    ErrorKind::InvalidData,
+    ErrorKind::TimedOut,
+    ErrorKind::WriteZero,
+    ErrorKind::StorageFull,
+    ErrorKind::NotSeekable,
+    ErrorKind::QuotaExceeded,
+    ErrorKind::FileTooLarge,
+    ErrorKind::ResourceBusy,
+    ErrorKind::ExecutableFileBusy,
+    ErrorKind::Deadlock,
+    ErrorKind::CrossesDevices,
+    ErrorKind::TooManyLinks,
+    ErrorKind::InvalidFilename,
+    ErrorKind::ArgumentListTooLong,
+    ErrorKind::Interrupted,
+    ErrorKind::Cancelled,
+    ErrorKind::Unsupported,
+    ErrorKind::UnexpectedEof,
+    ErrorKind::OutOfMemory,
+    ErrorKind::Other,
+  ];
+
+  const ALL_REASONS: [Reason; 11] = [
+    Reason::InteriorNul,
+    Reason::OffsetOverflow,
+    Reason::InvalidTimestamp,
+    Reason::ForeignDriver,
+    Reason::CapacityFull,
+    Reason::NoProvidedBuf,
+    Reason::InvalidUtf8,
+    Reason::EmptyBuffer,
+    Reason::UnalignedBuffer,
+    Reason::InvalidAddress,
+    Reason::Closed,
+  ];
 
   #[test]
   fn error_layout_reason_os_and_display() {
@@ -442,28 +500,72 @@ mod tests {
     assert_eq!(plain.kind(), ErrorKind::NotFound);
     assert_eq!(plain.raw_os_error(), None);
     assert_eq!(plain.reason(), None);
-    assert_eq!(alloc_crate::format!("{plain}"), "entity not found");
+    assert_eq!(plain.message(), "entity not found");
+    assert_eq!(format!("{plain}"), "entity not found");
+    assert!(format!("{plain:?}").contains("NotFound"));
 
-    let reason =
-      Error::with_reason(ErrorKind::InvalidInput, Reason::InteriorNul);
-    assert_eq!(reason.reason(), Some(Reason::InteriorNul));
-    assert_eq!(reason.message(), "path contains an interior NUL byte");
-    assert_eq!(
-      alloc_crate::format!("{reason}"),
-      "invalid input parameter: path contains an interior NUL byte"
-    );
+    assert_eq!(Error::cancelled().kind(), ErrorKind::Cancelled);
+    assert_eq!(Error::timed_out().kind(), ErrorKind::TimedOut);
+    assert_eq!(Error::unsupported().kind(), ErrorKind::Unsupported);
+    assert_eq!(Error::write_zero().kind(), ErrorKind::WriteZero);
+    assert_eq!(Error::unexpected_eof().kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(Error::from_os(ErrorKind::Other, 0).raw_os_error(), None);
 
     let os = Error::from_os(ErrorKind::AddrInUse, 48);
     assert_eq!(os.raw_os_error(), Some(48));
-    assert_eq!(alloc_crate::format!("{os}"), "address in use (os error 48)");
+    assert_eq!(os.reason(), None);
+    assert_eq!(format!("{os}"), "address in use (os error 48)");
+    assert!(format!("{os:?}").contains("48"));
 
+    assert_eq!(Reason::from_u8(0), None);
+    assert_eq!(Reason::from_u8(12), None);
+    for (i, &r) in ALL_REASONS.iter().enumerate() {
+      let e = Error::with_reason(ErrorKind::InvalidInput, r);
+      assert_eq!(e.reason(), Some(r));
+      assert_eq!(e.raw_os_error(), None);
+      assert_eq!(e.message(), r.as_str());
+      assert!(!r.as_str().is_empty());
+      assert!(format!("{e}").contains(r.as_str()));
+      assert!(format!("{e:?}").contains("reason"));
+      for &other in &ALL_REASONS[..i] {
+        assert_ne!(r.as_str(), other.as_str());
+      }
+    }
+  }
+
+  #[test]
+  fn all_error_kinds_strings_and_std_conversions() {
+    for (i, &k) in ALL_KINDS.iter().enumerate() {
+      assert!(!k.as_str().is_empty());
+      for &other in &ALL_KINDS[..i] {
+        assert_ne!(k.as_str(), other.as_str());
+      }
+      #[cfg(feature = "std")]
+      {
+        let sk = k.to_std();
+        assert_eq!(k, sk);
+        assert_eq!(sk, k);
+        let err = Error::new(k);
+        assert_eq!(err, sk);
+        assert_eq!(sk, err);
+        let expected =
+          if k == ErrorKind::Cancelled { ErrorKind::Interrupted } else { k };
+        assert_eq!(ErrorKind::from_std(sk), expected);
+      }
+    }
     #[cfg(feature = "std")]
     {
-      assert_eq!(ErrorKind::TimedOut, std::io::ErrorKind::TimedOut);
-      let std_err: std::io::Error = Error::timed_out().into();
-      assert_eq!(std_err.kind(), std::io::ErrorKind::TimedOut);
-      let round = Error::from(std_err);
-      assert_eq!(round.kind(), ErrorKind::TimedOut);
+      assert_ne!(ErrorKind::NotFound, std::io::ErrorKind::TimedOut);
+      assert_ne!(std::io::ErrorKind::TimedOut, ErrorKind::NotFound);
+      assert_ne!(Error::new(ErrorKind::NotFound), std::io::ErrorKind::TimedOut);
+      assert_ne!(std::io::ErrorKind::TimedOut, Error::new(ErrorKind::NotFound));
+      let std_plain: std::io::Error = Error::timed_out().into();
+      assert_eq!(std_plain.raw_os_error(), None);
+      assert_eq!(Error::from(std_plain).kind(), ErrorKind::TimedOut);
+      let std_os: std::io::Error =
+        Error::from_os(ErrorKind::NotFound, 2).into();
+      assert_eq!(std_os.raw_os_error(), Some(2));
+      assert_eq!(Error::from(std_os).raw_os_error(), Some(2));
     }
   }
 }

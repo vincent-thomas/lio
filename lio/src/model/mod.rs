@@ -367,9 +367,7 @@ impl<S: 'static> Ticket<S> {
     driver: &AllocRc<RefCell<DriverInner>>,
     task: SlabKey,
   ) {
-    if !self.harvested
-      && let Some(slot) = driver.borrow_mut().ops.slots.get_mut(self.key)
-    {
+    if let Some(slot) = driver.borrow_mut().ops.slots.get_mut(self.key) {
       slot.parent_task = task;
     }
   }
@@ -400,17 +398,15 @@ impl<S: 'static> Ticket<S> {
         slot.batch_remaining = 0;
         let _ = d.ops.slots.try_remove(self.key);
         d.notify_op_freed();
-        Some((cqe, state, !d.tasks.pending_wakers.is_empty()))
+        Some((cqe, state))
       } else {
         None
       }
     };
     match taken {
-      Some((cqe, state, has_wakers)) => {
+      Some((cqe, state)) => {
         self.harvested = true;
-        if has_wakers {
-          let _ = drain_pending_wakers(cx.driver());
-        }
+        let _ = drain_pending_wakers(cx.driver());
         Step::Done((cqe, state), cx)
       }
       None => Step::Pending(cx.park()),
@@ -462,7 +458,7 @@ impl<S: 'static> MultiTicket<S> {
     enum Action<S> {
       Wait,
       More(Cqe),
-      Done(Cqe, S, bool),
+      Done(Cqe, S),
     }
     let action = {
       let mut d = cx.driver().borrow_mut();
@@ -493,7 +489,7 @@ impl<S: 'static> MultiTicket<S> {
         slot.kind = OpKind::Empty;
         let _ = d.ops.slots.try_remove(self.key);
         d.notify_op_freed();
-        Action::Done(cqe, state, !d.tasks.pending_wakers.is_empty())
+        Action::Done(cqe, state)
       } else {
         Action::Wait
       }
@@ -501,11 +497,9 @@ impl<S: 'static> MultiTicket<S> {
     match action {
       Action::Wait => MultiStep::Pending(cx.park()),
       Action::More(cqe) => MultiStep::More(cqe, cx),
-      Action::Done(cqe, state, has_wakers) => {
+      Action::Done(cqe, state) => {
         self.harvested = true;
-        if has_wakers {
-          let _ = drain_pending_wakers(cx.driver());
-        }
+        let _ = drain_pending_wakers(cx.driver());
         MultiStep::Done(cqe, state, cx)
       }
     }
@@ -558,17 +552,15 @@ impl TimerTicket {
       if let Some(r) = out {
         d.ops.release_slot(self.key);
         d.notify_op_freed();
-        Some((r, !d.tasks.pending_wakers.is_empty()))
+        Some(r)
       } else {
         None
       }
     };
     match res {
-      Some((r, has_wakers)) => {
+      Some(r) => {
         self.harvested = true;
-        if has_wakers {
-          let _ = drain_pending_wakers(cx.driver());
-        }
+        let _ = drain_pending_wakers(cx.driver());
         Step::Done(r, cx)
       }
       None => Step::Pending(cx.park()),
@@ -784,6 +776,7 @@ fn prepare_leaf_target(
   handle_mode: HandleMode,
   d: &mut DriverInner,
 ) -> (Option<FixedSlot>, Option<Handle>, RacedCleanup) {
+  d.drain_deferred();
   match handle_mode {
     HandleMode::None => (None, None, RacedCleanup::None),
     HandleMode::CreateOs => (None, None, RacedCleanup::CloseRawHandle),
@@ -891,12 +884,6 @@ impl<S: 'static, Out> Leaf<S, Out> {
     let lease_id = d.lease_id();
     let alloc = d.alloc.clone();
     let Some((key, block, slot)) = d.ops.alloc_slot() else {
-      if let Some(fs) = target_slot {
-        if let Some(h) = &fixed_handle {
-          h.mark_fixed_opened(false);
-        }
-        d.fixed.release_unused(fs);
-      }
       if let LeafPhase::Idle { state, .. } = &mut self.phase {
         *state = Some(s);
       }
@@ -927,12 +914,6 @@ impl<S: 'static, Out> Leaf<S, Out> {
         SubmitStart::Submitted { key, fixed_handle }
       }
       Err(err) => {
-        if let Some(fs) = target_slot {
-          if let Some(h) = &fixed_handle {
-            h.mark_fixed_opened(false);
-          }
-          d.fixed.release_unused(fs);
-        }
         // SAFETY: `store::<S>` wrote `S` into `slot.state`.
         let recovered = unsafe { slot.state.take::<S>(block, &alloc) };
         let _ = d.ops.slots.try_remove(key);
@@ -968,7 +949,7 @@ pub(crate) enum SubmitStart<S> {
 }
 
 enum ImmediateStart<S> {
-  Done(Cqe, S, Option<Handle>, bool),
+  Done(Cqe, S, Option<Handle>),
   Parked,
   Submitted { key: SlabKey, fixed_handle: Option<Handle> },
   EarlyErr(Error, S),
@@ -980,9 +961,9 @@ impl<S: 'static, Out> Leaf<S, Out> {
     cx: &Cx<'_>,
     d: &mut DriverInner,
   ) -> ImmediateStart<S> {
+    d.drain_deferred();
     if matches!(cx.lazy_task, LazyTask::Bound)
       || !d.turn_batch.is_empty()
-      || d.has_deferred()
       || !d.completions.is_empty()
     {
       let task = cx.task_key_in(d);
@@ -1022,7 +1003,6 @@ impl<S: 'static, Out> Leaf<S, Out> {
     let lease_id = d.lease_id();
     let alloc = d.alloc.clone();
     let Some((key, block, slot)) = d.ops.alloc_slot() else {
-      release_failed_target(d, target_slot, &fixed_handle);
       if let LeafPhase::Idle { state, .. } = &mut self.phase {
         *state = Some(s);
       }
@@ -1040,7 +1020,6 @@ impl<S: 'static, Out> Leaf<S, Out> {
           // SAFETY: `store::<S>` wrote `S` into `slot.state`.
           let recovered = unsafe { slot.state.take::<S>(block, &alloc) };
           let _ = d.ops.slots.try_remove(key);
-          release_failed_target(d, target_slot, &fixed_handle);
           return ImmediateStart::EarlyErr(err, recovered);
         }
       };
@@ -1051,7 +1030,6 @@ impl<S: 'static, Out> Leaf<S, Out> {
       &mut Completions::new(&mut d.completions),
     ) {
       d.completions.clear();
-      release_failed_target(d, target_slot, &fixed_handle);
       let slot = d.ops.slots.state_mut(key.slot());
       // SAFETY: `store::<S>` wrote `S` into `slot.state`.
       let recovered = unsafe { slot.state.take::<S>(block, &alloc) };
@@ -1073,7 +1051,7 @@ impl<S: 'static, Out> Leaf<S, Out> {
     cx: &Cx<'_>,
     d: &mut DriverInner,
     key: SlabKey,
-    block: Option<core::ptr::NonNull<crate::driver::ops::OpBlock>>,
+    block: core::ptr::NonNull<crate::driver::ops::OpBlock>,
     alloc: &AllocHandle,
     fixed_handle: Option<Handle>,
     cleanup: RacedCleanup,
@@ -1097,7 +1075,7 @@ impl<S: 'static, Out> Leaf<S, Out> {
       // SAFETY: `store::<S>` wrote `S` into `slot.state`.
       let state = unsafe { slot.state.take::<S>(block, alloc) };
       let _ = d.ops.slots.try_remove(key);
-      return ImmediateStart::Done(cqe, state, fixed_handle, false);
+      return ImmediateStart::Done(cqe, state, fixed_handle);
     }
     let task = cx.task_key_in(d);
     let slot = d.ops.slots.state_mut(key.slot());
@@ -1110,44 +1088,24 @@ impl<S: 'static, Out> Leaf<S, Out> {
       abandoned: false,
       batch_leader: NO_IDX,
     };
-    if !d.completions.is_empty() {
-      let _ = d.process_completions();
-      let ready = d.ops.slots.get_mut(key).and_then(|s| {
-        if let OpKind::Single { cqe, .. } = &mut s.kind {
-          cqe.take()
-        } else {
-          None
-        }
-      });
-      if let Some(cqe) = ready {
-        let slot = d.ops.slots.state_mut(key.slot());
-        // SAFETY: `store::<S>` wrote `S` into `slot.state`.
-        let state = unsafe { slot.state.take::<S>(block, alloc) };
-        slot.kind = OpKind::Empty;
-        let _ = d.ops.slots.try_remove(key);
-        d.notify_op_freed();
-        return ImmediateStart::Done(
-          cqe,
-          state,
-          fixed_handle,
-          !d.tasks.pending_wakers.is_empty(),
-        );
+    let _ = d.process_completions();
+    let ready = d.ops.slots.get_mut(key).and_then(|s| {
+      if let OpKind::Single { cqe, .. } = &mut s.kind {
+        cqe.take()
+      } else {
+        None
       }
+    });
+    if let Some(cqe) = ready {
+      let slot = d.ops.slots.state_mut(key.slot());
+      // SAFETY: `store::<S>` wrote `S` into `slot.state`.
+      let state = unsafe { slot.state.take::<S>(block, alloc) };
+      slot.kind = OpKind::Empty;
+      let _ = d.ops.slots.try_remove(key);
+      d.notify_op_freed();
+      return ImmediateStart::Done(cqe, state, fixed_handle);
     }
     ImmediateStart::Submitted { key, fixed_handle }
-  }
-}
-
-fn release_failed_target(
-  d: &mut DriverInner,
-  target_slot: Option<FixedSlot>,
-  fixed_handle: &Option<Handle>,
-) {
-  if let Some(fs) = target_slot {
-    if let Some(h) = fixed_handle {
-      h.mark_fixed_opened(false);
-    }
-    d.fixed.release_unused(fs);
   }
 }
 
@@ -1161,10 +1119,8 @@ impl<S: 'static, Out> OpModel for Leaf<S, Out> {
         self.try_submit_direct(&cx, &mut d)
       };
       return match start {
-        ImmediateStart::Done(cqe, s, fh, has_wakers) => {
-          if has_wakers {
-            let _ = drain_pending_wakers(cx.driver());
-          }
+        ImmediateStart::Done(cqe, s, fh) => {
+          let _ = drain_pending_wakers(cx.driver());
           let fctx = cx.finish_ctx();
           Step::Done((self.finish)(cqe, s, fh, &fctx), cx)
         }
@@ -1400,8 +1356,7 @@ impl<S: 'static, Out> Leaf<S, Out> {
         SubmitStart::Parked => return Step::Pending(cx.park()),
         SubmitStart::EarlyErr(mut err, s) => {
           *timer = None;
-          if *expired && !*explicit_cancel && err.kind() == ErrorKind::Cancelled
-          {
+          if *expired && !*explicit_cancel {
             err = Error::timed_out();
           }
           let fctx = cx.finish_ctx();
