@@ -1541,7 +1541,7 @@ opcode! {
         sqe.__bindgen_anon_2.addr = name as _;
         sqe.len = len;
         sqe.__bindgen_anon_1.off = value as _;
-        unsafe { sqe.__bindgen_anon_6.__bindgen_anon_1.as_mut().addr3 = path as _ };
+        sqe.__bindgen_anon_6.__bindgen_anon_1.addr3 = path as _;
         sqe.__bindgen_anon_3.xattr_flags = 0;
         Entry(sqe)
     }
@@ -1568,7 +1568,7 @@ opcode! {
         sqe.__bindgen_anon_2.addr = name as _;
         sqe.len = len;
         sqe.__bindgen_anon_1.off = value as _;
-        unsafe { sqe.__bindgen_anon_6.__bindgen_anon_1.as_mut().addr3 = path as _ };
+        sqe.__bindgen_anon_6.__bindgen_anon_1.addr3 = path as _;
         sqe.__bindgen_anon_3.xattr_flags = flags as _;
         Entry(sqe)
     }
@@ -1707,7 +1707,7 @@ opcode! {
         sqe.opcode = Self::CODE;
         sqe.fd = fd;
         sqe.__bindgen_anon_1.__bindgen_anon_1.cmd_op = cmd_op;
-        unsafe { *sqe.__bindgen_anon_6.cmd.as_mut().as_mut_ptr().cast::<[u8; 16]>() = cmd };
+        sqe.__bindgen_anon_6.cmd = cmd;
         if let Some(buf_index) = buf_index {
             sqe.__bindgen_anon_4.buf_index = buf_index;
             unsafe {
@@ -1811,7 +1811,7 @@ opcode! {
         // The user should perform a syscall to get any resulting connection's remote address.
         sqe.__bindgen_anon_3.accept_flags = flags as _;
         if allocate_file_index {
-            sqe.__bindgen_anon_5.file_index = bindings::IORING_FILE_INDEX_ALLOC as u32;
+            sqe.__bindgen_anon_5.file_index = bindings::IORING_FILE_INDEX_ALLOC;
         }
         Entry(sqe)
     }
@@ -1992,7 +1992,7 @@ opcode! {
         sqe.fd = futex_flags as _;
         sqe.__bindgen_anon_2.addr = futex as usize as _;
         sqe.__bindgen_anon_1.off = val;
-        unsafe { sqe.__bindgen_anon_6.__bindgen_anon_1.as_mut().addr3 = mask };
+        sqe.__bindgen_anon_6.__bindgen_anon_1.addr3 = mask;
         sqe.__bindgen_anon_3.futex_flags = flags;
         Entry(sqe)
     }
@@ -2026,7 +2026,7 @@ opcode! {
         sqe.fd = futex_flags as _;
         sqe.__bindgen_anon_2.addr = futex as usize as _;
         sqe.__bindgen_anon_1.off = val;
-        unsafe { sqe.__bindgen_anon_6.__bindgen_anon_1.as_mut().addr3 = mask };
+        sqe.__bindgen_anon_6.__bindgen_anon_1.addr3 = mask;
         sqe.__bindgen_anon_3.futex_flags = flags;
         Entry(sqe)
     }

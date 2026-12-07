@@ -26,7 +26,6 @@ std = []
 libc.workspace = true
 
 [build-dependencies]
-bindgen = "0.72.1"
 # Reads the symbols liburing's objects define, to rename them.
 object = { version = "0.40", default-features = false, features = ["read_core", "elf", "std"] }
 
