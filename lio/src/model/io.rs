@@ -9,7 +9,7 @@ use core::time::Duration;
 use crate::alloc::{AllocHandle, AllocRc};
 use crate::driver::tasks::{TaskFlavor, TaskStep};
 use crate::driver::{
-  Full, Lio, ManagedPollGuard, WeakDriver, drain_pending_wakers,
+  Full, Lio, ManagedPollGuard, PollScope, WeakDriver, drain_pending_wakers,
   retire_finished_managed_slot,
 };
 use crate::error::{Error, ErrorKind, Reason, Result};
@@ -516,6 +516,7 @@ where
   S: Sender<M::Item> + 'static,
 {
   let mut cell = ManagedCell { model: Some(model), sender: Some(sender) };
+  let poll_scope = PollScope::enter(&lio.inner);
   let task_slot = Cell::new(None);
   let mut guard =
     LazySpawnGuard { driver: &lio.inner, task_slot: &task_slot, armed: true };
@@ -531,6 +532,7 @@ where
           None => finish_unmaterialized_poll(lio),
           Some(key) => finish_inline_spawn_done(lio, key),
         }
+        drop(poll_scope);
         cell.sender.take().unwrap_or_else(|| unreachable!()).send(item);
         return Task {
           key: SlabKey::from_u64(0),
@@ -700,6 +702,7 @@ where
     };
     cell_ptr.cast::<u8>()
   };
+  let _poll_scope = PollScope::enter(&lio.inner);
   let guard = ManagedPollGuard::new(&lio.inner, key);
   let bound = Cell::new(Some(key));
   let cx = Cx::new_bound(&lio.inner, &bound, now, alloc);
@@ -760,8 +763,26 @@ const MAX_INLINE_POLLS: usize = 64;
 struct ExternalPollGuard<'a> {
   driver: &'a AllocRc<core::cell::RefCell<crate::driver::DriverInner>>,
   task_slot: &'a Cell<Option<SlabKey>>,
+  _scope: PollScope,
   was_bound: bool,
   armed: bool,
+}
+
+impl<'a> ExternalPollGuard<'a> {
+  #[inline]
+  fn enter(
+    driver: &'a AllocRc<core::cell::RefCell<crate::driver::DriverInner>>,
+    task_slot: &'a Cell<Option<SlabKey>>,
+    was_bound: bool,
+  ) -> Self {
+    Self {
+      driver,
+      task_slot,
+      _scope: PollScope::enter(driver),
+      was_bound,
+      armed: true,
+    }
+  }
 }
 
 impl Drop for ExternalPollGuard<'_> {
@@ -919,12 +940,8 @@ impl<M: OpModel> Future for IoFuture<M> {
       return Poll::Pending;
     };
     let task_slot = Cell::new(init_key);
-    let mut reset = ExternalPollGuard {
-      driver: &this.lio.inner,
-      task_slot: &task_slot,
-      was_bound: init_key.is_some(),
-      armed: true,
-    };
+    let mut reset =
+      ExternalPollGuard::enter(&this.lio.inner, &task_slot, init_key.is_some());
     for attempt in 0..MAX_INLINE_POLLS {
       let model = this.model.as_mut().unwrap_or_else(|| unreachable!());
       let lcx = Cx::new_lazy(
@@ -1175,12 +1192,11 @@ impl<S: OpStream> Future for ItemsNextFuture<'_, S> {
       return Poll::Pending;
     };
     let task_slot = Cell::new(init_key);
-    let mut reset = ExternalPollGuard {
-      driver: &items.lio.inner,
-      task_slot: &task_slot,
-      was_bound: init_key.is_some(),
-      armed: true,
-    };
+    let mut reset = ExternalPollGuard::enter(
+      &items.lio.inner,
+      &task_slot,
+      init_key.is_some(),
+    );
     for attempt in 0..MAX_INLINE_POLLS {
       let stream = items.stream.as_mut().unwrap_or_else(|| unreachable!());
       let lcx = Cx::new_lazy(
@@ -1279,12 +1295,8 @@ impl<S: OpStream> Future for NextFuture<'_, S> {
       return Poll::Pending;
     };
     let task_slot = Cell::new(init_key);
-    let mut reset = ExternalPollGuard {
-      driver: &this.lio.inner,
-      task_slot: &task_slot,
-      was_bound: init_key.is_some(),
-      armed: true,
-    };
+    let mut reset =
+      ExternalPollGuard::enter(&this.lio.inner, &task_slot, init_key.is_some());
     for attempt in 0..MAX_INLINE_POLLS {
       let lcx = Cx::new_lazy(
         &this.lio.inner,

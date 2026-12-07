@@ -499,3 +499,65 @@ fn op_states_steps_and_states_and_self_waker() {
   }
   assert_eq!(done.get(), 3);
 }
+
+#[test]
+fn fixed_handle_drop_submits_close_fixed_immediately_and_batches_in_poll() {
+  let caps =
+    Caps { flags: CapFlags::FIXED_FILES, fixed_files: 4, ..Caps::NONE };
+  let backend = ScriptedBackend::new().with_caps(caps);
+  let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8).unwrap();
+
+  let open_fixed = || {
+    let mut fut =
+      core::pin::pin!(mock_socket(true).with_lio(&lio).into_future());
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    let [id] = backend.in_flight()[..] else { panic!("expected socket op") };
+    backend.complete_ok(id, 0);
+    lio.try_run().unwrap();
+    let core::task::Poll::Ready(Ok(h)) = fut.as_mut().poll(&mut cx) else {
+      panic!("expected ready fixed handle");
+    };
+    assert!(h.is_fixed());
+    h
+  };
+
+  let h_outside = open_fixed();
+  assert!(backend.in_flight().is_empty());
+  drop(h_outside);
+  let [close_outside] = backend.in_flight()[..] else {
+    panic!("expected immediate CloseFixed outside poll");
+  };
+  assert_eq!(backend.op_meta(close_outside).unwrap().mask, OpMask::CLOSE_FIXED);
+  backend.complete_ok(close_outside, 0);
+  lio.try_run().unwrap();
+
+  struct DropTwoInPoll(Option<Handle>, Option<Handle>, ScriptedBackend);
+  impl OpModel for DropTwoInPoll {
+    type Item = ();
+    fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, ()> {
+      drop(self.0.take());
+      drop(self.1.take());
+      assert!(self.2.in_flight().is_empty());
+      Step::Done((), cx)
+    }
+  }
+
+  let h1 = open_fixed();
+  let h2 = open_fixed();
+  assert!(backend.in_flight().is_empty());
+  let mut drop_fut = core::pin::pin!(
+    Io::on(DropTwoInPoll(Some(h1), Some(h2), backend.clone()), lio.clone())
+      .into_future()
+  );
+  let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+  assert_eq!(drop_fut.as_mut().poll(&mut cx), core::task::Poll::Ready(()));
+  let ids = backend.in_flight();
+  assert_eq!(ids.len(), 2);
+  assert_eq!(backend.op_meta(ids[0]).unwrap().mask, OpMask::CLOSE_FIXED);
+  assert_eq!(backend.op_meta(ids[1]).unwrap().mask, OpMask::CLOSE_FIXED);
+  backend.complete_ok(ids[0], 0);
+  backend.complete_ok(ids[1], 0);
+  lio.try_run().unwrap();
+}

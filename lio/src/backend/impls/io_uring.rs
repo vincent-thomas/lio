@@ -1840,6 +1840,13 @@ impl IoBackend for IoUring {
         self.submit_run(&batch[start..i], done)?;
       }
     }
+    if self.needs_submit
+      && batch.iter().any(|s| matches!(s.op, SysOp::CloseFixed { .. }))
+    {
+      self.ring_mut().submit().map_err(|e| from_os_code(e.raw()))?;
+      self.needs_submit = false;
+      let _ = self.drain_cq(Some(done))?;
+    }
     Ok(())
   }
 
@@ -1904,7 +1911,12 @@ impl IoBackend for IoUring {
     let entry = AsyncCancel::new(u64::from(id.0)).build();
     // SAFETY: `AsyncCancel` references no user pointers.
     if unsafe { self.ring_mut().push(entry, CANCEL_USER_DATA) }.is_ok() {
-      self.needs_submit = true;
+      if self.ring_mut().submit().is_ok() {
+        self.needs_submit = false;
+        let _ = self.drain_cq(Some(done));
+      } else {
+        self.needs_submit = true;
+      }
     }
   }
 }
