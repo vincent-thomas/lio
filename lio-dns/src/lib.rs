@@ -8,10 +8,10 @@
 //! ```no_run
 //! use lio_dns::Resolver;
 //!
-//! async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! async fn example(lio: &lio::Lio) -> Result<(), Box<dyn std::error::Error>> {
 //!   // Reads /etc/resolv.conf and /etc/hosts.
-//!   let resolver = Resolver::system().await?;
-//!   for addr in resolver.lookup_ip("example.com").await? {
+//!   let resolver = Resolver::system().with_lio(lio).await?;
+//!   for addr in resolver.lookup_ip("example.com").with_lio(lio).await? {
 //!     println!("{addr}");
 //!   }
 //!   Ok(())
@@ -21,9 +21,10 @@
 //! Without the system's files, name the nameservers:
 //!
 //! ```no_run
+//! use lio::{Lio, LioOsExt};
 //! use lio_dns::{Resolver, ResolverConfig, proto::rr::RecordType};
 //!
-//! let lio = lio::Lio::new(64).unwrap();
+//! let lio = Lio::new(64).unwrap();
 //! let config = ResolverConfig::new(vec!["9.9.9.9:53".parse().unwrap()]);
 //! let resolver = Resolver::new(config);
 //! resolver

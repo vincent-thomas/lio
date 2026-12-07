@@ -12,11 +12,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::DerefMut;
 
+use lio::alloc::AllocHandle;
 use lio::api::{self, SockDomain, SockProto, SockType, ops};
 use lio::chain::{Chain, chain};
 use lio::model::{Cx, OpModel, Step};
 use lio::net::TcpStream;
-use lio::{AsHandle, BufResult, Handle, Io};
+use lio::{AsHandle, BufResult, ErrorStdExt, Handle, Io};
 use rustls::{ClientConnection, ConnectionCommon, SideData};
 
 use crate::{
@@ -131,6 +132,7 @@ fn ip_domain(addr: SocketAddr) -> SockDomain {
 fn start_connect_chain(
   addr: SocketAddr,
   mut conn: ClientConnection,
+  alloc: AllocHandle,
 ) -> io::Result<ConnectHandshakeState> {
   let mut client_hello = Vec::new();
   while conn.wants_write() {
@@ -138,7 +140,8 @@ fn start_connect_chain(
   }
   let domain = ip_domain(addr);
   if client_hello.is_empty() {
-    let (sock, chain) = chain().with_handle(
+    let (sock, chain) = chain().with_handle_in(
+      alloc,
       api::socket(domain, SockType::STREAM, SockProto::TCP),
       |sock, c| {
         let chain = c.push(api::connect(&sock, addr)).build();
@@ -152,7 +155,8 @@ fn start_connect_chain(
     });
   }
   let recv_buf = Vec::with_capacity(RECV_SIZE);
-  let (sock, chain) = chain().with_handle(
+  let (sock, chain) = chain().with_handle_in(
+    alloc,
     api::socket(domain, SockType::STREAM, SockProto::TCP),
     |sock, c| {
       let chain = c
@@ -173,10 +177,10 @@ fn finish_connect_exchange(
 ) -> io::Result<Session<ClientConnection, TcpStream>> {
   let (sock_res, conn_res, (send_res, mut client_hello), (recv_res, recv_buf)) =
     out;
-  sock_res.map_err(io::Error::from)?;
-  conn_res.map_err(io::Error::from)?;
+  sock_res.map_err(ErrorStdExt::into_io_error)?;
+  conn_res.map_err(ErrorStdExt::into_io_error)?;
   let tcp = TcpStream::from(sock);
-  match send_res.map_err(io::Error::from)? {
+  match send_res.map_err(ErrorStdExt::into_io_error)? {
     0 => {
       Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write TLS bytes"))
     }
@@ -200,8 +204,8 @@ fn finish_connect_only(
   out: ConnectOnlyOut,
 ) -> io::Result<Session<ClientConnection, TcpStream>> {
   let (sock_res, conn_res) = out;
-  sock_res.map_err(io::Error::from)?;
-  conn_res.map_err(io::Error::from)?;
+  sock_res.map_err(ErrorStdExt::into_io_error)?;
+  conn_res.map_err(ErrorStdExt::into_io_error)?;
   Ok(Session::new(TlsStream::new(TcpStream::from(sock), conn)))
 }
 
@@ -215,7 +219,8 @@ impl OpModel for ConnectHandshake {
     loop {
       *state = match *state {
         ConnectHandshakeState::Init { addr, conn } => {
-          match conn.and_then(|conn| start_connect_chain(addr, conn)) {
+          let alloc = cx.alloc();
+          match conn.and_then(|conn| start_connect_chain(addr, conn, alloc)) {
             Ok(next) => next,
             Err(err) => return Step::Done(Err(err), cx),
           }

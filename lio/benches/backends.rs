@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput};
 use lio::backend::IoBackend;
-use lio::{Handle, Lio, api};
+use lio::{Handle, HandleOsExt, Lio, LioOsExt, api};
 
 const PAYLOAD: usize = 64;
 const PAYLOAD_BYTE: u8 = 7;
@@ -184,18 +184,5 @@ fn run_available(criterion: &mut Criterion) -> bool {
 }
 
 fn into_resource(socket: UdpSocket) -> Handle {
-  #[cfg(unix)]
-  {
-    use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-    // SAFETY: the socket hands its owned descriptor to `Handle` once.
-    Handle::from(unsafe { OwnedFd::from_raw_fd(socket.into_raw_fd()) })
-  }
-  #[cfg(windows)]
-  {
-    use std::os::windows::io::{FromRawHandle, IntoRawSocket, OwnedHandle};
-    // SAFETY: the socket hands its owned handle to `Handle` once.
-    Handle::from(unsafe {
-      OwnedHandle::from_raw_handle(socket.into_raw_socket() as _)
-    })
-  }
+  Handle::from_std_udp_socket(socket)
 }

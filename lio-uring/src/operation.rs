@@ -85,7 +85,7 @@ macro_rules! opcode {
             }
 
             /// The opcode of the operation. This can be passed to
-            /// [`Probe::is_supported`](crate::Probe::is_supported) to check if this operation is
+            /// [`LioUring::supports_opcodes`](crate::LioUring::supports_opcodes) to check if this operation is
             /// supported with the current kernel.
             pub const CODE: u8 = $opcode as _;
 
@@ -205,7 +205,7 @@ opcode! {
     }
 }
 
-/// Options for [`Fsync`](super::Fsync).
+/// Options for [`Fsync`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FsyncFlags(u32);
 
@@ -236,7 +236,7 @@ opcode! {
         fd: { RawFd },
         ;;
         /// The `flags` bit mask may contain either 0, for a normal file integrity sync,
-        /// or [types::FsyncFlags::DATASYNC] to provide data sync only semantics.
+        /// or [`FsyncFlags::DATASYNC`] to provide data sync only semantics.
         /// See the descriptions of `O_SYNC` and `O_DSYNC` in the `open(2)` manual page for more information.
         flags: FsyncFlags = FsyncFlags::empty()
     }
@@ -256,7 +256,7 @@ opcode! {
 
 opcode! {
     /// Read from a file into a fixed buffer that has been previously registered with
-    /// [`Submitter::register_buffers`](crate::Submitter::register_buffers).
+    /// [`LioUring::register_buffers`](crate::LioUring::register_buffers).
     ///
     /// The return values match those documented in the `preadv2(2)` man pages.
     #[derive(Debug)]
@@ -299,7 +299,7 @@ opcode! {
 
 opcode! {
     /// Write to a file from a fixed buffer that have been previously registered with
-    /// [`Submitter::register_buffers`](crate::Submitter::register_buffers).
+    /// [`LioUring::register_buffers`](crate::LioUring::register_buffers).
     ///
     /// The return values match those documented in the `pwritev2(2)` man pages.
     #[derive(Debug)]
@@ -515,7 +515,7 @@ opcode! {
     ///                fields are relevant.
     ///     buf_group: The id of the provided buffer pool to use for each received message.
     ///
-    /// See also the description of [`SendMsg`] and [`types::RecvMsgOut`].
+    /// See also the description of [`SendMsg`] and `io_uring_recvmsg_out`.
     ///
     /// The multishot version allows the application to issue a single receive request, which
     /// repeatedly posts a CQE when data is available. It requires the MSG_WAITALL flag is not set.
@@ -526,7 +526,7 @@ opcode! {
     ///
     /// Unlike [`RecvMsg`], this multishot recvmsg will prepend a struct which describes the layout
     /// of the rest of the buffer in combination with the initial msghdr structure submitted with
-    /// the request. Use [`types::RecvMsgOut`] to parse the data received and access its
+    /// the request. Use `io_uring_recvmsg_out` to parse the data received and access its
     /// components.
     ///
     /// The recvmsg multishot variant is available since kernel 6.0.
@@ -561,7 +561,7 @@ opcode! {
 #[derive(Debug, Clone, Copy)]
 pub struct TimeoutFlags(u32);
 
-/// Options for [`Timeout`](super::Timeout).
+/// Options for [`Timeout`].
 ///
 /// The default behavior is to treat the timespec as a relative time interval. `flags` may
 /// contain [`TimeoutFlags::ABS`] to indicate the timespec represents an absolute
@@ -608,7 +608,7 @@ opcode! {
         timespec: { *const bindings::__kernel_timespec },
         ;;
         /// `count` may contain a completion event count.
-        /// If [`TimeoutFlags::MULTISHOT`](types::TimeoutFlags::MULTISHOT) is set in `flags`, this is the number of repeats.
+        /// If [`TimeoutFlags::MULTISHOT`] is set in `flags`, this is the number of repeats.
         /// A value of 0 means the timeout is indefinite and can only be stopped by a removal request.
         count: u32 = 0,
 
@@ -892,7 +892,7 @@ opcode! {
 
 opcode! {
     /// This command is an alternative to using
-    /// [`Submitter::register_files_update`](crate::Submitter::register_files_update) which then
+    /// [`LioUring::register_files_update`](crate::LioUring::register_files_update) which then
     /// works in an async fashion, like the rest of the io_uring commands.
     pub struct FilesUpdate {
         fds: { *const RawFd },
@@ -1856,11 +1856,11 @@ opcode! {
     /// specifying its size, turning the request into a `sendto(2)`
     ///
     /// A fixed (pre-mapped) buffer can optionally be used from pre-mapped buffers that have been
-    /// previously registered with [`Submitter::register_buffers`](crate::Submitter::register_buffers).
+    /// previously registered with [`LioUring::register_buffers`](crate::LioUring::register_buffers).
     ///
     /// This operation might result in two completion queue entries.
     /// See the `IORING_OP_SEND_ZC` section at [io_uring_enter][] for the exact semantics.
-    /// Notifications posted by this operation can be checked with [notif](crate::cqueue::notif).
+    /// Notifications posted by this operation can be checked with `IORING_CQE_F_NOTIF`.
     ///
     /// [io_uring_enter]: https://man7.org/linux/man-pages/man2/io_uring_enter.2.html
     pub struct SendZc {

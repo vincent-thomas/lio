@@ -313,13 +313,9 @@ pub(crate) fn read_dir(
     &mut [DirEntryRef],
   ) -> io::Result<ReadDirResult>,
 ) -> isize {
-  match read(
-    fd,
-    &mut buf.opaque,
-    &mut buf.opaque_drop,
-    &mut buf.raw,
-    &mut buf.entries,
-  ) {
+  // SAFETY: `read` maintains the pairing between `opaque` and `opaque_drop`.
+  let (opaque, opaque_drop, raw, entries) = unsafe { buf.parts_mut() };
+  match read(fd, opaque, opaque_drop, raw, entries) {
     Ok(res) => {
       buf.result = res;
       res.entries as isize

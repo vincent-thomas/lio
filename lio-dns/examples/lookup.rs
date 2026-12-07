@@ -11,16 +11,15 @@ use std::{
   task::{Context, Poll, Waker},
 };
 
-use lio::{Lio, install_global};
+use lio::{Lio, LioOsExt};
 use lio_dns::Resolver;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   let lio = Lio::new(64)?;
-  let _guard = install_global(lio.clone());
 
-  let resolver = block_on(&lio, Resolver::system())?;
+  let resolver = block_on(&lio, Resolver::system().with_lio(&lio))?;
   for host in std::env::args().skip(1) {
-    match block_on(&lio, resolver.lookup_ip(&host)) {
+    match block_on(&lio, resolver.lookup_ip(&host).with_lio(&lio)) {
       Ok(addrs) => {
         for addr in addrs {
           println!("{host}\t{addr}");

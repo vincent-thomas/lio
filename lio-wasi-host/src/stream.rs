@@ -23,7 +23,7 @@ use std::task::{Context, Poll};
 use lio::api::ops::{Read, Recv, Send as SendOp, Stat as StatOp, Write};
 use lio::model::{Cx, OpModel, Step};
 use lio::sync::{Either, select};
-use lio::{Handle, Io, Task, api};
+use lio::{ErrorStdExt, Handle, Io, IoGlobalExt, Task, api};
 use wasmtime::component::{
   Destination, ReadBuffer, Source, StreamConsumer, StreamProducer,
   StreamResult, WriteBuffer,
@@ -392,7 +392,7 @@ pub(crate) fn copy_file(
   };
   let done = Rc::new(Cell::new(false));
   let finished = Rc::clone(&done);
-  let task = Io::new(copy).when_done(move |()| finished.set(true));
+  let task = Io::new(copy).on_global().when_done(move |()| finished.set(true));
   let active =
     (!done.get()).then(|| Local::new(CopyTask { done, task: Some(task) }));
   (ended, active)
@@ -504,7 +504,7 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
         Err(error) => {
           me.buf = buf;
           me.buf.clear();
-          let io_err = io::Error::from(error);
+          let io_err = error.into_io_error();
           let error = (me.error)(&io_err);
           me.end(Err(error));
           Poll::Ready(Ok(StreamResult::Dropped))
@@ -672,7 +672,7 @@ impl<D, E: Ends + Send> StreamProducer<D> for ByteReader<E> {
         }
         Err(error) => {
           me.buf.clear();
-          let io_err = io::Error::from(error);
+          let io_err = error.into_io_error();
           let error = (me.error)(&io_err);
           me.end(Err(error));
           return Poll::Ready(Ok(StreamResult::Dropped));
@@ -1079,7 +1079,7 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
             }
           }
           Poll::Ready(Err(error)) => {
-            let io_err = io::Error::from(error);
+            let io_err = error.into_io_error();
             return me.fail(&io_err);
           }
           Poll::Pending => return Poll::Pending,
@@ -1101,7 +1101,7 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
           match write.poll_with_guess(cx, &mut me.guess) {
             Poll::Ready((result, buf)) => {
               me.buf = buf;
-              result.map_err(io::Error::from)
+              result.map_err(ErrorStdExt::into_io_error)
             }
             Poll::Pending => return Poll::Pending,
           }
@@ -1110,7 +1110,7 @@ impl<D, E: Ends + Send> StreamConsumer<D> for ByteWriter<E> {
           match send.poll_with_guess(cx, &mut me.guess) {
             Poll::Ready((result, buf)) => {
               me.buf = buf;
-              result.map_err(io::Error::from)
+              result.map_err(ErrorStdExt::into_io_error)
             }
             Poll::Pending => return Poll::Pending,
           }
@@ -1137,7 +1137,7 @@ mod tests {
   use super::*;
   use crate::exec::block_on;
   use crate::test_util::{TempDir, pipe};
-  use lio::Lio;
+  use lio::{HandleOsExt, Lio, LioOsExt};
   use std::fs::{File, OpenOptions};
   use std::os::fd::OwnedFd;
   use std::time::Duration;
@@ -1213,9 +1213,10 @@ mod tests {
     let payload: Vec<u8> = (0..150_000usize).map(|i| (i % 251) as u8).collect();
     std::fs::write(&src_path, &payload).unwrap();
 
-    let src =
-      Local::new(Handle::from(OwnedFd::from(File::open(&src_path).unwrap())));
-    let dst = Local::new(Handle::from(OwnedFd::from(
+    let src = Local::new(Handle::from_owned_fd(OwnedFd::from(
+      File::open(&src_path).unwrap(),
+    )));
+    let dst = Local::new(Handle::from_owned_fd(OwnedFd::from(
       OpenOptions::new()
         .write(true)
         .create(true)
@@ -1242,9 +1243,10 @@ mod tests {
     std::fs::write(&src2_path, b"01234hello world").unwrap();
     std::fs::write(&dst2_path, b"PREFIX:").unwrap();
 
-    let src2 =
-      Local::new(Handle::from(OwnedFd::from(File::open(&src2_path).unwrap())));
-    let dst2 = Local::new(Handle::from(OwnedFd::from(
+    let src2 = Local::new(Handle::from_owned_fd(OwnedFd::from(
+      File::open(&src2_path).unwrap(),
+    )));
+    let dst2 = Local::new(Handle::from_owned_fd(OwnedFd::from(
       OpenOptions::new().write(true).open(&dst2_path).unwrap(),
     )));
     let (read_tx, read_status) = channel::<FsError>();
@@ -1264,9 +1266,10 @@ mod tests {
     let empty_src = dir.join("empty_src.bin");
     let empty_dst = dir.join("empty_dst.bin");
     std::fs::write(&empty_src, b"").unwrap();
-    let src3 =
-      Local::new(Handle::from(OwnedFd::from(File::open(&empty_src).unwrap())));
-    let dst3 = Local::new(Handle::from(OwnedFd::from(
+    let src3 = Local::new(Handle::from_owned_fd(OwnedFd::from(
+      File::open(&empty_src).unwrap(),
+    )));
+    let dst3 = Local::new(Handle::from_owned_fd(OwnedFd::from(
       OpenOptions::new()
         .write(true)
         .create(true)
@@ -1293,9 +1296,10 @@ mod tests {
 
     // Read error on a directory fd.
     let dst_path = dir.join("dst.bin");
-    let dir_res =
-      Local::new(Handle::from(OwnedFd::from(File::open(dir.path()).unwrap())));
-    let dst = Local::new(Handle::from(OwnedFd::from(
+    let dir_res = Local::new(Handle::from_owned_fd(OwnedFd::from(
+      File::open(dir.path()).unwrap(),
+    )));
+    let dst = Local::new(Handle::from_owned_fd(OwnedFd::from(
       OpenOptions::new()
         .write(true)
         .create(true)
@@ -1320,10 +1324,12 @@ mod tests {
     let ro_path = dir.join("ro.bin");
     std::fs::write(&src_path, b"some bytes").unwrap();
     std::fs::write(&ro_path, b"").unwrap();
-    let src =
-      Local::new(Handle::from(OwnedFd::from(File::open(&src_path).unwrap())));
-    let ro_dst =
-      Local::new(Handle::from(OwnedFd::from(File::open(&ro_path).unwrap())));
+    let src = Local::new(Handle::from_owned_fd(OwnedFd::from(
+      File::open(&src_path).unwrap(),
+    )));
+    let ro_dst = Local::new(Handle::from_owned_fd(OwnedFd::from(
+      File::open(&ro_path).unwrap(),
+    )));
     let (read_tx, read_status) = channel::<FsError>();
     let (write_status, _active) = copy_file(
       FileSource { file: src, offset: 0, status: read_tx },
@@ -1340,13 +1346,14 @@ mod tests {
   #[test]
   fn copy_task_drop_cancels_blocked_pipe_without_hanging() {
     let (rd_fd, _wr_fd) = pipe();
-    let rd = Handle::from(rd_fd);
+    let rd = Handle::from_owned_fd(rd_fd);
     let lio = Lio::new(32).unwrap();
     let _installed = lio::install_global(lio.clone());
 
     let done = Rc::new(Cell::new(false));
     let finished = Rc::clone(&done);
     let task = api::read(&rd, Vec::<u8>::with_capacity(64))
+      .on_global()
       .when_done(move |_| finished.set(true));
     let copy_task = CopyTask { done: Rc::clone(&done), task: Some(task) };
 
@@ -1369,7 +1376,7 @@ mod tests {
   fn file_copy_overlaps_read_and_write_and_handles_partial_writes() {
     use lio::backend::testing::ScriptedBackend;
 
-    let backend = ScriptedBackend::new();
+    let backend = ScriptedBackend::new_in(lio::alloc::global());
     let lio = Lio::new_with_backend(backend.clone(), 8).unwrap();
     let _guard = lio::install_global(lio.clone());
 
@@ -1424,7 +1431,7 @@ mod tests {
   fn file_copy_reports_read_error_after_in_flight_write_completes() {
     use lio::backend::testing::ScriptedBackend;
 
-    let backend = ScriptedBackend::new();
+    let backend = ScriptedBackend::new_in(lio::alloc::global());
     let lio = Lio::new_with_backend(backend.clone(), 8).unwrap();
     let _guard = lio::install_global(lio.clone());
 
@@ -1446,7 +1453,8 @@ mod tests {
     let (w1, r2) = (both[0], both[1]);
 
     // Second read fails while first write is still in flight.
-    backend.complete_err(r2, io::Error::from_raw_os_error(libc::EIO).into());
+    backend
+      .complete_err(r2, lio::Error::from_os(lio::ErrorKind::Other, libc::EIO));
     lio.try_run().unwrap();
     assert!(poll_status(&mut read_status).is_pending());
 
@@ -1464,7 +1472,7 @@ mod tests {
   fn file_copy_reports_write_error_and_cancels_in_flight_read() {
     use lio::backend::testing::ScriptedBackend;
 
-    let backend = ScriptedBackend::new();
+    let backend = ScriptedBackend::new_in(lio::alloc::global());
     let lio = Lio::new_with_backend(backend.clone(), 8).unwrap();
     let _guard = lio::install_global(lio.clone());
 
@@ -1486,7 +1494,10 @@ mod tests {
     let (w1, r2) = (both[0], both[1]);
 
     // Write fails: must fail write_status immediately and cancel r2.
-    backend.complete_err(w1, io::Error::from_raw_os_error(libc::ENOSPC).into());
+    backend.complete_err(
+      w1,
+      lio::Error::from_os(lio::ErrorKind::StorageFull, libc::ENOSPC),
+    );
     lio.try_run().unwrap();
     assert!(matches!(poll_status(&mut read_status), Poll::Ready(Ok(()))));
     assert!(matches!(
@@ -1502,7 +1513,7 @@ mod tests {
   fn op_poll_with_guess_backs_off_when_driven_op_stays_pending() {
     use lio::backend::testing::ScriptedBackend;
 
-    let backend = ScriptedBackend::new();
+    let backend = ScriptedBackend::new_in(lio::alloc::global());
     let lio = Lio::new_with_backend(backend.clone(), 8).unwrap();
     let _guard = lio::install_global(lio.clone());
 

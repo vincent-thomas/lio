@@ -1,3 +1,4 @@
+use lio::LioOsExt;
 use lio_wasi_host::bindings::wasi::cli::{environment, exit};
 use lio_wasi_host::bindings::wasi::clocks::{
   monotonic_clock, system_clock, timezone,

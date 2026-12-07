@@ -1,8 +1,5 @@
 name: Deep tests
 
-# Nightly sizes, Miri, every core mutant, and RustSec advisories. The first
-# three are slow. Advisories change with the database, not the code, so a
-# new one would fail unrelated pull requests. A failed task fails the job.
 on:
   schedule:
     - cron: "0 3 * * *"
@@ -15,19 +12,22 @@ jobs:
   search:
     name: search
     runs-on: ubuntu-latest
+    env:
+      MISE_DISABLE_TOOLS: wasmtime,cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny,conda:gxx,cmake
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
 
       - uses: ./.github/actions/mise
+        with:
+          disable_tools: wasmtime,cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny,conda:gxx,cmake
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: search
 
       - name: search
         run: mise run search
 
-  # Each borrow model runs in four parts, under one seed per workflow run.
-  # The seed moves with the run number. SHARD deals the sorted tests out
-  # in turn, so the heavy lifecycle pairings split evenly.
   miri:
     name: miri-${{ matrix.borrows }}-part-${{ matrix.part }}
     runs-on: ubuntu-latest
@@ -37,12 +37,16 @@ jobs:
       matrix:
         borrows: [stacked, tree]
         part: [1, 2, 3, 4]
+    env:
+      MISE_DISABLE_TOOLS: wasmtime,cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny,conda:gxx
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: true
 
       - uses: ./.github/actions/mise
+        with:
+          disable_tools: wasmtime,cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny,conda:gxx
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -62,16 +66,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # With the 8 Miri jobs and search, 20: GitHub's concurrent job limit.
-        # advisories makes 21. It finishes in about a minute, so whichever
-        # job waits for a runner waits only that long.
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    env:
+      MISE_DISABLE_TOOLS: wasmtime,cargo:cargo-deny,conda:gxx
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: true
 
       - uses: ./.github/actions/mise
+        with:
+          disable_tools: wasmtime,cargo:cargo-deny,conda:gxx
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -91,10 +96,14 @@ jobs:
   advisories:
     name: advisories
     runs-on: ubuntu-latest
+    env:
+      MISE_DISABLE_TOOLS: wasmtime,cargo:cargo-mutants,conda:gxx,cmake
     steps:
       - uses: actions/checkout@v7
 
       - uses: ./.github/actions/mise
+        with:
+          disable_tools: wasmtime,cargo:cargo-mutants,conda:gxx,cmake
 
       - name: advisories
         run: mise run advisories

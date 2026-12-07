@@ -6,20 +6,27 @@ use std::{
   thread,
 };
 
-use lio::{Lio, install_global, net::TcpListener};
+use lio::{
+  ErrorStdExt, IoGlobalExt, Lio, LioOsExt, install_global, net::TcpListener,
+};
 use lio_tls::TlsAcceptor;
 use rustls::pki_types::ServerName;
 
 #[test]
 fn rustls_client_interoperates_with_lio_tls_server() -> io::Result<()> {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (server_cfg, client_cfg) = common::configs();
 
   let listener = common::block_on(&lio, async {
-    TcpListener::bind("127.0.0.1:0".parse().unwrap()).await
+    TcpListener::bind("127.0.0.1:0".parse().unwrap())
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)
   })?;
-  let addr = listener.local_addr()?;
+  let addr = common::block_on(&lio, async {
+    listener.local_addr().on_global().await.map_err(ErrorStdExt::into_io_error)
+  })?;
 
   let client = thread::spawn(move || {
     let tcp = StdTcpStream::connect(addr)?;
@@ -39,11 +46,16 @@ fn rustls_client_interoperates_with_lio_tls_server() -> io::Result<()> {
   });
 
   common::block_on(&lio, async {
-    let (tcp, _) = listener.accept().await?;
-    let tls = TlsAcceptor::new(server_cfg).accept(tcp).await?;
-    let (result, buf, tls) = tls.recv(vec![0; 64]).await;
+    let (tcp, _) = listener
+      .accept()
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)?;
+    let tls = TlsAcceptor::new(server_cfg).accept(tcp).on_global().await?;
+    let (result, buf, tls) = tls.recv(vec![0; 64]).on_global().await;
     assert_eq!(&buf[..result?], common::CLIENT_PING);
-    let (result, _, _tls) = tls.send(common::SERVER_PONG.to_vec()).await;
+    let (result, _, _tls) =
+      tls.send(common::SERVER_PONG.to_vec()).on_global().await;
     assert_eq!(result?, common::SERVER_PONG.len());
     io::Result::Ok(())
   })?;

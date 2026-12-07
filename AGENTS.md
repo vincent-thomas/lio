@@ -2,32 +2,42 @@
 
 ## Design philosophy
 
-`lio` is **pure bookkeeping**. Its job is to track operations, manage buffers, route
+`lio-core` is **pure bookkeeping**. Its job is to track operations, manage buffers, route
 completions, and provide type-safe abstractions — nothing more.
 
-- **All actual I/O** (syscalls, kernel submissions, polling) belongs in `IoBackend`
-  implementations (`backend/impls/`). The `IoBackend` trait and `SysOp` data types in
-  `backend/sys.rs` define the contract surface; they hold data, not platform code.
+- **`lio-core` has zero dependencies, zero features, and zero OS/`std` coupling.** It is
+  unconditionally `#![no_std]` (`core` + `extern crate alloc`), implements zero OS or
+  `std` traits, uses zero `core::sync::atomic` primitives, and contains zero references to
+  `alloc::alloc::Global` (`__rust_alloc` / `__rust_dealloc` / `__rust_realloc` must never
+  appear in `liblio_core.rlib`).
+- **All actual I/O** (syscalls, kernel submissions, polling) belongs in `lio`'s `IoBackend`
+  implementations (`lio/src/backend/impls/`). The `IoBackend` trait and `SysOp` data types
+  in `lio-core/src/backend/sys.rs` define the contract surface; they hold data, not
+  platform code.
 - **No `libc`**, no `windows-sys`, no `cfg(target_os)` or `cfg(unix)` conditional code
-  shall appear outside `backend/impls/` (and `ffi.rs` under `unstable_ffi`). The core
-  `lio` crate compiles under `#![no_std]` with `alloc`.
-- **Allocation** routes through `lio::alloc` (`AllocHandle`, `Arena`, `AllocRc`),
-  allowing custom `core::alloc::Allocator` backends for drivers and operations.
+  shall appear in `lio-core` or outside `lio/src/backend/impls/` (and `lio/src/ffi.rs`,
+  `lio/src/handle.rs`, `lio/src/path.rs` where `lio` bridges `std` and C FFI).
+- **Allocation** routes strictly through `AllocHandle` (`StaticAlloc<A>`, `AllocRc`,
+  `AllocDeque`), allowing custom `core::alloc::Allocator` backends for drivers and
+  operations; `lio::alloc::global()` lives in `lio`, never `lio-core`.
 
 ### Platform-specific code boundary
 
-Zero `libc`, `windows-sys`, `std::os::fd`, `cfg(unix)`, or `cfg(target_os)` items
-appear outside `backend/impls/` and the `unstable_ffi` C interface:
+`lio-core` is completely OS-agnostic, and `lio` isolates OS and `std` bridges into
+explicit extension traits and `backend/impls/`:
 
-- `Handle`, `DirHandle`, and `SharedHandle` store opaque `RawHandle` / `FixedSlot`
-  values and trait-free close hooks (`RawCloseFn`), implementing std descriptor/handle
-  conversions inside `backend/impls/native.rs`. On WASI the raw value is an id in the
-  WASI backend's resource table, not an OS descriptor.
-- Lossless `OsString` <-> byte conversions live in `backend/impls/`.
-- Unit-test fixtures for OS backends live inside `backend/impls/` or `tests/`.
+- `Handle`, `DirHandle`, and zero-alloc move-only `SendHandle` in `lio-core` store opaque
+  `RawHandle` / `FixedSlot` values and trait-free close hooks (`RawCloseFn`). `lio` adds
+  `Arc`-backed `SharedHandle` (`HandleSharedExt`) and `std` descriptor/handle conversions
+  (`HandleOsExt`) backed by `lio/src/backend/impls/native.rs`. On WASI the raw value is an
+  id in the WASI backend's resource table, not an OS descriptor.
+- `OsPath` (`lio::path`), `CPathStdExt`, `ErrorStdExt`, `LioOsExt`, `IoGlobalExt`, and
+  `IoStdExt` (`MpscSender`) bridge `std` types in `lio` without adding OS or `std` trait
+  impls to `lio-core`.
+- Unit-test fixtures for OS backends live inside `lio/src/backend/impls/` or `lio/tests/`.
 
-New code must keep it that way: OS primitives belong in `backend/impls/`, and the
-contract (`backend::sys`) stays pure `#![no_std]` data.
+New code must keep it that way: OS primitives and `std` bridges belong in `lio`, while
+`lio-core` stays pure `#![no_std]` data and state machines.
 
 ## Panics
 
@@ -96,10 +106,9 @@ known gaps are listed at the end.
 
 ### Enforced by CI
 
-- `clippy::too_many_lines` is denied in `lio` at 70 (`clippy.toml`).
-- `scripts/no-compound-assert.sh` (`mise run no-compound-assert`) rejects
-  `assert!(a && b)` and `assert!(a || b)` in `lio/`.
-- `scripts/no-debug-assert.sh` rejects `debug_assert!`.
+- `mise run core` runs all OS-independent checks once on Linux: `fmt` (across workspace and `lio-wasi-host`), `no-debug-assert`, `no-compound-assert` (in `lio-core/` and `lio/`), `check-core` (`lio-core` zero-dep/zero-feature/zero-OS purity, zero `__rust_alloc` / `__rust_dealloc` / `__rust_realloc` symbols, and `lio` `#![no_std]` feature isolation), `doc-core`, and `test-core` (`lio-core` unit, zero-global-alloc, unwind-poison, and doctests).
+- `mise run os` runs per-OS backend and ecosystem checks (`lio`, `lio-uring` on Linux, `lio-test`, `lio-tls`, `lio-dns`) across Linux, macOS, and Windows without repeating `fmt` or `lio-core` tests.
+- `clippy::too_many_lines` is denied in `lio-core` and `lio` at 70 (`clippy.toml`).
 
 ### Known gaps in existing code
 

@@ -6,8 +6,9 @@ mod common;
 
 use common::poll_local;
 use lio::{
-  Lio,
+  CPathStdExt, Lio, LioOsExt,
   fs::{self, ReadDir},
+  path,
 };
 use std::collections::BTreeSet;
 
@@ -29,15 +30,18 @@ fn fs_read_dir_yields_entries_one_by_one() {
     std::fs::write(dir.join(format!("alpha_{idx}.txt")), b"a").unwrap();
   }
 
-  let open = fs::read_dir(&dir).with_lio(&lio).send_local();
+  let open = fs::read_dir(path(&dir)).with_lio(&lio).send_local();
   let mut read_dir: ReadDir =
     poll_local(&mut lio, &open).expect("open read_dir");
 
   let mut names = BTreeSet::new();
   for entry in &mut read_dir {
     let entry = entry.expect("read_dir entry");
-    names.insert(entry.file_name().as_encoded_bytes().to_vec());
-    assert_eq!(entry.path().parent(), Some(dir.as_path()));
+    names.insert(entry.file_name().as_bytes().to_vec());
+    assert_eq!(
+      entry.path().as_path().and_then(|p| p.parent()),
+      Some(dir.as_path())
+    );
   }
 
   assert_eq!(names.len(), expected_count + 1);
@@ -67,7 +71,7 @@ fn fs_read_dir_returns_none_for_empty_directory() {
   ));
   std::fs::create_dir(&dir).unwrap();
 
-  let open = fs::read_dir(&dir).with_lio(&lio).send_local();
+  let open = fs::read_dir(path(&dir)).with_lio(&lio).send_local();
   let mut read_dir: ReadDir =
     poll_local(&mut lio, &open).expect("open read_dir");
 

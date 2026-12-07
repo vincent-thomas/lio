@@ -4,7 +4,7 @@ use super::common::{
   TcpPair, as_tcp_stream, poll_recv, poll_until_recv, setup_tcp_pair,
   socket_resource,
 };
-use lio::{Handle, Lio, api};
+use lio::{Handle, IoStdExt, Lio, LioOsExt, api, mpsc_sender};
 use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc;
@@ -76,7 +76,7 @@ fn multiple() {
     let (sender_recv, receiver_recv) = mpsc::channel();
     api::recvfrom(&receiver, vec![0u8; 64], None)
       .with_lio(&mut lio)
-      .send_with(sender_recv);
+      .send_with(mpsc_sender(sender_recv));
 
     let (bytes_received, received_buf, from_addr): (
       lio::Result<usize>,
@@ -102,7 +102,7 @@ fn partial_buffer() {
   let (sender_recv, receiver_recv) = mpsc::channel();
   api::recvfrom(&receiver, vec![0u8; 10], None)
     .with_lio(&mut lio)
-    .send_with(sender_recv);
+    .send_with(mpsc_sender(sender_recv));
 
   let (bytes_received, received_buf, from_addr): (
     lio::Result<usize>,
@@ -127,7 +127,7 @@ fn with_flags() {
   let (sender_recv, receiver_recv) = mpsc::channel();
   api::recvfrom(&receiver, vec![0u8; 64], None)
     .with_lio(&mut lio)
-    .send_with(sender_recv);
+    .send_with(mpsc_sender(sender_recv));
 
   let (bytes_received, received_buf, from_addr): (
     lio::Result<usize>,

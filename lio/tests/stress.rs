@@ -5,7 +5,7 @@
 mod common;
 
 use common::{TempFile, poll_until_recv, setup_tcp_pair};
-use lio::{DirHandle, Lio, api};
+use lio::{DirHandle, Lio, LioOsExt, api, mpsc_sender};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ fn test_concurrent_nop_1000() {
   while completed < total_ops {
     // Submit up to max_pending
     while submitted < total_ops && (submitted - completed) < max_pending {
-      api::nop().with_lio(&mut lio).send_with(sender.clone());
+      api::nop().with_lio(&mut lio).send_with(mpsc_sender(sender.clone()));
       submitted += 1;
     }
 
@@ -73,7 +73,7 @@ fn test_concurrent_nop_10000() {
   while completed < total_ops {
     // Submit up to max_pending
     while submitted < total_ops && (submitted - completed) < max_pending {
-      api::nop().with_lio(&mut lio).send_with(sender.clone());
+      api::nop().with_lio(&mut lio).send_with(mpsc_sender(sender.clone()));
       submitted += 1;
     }
 
@@ -142,7 +142,9 @@ fn test_concurrent_file_writes_256() {
   let start = Instant::now();
   for (i, fd) in fds.iter().enumerate() {
     let data = format!("Data for file {}\n", i).into_bytes();
-    api::write(fd, data).with_lio(&mut lio).send_with(sender_write.clone());
+    api::write(fd, data)
+      .with_lio(&mut lio)
+      .send_with(mpsc_sender(sender_write.clone()));
   }
 
   // Wait for all writes to complete
@@ -188,7 +190,7 @@ fn test_concurrent_connections_100() {
     let data = format!("Message from connection {}", i).into_bytes();
     api::send(&pair.client_sock, data, None)
       .with_lio(&mut lio)
-      .send_with(sender_send.clone());
+      .send_with(mpsc_sender(sender_send.clone()));
   }
 
   // Wait for all sends
@@ -205,7 +207,7 @@ fn test_concurrent_connections_100() {
   for pair in &pairs {
     api::recv(&pair.accepted_fd, vec![0u8; 128], None)
       .with_lio(&mut lio)
-      .send_with(sender_recv.clone());
+      .send_with(mpsc_sender(sender_recv.clone()));
   }
 
   // Wait for all receives
@@ -234,7 +236,7 @@ fn test_sequential_nop_200() {
 
   for i in 0..num_ops {
     let (sender, receiver) = mpsc::channel();
-    api::nop().with_lio(&mut lio).send_with(sender);
+    api::nop().with_lio(&mut lio).send_with(mpsc_sender(sender));
     let result = poll_until_recv(&mut lio, &receiver);
     result.expect(&format!("Op {} failed", i));
   }

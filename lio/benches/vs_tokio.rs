@@ -45,7 +45,7 @@ use std::time::Duration;
 use criterion::{
   BenchmarkGroup, BenchmarkId, Criterion, Throughput, measurement::WallTime,
 };
-use lio::{Handle, Lio, api};
+use lio::{Handle, HandleOsExt, Lio, LioOsExt, api};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 
@@ -670,39 +670,18 @@ fn main() {
 // Platform glue: hand a std handle to a Resource, and a positioned read.
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
-fn owned_fd<T: Into<std::os::fd::OwnedFd>>(handle: T) -> Handle {
-  Handle::from(handle.into())
-}
-
-#[cfg(unix)]
 fn udp_resource(socket: UdpSocket) -> Handle {
-  owned_fd(socket)
+  Handle::from_std_udp_socket(socket)
 }
-#[cfg(unix)]
 fn tcp_resource(stream: TcpStream) -> Handle {
-  owned_fd(stream)
+  Handle::from_std_tcp_stream(stream)
 }
-#[cfg(unix)]
 fn file_resource(file: File) -> Handle {
-  owned_fd(file)
+  Handle::from_std_file(file)
 }
 #[cfg(unix)]
 fn read_at(file: &File, buf: &mut [u8]) -> std::io::Result<usize> {
   std::os::unix::fs::FileExt::read_at(file, buf, 0)
-}
-
-#[cfg(windows)]
-fn udp_resource(socket: UdpSocket) -> Handle {
-  Handle::from(std::os::windows::io::OwnedSocket::from(socket))
-}
-#[cfg(windows)]
-fn tcp_resource(stream: TcpStream) -> Handle {
-  Handle::from(std::os::windows::io::OwnedSocket::from(stream))
-}
-#[cfg(windows)]
-fn file_resource(file: File) -> Handle {
-  Handle::from(std::os::windows::io::OwnedHandle::from(file))
 }
 #[cfg(windows)]
 fn read_at(file: &File, buf: &mut [u8]) -> std::io::Result<usize> {

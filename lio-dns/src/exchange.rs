@@ -5,7 +5,7 @@ use std::{io, mem, net::SocketAddr, time::Duration};
 
 use hickory_proto::op::{Edns, Message, MessageType, Query, ResponseCode};
 use lio::{
-  BufResult, ErrorKind, Handle, Io,
+  BufResult, ErrorKind, ErrorStdExt, Handle, Io,
   api::{self, SockDomain, SockProto, SockType, ops},
   chain::{Chain, chain},
   model::{Cx, OpModel, Parked, Step, Timed},
@@ -120,7 +120,8 @@ impl Exchange {
     let bytes = self.bytes.clone();
     let timeout = self.timeout;
     let deadline = cx.now().saturating_add(timeout);
-    let (socket, chain) = chain().with_handle(
+    let (socket, chain) = chain().with_handle_in(
+      cx.alloc(),
       api::socket(domain(server), SockType::DGRAM, SockProto::UDP),
       |sock, c| {
         let chain = c
@@ -187,7 +188,8 @@ impl Exchange {
     framed.extend_from_slice(&len.to_be_bytes());
     framed.extend_from_slice(&self.bytes);
     let server = self.server;
-    let (socket, chain) = chain().with_handle(
+    let (socket, chain) = chain().with_handle_in(
+      cx.alloc(),
       api::socket(domain(server), SockType::STREAM, SockProto::TCP),
       |sock, c| {
         let chain = c
@@ -226,7 +228,7 @@ impl Exchange {
         if let Err(err) =
           sock_res.map(|_| ()).and(conn_res).and(send_res.map(|_| ()))
         {
-          return Advance::Done(Err(Error::Io(err.into())), next_cx);
+          return Advance::Done(Err(Error::Io(err.into_io_error())), next_cx);
         }
         match recv_res {
           Ok(len) => {
@@ -288,7 +290,7 @@ impl Exchange {
   ) -> Advance<'a> {
     let (sock_res, conn_res, (send_res, mut rest), (recv_res, buf)) = out;
     if let Err(err) = sock_res.map(|_| ()).and(conn_res) {
-      return Advance::Done(Err(Error::Io(err.into())), cx);
+      return Advance::Done(Err(Error::Io(err.into_io_error())), cx);
     }
     match send_res {
       Ok(0) => {
@@ -302,7 +304,7 @@ impl Exchange {
       Ok(_) => {
         self.handle_tcp_recv(socket, recv_res, buf, Vec::new(), timer, cx)
       }
-      Err(err) => Advance::Done(Err(Error::Io(err.into())), cx),
+      Err(err) => Advance::Done(Err(Error::Io(err.into_io_error())), cx),
     }
   }
 
@@ -366,7 +368,9 @@ impl Exchange {
         );
       }
       Ok(len) => len,
-      Err(err) => return Advance::Done(Err(Error::Io(err.into())), cx),
+      Err(err) => {
+        return Advance::Done(Err(Error::Io(err.into_io_error())), cx);
+      }
     };
     let chunk = buf.get(..len).unwrap_or(&buf);
     let data = if got.is_empty() {
@@ -463,14 +467,14 @@ fn handle_tcp_send<'a>(
       let recv = Some(api::recv(&socket, Vec::with_capacity(TCP_RECV), None));
       Advance::Next(State::TcpRecv { socket, recv, got: Vec::new(), timer }, cx)
     }
-    Err(err) => Advance::Done(Err(Error::Io(err.into())), cx),
+    Err(err) => Advance::Done(Err(Error::Io(err.into_io_error())), cx),
   }
 }
 
 fn map_timer_result(res: lio::Result<()>) -> Error {
   match res {
     Ok(()) => Error::Timeout,
-    Err(err) => Error::Io(err.into()),
+    Err(err) => Error::Io(err.into_io_error()),
   }
 }
 
@@ -478,7 +482,7 @@ fn map_recv_error(err: lio::Error) -> Error {
   if err.kind() == ErrorKind::TimedOut {
     Error::Timeout
   } else {
-    Error::Io(err.into())
+    Error::Io(err.into_io_error())
   }
 }
 

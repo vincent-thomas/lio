@@ -1,6 +1,6 @@
 use super::common::{self, poll_until_recv};
-use lio::Lio;
 use lio::api::bind;
+use lio::{Lio, LioOsExt, mpsc_sender};
 use std::{net::SocketAddr, sync::mpsc};
 
 #[test]
@@ -13,7 +13,9 @@ fn test_bind_ipv4_any_port() {
   // Bind to 0.0.0.0:0 (any available port)
   let addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
 
-  bind(&sock, addr).with_lio(&mut lio).send_with(sender_bind.clone());
+  bind(&sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender_bind.clone()));
 
   poll_until_recv(&mut lio, &receiver_bind).expect("Failed to bind socket");
 
@@ -33,7 +35,9 @@ fn test_bind_ipv4_specific_port() {
   // Bind to a high port number
   let addr: SocketAddr = "127.0.0.1:19999".parse().unwrap();
 
-  bind(&sock, addr).with_lio(&mut lio).send_with(sender_bind.clone());
+  bind(&sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender_bind.clone()));
 
   poll_until_recv(&mut lio, &receiver_bind)
     .expect("Failed to bind to specific port");
@@ -52,7 +56,9 @@ fn test_bind_ipv6() {
   // Bind to IPv6 any address
   let addr: SocketAddr = "[::]:0".parse().unwrap();
 
-  bind(&sock, addr).with_lio(&mut lio).send_with(sender_bind.clone());
+  bind(&sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender_bind.clone()));
 
   poll_until_recv(&mut lio, &receiver_bind)
     .expect("Failed to bind IPv6 socket");
@@ -70,7 +76,9 @@ fn test_bind_udp() {
 
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-  bind(&sock, addr).with_lio(&mut lio).send_with(sender_bind.clone());
+  bind(&sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender_bind.clone()));
 
   poll_until_recv(&mut lio, &receiver_bind).expect("Failed to bind UDP socket");
 
@@ -91,14 +99,18 @@ fn test_bind_already_bound() {
 
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-  bind(&sock1, addr).with_lio(&mut lio).send_with(sender_bind.clone());
+  bind(&sock1, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender_bind.clone()));
 
   poll_until_recv(&mut lio, &receiver_bind)
     .expect("Failed to bind first socket");
 
   // Put socket in listening state to actually claim the port
   let (sender_listen, receiver_listen) = mpsc::channel();
-  lio::api::listen(&sock1, 1).with_lio(&mut lio).send_with(sender_listen);
+  lio::api::listen(&sock1, 1)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender_listen));
   poll_until_recv(&mut lio, &receiver_listen).expect("Failed to listen");
 
   // Try to bind another socket to the same address
@@ -106,7 +118,9 @@ fn test_bind_already_bound() {
   let addr2 = common::get_bound_addr(&sock1);
 
   let (sender_bind2, receiver_bind2) = mpsc::channel();
-  bind(&sock2, addr2).with_lio(&mut lio).send_with(sender_bind2.clone());
+  bind(&sock2, addr2)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender_bind2.clone()));
 
   let result = poll_until_recv(&mut lio, &receiver_bind2);
 
@@ -123,13 +137,15 @@ fn test_bind_double_bind() {
 
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-  bind(&sock, addr).with_lio(&mut lio).send_with(sender_bind.clone());
+  bind(&sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender_bind.clone()));
 
   poll_until_recv(&mut lio, &receiver_bind).expect("First bind should succeed");
 
   // Try to bind the same socket again
   let (sender_bind2, receiver_bind2) = mpsc::channel();
-  bind(&sock, addr).with_lio(&mut lio).send_with(sender_bind2);
+  bind(&sock, addr).with_lio(&mut lio).send_with(mpsc_sender(sender_bind2));
 
   let result = poll_until_recv(&mut lio, &receiver_bind2);
 
@@ -149,7 +165,9 @@ fn test_bind_with_reuseaddr() {
 
   let addr: SocketAddr = "127.0.0.1:18888".parse().unwrap();
 
-  bind(&sock1, addr).with_lio(&mut lio).send_with(sender_bind.clone());
+  bind(&sock1, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender_bind.clone()));
 
   poll_until_recv(&mut lio, &receiver_bind)
     .expect("Failed to bind first socket");
@@ -163,7 +181,9 @@ fn test_bind_with_reuseaddr() {
   common::set_reuse_addr(&sock2);
 
   let (sender_bind2, receiver_bind2) = mpsc::channel();
-  bind(&sock2, addr).with_lio(&mut lio).send_with(sender_bind2.clone());
+  bind(&sock2, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender_bind2.clone()));
 
   poll_until_recv(&mut lio, &receiver_bind2).expect(
     "Should be able to bind with SO_REUSEADDR after closing previous socket",
@@ -179,7 +199,9 @@ fn test_bind_localhost() {
 
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-  bind(&sock, addr).with_lio(&mut lio).send_with(sender_bind.clone());
+  bind(&sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender_bind.clone()));
 
   poll_until_recv(&mut lio, &receiver_bind)
     .expect("Failed to bind to localhost");
@@ -200,7 +222,9 @@ fn test_bind_concurrent() {
   // Set SO_REUSEADDR and bind each socket
   for sock in socks.iter() {
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    bind(sock, addr).with_lio(&mut lio).send_with(sender_bind.clone());
+    bind(sock, addr)
+      .with_lio(&mut lio)
+      .send_with(mpsc_sender(sender_bind.clone()));
   }
 
   for _ in 0..10 {

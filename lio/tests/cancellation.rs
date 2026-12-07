@@ -14,7 +14,10 @@ use lio::backend::Checked;
 use lio::backend::testing::{POISON, ScriptedBackend};
 use lio::buf::IoBytes;
 use lio::model::{Cx, Items, Next, OpStream};
-use lio::{Error, ErrorKind, Handle, Io, IoStream, Lio, api, ready_in_stream};
+use lio::{
+  Error, ErrorKind, Handle, Io, IoStdExt, IoStream, IoStreamGlobalExt, Lio,
+  LioOsExt, api, ready_in_stream,
+};
 
 /// A write buffer that reports being dropped. A write owns its buffer, so
 /// the buffer lives exactly as long as the operation's memory does.
@@ -45,7 +48,7 @@ impl Drop for Tracked {
 
 #[test]
 fn dropped_future_keeps_its_op_alive_until_completion() {
-  let backend = ScriptedBackend::new();
+  let backend = ScriptedBackend::new_in(lio::alloc::global());
   let lio = Lio::new_with_backend(Checked::new(backend.clone()), 1).unwrap();
   let dropped = Arc::new(AtomicBool::new(false));
 
@@ -91,7 +94,7 @@ fn drop_driver_with_op_in_flight(backend: &ScriptedBackend) -> Arc<AtomicBool> {
 
 #[test]
 fn dropping_the_driver_frees_ops_the_backend_stopped() {
-  let backend = ScriptedBackend::new();
+  let backend = ScriptedBackend::new_in(lio::alloc::global());
   let dropped = drop_driver_with_op_in_flight(&backend);
   assert!(dropped.load(Ordering::SeqCst), "the store releases the op");
 }
@@ -99,7 +102,7 @@ fn dropping_the_driver_frees_ops_the_backend_stopped() {
 #[test]
 #[cfg_attr(miri, ignore = "leaks on purpose, which Miri's leak check reports")]
 fn dropping_the_driver_leaks_ops_the_backend_could_not_stop() {
-  let backend = ScriptedBackend::new();
+  let backend = ScriptedBackend::new_in(lio::alloc::global());
   backend.set_stuck(true);
   let dropped = drop_driver_with_op_in_flight(&backend);
   assert!(
@@ -133,7 +136,7 @@ fn receiver_outliving_its_driver_never_completes() {
 
 #[test]
 fn dropped_sleep_is_removed_at_once() {
-  let backend = ScriptedBackend::new();
+  let backend = ScriptedBackend::new_in(lio::alloc::global());
   let lio = Lio::new_with_backend(Checked::new(backend.clone()), 1).unwrap();
 
   let mut future =
@@ -181,7 +184,7 @@ impl Wake for DropOnWake {
 
 #[test]
 fn stream_dropped_by_its_wake_up_is_not_resubmitted() {
-  let backend = ScriptedBackend::new();
+  let backend = ScriptedBackend::new_in(lio::alloc::global());
   let lio = Lio::new_with_backend(Checked::new(backend.clone()), 1).unwrap();
 
   let holder = Arc::new(DropOnWake(RefCell::new(None)));
@@ -208,7 +211,7 @@ fn stream_dropped_by_its_wake_up_is_not_resubmitted() {
 fn stream_on_the_global_lio_cancels_on_the_driver_it_ran_on() {
   let first = Lio::new(1).unwrap();
   let guard = lio::install_global(first.clone());
-  let mut stream = api::interval(Duration::from_secs(3600)).start();
+  let mut stream = api::interval(Duration::from_secs(3600)).on_global().start();
   let mut next = Box::pin(stream.next());
   let mut cx = Context::from_waker(Waker::noop());
   assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -230,7 +233,7 @@ fn stream_on_the_global_lio_cancels_on_the_driver_it_ran_on() {
 
 #[test]
 fn read_buffer_receives_the_backends_bytes() {
-  let backend = ScriptedBackend::new();
+  let backend = ScriptedBackend::new_in(lio::alloc::global());
   let lio = Lio::new_with_backend(Checked::new(backend.clone()), 1).unwrap();
   let stdin = Handle::stdin();
 
@@ -251,7 +254,7 @@ fn read_buffer_receives_the_backends_bytes() {
 
 #[test]
 fn dropped_read_keeps_its_buffer_until_the_backend_writes_it() {
-  let backend = ScriptedBackend::new();
+  let backend = ScriptedBackend::new_in(lio::alloc::global());
   let lio = Lio::new_with_backend(Checked::new(backend.clone()), 1).unwrap();
   let stdin = Handle::stdin();
 

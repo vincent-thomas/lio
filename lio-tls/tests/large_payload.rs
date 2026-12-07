@@ -6,12 +6,14 @@ use std::{
   thread,
 };
 
-use lio::{Lio, install_global, net::TcpStream};
+use lio::{
+  ErrorStdExt, IoGlobalExt, Lio, LioOsExt, install_global, net::TcpStream,
+};
 use lio_tls::TlsConnector;
 
 #[test]
 fn large_payload_round_trip_spans_many_tls_records() -> io::Result<()> {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (server_cfg, client_cfg) = common::configs();
   let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
@@ -34,17 +36,23 @@ fn large_payload_round_trip_spans_many_tls_records() -> io::Result<()> {
   });
 
   common::block_on(&lio, async {
-    let tcp = TcpStream::connect(addr).await?;
-    let tls = TlsConnector::new(client_cfg).connect("localhost", tcp).await?;
+    let tcp = TcpStream::connect(addr)
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)?;
+    let tls = TlsConnector::new(client_cfg)
+      .connect("localhost", tcp)
+      .on_global()
+      .await?;
 
     // One send takes all of it, past what rustls buffers at once.
-    let (result, payload, mut tls) = tls.send(payload).await;
+    let (result, payload, mut tls) = tls.send(payload).on_global().await;
     assert_eq!(result?, payload.len());
 
     let mut got = Vec::with_capacity(payload.len());
     let mut buf = vec![0; 8192];
     while got.len() < payload.len() {
-      let (result, back, back_tls) = tls.recv(buf).await;
+      let (result, back, back_tls) = tls.recv(buf).on_global().await;
       let n = result?;
       assert!(n > 0);
       got.extend_from_slice(&back[..n]);

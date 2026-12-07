@@ -5,16 +5,8 @@
 mod common;
 
 use common::poll_recv;
-use lio::{Lio, fs};
-use std::{
-  ffi::CString,
-  os::unix::{ffi::OsStrExt, fs::symlink},
-  path::{Path, PathBuf},
-};
-
-fn path_to_cstring(path: &Path) -> CString {
-  CString::new(path.as_os_str().as_bytes()).expect("path cstring")
-}
+use lio::{IoStdExt, Lio, LioOsExt, fs, path};
+use std::{os::unix::fs::symlink, path::PathBuf};
 
 fn temp_path(name: &str) -> PathBuf {
   std::env::temp_dir().join(format!(
@@ -34,7 +26,7 @@ fn fs_remove_dir_removes_empty_directory() {
   let dir = temp_path("fs_remove_dir");
   std::fs::create_dir(&dir).unwrap();
 
-  let mut remove = fs::remove_dir(path_to_cstring(&dir)).with_lio(&lio).send();
+  let mut remove = fs::remove_dir(path(&dir)).with_lio(&lio).send();
   poll_recv(&mut lio, &mut remove).expect("remove_dir");
 
   assert!(!dir.exists());
@@ -50,8 +42,7 @@ fn fs_remove_dir_all_removes_nested_directories() {
   std::fs::write(dir.join("nested").join("deeper").join("leaf.txt"), b"leaf")
     .unwrap();
 
-  let mut remove =
-    fs::remove_dir_all(path_to_cstring(&dir)).with_lio(&lio).send();
+  let mut remove = fs::remove_dir_all(path(&dir)).with_lio(&lio).send();
   poll_recv(&mut lio, &mut remove).expect("remove_dir_all");
 
   assert!(!dir.exists());
@@ -67,8 +58,7 @@ fn fs_remove_dir_all_does_not_follow_directory_symlinks() {
   std::fs::write(target.join("target.txt"), b"target").unwrap();
   symlink(&target, dir.join("linked-dir")).unwrap();
 
-  let mut remove =
-    fs::remove_dir_all(path_to_cstring(&dir)).with_lio(&lio).send();
+  let mut remove = fs::remove_dir_all(path(&dir)).with_lio(&lio).send();
   poll_recv(&mut lio, &mut remove).expect("remove_dir_all symlink");
 
   assert!(!dir.exists());
@@ -96,8 +86,7 @@ fn fs_remove_dir_all_removes_more_files_than_it_removes_at_once() {
     symlink(dir.join("file-0"), dir.join(sub).join("link")).unwrap();
   }
 
-  let mut remove =
-    fs::remove_dir_all(path_to_cstring(&dir)).with_lio(&lio).send();
+  let mut remove = fs::remove_dir_all(path(&dir)).with_lio(&lio).send();
   poll_recv(&mut lio, &mut remove).expect("remove_dir_all wide");
 
   assert!(!dir.exists());
@@ -115,8 +104,7 @@ fn fs_remove_dir_all_fits_a_driver_smaller_than_one_batch() {
     std::fs::write(dir.join("nested").join(format!("file-{i}")), b"x").unwrap();
   }
 
-  let mut remove =
-    fs::remove_dir_all(path_to_cstring(&dir)).with_lio(&lio).send();
+  let mut remove = fs::remove_dir_all(path(&dir)).with_lio(&lio).send();
   poll_recv(&mut lio, &mut remove).expect("remove_dir_all small driver");
 
   assert!(!dir.exists());

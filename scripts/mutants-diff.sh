@@ -11,7 +11,9 @@ if [[ -z "${base}" ]]; then
   exit 1
 fi
 
-git diff "origin/${base}...HEAD" > pr.diff
+diff_file="$(mktemp)"
+trap 'rm -f "${diff_file}"' EXIT
+git diff --find-copies-harder -M30% -C30% "origin/${base}...HEAD" > "${diff_file}"
 
 # A mutant is almost always caught within a few cases. The nightly search
 # task runs the large searches. Debug info only slows each mutant rebuild.
@@ -29,4 +31,4 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   ulimit -v 8388608
 fi
 
-cargo mutants --in-diff pr.diff --no-shuffle --jobs 2
+cargo mutants -p lio-core -p lio --in-diff "${diff_file}" --no-shuffle --jobs 2

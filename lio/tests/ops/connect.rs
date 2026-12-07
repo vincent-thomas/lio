@@ -1,5 +1,5 @@
 use super::common::{self, as_tcp_stream, poll_until_recv};
-use lio::{Handle, Lio, api};
+use lio::{Handle, Lio, LioOsExt, api, mpsc_sender};
 use std::net::TcpListener;
 use std::sync::mpsc;
 
@@ -38,7 +38,9 @@ fn basic() {
   let client_sock = tcp_socket_v4();
 
   let (sender, receiver) = mpsc::channel();
-  api::connect(&client_sock, addr).with_lio(&mut lio).send_with(sender);
+  api::connect(&client_sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender));
   poll_until_recv(&mut lio, &receiver).expect("Failed to connect");
 
   let (_accepted, _) =
@@ -56,7 +58,9 @@ fn ipv6() {
   let client_sock = tcp_socket_v6();
 
   let (sender, receiver) = mpsc::channel();
-  api::connect(&client_sock, addr).with_lio(&mut lio).send_with(sender);
+  api::connect(&client_sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender));
   poll_until_recv(&mut lio, &receiver).expect("Failed to connect IPv6");
 
   let (_accepted, _) = listener.accept().expect("Failed to accept IPv6 client");
@@ -71,7 +75,9 @@ fn to_nonexistent() {
   let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
 
   let (sender, receiver) = mpsc::channel();
-  api::connect(&client_sock, addr).with_lio(&mut lio).send_with(sender);
+  api::connect(&client_sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender));
   let result = poll_until_recv(&mut lio, &receiver);
   assert!(result.is_err(), "Connect to non-listening port should fail");
 }
@@ -85,7 +91,9 @@ fn multiple_clients() {
   for _ in 0..5 {
     let client_sock = tcp_socket_v4();
     let (sender, receiver) = mpsc::channel();
-    api::connect(&client_sock, addr).with_lio(&mut lio).send_with(sender);
+    api::connect(&client_sock, addr)
+      .with_lio(&mut lio)
+      .send_with(mpsc_sender(sender));
     poll_until_recv(&mut lio, &receiver).expect("Failed to connect");
     clients.push(client_sock);
   }
@@ -104,14 +112,18 @@ fn already_connected() {
   let client_sock = tcp_socket_v4();
 
   let (sender, receiver) = mpsc::channel();
-  api::connect(&client_sock, addr).with_lio(&mut lio).send_with(sender);
+  api::connect(&client_sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender));
   poll_until_recv(&mut lio, &receiver).expect("First connect should succeed");
 
   let (_accepted, _) =
     listener.accept().expect("Failed to accept connected client");
 
   let (sender2, receiver2) = mpsc::channel();
-  api::connect(&client_sock, addr).with_lio(&mut lio).send_with(sender2);
+  api::connect(&client_sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender2));
   let result = poll_until_recv(&mut lio, &receiver2);
   assert!(result.is_err(), "Second connect should fail: err {result:#?}");
 }
@@ -127,7 +139,7 @@ fn concurrent() {
     let client_sock = tcp_socket_v4();
     api::connect(&client_sock, addr)
       .with_lio(&mut lio)
-      .send_with(sender.clone());
+      .send_with(mpsc_sender(sender.clone()));
     clients.push(client_sock);
   }
 
@@ -149,7 +161,9 @@ fn localhost() {
   let client_sock = tcp_socket_v4();
 
   let (sender, receiver) = mpsc::channel();
-  api::connect(&client_sock, addr).with_lio(&mut lio).send_with(sender);
+  api::connect(&client_sock, addr)
+    .with_lio(&mut lio)
+    .send_with(mpsc_sender(sender));
   poll_until_recv(&mut lio, &receiver).expect("Failed to connect to localhost");
 
   let (_accepted, _) =

@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use lio::Lio;
+use lio::{IoStdExt, Lio, LioOsExt};
 
 /// A connected pair: `(std end, lio end)`.
 fn tcp_pair() -> (TcpStream, lio::Handle) {

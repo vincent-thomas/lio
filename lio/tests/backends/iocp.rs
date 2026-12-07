@@ -5,10 +5,10 @@ lio_test::test_io_backend!(lio, Iocp::new());
 #[test]
 fn notify_wakes_a_blocked_wait() {
   let mut backend = lio::backend::Checked::new(Iocp::new());
-  backend.init(64, lio::alloc::AllocHandle::global()).unwrap();
+  backend.init(64, lio::alloc::global()).unwrap();
   backend.inner().notify().unwrap();
 
-  let mut completed = Vec::new_in(lio::alloc::AllocHandle::global());
+  let mut completed = Vec::new_in(lio::alloc::global());
   backend
     .wait(
       Some(Duration::from_secs(5)),
@@ -20,19 +20,20 @@ fn notify_wakes_a_blocked_wait() {
 
 #[test]
 fn drop_cancels_a_blocked_pipe_read() {
+  use lio::HandleOsExt;
   use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
 
   let (reader, _writer) = std::io::pipe().unwrap();
   // SAFETY: the pipe hands its handle to `Handle` once.
-  let reader = lio::Handle::from(unsafe {
+  let reader = lio::Handle::from_owned_handle(unsafe {
     OwnedHandle::from_raw_handle(reader.into_raw_handle())
   });
   let mut buf = [0_u8; 4];
   let mut bufs = [lio::buf::BufSliceMut::from_slice(&mut buf)];
 
   let mut backend = Iocp::new();
-  backend.init(8, lio::alloc::AllocHandle::global()).unwrap();
-  let mut done = Vec::new_in(lio::alloc::AllocHandle::global());
+  backend.init(8, lio::alloc::global()).unwrap();
+  let mut done = Vec::new_in(lio::alloc::global());
   backend
     .submit(
       &[lio::backend::Submission::new(

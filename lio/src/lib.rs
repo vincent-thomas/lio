@@ -16,38 +16,46 @@
 extern crate alloc as alloc_crate;
 extern crate self as lio;
 
-#[macro_use]
-mod macros;
-
 pub mod alloc;
-pub mod api;
 pub mod backend;
-pub mod buf;
 pub mod chain;
 mod driver;
 mod error;
 #[cfg(feature = "unstable_ffi")]
 pub mod ffi;
-#[cfg(feature = "high")]
-pub mod fs;
 mod handle;
-pub mod io;
-pub mod model;
-#[cfg(feature = "high")]
-pub mod net;
-pub(crate) mod slab;
-pub mod sync;
-pub mod time;
+mod handle_os;
+mod io_ext;
+mod path;
 
-pub use buf::{BufResult, IoBuf, IoBufMut};
-pub use driver::{Full, Lio, LioConfig};
+pub use lio_core::{api, buf, io, model, sync, time};
+#[cfg(feature = "high")]
+pub use lio_core::{fs, net};
+
+pub use driver::LioOsExt;
 #[cfg(feature = "std")]
-pub use driver::{GlobalLioGuard, install_global, uninstall_global};
-pub use error::{Error, ErrorKind, Reason, Result};
-pub use handle::{
-  AsDirHandle, AsHandle, DirHandle, FromHandle, Handle, IntoHandle,
-  SharedHandle,
+pub use driver::{
+  GlobalLioGuard, IoGlobalExt, IoStreamGlobalExt, install_global,
+  uninstall_global,
 };
-pub use model::io::{Io, IoStream, LocalReceiver, Sender, Task};
 #[cfg(feature = "std")]
-pub use model::io::{Receiver, StreamReceiver};
+pub use error::{ErrorKindStdExt, ErrorStdExt};
+#[cfg(feature = "std")]
+pub use handle::{HandleSharedExt, SharedHandle};
+#[cfg(all(
+  feature = "backend_impls",
+  any(unix, windows, target_os = "wasi")
+))]
+pub use handle_os::HandleOsExt;
+#[cfg(feature = "std")]
+pub use io_ext::{
+  IoStdExt, IoStreamStdExt, MpscSender, Receiver, StreamReceiver, mpsc_sender,
+};
+pub use lio_core::{
+  AsDirHandle, AsHandle, BufResult, DirHandle, Error, ErrorKind, FromHandle,
+  Full, Handle, IntoHandle, Io, IoBuf, IoBufMut, IoStream, Lio, LioConfig,
+  LocalReceiver, Reason, Result, SendHandle, Sender, Task, join, op_states,
+  ready, ready_in_stream, ready_next, select, try_ok, try_ready,
+};
+#[cfg(feature = "std")]
+pub use path::{CPathStdExt, OsPath, UnixAddrStdExt, path};

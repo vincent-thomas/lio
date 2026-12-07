@@ -24,6 +24,7 @@ high = ["std"]
 backend_impls = ["std", "dep:libc", "dep:lio-uring", "dep:lio-wasi", "dep:windows-sys"]
 
 [dependencies]
+lio-core = { path = "../lio-core", version = "0.4.1" }
 libc = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

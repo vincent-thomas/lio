@@ -2,14 +2,11 @@ use std::mem;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use crate::backend::impls::errno::from_os_code;
-#[cfg(all(unix, feature = "high"))]
-use crate::backend::impls::errno::last_os_error;
 use crate::backend::sys::{
   NetAddr, SockDomain, SockProto, SockType, is_supported_socket,
 };
 use crate::error::Result;
-#[cfg(feature = "high")]
-use crate::handle::Handle;
+use crate::handle::OpTarget;
 
 pub(crate) use sys::{SockLen, Storage};
 
@@ -314,48 +311,70 @@ fn socket_addr_v6(addr: &sys::SockaddrIn6) -> SocketAddrV6 {
   )
 }
 
-#[cfg(feature = "high")]
-pub(crate) fn socket_name(socket: &Handle, peer: bool) -> Result<SocketAddr> {
+pub(crate) fn exec_sock_name(
+  target: OpTarget,
+  peer: bool,
+  out: *mut Option<NetAddr>,
+) -> isize {
+  match query_sock_name(target, peer) {
+    Ok(addr) => {
+      // SAFETY: `out` points to the caller's pinned `Option<NetAddr>` until CQE.
+      unsafe { out.write(Some(addr)) };
+      0
+    }
+    Err(code) => -(code as isize),
+  }
+}
+
+fn query_sock_name(
+  target: OpTarget,
+  peer: bool,
+) -> core::result::Result<NetAddr, i32> {
   let mut storage = zeroed_storage();
   let mut len = mem::size_of::<Storage>() as SockLen;
   let addr = (&mut storage as *mut Storage).cast();
 
   #[cfg(unix)]
-  let rc = {
-    let fd = socket.try_as_raw_fd()?;
+  {
+    let Ok(fd) = crate::backend::impls::native::target_fd(target) else {
+      return Err(libc::ENOTSUP);
+    };
     // SAFETY: `storage` and `len` are valid output storage for `getsockname`/`getpeername`.
-    unsafe {
+    let rc = unsafe {
       if peer {
         libc::getpeername(fd, addr, &mut len)
       } else {
         libc::getsockname(fd, addr, &mut len)
       }
+    };
+    if rc != 0 {
+      return Err(crate::backend::impls::syscall::last_os_error_code());
     }
-  };
+  }
   #[cfg(windows)]
-  let rc = {
+  {
+    use windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
     use windows_sys::Win32::Networking::WinSock as ws;
-    let s = socket.try_as_raw_handle()? as ws::SOCKET;
+    let Ok(h) = crate::backend::impls::native::target_handle(target) else {
+      return Err(ERROR_NOT_SUPPORTED as i32);
+    };
+    let s = h as ws::SOCKET;
     // SAFETY: `storage` and `len` are valid output storage for `getsockname`/`getpeername`.
-    unsafe {
+    let rc = unsafe {
       if peer {
         ws::getpeername(s, addr, &mut len)
       } else {
         ws::getsockname(s, addr, &mut len)
       }
+    };
+    if rc != 0 {
+      // SAFETY: reads the calling thread's last Winsock error.
+      return Err(unsafe { ws::WSAGetLastError() });
     }
-  };
-
-  if rc != 0 {
-    #[cfg(windows)]
-    // SAFETY: reads the calling thread's last Winsock error.
-    return Err(from_os_code(unsafe {
-      windows_sys::Win32::Networking::WinSock::WSAGetLastError()
-    }));
-    #[cfg(unix)]
-    return Err(last_os_error());
   }
-  SocketAddr::try_from(net_addr_from_storage(&storage, len)?)
+
+  net_addr_from_storage(&storage, len)
+    .map_err(|e| e.raw_os_error().unwrap_or(sys::EAFNOSUPPORT))
 }
 
 #[cfg(test)]

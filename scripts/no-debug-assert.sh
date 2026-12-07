@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-if ! hits=$(git grep -nE 'debug_assert(_eq|_ne)?!' -- '*.rs'); then
+if ! hits=$(git grep --untracked -nE 'debug_assert(_eq|_ne)?!' -- '*.rs'); then
   exit 0
 fi
 

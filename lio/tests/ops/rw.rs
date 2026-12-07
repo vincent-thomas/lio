@@ -1,15 +1,17 @@
 use super::common;
 
+#[cfg(unix)]
+use lio::HandleOsExt;
 use lio::{
-  DirHandle, ErrorKind, Handle, Lio, Reason, api,
+  DirHandle, ErrorKind, Handle, IoStdExt, Lio, LioOsExt, Reason,
+  api::{self, CPath},
   backend::{Checked, OpMask, testing::ScriptedBackend},
 };
 use proptest::{prelude::*, test_runner::TestRunner};
-use std::ffi::CString;
 
 fn open_file(
   lio: &mut Lio,
-  path: CString,
+  path: CPath,
   flags: lio::api::OpenFlags,
   mode: u32,
 ) -> lio::Result<Handle> {
@@ -20,7 +22,7 @@ fn open_file(
   common::poll_local(lio, &receiver)
 }
 
-fn open_rw_file(lio: &mut Lio, path: CString) -> Handle {
+fn open_rw_file(lio: &mut Lio, path: CPath) -> Handle {
   open_file(
     lio,
     path,
@@ -33,11 +35,11 @@ fn open_rw_file(lio: &mut Lio, path: CString) -> Handle {
   .unwrap()
 }
 
-fn open_ro_file(lio: &mut Lio, path: CString) -> Handle {
+fn open_ro_file(lio: &mut Lio, path: CPath) -> Handle {
   open_file(lio, path, lio::api::OpenFlags::READ, 0).unwrap()
 }
 
-fn unlink_file(lio: &mut Lio, path: CString) {
+fn unlink_file(lio: &mut Lio, path: CPath) {
   let mut receiver =
     api::unlinkat(&DirHandle::cwd(), path, api::UnlinkKind::File)
       .with_lio(lio)
@@ -255,7 +257,7 @@ fn read_write_at_offset_past_4_gib() {
 #[test]
 fn offset_past_i64_max_is_invalid_input() {
   for offset in [i64::MAX as u64 + 1, u64::MAX] {
-    let backend = ScriptedBackend::new();
+    let backend = ScriptedBackend::new_in(lio::alloc::global());
     let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
     let file = Handle::stdin();
 
@@ -282,7 +284,7 @@ fn offset_past_i64_max_is_invalid_input() {
 
 #[test]
 fn offset_at_i64_max_is_submitted() {
-  let backend = ScriptedBackend::new();
+  let backend = ScriptedBackend::new_in(lio::alloc::global());
   let lio = Lio::new_with_backend(Checked::new(backend.clone()), 4).unwrap();
   let file = Handle::stdin();
 
@@ -534,7 +536,7 @@ fn pipe_read_leaves_the_driver_free(mut lio: Lio) {
   // SAFETY: `pipe` just created both, and nothing else owns them.
   let (reader, writer) =
     unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-  let reader = Handle::from(reader);
+  let reader = Handle::from_owned_fd(reader);
   let start = Instant::now();
   // The pipe gets its byte only after a while: a read that held the
   // driver up would keep the nop waiting until then.

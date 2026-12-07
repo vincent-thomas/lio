@@ -706,7 +706,8 @@ impl IoUring {
       | SysOp::ReadDir { .. }
       | SysOp::GetCwd { .. }
       | SysOp::SetTimes { .. }
-      | SysOp::Spawn { .. } => true,
+      | SysOp::Spawn { .. }
+      | SysOp::SockName { .. } => true,
       SysOp::Ftruncate { fd: OpTarget::Os(_), .. } => !self.ftruncate_supported,
       SysOp::Socket { .. } if sub.target_slot.is_none() => {
         !self.socket_supported
@@ -758,6 +759,14 @@ impl IoUring {
       SysOp::Spawn { program, args, env } => {
         (unix_ops::spawn(program, args, *env), false)
       }
+      SysOp::SockName { fd, peer, out } => (
+        crate::backend::impls::sockaddr::exec_sock_name(
+          *fd,
+          *peer,
+          out.as_mut_ptr(),
+        ),
+        false,
+      ),
       other => Self::run_fallback_op(other),
     }
   }

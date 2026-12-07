@@ -776,6 +776,7 @@ dependencies = [
  "cbindgen",
  "criterion",
  "libc",
+ "lio-core",
  "lio-test",
  "lio-uring",
  "lio-wasi",
@@ -783,6 +784,13 @@ dependencies = [
  "proptest",
  "tokio",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "lio-core"
+version = "0.4.1"
+dependencies = [
+ "proptest",
 ]
 
 [[package]]

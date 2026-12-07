@@ -16,7 +16,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   ulimit -v 8388608
 fi
 
-args=(--no-shuffle --jobs 2)
+args=(-p lio-core -p lio --no-shuffle --jobs 2)
 if [[ -n "${SHARD:-}" ]]; then
   args+=(--shard "${SHARD}")
 fi

@@ -2,7 +2,9 @@ mod common;
 
 use std::{io, net::TcpListener, thread};
 
-use lio::{Lio, install_global, net::TcpStream};
+use lio::{
+  ErrorStdExt, IoGlobalExt, Lio, LioOsExt, install_global, net::TcpStream,
+};
 use lio_tls::TlsConnector;
 
 fn spawn_accepting_rustls_server(
@@ -22,15 +24,18 @@ fn spawn_accepting_rustls_server(
 
 #[test]
 fn client_rejects_untrusted_server_certificate() -> io::Result<()> {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (server_cfg, _) = common::configs();
   let client_cfg = common::client_config_without_trusting_server_cert();
   let (addr, server) = spawn_accepting_rustls_server(server_cfg)?;
 
   let err = match common::block_on(&lio, async {
-    let tcp = TcpStream::connect(addr).await?;
-    TlsConnector::new(client_cfg).connect("localhost", tcp).await
+    let tcp = TcpStream::connect(addr)
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)?;
+    TlsConnector::new(client_cfg).connect("localhost", tcp).on_global().await
   }) {
     Ok(_) => panic!("TLS connection unexpectedly succeeded"),
     Err(err) => err,
@@ -42,14 +47,20 @@ fn client_rejects_untrusted_server_certificate() -> io::Result<()> {
 
 #[test]
 fn client_rejects_certificate_for_wrong_dns_name() -> io::Result<()> {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (server_cfg, client_cfg) = common::configs();
   let (addr, server) = spawn_accepting_rustls_server(server_cfg)?;
 
   let err = match common::block_on(&lio, async {
-    let tcp = TcpStream::connect(addr).await?;
-    TlsConnector::new(client_cfg).connect("not-localhost.example", tcp).await
+    let tcp = TcpStream::connect(addr)
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)?;
+    TlsConnector::new(client_cfg)
+      .connect("not-localhost.example", tcp)
+      .on_global()
+      .await
   }) {
     Ok(_) => panic!("TLS connection unexpectedly succeeded"),
     Err(err) => err,
@@ -61,7 +72,7 @@ fn client_rejects_certificate_for_wrong_dns_name() -> io::Result<()> {
 
 #[test]
 fn client_rejects_syntactically_invalid_dns_name() -> io::Result<()> {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (_, client_cfg) = common::configs();
 
@@ -73,8 +84,11 @@ fn client_rejects_syntactically_invalid_dns_name() -> io::Result<()> {
   });
 
   let err = match common::block_on(&lio, async {
-    let tcp = TcpStream::connect(addr).await?;
-    TlsConnector::new(client_cfg).connect("", tcp).await
+    let tcp = TcpStream::connect(addr)
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)?;
+    TlsConnector::new(client_cfg).connect("", tcp).on_global().await
   }) {
     Ok(_) => panic!("TLS connection unexpectedly succeeded"),
     Err(err) => err,

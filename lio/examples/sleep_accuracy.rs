@@ -3,7 +3,7 @@
 //! Usage:
 //! - `cargo run --release --example sleep_accuracy -- 1.0`
 
-use lio::{Lio, Receiver, api};
+use lio::{ErrorStdExt, IoStdExt, Lio, LioOsExt, Receiver, api};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -26,12 +26,12 @@ fn main() -> io::Result<()> {
   }
 
   let requested = Duration::from_secs_f64(seconds);
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
 
   let start = Instant::now();
   let result = run(&lio, api::sleep(requested).with_lio(&lio).send());
   let elapsed = start.elapsed();
-  result?;
+  result.map_err(ErrorStdExt::into_io_error)?;
 
   let drift = elapsed.abs_diff(requested);
   let signed_drift_ms =

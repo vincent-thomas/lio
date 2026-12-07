@@ -12,6 +12,7 @@ use std::task::{Context, Poll};
 use std::time::Duration as StdDuration;
 
 use crate::local::{IoHandle, Local};
+use lio::HandleOsExt;
 use lio::api;
 use lio::api::ops::Accept;
 use rustix::net::sockopt;
@@ -181,7 +182,7 @@ fn socket(
   let flags = rustix::fs::fcntl_getfl(&socket).map_err(errno)?;
   rustix::fs::fcntl_setfl(&socket, flags | rustix::fs::OFlags::NONBLOCK)
     .map_err(errno)?;
-  Ok(Local::new(lio::Handle::from(socket)))
+  Ok(Local::new(lio::Handle::from_owned_fd(socket)))
 }
 
 fn name(resource: &IoHandle, peer: bool) -> Result<IpSocketAddress, ErrorCode> {

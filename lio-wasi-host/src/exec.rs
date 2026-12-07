@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use std::cell::RefCell;
 
-use lio::Lio;
+use lio::{ErrorStdExt, Lio};
 
 thread_local! {
   /// The driver [`block_on`] is running on this thread.
@@ -84,11 +84,11 @@ pub fn block_on<F: Future>(lio: &Lio, future: F) -> io::Result<F::Output> {
     if woken.0.load(Ordering::Acquire) {
       // The future wants another poll: take in what is there, and submit
       // what it started, without waiting.
-      lio.try_run()?;
+      lio.try_run().map_err(ErrorStdExt::into_io_error)?;
     } else {
       // Nothing more to do until something completes. One kernel entry
       // submits everything started since the last and waits.
-      lio.run()?;
+      lio.run().map_err(ErrorStdExt::into_io_error)?;
     }
   }
 }
@@ -96,6 +96,7 @@ pub fn block_on<F: Future>(lio: &Lio, future: F) -> io::Result<F::Output> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use lio::LioOsExt;
   use std::future::{poll_fn, ready};
   use std::panic::{AssertUnwindSafe, catch_unwind};
   use std::time::{Duration, Instant};

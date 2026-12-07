@@ -6,7 +6,7 @@
 mod common;
 
 use common::{poll_local, poll_recv};
-use lio::{ErrorKind, Lio, fs};
+use lio::{ErrorKind, IoStdExt, Lio, LioOsExt, fs, path};
 
 const BAD: &str = "lio\0nul";
 
@@ -36,15 +36,15 @@ fn metadata_rejects_a_nul_path() {
 #[test]
 fn read_link_rejects_a_nul_path() {
   let mut lio = Lio::new(8).unwrap();
-  let mut recv = fs::read_link(BAD).with_lio(&lio).send();
-  assert_invalid_input(poll_recv(&mut lio, &mut recv));
+  let recv = fs::read_link(BAD).with_lio(&lio).send_local();
+  assert_invalid_input(poll_local(&mut lio, &recv));
 }
 
 #[test]
 fn read_to_string_rejects_a_nul_path() {
   let mut lio = Lio::new(8).unwrap();
-  let mut recv = fs::read_to_string(BAD).with_lio(&lio).send();
-  assert_invalid_input(poll_recv(&mut lio, &mut recv));
+  let recv = fs::read_to_string(path(BAD)).with_lio(&lio).send_local();
+  assert_invalid_input(poll_local(&mut lio, &recv));
 }
 
 #[test]

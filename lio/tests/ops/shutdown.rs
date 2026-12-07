@@ -1,6 +1,6 @@
 use super::common::{self, poll_local, poll_recv};
 use lio::api::ShutdownHow;
-use lio::{Lio, api};
+use lio::{IoStdExt, Lio, LioOsExt, api};
 use std::net::SocketAddr;
 
 #[test]

@@ -2,9 +2,12 @@ use super::common;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use lio::{DirHandle, Handle, Lio, Receiver, api};
+use lio::{
+  DirHandle, Handle, IoStdExt, Lio, LioOsExt, Receiver, api, api::CPath,
+  mpsc_sender,
+};
 
-fn open_rw_file(lio: &mut Lio, path: std::ffi::CString) -> Handle {
+fn open_rw_file(lio: &mut Lio, path: CPath) -> Handle {
   let receiver = api::openat(
     &DirHandle::cwd(),
     path,
@@ -35,7 +38,7 @@ fn write_all_at(lio: &mut Lio, fd: &Handle, bytes: &[u8], offset: u64) {
   }
 }
 
-fn unlink_file(lio: &mut Lio, path: std::ffi::CString) {
+fn unlink_file(lio: &mut Lio, path: CPath) {
   let mut receiver =
     api::unlinkat(&DirHandle::cwd(), path, api::UnlinkKind::File)
       .with_lio(lio)
@@ -217,7 +220,9 @@ fn concurrent_same_duration() {
 
   // Start 5 timeouts with the same duration
   for _ in 0..5 {
-    api::sleep(timeout_duration).with_lio(&mut lio).send_with(sender.clone());
+    api::sleep(timeout_duration)
+      .with_lio(&mut lio)
+      .send_with(mpsc_sender(sender.clone()));
   }
 
   let start = Instant::now();
@@ -269,7 +274,7 @@ fn interleaved_with_io() {
   for _ in 0..3 {
     api::read_at(&file, vec![0u8; 1], 0)
       .with_lio(&mut lio)
-      .send_with(io_sender.clone());
+      .send_with(mpsc_sender(io_sender.clone()));
   }
 
   // Collect I/O results
@@ -346,7 +351,9 @@ fn many_concurrent() {
   // Start 50 timeouts with varying durations
   for i in 0..50 {
     let duration = Duration::from_millis(50 + (i % 10) * 10);
-    api::sleep(duration).with_lio(&mut lio).send_with(sender.clone());
+    api::sleep(duration)
+      .with_lio(&mut lio)
+      .send_with(mpsc_sender(sender.clone()));
   }
 
   let start = Instant::now();

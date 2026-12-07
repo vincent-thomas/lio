@@ -30,7 +30,7 @@ macro_rules! test_io_backend {
     };
 
     use __lio_test_lio::{
-      ErrorKind, Handle,
+      ErrorKind, Handle, HandleOsExt,
       alloc::AllocHandle,
       api::{
         FileMode, FileStat, FileTime, FileTimeUpdate, LinkKind, NetAddr,
@@ -76,12 +76,12 @@ macro_rules! test_io_backend {
       fn new(inner: B) -> Self {
         Self {
           checked: Checked::new(inner),
-          ready: Vec::new_in(AllocHandle::global()),
+          ready: Vec::new_in(__lio_test_lio::alloc::global()),
         }
       }
 
       fn init(&mut self, cap: usize) -> __lio_test_lio::Result<()> {
-        self.checked.init(cap, AllocHandle::global())
+        self.checked.init(cap, __lio_test_lio::alloc::global())
       }
 
       fn push(&mut self, id: u64, op: SysOp<'_>) {
@@ -108,6 +108,14 @@ macro_rules! test_io_backend {
         let out = self.ready.iter().copied().map(DoneOp).collect();
         self.ready.clear();
         out
+      }
+    }
+
+    impl<B: IoBackend> Drop for Harness<B> {
+      fn drop(&mut self) {
+        if std::thread::panicking() {
+          self.checked.poison();
+        }
       }
     }
 
@@ -306,12 +314,12 @@ macro_rules! test_io_backend {
     fn own_raw(raw: isize) -> Handle {
       #[cfg(unix)]
       // SAFETY: the backend hands out a fresh descriptor the test now owns.
-      return Handle::from(unsafe {
+      return Handle::from_owned_fd(unsafe {
         std::os::fd::OwnedFd::from_raw_fd(raw as RawFd)
       });
       #[cfg(windows)]
       // SAFETY: the backend hands out a fresh handle the test now owns.
-      return Handle::from(unsafe {
+      return Handle::from_owned_handle(unsafe {
         std::os::windows::io::OwnedHandle::from_raw_handle(raw as RawHandle)
       });
     }
@@ -420,7 +428,11 @@ macro_rules! test_io_backend {
 
     fn socket_pair_handles() -> (Handle, Handle) {
       let (read_h, peer) = socket_pair();
-      (read_h, Handle::from(peer))
+      #[cfg(unix)]
+      let peer_h = Handle::from_owned_fd(peer);
+      #[cfg(windows)]
+      let peer_h = Handle::from_owned_socket(peer);
+      (read_h, peer_h)
     }
 
     #[cfg(unix)]
@@ -2442,7 +2454,8 @@ macro_rules! test_io_backend {
         fs::create_dir(dir.join("nested")).unwrap();
 
         let dir_fd = open_dir(&dir);
-        let mut buf = ReadDirBuf::with_capacity(4096, 32);
+        let mut buf =
+          ReadDirBuf::with_capacity_in(4096, 32, __lio_test_lio::alloc::global());
 
         backend.push(
           35,
@@ -3261,6 +3274,64 @@ macro_rules! test_io_backend {
 
         let completed = wait_for_single_completion(&mut backend);
         assert_exact_result(&completed, 29, 4);
+      }
+
+      #[test]
+      fn sock_name_reports_local_and_peer_addresses_and_rejects_bad_fd() {
+        let mut backend = new_backend();
+        backend.init(64).unwrap();
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let expected_local = std_listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(expected_local).unwrap();
+        let expected_client = client.local_addr().unwrap();
+        let (accepted, _) = std_listener.accept().unwrap();
+
+        #[cfg(unix)]
+        let server_h = Handle::from_std_tcp_stream(accepted);
+        #[cfg(windows)]
+        let server_h = Handle::from_std_tcp_stream(accepted);
+
+        let mut local_out: Option<NetAddr> = None;
+        backend.push(
+          31,
+          SysOp::SockName {
+            fd: server_h.target(),
+            peer: false,
+            out: (&mut local_out).into(),
+          },
+        );
+        let completed = wait_for_single_completion(&mut backend);
+        assert_exact_result(&completed, 31, 0);
+        assert_eq!(local_out, Some(NetAddr::from(expected_local)));
+
+        let mut peer_out: Option<NetAddr> = None;
+        backend.push(
+          32,
+          SysOp::SockName {
+            fd: server_h.target(),
+            peer: true,
+            out: (&mut peer_out).into(),
+          },
+        );
+        let completed = wait_for_single_completion(&mut backend);
+        assert_exact_result(&completed, 32, 0);
+        assert_eq!(peer_out, Some(NetAddr::from(expected_client)));
+
+        let invalid = invalid_fd_handle();
+        let mut bad_out: Option<NetAddr> = None;
+        backend.push(
+          33,
+          SysOp::SockName {
+            fd: invalid.target(),
+            peer: false,
+            out: (&mut bad_out).into(),
+          },
+        );
+        let completed = wait_for_single_completion(&mut backend);
+        assert_exact_result(&completed, 33, expect::BADF_SOCKET);
+        assert!(bad_out.is_none());
+        drop(client);
       }
     }
   };

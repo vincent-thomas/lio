@@ -29,6 +29,8 @@ jobs:
           fetch-depth: 0
 
       - uses: ./.github/actions/mise
+        with:
+          disable_tools: wasmtime,cargo-binstall,cargo:cargo-mutants,cargo:cargo-deny,conda:gxx
 
       - name: Cache cargo registry
         uses: actions/cache@v6

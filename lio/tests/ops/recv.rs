@@ -2,8 +2,7 @@
 
 use super::common;
 use super::common::{poll_recv, poll_until_recv, setup_tcp_pair};
-use lio::Lio;
-use lio::api;
+use lio::{IoStdExt, Lio, LioOsExt, api, mpsc_sender};
 use std::io::Write;
 use std::sync::mpsc;
 
@@ -45,7 +44,7 @@ fn large_data() {
     let (sender_recv, receiver_recv) = mpsc::channel();
     api::recv(&accepted_fd, vec![0u8; 8192], None)
       .with_lio(&mut lio)
-      .send_with(sender_recv);
+      .send_with(mpsc_sender(sender_recv));
 
     let (bytes_received, received_buf) =
       poll_until_recv(&mut lio, &receiver_recv);
@@ -74,7 +73,7 @@ fn multiple() {
     let (sender_recv, receiver_recv) = mpsc::channel();
     api::recv(&accepted_fd, vec![0u8; 64], None)
       .with_lio(&mut lio)
-      .send_with(sender_recv);
+      .send_with(mpsc_sender(sender_recv));
 
     let (bytes_received, received_buf) =
       poll_until_recv(&mut lio, &receiver_recv);
@@ -97,7 +96,7 @@ fn with_flags() {
   let (sender_recv, receiver_recv) = mpsc::channel();
   api::recv(&accepted_fd, vec![0u8; 64], None)
     .with_lio(&mut lio)
-    .send_with(sender_recv);
+    .send_with(mpsc_sender(sender_recv));
 
   let (bytes_received, received_buf) =
     poll_until_recv(&mut lio, &receiver_recv);
@@ -118,7 +117,7 @@ fn on_closed_conn() {
   let (sender_recv, receiver_recv) = mpsc::channel();
   api::recv(&accepted_fd, vec![0u8; 64], None)
     .with_lio(&mut lio)
-    .send_with(sender_recv);
+    .send_with(mpsc_sender(sender_recv));
 
   let (bytes_received, _) = poll_until_recv(&mut lio, &receiver_recv);
   let bytes_received = bytes_received.expect("recv should succeed with 0");
@@ -138,7 +137,7 @@ fn partial_buffer() {
   let (sender_recv, receiver_recv) = mpsc::channel();
   api::recv(&accepted_fd, vec![0u8; 10], None)
     .with_lio(&mut lio)
-    .send_with(sender_recv);
+    .send_with(mpsc_sender(sender_recv));
 
   let (bytes_received, received_buf) =
     poll_until_recv(&mut lio, &receiver_recv);
@@ -169,7 +168,7 @@ fn concurrent_pairs() {
     let (sender_recv, receiver_recv) = mpsc::channel();
     api::recv(&pair.accepted_fd, vec![0u8; 64], None)
       .with_lio(&mut lio)
-      .send_with(sender_recv);
+      .send_with(mpsc_sender(sender_recv));
     receivers.push(receiver_recv);
   }
 

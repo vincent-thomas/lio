@@ -6,12 +6,14 @@ use std::{
   thread,
 };
 
-use lio::{Lio, install_global, net::TcpStream};
+use lio::{
+  ErrorStdExt, IoGlobalExt, Lio, LioOsExt, install_global, net::TcpStream,
+};
 use lio_tls::TlsConnector;
 
 #[test]
 fn handshake_fails_if_peer_closes_tcp_before_tls_handshake() -> io::Result<()> {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (_, client_cfg) = common::configs();
 
@@ -30,8 +32,11 @@ fn handshake_fails_if_peer_closes_tcp_before_tls_handshake() -> io::Result<()> {
   });
 
   let err = match common::block_on(&lio, async {
-    let tcp = TcpStream::connect(addr).await?;
-    TlsConnector::new(client_cfg).connect("localhost", tcp).await
+    let tcp = TcpStream::connect(addr)
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)?;
+    TlsConnector::new(client_cfg).connect("localhost", tcp).on_global().await
   }) {
     Ok(_) => panic!("TLS connection unexpectedly succeeded"),
     Err(err) => err,
@@ -44,7 +49,7 @@ fn handshake_fails_if_peer_closes_tcp_before_tls_handshake() -> io::Result<()> {
 #[test]
 fn recv_reports_eof_when_peer_closes_without_application_data() -> io::Result<()>
 {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (server_cfg, client_cfg) = common::configs();
 
@@ -64,9 +69,15 @@ fn recv_reports_eof_when_peer_closes_without_application_data() -> io::Result<()
   });
 
   let (n, buf) = common::block_on(&lio, async {
-    let tcp = TcpStream::connect(addr).await?;
-    let tls = TlsConnector::new(client_cfg).connect("localhost", tcp).await?;
-    let (result, buf, _tls) = tls.recv(vec![0; 64]).await;
+    let tcp = TcpStream::connect(addr)
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)?;
+    let tls = TlsConnector::new(client_cfg)
+      .connect("localhost", tcp)
+      .on_global()
+      .await?;
+    let (result, buf, _tls) = tls.recv(vec![0; 64]).on_global().await;
     io::Result::Ok((result?, buf))
   })?;
 

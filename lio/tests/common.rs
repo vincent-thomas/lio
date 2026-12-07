@@ -8,7 +8,6 @@
 use std::{
   cell::RefCell,
   collections::VecDeque,
-  ffi::CString,
   fs::File,
   mem::ManuallyDrop,
   net::{SocketAddr, TcpListener, TcpStream},
@@ -18,7 +17,10 @@ use std::{
   time::Duration,
 };
 
-use lio::{DirHandle, Handle, Lio, LocalReceiver, Receiver, Sender};
+use lio::{
+  CPathStdExt, DirHandle, Handle, HandleOsExt, Lio, LocalReceiver, Receiver,
+  Sender, api::CPath,
+};
 
 #[derive(Clone)]
 pub struct LocalTx<T>(Rc<RefCell<VecDeque<T>>>);
@@ -50,7 +52,7 @@ pub fn poll_until_local_recv<T>(lio: &mut Lio, receiver: &LocalRx<T>) -> T {
 pub fn socket_resource(socket: impl std::os::fd::IntoRawFd) -> Handle {
   use std::os::fd::{FromRawFd, OwnedFd};
   // SAFETY: the socket hands its owned descriptor to `Handle` once.
-  Handle::from(unsafe { OwnedFd::from_raw_fd(socket.into_raw_fd()) })
+  Handle::from_owned_fd(unsafe { OwnedFd::from_raw_fd(socket.into_raw_fd()) })
 }
 
 #[cfg(windows)]
@@ -59,26 +61,13 @@ pub fn socket_resource(
 ) -> Handle {
   use std::os::windows::io::{FromRawHandle, OwnedHandle};
   // SAFETY: the socket hands its owned handle to `Handle` once.
-  Handle::from(unsafe {
+  Handle::from_owned_handle(unsafe {
     OwnedHandle::from_raw_handle(socket.into_raw_socket() as _)
   })
 }
 
 pub fn file_resource(file: File) -> Handle {
-  #[cfg(unix)]
-  {
-    use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-    // SAFETY: the file hands its owned descriptor to `Handle` once.
-    Handle::from(unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) })
-  }
-  #[cfg(windows)]
-  {
-    use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
-    // SAFETY: the file hands its owned handle to `Handle` once.
-    Handle::from(unsafe {
-      OwnedHandle::from_raw_handle(file.into_raw_handle())
-    })
-  }
+  Handle::from_std_file(file)
 }
 
 pub fn file_mode(octal: u32) -> lio::api::FileMode {
@@ -165,7 +154,7 @@ fn create_socket(family: Family, kind: SocketKind) -> Handle {
   let fd = unsafe { libc::socket(domain, ty, 0) };
   assert!(fd >= 0, "socket() failed: {}", std::io::Error::last_os_error());
   // SAFETY: `fd` is a fresh descriptor owned by the returned Handle.
-  Handle::from(unsafe { OwnedFd::from_raw_fd(fd) })
+  Handle::from_owned_fd(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 #[cfg(windows)]
@@ -200,7 +189,9 @@ fn create_socket(family: Family, kind: SocketKind) -> Handle {
     std::io::Error::last_os_error()
   );
   // SAFETY: `socket` is fresh and owned by the returned Handle.
-  Handle::from(unsafe { OwnedHandle::from_raw_handle(socket as _) })
+  Handle::from_owned_handle(unsafe {
+    OwnedHandle::from_raw_handle(socket as _)
+  })
 }
 
 pub fn unix_stream_socket() -> Handle {
@@ -320,14 +311,12 @@ pub fn temp_path(name: &str) -> PathBuf {
   std::env::temp_dir().join(format!("lio_test_{}_{}", name, std::process::id()))
 }
 
-/// Like [`temp_path`], as the `CString` the path-based APIs take.
-pub fn temp_cpath(name: &str) -> CString {
+pub fn temp_cpath(name: &str) -> CPath {
   path_to_cstring(&temp_path(name))
 }
 
-pub fn path_to_cstring(path: &std::path::Path) -> CString {
-  CString::new(path.to_str().expect("test paths are UTF-8"))
-    .expect("test paths have no NUL bytes")
+pub fn path_to_cstring(path: &std::path::Path) -> CPath {
+  CPath::from_path(path).expect("test paths have no NUL bytes")
 }
 
 pub struct TcpPair {
@@ -359,7 +348,7 @@ pub fn get_bound_addr(sock: &Handle) -> SocketAddr {
 
 /// RAII temporary file that cleans up on drop.
 pub struct TempFile {
-  pub path: CString,
+  pub path: CPath,
 }
 
 impl TempFile {

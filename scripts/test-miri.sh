@@ -38,8 +38,10 @@ export RUSTFLAGS=""
 miri_tc="${MIRI_TOOLCHAIN:-nightly}"
 
 list_tests() {
+  local pkg="$1"
+  shift
   local line listing
-  listing="$(cargo +"${miri_tc}" test -p lio "$@" -- --list)"
+  listing="$(cargo +"${miri_tc}" test -p "${pkg}" "$@" -- --list)"
   while IFS= read -r line; do
     case "$line" in
       *": test" | *": ignore")
@@ -50,18 +52,23 @@ list_tests() {
 }
 
 selected=()
-lib_list="$(list_tests --lib)"
-int_list="$(list_tests --test cancellation --test capacity --test model)"
+core_lib_list="$(list_tests lio-core --lib)"
+lio_lib_list="$(list_tests lio --lib)"
+lio_int_list="$(list_tests lio --test cancellation --test capacity --test model)"
 while IFS= read -r name; do
   [[ -n "$name" ]] || continue
-  if [[ "$name" =~ ^(alloc|api|backend::tests|buf|chain|driver|error|fs|handle|io|model|net|slab|sync|time):: ]]; then
-    selected+=("$name")
+  selected+=("lio-core:${name}")
+done <<< "$core_lib_list"
+while IFS= read -r name; do
+  [[ -n "$name" ]] || continue
+  if [[ "$name" =~ ^(alloc|backend::tests|chain|driver|error|handle|io_ext|path):: ]]; then
+    selected+=("lio:${name}")
   fi
-done <<< "$lib_list"
+done <<< "$lio_lib_list"
 while IFS= read -r name; do
   [[ -n "$name" ]] || continue
-  selected+=("$name")
-done <<< "$int_list"
+  selected+=("lio:${name}")
+done <<< "$lio_int_list"
 
 # A selector that matches nothing used to fail the nextest run. Exiting 0
 # here would turn a broken filter into a green Miri job.
@@ -96,7 +103,21 @@ if [[ -n "${SHARD:-}" ]]; then
   selected=("${shard[@]}")
 fi
 
+core_selected=()
+lio_selected=()
+for entry in "${selected[@]}"; do
+  case "${entry}" in
+    lio-core:*) core_selected+=("${entry#lio-core:}") ;;
+    lio:*) lio_selected+=("${entry#lio:}") ;;
+  esac
+done
+
 # Filters are substrings and are ORed. `--exact` keeps `test_remove` from
 # also running `test_remove_all`, including across the lib and integration
 # binaries that share this argument list.
-cargo +"${miri_tc}" miri test -p lio --lib --test cancellation --test capacity --test model -- --exact "${selected[@]}"
+if ((${#core_selected[@]} > 0)); then
+  cargo +"${miri_tc}" miri test -p lio-core --lib -- --exact "${core_selected[@]}"
+fi
+if ((${#lio_selected[@]} > 0)); then
+  cargo +"${miri_tc}" miri test -p lio --lib --test cancellation --test capacity --test model -- --exact "${lio_selected[@]}"
+fi

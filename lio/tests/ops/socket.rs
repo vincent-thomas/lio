@@ -2,7 +2,7 @@ use super::common::{
   SocketKind, as_tcp_stream, local_channel, poll_until_local_recv, raw_id,
   socket_kind,
 };
-use lio::{Handle, Lio, api};
+use lio::{Handle, Lio, LioOsExt, api};
 
 type SocketResult = lio::Result<Handle>;
 

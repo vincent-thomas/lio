@@ -3,13 +3,15 @@
 //! Usage:
 //! - `cargo run --example curl -- http://example.com/`
 
-use lio::{Handle, Lio, LocalReceiver, Receiver, api};
+use lio::{
+  ErrorStdExt, Handle, IoStdExt, Lio, LioOsExt, LocalReceiver, Receiver, api,
+};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 
 fn main() -> io::Result<()> {
   let args: Vec<String> = std::env::args().skip(1).collect();
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   if args.iter().any(|arg| arg == "--help" || arg == "-h") {
     print_help(&lio)?;
     return Ok(());
@@ -35,9 +37,11 @@ fn main() -> io::Result<()> {
     )
     .with_lio(&lio)
     .send_local(),
-  )?;
+  )
+  .map_err(ErrorStdExt::into_io_error)?;
 
-  run(&lio, api::connect(&socket, addr).with_lio(&lio).send())?;
+  run(&lio, api::connect(&socket, addr).with_lio(&lio).send())
+    .map_err(ErrorStdExt::into_io_error)?;
 
   let request_bytes = format!(
     "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: lio-example-curl\r\nAccept: */*\r\n\r\n",
@@ -52,7 +56,7 @@ fn main() -> io::Result<()> {
     let ((result, returned_buf), ()) =
       (run(&lio, api::recv(&socket, buf, None).with_lio(&lio).send()), ());
     buf = returned_buf;
-    let n = result?;
+    let n = result.map_err(ErrorStdExt::into_io_error)?;
     if n == 0 {
       break;
     }
@@ -276,7 +280,7 @@ fn write_all(lio: &Lio, fd: &Handle, buf: Vec<u8>) -> io::Result<()> {
       lio,
       api::send(fd, buf[written..].to_vec(), None).with_lio(lio).send(),
     );
-    let n = result?;
+    let n = result.map_err(ErrorStdExt::into_io_error)?;
     if n == 0 {
       return Err(io::Error::new(
         io::ErrorKind::WriteZero,
@@ -295,7 +299,7 @@ fn write_all_stdout(lio: &Lio, fd: &Handle, buf: Vec<u8>) -> io::Result<()> {
       run(lio, api::write(fd, buf[written..].to_vec()).with_lio(lio).send()),
       (),
     );
-    let n = result?;
+    let n = result.map_err(ErrorStdExt::into_io_error)?;
     if n == 0 {
       return Err(io::Error::new(
         io::ErrorKind::WriteZero,

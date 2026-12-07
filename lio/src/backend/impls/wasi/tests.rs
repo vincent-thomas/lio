@@ -7,10 +7,10 @@ use crate::buf::{BufSlice, BufSliceMut};
 #[test]
 fn nop_and_getcwd_complete_on_wasi_backend() {
   let mut io = Checked::new(Wasi::new());
-  io.init(16, AllocHandle::global()).unwrap();
+  io.init(16, crate::alloc::global()).unwrap();
 
   let mut cwd = vec![0u8; 512];
-  let mut out = alloc_crate::vec::Vec::new_in(AllocHandle::global());
+  let mut out = alloc_crate::vec::Vec::new_in(crate::alloc::global());
   io.submit(
     &[
       Submission::new(OpId(0), SysOp::Nop),
@@ -33,8 +33,8 @@ fn nop_and_getcwd_complete_on_wasi_backend() {
 #[test]
 fn file_open_write_read_roundtrip_on_wasi_backend() {
   let mut io = Checked::new(Wasi::new());
-  io.init(16, AllocHandle::global()).unwrap();
-  let mut out = alloc_crate::vec::Vec::new_in(AllocHandle::global());
+  io.init(16, crate::alloc::global()).unwrap();
+  let mut out = alloc_crate::vec::Vec::new_in(crate::alloc::global());
 
   io.submit(
     &[Submission::new(
@@ -61,7 +61,7 @@ fn file_open_write_read_roundtrip_on_wasi_backend() {
     Handle::from_raw_in(
       RawHandle(raw_fd as u64),
       io.raw_close(),
-      AllocHandle::global(),
+      crate::alloc::global(),
     )
   };
 

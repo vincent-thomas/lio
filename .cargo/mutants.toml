@@ -3,19 +3,26 @@
 # left out: their behavior depends on the platform they run on, and their
 # own tests run there.
 examine_globs = [
-  "lio/src/alloc/*.rs",
-  "lio/src/slab.rs",
-  "lio/src/error.rs",
-  "lio/src/buf.rs",
-  "lio/src/handle.rs",
-  "lio/src/backend/checked.rs",
-  "lio/src/backend/testing.rs",
-  "lio/src/driver/*.rs",
-  "lio/src/model/*.rs",
-  "lio/src/sync.rs",
+  "lio-core/src/alloc/*.rs",
+  "lio-core/src/slab.rs",
+  "lio-core/src/error.rs",
+  "lio-core/src/buf.rs",
+  "lio-core/src/handle.rs",
+  "lio-core/src/backend/checked.rs",
+  "lio-core/src/backend/testing.rs",
+  "lio-core/src/driver/*.rs",
+  "lio-core/src/model/*.rs",
+  "lio-core/src/sync.rs",
+  "lio-core/src/chain.rs",
+  "lio-core/src/time.rs",
+  "lio-core/src/time/clock.rs",
+  "lio/src/alloc.rs",
   "lio/src/chain.rs",
-  "lio/src/time.rs",
-  "lio/src/time/clock.rs",
+  "lio/src/driver.rs",
+  "lio/src/error.rs",
+  "lio/src/handle.rs",
+  "lio/src/io_ext.rs",
+  "lio/src/path.rs",
 ]
 exclude_re = [
   # TICK_MS is 1, so multiplying and dividing by it are the same.
@@ -41,8 +48,13 @@ exclude_re = [
 # scripted backend. The real-backend integration suites barely touch the
 # core and would make up most of every mutant's build and run. (Cargo args
 # reach both the build and the test step; test args only the test step.)
+test_package = ["lio"]
 additional_cargo_args = [
+  "-p", "lio-core",
+  "-p", "lio",
   "--lib",
+  "--test", "no_global_alloc",
+  "--test", "checked_unwind",
   "--test", "cancellation",
   "--test", "capacity",
   "--test", "model",

@@ -6,19 +6,19 @@
 #[path = "common.rs"]
 mod common;
 
-use common::{poll_recv, temp_path};
-use lio::{ErrorKind, Lio, fs};
+use common::{poll_local, temp_path};
+use lio::{ErrorKind, Lio, LioOsExt, fs, path};
 
 /// The room of the first read.
 const FIRST_READ: usize = 64 * 1024;
 
 fn read_back(name: &str, contents: &[u8]) -> lio::Result<String> {
   let mut lio = Lio::new(8).unwrap();
-  let path = temp_path(name);
-  std::fs::write(&path, contents).unwrap();
-  let mut recv = fs::read_to_string(&path).with_lio(&lio).send();
-  let result = poll_recv(&mut lio, &mut recv);
-  std::fs::remove_file(&path).unwrap();
+  let file_path = temp_path(name);
+  std::fs::write(&file_path, contents).unwrap();
+  let recv = fs::read_to_string(path(&file_path)).with_lio(&lio).send_local();
+  let result = poll_local(&mut lio, &recv).map(|s| s.as_str().to_owned());
+  std::fs::remove_file(&file_path).unwrap();
   result
 }
 
@@ -50,9 +50,9 @@ fn read_to_string_rejects_invalid_utf8() {
 #[test]
 fn read_to_string_reports_a_missing_file() {
   let mut lio = Lio::new(8).unwrap();
-  let path = temp_path("read_to_string_missing");
-  let mut recv = fs::read_to_string(&path).with_lio(&lio).send();
-  let err = poll_recv(&mut lio, &mut recv).unwrap_err();
+  let file_path = temp_path("read_to_string_missing");
+  let recv = fs::read_to_string(path(&file_path)).with_lio(&lio).send_local();
+  let err = poll_local(&mut lio, &recv).unwrap_err();
   assert_eq!(err.kind(), ErrorKind::NotFound, "{err}");
 }
 
@@ -91,11 +91,11 @@ fn read_fifo(mut lio: Lio, backend: &str) {
         .and_then(|mut fifo| fifo.write_all(expected.as_bytes()))
     })
   };
-  let mut recv = fs::read_to_string(&path).with_lio(&lio).send();
-  let read = poll_recv(&mut lio, &mut recv);
+  let recv = fs::read_to_string(lio::path(&path)).with_lio(&lio).send_local();
+  let read = poll_local(&mut lio, &recv);
   writer.join().unwrap().unwrap();
   std::fs::remove_file(&path).unwrap();
   let read = read.unwrap();
   assert_eq!(read.len(), expected.len());
-  assert!(read == expected, "the FIFO read back differently");
+  assert!(read.as_str() == expected, "the FIFO read back differently");
 }

@@ -40,6 +40,7 @@ use windows_sys::Win32::System::IO::{
   PostQueuedCompletionStatus,
 };
 
+use crate::ErrorStdExt;
 use crate::alloc::AllocHandle;
 use crate::backend::IoBackend;
 use crate::backend::impls::errno::{
@@ -607,6 +608,14 @@ impl Iocp {
         let rc = unsafe { ws::shutdown(h as ws::SOCKET, how) };
         (Some(if rc == 0 { 0 } else { last_wsa_error() }), false)
       }
+      SysOp::SockName { fd, peer, out } => (
+        Some(crate::backend::impls::sockaddr::exec_sock_name(
+          *fd,
+          *peer,
+          out.as_mut_ptr(),
+        )),
+        false,
+      ),
       other => self.submit_blocking(id, other),
     }
   }
@@ -1332,13 +1341,13 @@ impl Drop for Iocp {
 
 impl IoBackend for Iocp {
   fn init(&mut self, cap: usize, _alloc: AllocHandle) -> Result<()> {
-    ensure_wsa().map_err(Error::from)?;
+    ensure_wsa().map_err(Error::from_io_error)?;
     // SAFETY: creates a new completion port.
     let port = unsafe {
       CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 1)
     };
     if port.is_null() {
-      return Err(Error::from(io::Error::last_os_error()));
+      return Err(Error::from_io_error(io::Error::last_os_error()));
     }
     if let Some(mut pool) = self.pool.take() {
       pool.shutdown();
@@ -1408,13 +1417,14 @@ impl IoBackend for Iocp {
     let had_immediate = mem::replace(&mut self.immediate_ready, false);
     if had_immediate {
       if !self.in_flight.is_empty() || self.blocking_in_flight != 0 {
-        let _ = self.reap(0, Some(done)).map_err(Error::from)?;
+        let _ = self.reap(0, Some(done)).map_err(Error::from_io_error)?;
       }
       return Ok(());
     }
     let Some(timeout) = timeout else {
       if !self.in_flight.is_empty() || self.blocking_in_flight != 0 {
-        let _ = self.reap(u32::MAX, Some(done)).map_err(Error::from)?;
+        let _ =
+          self.reap(u32::MAX, Some(done)).map_err(Error::from_io_error)?;
       }
       return Ok(());
     };
@@ -1422,7 +1432,8 @@ impl IoBackend for Iocp {
     loop {
       let rem = deadline.saturating_duration_since(StdInstant::now());
       let ms = rem.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128 - 1);
-      if self.reap(ms as u32, Some(done)).map_err(Error::from)? || rem.is_zero()
+      if self.reap(ms as u32, Some(done)).map_err(Error::from_io_error)?
+        || rem.is_zero()
       {
         return Ok(());
       }
@@ -1611,13 +1622,9 @@ fn run_blocking_path(req: BlockingReq) -> isize {
     BlockingReq::ReadDir { dir, buf } => {
       // SAFETY: `buf` points to live operation-owned `ReadDirBuf` storage.
       let buf_mut = unsafe { &mut *buf };
-      match read_dir(
-        dir,
-        &mut buf_mut.raw,
-        &mut buf_mut.entries,
-        &mut buf_mut.opaque,
-        &mut buf_mut.opaque_drop,
-      ) {
+      // SAFETY: `read_dir` maintains the `opaque`/`opaque_drop` pairing.
+      let (opaque, opaque_drop, raw, entries) = unsafe { buf_mut.parts_mut() };
+      match read_dir(dir, raw, entries, opaque, opaque_drop) {
         Ok(res) => {
           buf_mut.result = res;
           res.entries as isize
@@ -2148,11 +2155,11 @@ mod tests {
   #[cfg_attr(miri, ignore = "needs a real backend")]
   fn refused_post_retries_and_reports_blocking_job() {
     let mut io = Checked::new(Iocp::new());
-    io.init(8, AllocHandle::global()).unwrap();
+    io.init(8, crate::alloc::global()).unwrap();
     io.inner().refuse_blocking_posts.store(1, Ordering::SeqCst);
 
     let mut cwd = vec![0u8; 4096];
-    let mut out = alloc_crate::vec::Vec::new_in(AllocHandle::global());
+    let mut out = alloc_crate::vec::Vec::new_in(crate::alloc::global());
     io.submit(
       &[Submission::new(
         OpId(1),

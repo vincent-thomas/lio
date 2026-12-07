@@ -6,7 +6,10 @@ use std::{
   thread,
 };
 
-use lio::{Lio, install_global, net::TcpStream as LioTcpStream};
+use lio::{
+  ErrorStdExt, IoGlobalExt, Lio, LioOsExt, install_global,
+  net::TcpStream as LioTcpStream,
+};
 use lio_tls::TlsConnector;
 
 struct OneByteIo(TcpStream);
@@ -31,7 +34,7 @@ impl Write for OneByteIo {
 #[test]
 fn client_handles_tls_bytes_arriving_one_tcp_byte_at_a_time() -> io::Result<()>
 {
-  let lio = Lio::new(64)?;
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
   let _guard = install_global(lio.clone());
   let (server_cfg, client_cfg) = common::configs();
 
@@ -53,11 +56,18 @@ fn client_handles_tls_bytes_arriving_one_tcp_byte_at_a_time() -> io::Result<()>
   });
 
   common::block_on(&lio, async {
-    let tcp = LioTcpStream::connect(addr).await?;
-    let tls = TlsConnector::new(client_cfg).connect("localhost", tcp).await?;
-    let (result, _, tls) = tls.send(common::CLIENT_PING.to_vec()).await;
+    let tcp = LioTcpStream::connect(addr)
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)?;
+    let tls = TlsConnector::new(client_cfg)
+      .connect("localhost", tcp)
+      .on_global()
+      .await?;
+    let (result, _, tls) =
+      tls.send(common::CLIENT_PING.to_vec()).on_global().await;
     result?;
-    let (result, buf, _tls) = tls.recv(vec![0; 64]).await;
+    let (result, buf, _tls) = tls.recv(vec![0; 64]).on_global().await;
     assert_eq!(&buf[..result?], common::SERVER_PONG);
     io::Result::Ok(())
   })?;

@@ -39,7 +39,7 @@ use crate::backend::sys::{
   is_supported_socket, is_valid_file_offset, is_valid_file_time,
 };
 use crate::error::{Error, Result};
-#[cfg(any(test, feature = "high"))]
+#[cfg(test)]
 use crate::handle::Handle;
 use crate::handle::{OpTarget, RawCloseFn, RawHandle};
 use crate::time::Instant;
@@ -416,9 +416,7 @@ impl Table {
   }
 }
 
-#[cfg(feature = "high")]
-pub(crate) fn socket_name(socket: &Handle, peer: bool) -> Result<SocketAddr> {
-  let raw = socket.try_as_raw_fd()?;
+fn exec_sock_name(raw: RawFd, peer: bool, out: *mut Option<NetAddr>) -> isize {
   let address = with_table(|table| match table.entry(raw)? {
     Entry::Tcp(tcp) if peer => {
       tcp.socket.get_remote_address().map_err(|e| socket_errno(&e))
@@ -433,9 +431,13 @@ pub(crate) fn socket_name(socket: &Handle, peer: bool) -> Result<SocketAddr> {
     Entry::File(_) => Err(libc::ENOTSOCK),
   });
   match address {
-    Ok(address) => Ok(from_wasi(address)),
-    Err(libc::EINVAL) if peer => Err(from_os_code(libc::ENOTCONN)),
-    Err(code) => Err(from_os_code(code)),
+    Ok(address) => {
+      // SAFETY: `out` points to the caller's pinned `Option<NetAddr>` until CQE.
+      unsafe { out.write(Some(NetAddr::from(from_wasi(address)))) };
+      0
+    }
+    Err(libc::EINVAL) if peer => fail(libc::ENOTCONN),
+    Err(code) => fail(code),
   }
 }
 
@@ -556,6 +558,11 @@ enum WasiOp {
     target: WasiTarget,
     accessed: FileTimeUpdate,
     modified: FileTimeUpdate,
+  },
+  SockName {
+    fd: RawFd,
+    peer: bool,
+    out: *mut Option<NetAddr>,
   },
   Unsupported,
 }
@@ -726,6 +733,10 @@ fn convert_fs_op_more(op: &SysOp<'_>) -> WasiOp {
         Err(()) => WasiOp::Unsupported,
       }
     }
+    SysOp::SockName { fd, peer, out } => match target_wasi_fd(*fd) {
+      Ok(fd) => WasiOp::SockName { fd, peer: *peer, out: out.as_mut_ptr() },
+      Err(()) => WasiOp::Unsupported,
+    },
     _ => WasiOp::Unsupported,
   }
 }
@@ -1536,6 +1547,9 @@ impl Wasi {
         connect_call(*fd, remote).map(Some)
       }
       WasiOp::Shutdown { fd, how } => Err(self.shutdown(*fd, *how)),
+      WasiOp::SockName { fd, peer, out } => {
+        Err(exec_sock_name(*fd, *peer, *out))
+      }
       WasiOp::GetCwd { ptr, len } => Err(write_cwd(*ptr, *len)),
       WasiOp::ReadDir { fd, .. } => {
         self.begin_read_dir(id, pending, *fd)?;

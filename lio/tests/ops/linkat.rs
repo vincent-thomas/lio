@@ -1,6 +1,6 @@
 use super::common;
 
-use lio::{DirHandle, Lio, api};
+use lio::{DirHandle, Lio, LioOsExt, api, mpsc_sender};
 use std::fs;
 use std::sync::mpsc;
 
@@ -26,7 +26,7 @@ fn test_linkat_hard_link_basic() {
     api::LinkKind::Hard,
   )
   .with_lio(&mut lio)
-  .send_with(sender);
+  .send_with(mpsc_sender(sender));
 
   poll_until_recv(&mut lio, &receiver).expect("hard link should succeed");
 
@@ -59,7 +59,7 @@ fn test_linkat_soft_link_basic() {
     api::LinkKind::Soft,
   )
   .with_lio(&mut lio)
-  .send_with(sender);
+  .send_with(mpsc_sender(sender));
 
   poll_until_recv(&mut lio, &receiver).expect("symbolic link should succeed");
 

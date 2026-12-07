@@ -2,8 +2,7 @@
 
 use super::common;
 use super::common::{poll_recv, poll_until_recv, setup_tcp_pair};
-use lio::Lio;
-use lio::api;
+use lio::{IoStdExt, Lio, LioOsExt, api, mpsc_sender};
 use std::io::Read;
 use std::sync::mpsc;
 
@@ -74,7 +73,7 @@ fn multiple() {
     let (sender_send, receiver_send) = mpsc::channel();
     api::send(&client_sock, data, None)
       .with_lio(&mut lio)
-      .send_with(sender_send);
+      .send_with(mpsc_sender(sender_send));
 
     let (bytes_sent, returned_buf) = poll_until_recv(&mut lio, &receiver_send);
     let bytes_sent = bytes_sent.expect("Failed to send");
@@ -98,7 +97,7 @@ fn with_flags() {
   let (sender_send, receiver_send) = mpsc::channel();
   api::send(&client_sock, data, Some(api::SendFlags::DONTROUTE))
     .with_lio(&mut lio)
-    .send_with(sender_send);
+    .send_with(mpsc_sender(sender_send));
 
   let (bytes_sent, returned_buf) = poll_until_recv(&mut lio, &receiver_send);
   let bytes_sent = bytes_sent.expect("Failed to send with flags");
@@ -126,7 +125,7 @@ fn concurrent_pairs() {
     let (sender_send, receiver_send) = mpsc::channel();
     api::send(&pair.client_sock, data, None)
       .with_lio(&mut lio)
-      .send_with(sender_send);
+      .send_with(mpsc_sender(sender_send));
     receivers.push(receiver_send);
   }
 
