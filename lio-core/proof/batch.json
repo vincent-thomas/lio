@@ -3,6 +3,8 @@
   "units": [
     { "id": "instant_as_nanos", "request": "instant_as_nanos/request.json" },
     { "id": "slab_key_slot", "request": "slab_key_slot/request.json" },
-    { "id": "slab_key_generation", "request": "slab_key_generation/request.json" }
+    { "id": "slab_key_generation", "request": "slab_key_generation/request.json" },
+    { "id": "pid_as_raw", "request": "pid_as_raw/request.json" },
+    { "id": "fixed_slot_as_raw", "request": "fixed_slot_as_raw/request.json" }
   ]
 }

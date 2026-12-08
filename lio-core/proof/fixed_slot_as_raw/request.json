@@ -46,7 +46,7 @@
   },
   "scope": {
     "kind": "selected_unit",
-    "roots": ["time::Instant::from_nanos"]
+    "roots": ["handle::FixedSlot::as_raw"]
   },
   "proof": {
     "source_root": ".",
