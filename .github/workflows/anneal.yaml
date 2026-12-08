@@ -57,5 +57,4 @@ jobs:
           cargo anneal verify \
             --batch lio-core/proof/batch.json \
             --batch-jobs 4 \
-            --format json \
             --allow-unmodeled-rust-feature allocator_api

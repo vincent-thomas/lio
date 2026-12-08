@@ -19,59 +19,78 @@ private theorem slot_correct (q : Query)
       | _ => False := by
   match q, hValid with
   | ⟨args, cm⟩, ⟨hCallerValid, hArgsMatch, hRefs, hDisj⟩ =>
-    match args, hArgsMatch with
-    | [.tuple [.scalar slot, .scalar gen]], hMatch =>
-      have hSlotWf : checkValV2 (.scalar slot) (.int .i32 false) = true := by
-        have h := hMatch
-        simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0, Bool.and_eq_true] at h
-        exact h.1
-      have hStep0 :
-          initStateV2 (entryProgForBody Captured.program 0)
-            ⟨[.tuple [.scalar slot, .scalar gen]], cm⟩ =
-            .ok (stateV2
-              (frameV2 0 0 0
-                [.immediate none, .immediate (some (.tuple [.scalar slot, .scalar gen]))])
-              cm (entryMemoryWithCaller cm)) := by
-        have hEntryEq :
-            entryMemoryForArgsV2 cm
-              ((Captured.body_0.locals.drop 1).take Captured.body_0.argumentCount)
-              [.tuple [.scalar slot, .scalar gen]] = entryMemoryWithCaller cm := rfl
-        rw [← hEntryEq]
-        exact initStateV2_ok_of (p := entryProgForBody Captured.program 0)
-          (q := ⟨[.tuple [.scalar slot, .scalar gen]], cm⟩) (body := Captured.body_0)
-          rfl rfl hCallerValid rfl rfl rfl rfl rfl rfl rfl rfl
-          hMatch hRefs hDisj
-      have hStep1 : evalStepV2 (entryProgForBody Captured.program 0)
-          (stateV2
-            (frameV2 0 0 0
-              [.immediate none, .immediate (some (.tuple [.scalar slot, .scalar gen]))])
-            cm (entryMemoryWithCaller cm)) =
-          .step (stateV2
-            (frameV2 0 0 1
-              [.immediate (some (.scalar slot)),
-               .immediate (some (.tuple [.scalar slot, .scalar gen]))])
-            cm (entryMemoryWithCaller cm)) := by
-        refine evalStepV2_assign_local rfl rfl rfl rfl rfl
-          (writePlaceDestV2_immediate_ok
-            (locals := [.immediate none, .immediate (some (.tuple [.scalar slot, .scalar gen]))])
-            hSlotWf rfl rfl)
-      have hStep2 : evalStepV2 (entryProgForBody Captured.program 0)
-          (stateV2
-            (frameV2 0 0 1
-              [.immediate (some (.scalar slot)),
-               .immediate (some (.tuple [.scalar slot, .scalar gen]))])
-            cm (entryMemoryWithCaller cm)) =
-          .done (.returned ⟨.scalar slot, cm⟩) := by
-        change StepResult.done
-          (TerminalOut.returned
-            ⟨.scalar slot,
-              extractReturnMemoryV2 cm (entryMemoryWithCaller cm) _⟩) = _
-        rw [extractReturnMemoryV2_entry_eq _ hCallerValid]
-      exact wellFormed_and_behaviorV2_of_runsV2 hStep0
-        (runsV2_step hStep1 (runsV2_done hStep2 rfl))
-    | _, hMatch =>
-      exfalso
-      simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] at hMatch
+    cases args with
+    | nil => simp [checkArgsMatchV2, Captured.body_0] at hArgsMatch
+    | cons a rest =>
+      cases rest with
+      | cons _ _ => simp [checkArgsMatchV2, Captured.body_0] at hArgsMatch
+      | nil =>
+        cases a with
+        | tuple fs =>
+          cases fs with
+          | nil => simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] at hArgsMatch
+          | cons f0 fs1 =>
+            cases fs1 with
+            | nil => simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] at hArgsMatch
+            | cons f1 fs2 =>
+              cases fs2 with
+              | cons _ _ => simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] at hArgsMatch
+              | nil =>
+                cases f0 with
+                | scalar slot =>
+                  cases f1 with
+                  | scalar gen =>
+                    have hSlotWf : checkValV2 (.scalar slot) (.int .i32 false) = true := by
+                      have h := hArgsMatch
+                      simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0, Bool.and_eq_true] at h
+                      exact h.1
+                    have hStep0 :
+                        initStateV2 (entryProgForBody Captured.program 0)
+                          ⟨[.tuple [.scalar slot, .scalar gen]], cm⟩ =
+                          .ok (stateV2
+                            (frameV2 0 0 0
+                              [.immediate none, .immediate (some (.tuple [.scalar slot, .scalar gen]))])
+                            cm (entryMemoryWithCaller cm)) := by
+                      have hEntryEq :
+                          entryMemoryForArgsV2 cm
+                            ((Captured.body_0.locals.drop 1).take Captured.body_0.argumentCount)
+                            [.tuple [.scalar slot, .scalar gen]] = entryMemoryWithCaller cm := rfl
+                      rw [← hEntryEq]
+                      exact initStateV2_ok_of (p := entryProgForBody Captured.program 0)
+                        (q := ⟨[.tuple [.scalar slot, .scalar gen]], cm⟩) (body := Captured.body_0)
+                        rfl rfl hCallerValid rfl rfl rfl rfl rfl rfl rfl rfl
+                        hArgsMatch hRefs hDisj
+                    have hStep1 : evalStepV2 (entryProgForBody Captured.program 0)
+                        (stateV2
+                          (frameV2 0 0 0
+                            [.immediate none, .immediate (some (.tuple [.scalar slot, .scalar gen]))])
+                          cm (entryMemoryWithCaller cm)) =
+                        .step (stateV2
+                          (frameV2 0 0 1
+                            [.immediate (some (.scalar slot)),
+                             .immediate (some (.tuple [.scalar slot, .scalar gen]))])
+                          cm (entryMemoryWithCaller cm)) := by
+                      refine evalStepV2_assign_local rfl rfl rfl rfl rfl
+                        (writePlaceDestV2_immediate_ok
+                          (locals := [.immediate none, .immediate (some (.tuple [.scalar slot, .scalar gen]))])
+                          hSlotWf rfl rfl)
+                    have hStep2 : evalStepV2 (entryProgForBody Captured.program 0)
+                        (stateV2
+                          (frameV2 0 0 1
+                            [.immediate (some (.scalar slot)),
+                             .immediate (some (.tuple [.scalar slot, .scalar gen]))])
+                          cm (entryMemoryWithCaller cm)) =
+                        .done (.returned ⟨.scalar slot, cm⟩) := by
+                      change StepResult.done
+                        (TerminalOut.returned
+                          ⟨.scalar slot,
+                            extractReturnMemoryV2 cm (entryMemoryWithCaller cm) _⟩) = _
+                      rw [extractReturnMemoryV2_entry_eq _ hCallerValid]
+                    exact wellFormed_and_behaviorV2_of_runsV2 hStep0
+                      (runsV2_step hStep1 (runsV2_done hStep2 rfl))
+                  | _ => simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] at hArgsMatch
+                | _ => simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] at hArgsMatch
+        | _ => simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] at hArgsMatch
 
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
