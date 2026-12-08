@@ -6,22 +6,33 @@ mod unix_ext {
   use lio_backends::raw::{from_raw_fd, os_raw_close, to_raw_fd};
   use lio_core::{AsHandle, Error, FromHandle, Handle, Result};
 
+  /// Platform-specific OS descriptor and `std` I/O conversions for `lio`
+  /// handles.
   pub trait HandleOsExt: AsHandle + FromHandle + Sized {
+    /// Returns the underlying raw file descriptor, or `Unsupported` if this
+    /// handle is backed by a fixed slot without a raw descriptor.
     fn try_as_raw_fd(&self) -> Result<RawFd>;
 
+    /// Takes ownership of a raw file descriptor.
+    ///
     /// # Safety
     ///
     /// `fd` must be an open, uniquely owned file descriptor.
     unsafe fn from_raw_fd(fd: RawFd) -> Self;
 
+    /// Converts an [`OwnedFd`] into this handle type.
     fn from_owned_fd(fd: OwnedFd) -> Self;
 
+    /// Converts a [`std::fs::File`] into this handle type.
     fn from_std_file(f: std::fs::File) -> Self;
 
+    /// Converts a [`std::net::TcpStream`] into this handle type.
     fn from_std_tcp_stream(s: std::net::TcpStream) -> Self;
 
+    /// Converts a [`std::net::TcpListener`] into this handle type.
     fn from_std_tcp_listener(s: std::net::TcpListener) -> Self;
 
+    /// Converts a [`std::net::UdpSocket`] into this handle type.
     fn from_std_udp_socket(s: std::net::UdpSocket) -> Self;
   }
 
@@ -102,29 +113,43 @@ mod windows_ext {
   };
   use lio_core::{AsHandle, Error, FromHandle, Handle, Result};
 
+  /// Platform-specific Windows handle, socket, and `std` I/O conversions for
+  /// `lio` handles.
   pub trait HandleOsExt: AsHandle + FromHandle + Sized {
+    /// Returns the underlying raw Windows handle, or `Unsupported` if this
+    /// handle is backed by a fixed slot without a raw handle.
     fn try_as_raw_handle(&self) -> Result<WinRawHandle>;
 
+    /// Takes ownership of a raw Windows handle.
+    ///
     /// # Safety
     ///
     /// `h` must be an open, uniquely owned Windows handle.
     unsafe fn from_raw_handle(h: WinRawHandle) -> Self;
 
+    /// Takes ownership of a raw Winsock socket.
+    ///
     /// # Safety
     ///
     /// `s` must be an open, uniquely owned Winsock socket.
     unsafe fn from_raw_socket(s: RawSocket) -> Self;
 
+    /// Converts an [`OwnedHandle`] into this handle type.
     fn from_owned_handle(h: OwnedHandle) -> Self;
 
+    /// Converts an [`OwnedSocket`] into this handle type.
     fn from_owned_socket(s: OwnedSocket) -> Self;
 
+    /// Converts a [`std::fs::File`] into this handle type.
     fn from_std_file(f: std::fs::File) -> Self;
 
+    /// Converts a [`std::net::TcpStream`] into this handle type.
     fn from_std_tcp_stream(s: std::net::TcpStream) -> Self;
 
+    /// Converts a [`std::net::TcpListener`] into this handle type.
     fn from_std_tcp_listener(s: std::net::TcpListener) -> Self;
 
+    /// Converts a [`std::net::UdpSocket`] into this handle type.
     fn from_std_udp_socket(s: std::net::UdpSocket) -> Self;
   }
 
