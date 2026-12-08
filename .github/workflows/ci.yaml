@@ -58,17 +58,27 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: ${{ matrix.os == 'ubuntu-latest' }}
+          fetch-depth: 0
+
+      - name: Check if OS-specific crates changed
+        id: os
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-backends lio-test lio-uring xtask Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml .github/workflows/ci.yaml | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: Swatinem/rust-cache@v2
+        if: github.event_name != 'pull_request' || steps.os.outputs.changed == 'true'
         with:
           key: os
 
       - name: os
+        if: github.event_name != 'pull_request' || steps.os.outputs.changed == 'true'
         run: cargo xtask os
-
-      - name: ffi
-        if: matrix.os != 'windows-latest'
-        run: cargo xtask ffi
 
   workspace:
     name: workspace
@@ -84,6 +94,9 @@ jobs:
 
       - name: workspace
         run: cargo xtask workspace
+
+      - name: ffi
+        run: cargo xtask ffi
 
   wasi:
     name: wasi

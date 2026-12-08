@@ -256,7 +256,6 @@ dependencies = [
  "libc",
  "lio-backends",
  "lio-core",
- "lio-test",
 ]
 
 [[package]]
@@ -265,6 +264,7 @@ version = "0.4.1"
 dependencies = [
  "libc",
  "lio-core",
+ "lio-test",
  "lio-uring",
  "lio-wasi",
  "windows-sys 0.61.2",

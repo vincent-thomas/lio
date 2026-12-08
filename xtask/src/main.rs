@@ -21,7 +21,10 @@ fn main() -> ExitCode {
       ensure_wasmtime().and_then(|()| run_script("scripts/test-wasi.sh", &rest))
     }
     "test" => run_test(),
-    "ci" => run_static().and_then(|()| run_core()).and_then(|()| run_os()),
+    "ci" => run_static()
+      .and_then(|()| run_core())
+      .and_then(|()| run_os())
+      .and_then(|()| run_lio()),
     "miri" => {
       ensure_miri().and_then(|()| run_script("scripts/test-miri.sh", &rest))
     }
@@ -79,8 +82,8 @@ fn run_core() -> Result<(), String> {
 
 fn run_os() -> Result<(), String> {
   let env = [("RUSTFLAGS", "-Dwarnings")];
-  let mut check_args = vec!["check", "-p", "lio-backends", "-p", "lio"];
-  let mut clippy_args = vec!["clippy", "-p", "lio-backends", "-p", "lio"];
+  let mut check_args = vec!["check", "-p", "lio-backends"];
+  let mut clippy_args = vec!["clippy", "-p", "lio-backends"];
   if cfg!(target_os = "linux") {
     check_args.extend(["-p", "lio-uring"]);
     clippy_args.extend(["-p", "lio-uring"]);
@@ -90,12 +93,24 @@ fn run_os() -> Result<(), String> {
 
   run("cargo", &check_args, &env)?;
   run("cargo", &clippy_args, &env)?;
-  run("cargo", &["test", "-p", "lio-backends", "-p", "lio", "--tests"], &env)?;
+  run("cargo", &["test", "-p", "lio-backends", "--all-targets"], &env)?;
+  run("cargo", &["test", "--doc", "-p", "lio-backends", "--all-features"], &env)
+}
+
+fn run_lio() -> Result<(), String> {
+  let env = [("RUSTFLAGS", "-Dwarnings")];
   run(
     "cargo",
-    &["test", "--doc", "-p", "lio-backends", "-p", "lio", "--all-features"],
+    &["check", "-p", "lio", "--all-targets", "--all-features"],
     &env,
-  )
+  )?;
+  run(
+    "cargo",
+    &["clippy", "-p", "lio", "--all-targets", "--all-features"],
+    &env,
+  )?;
+  run("cargo", &["test", "-p", "lio", "--tests"], &env)?;
+  run("cargo", &["test", "--doc", "-p", "lio", "--all-features"], &env)
 }
 
 fn run_workspace() -> Result<(), String> {
@@ -123,12 +138,18 @@ fn run_workspace() -> Result<(), String> {
     ],
     &env,
   )?;
-  run("cargo", &["test", "-p", "lio-tls", "-p", "lio-dns", "--tests"], &env)?;
+  run(
+    "cargo",
+    &["test", "-p", "lio", "-p", "lio-tls", "-p", "lio-dns", "--tests"],
+    &env,
+  )?;
   run(
     "cargo",
     &[
       "test",
       "--doc",
+      "-p",
+      "lio",
       "-p",
       "lio-test",
       "-p",

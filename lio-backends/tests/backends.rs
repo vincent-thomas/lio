@@ -1,5 +1,3 @@
-#![cfg(feature = "backend_impls")]
-
 mod backends {
   #[cfg(target_os = "linux")]
   mod io_uring;
