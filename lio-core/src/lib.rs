@@ -1,4 +1,5 @@
 #![no_std]
+#![cfg_attr(feature = "anneal", feature(allocator_api))]
 #![cfg_attr(
   test,
   allow(
@@ -20,7 +21,7 @@
   clippy::expect_used,
   clippy::too_many_lines
 )]
-#![doc = include_str!("crate.md")]
+#![cfg_attr(not(feature = "anneal"), doc = include_str!("crate.md"))]
 
 extern crate alloc as alloc_crate;
 #[cfg(test)]

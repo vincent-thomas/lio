@@ -48,4 +48,6 @@ jobs:
           cargo anneal verify \
             --manifest-path lio-core/Cargo.toml \
             --proof-dir lio-core/proof \
+            --features anneal \
+            --allow-unmodeled-rust-feature allocator_api \
             --select slab::SlabKey::as_u64

@@ -12,6 +12,7 @@ authors = ["Vincent Thomas <vincent@v-thomas.com>"]
 readme = "../README.md"
 
 [features]
+anneal = []
 
 [dependencies]
 
