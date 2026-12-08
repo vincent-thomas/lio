@@ -22,6 +22,18 @@ if [[ "${backends_features_count}" != "0" ]]; then
   exit 1
 fi
 
+lio_forbidden_deps="$(jq -r '.packages[] | select(.name == "lio") | .dependencies[] | select((.kind == null or .kind == "build") and (.name == "lio-uring" or .name == "lio-wasi" or .name == "windows-sys")) | .name' <<<"${meta}")"
+if [[ -n "${lio_forbidden_deps}" ]]; then
+  echo "lio must not directly depend on backend/OS crates: ${lio_forbidden_deps}" >&2
+  exit 1
+fi
+
+lio_non_optional_libc="$(jq '[.packages[] | select(.name == "lio") | .dependencies[] | select(.kind == null and .name == "libc" and .optional == false)] | length' <<<"${meta}")"
+if [[ "${lio_non_optional_libc}" != "0" ]]; then
+  echo "lio libc dependency must be optional (enabled only under unstable_ffi)." >&2
+  exit 1
+fi
+
 test_deps_count="$(jq '[.packages[] | select(.name == "lio-test") | .dependencies[] | select(.kind == null or .kind == "build")] | length' <<<"${meta}")"
 if [[ "${test_deps_count}" != "0" ]]; then
   echo "lio-test must have zero dependencies (found ${test_deps_count})." >&2

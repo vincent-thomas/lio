@@ -1,14 +1,13 @@
 //! Platform [`IoBackend`](lio_core::backend::IoBackend) implementations (`IoUring`, `Poller`, `Iocp`, `Wasi`) for [`lio_core`].
 
 #![allow(clippy::redundant_pub_crate)]
+#![forbid(clippy::unwrap_used, clippy::expect_used)]
 #![deny(
   clippy::unnecessary_safety_comment,
   clippy::unsafe_removed_from_name,
   clippy::unnecessary_safety_doc,
   clippy::not_unsafe_ptr_arg_deref,
   clippy::undocumented_unsafe_blocks,
-  clippy::unwrap_used,
-  clippy::expect_used,
   clippy::too_many_lines
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
