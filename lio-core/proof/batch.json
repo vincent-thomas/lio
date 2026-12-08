@@ -60,6 +60,14 @@
     {
       "id": "file_mode_bits",
       "request": "file_mode_bits/request.json"
+    },
+    {
+      "id": "op_mask_is_empty",
+      "request": "op_mask_is_empty/request.json"
+    },
+    {
+      "id": "raw_handle_is_sentinel",
+      "request": "raw_handle_is_sentinel/request.json"
     }
   ]
 }
