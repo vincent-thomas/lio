@@ -20,9 +20,7 @@ use lio::net::TcpStream;
 use lio::{AsHandle, BufResult, ErrorStdExt, Handle, Io};
 use rustls::{ClientConnection, ConnectionCommon, SideData};
 
-use crate::{
-  ClientTlsStream, RECV_SIZE, Session, TlsStream, process_tls_bytes,
-};
+use crate::{ClientTlsStream, RECV_SIZE, Session, TlsStream};
 
 /// The TLS handshake. Yields the stream, ready for application data.
 #[must_use = "an operation does nothing until it is run or polled"]
@@ -69,21 +67,11 @@ where
   }
 }
 
-type ConnectExchangeOp = Io<
-  Chain<(
-    Io<ops::Socket>,
-    Io<ops::Connect>,
-    Io<ops::Send<Vec<u8>>>,
-    Io<ops::Recv<Vec<u8>>>,
-  )>,
->;
+type ConnectExchangeOp =
+  Io<Chain<(Io<ops::Socket>, Io<ops::Connect>, Io<ops::Send<Vec<u8>>>)>>;
 
-type ConnectExchangeOut = (
-  lio::Result<Handle>,
-  lio::Result<()>,
-  BufResult<usize, Vec<u8>>,
-  BufResult<usize, Vec<u8>>,
-);
+type ConnectExchangeOut =
+  (lio::Result<Handle>, lio::Result<()>, BufResult<usize, Vec<u8>>);
 
 type ConnectOnlyOp = Io<Chain<(Io<ops::Socket>, Io<ops::Connect>)>>;
 
@@ -154,7 +142,6 @@ fn start_connect_chain(
       chain: Box::new(chain),
     });
   }
-  let recv_buf = Vec::with_capacity(RECV_SIZE);
   let (sock, chain) = chain().with_handle_in(
     alloc,
     api::socket(domain, SockType::STREAM, SockProto::TCP),
@@ -162,7 +149,6 @@ fn start_connect_chain(
       let chain = c
         .push(api::connect(&sock, addr))
         .push(api::send(&sock, client_hello, None))
-        .push(api::recv(&sock, recv_buf, None))
         .build();
       (sock, chain)
     },
@@ -172,11 +158,10 @@ fn start_connect_chain(
 
 fn finish_connect_exchange(
   sock: Handle,
-  mut conn: ClientConnection,
+  conn: ClientConnection,
   out: ConnectExchangeOut,
 ) -> io::Result<Session<ClientConnection, TcpStream>> {
-  let (sock_res, conn_res, (send_res, mut client_hello), (recv_res, recv_buf)) =
-    out;
+  let (sock_res, conn_res, (send_res, mut client_hello)) = out;
   sock_res.map_err(ErrorStdExt::into_io_error)?;
   conn_res.map_err(ErrorStdExt::into_io_error)?;
   let tcp = TcpStream::from(sock);
@@ -186,13 +171,22 @@ fn finish_connect_exchange(
     }
     n if n < client_hello.len() => {
       client_hello.drain(..n);
-      let stream = TlsStream::from_parts(tcp, conn, Vec::new(), recv_buf);
+      let stream = TlsStream::from_parts(
+        tcp,
+        conn,
+        Vec::new(),
+        Vec::with_capacity(RECV_SIZE),
+      );
       Ok(Session::with_pending_send(stream, client_hello))
     }
     _ => {
       client_hello.clear();
-      process_tls_bytes(&mut conn, recv_res, &recv_buf)?;
-      let stream = TlsStream::from_parts(tcp, conn, client_hello, recv_buf);
+      let stream = TlsStream::from_parts(
+        tcp,
+        conn,
+        client_hello,
+        Vec::with_capacity(RECV_SIZE),
+      );
       Ok(Session::new(stream))
     }
   }
@@ -359,6 +353,47 @@ where
       }
       Step::Done(result, next_cx) => {
         Step::Done((result, buf, session.into_stream()), next_cx)
+      }
+    }
+  }
+}
+
+#[must_use = "an operation does nothing until it is run or polled"]
+pub struct Shutdown<C, T = TcpStream> {
+  session: Option<Session<C, T>>,
+}
+
+impl<C, D, T> Shutdown<C, T>
+where
+  C: DerefMut<Target = ConnectionCommon<D>>,
+  D: SideData,
+  T: AsHandle + 'static,
+{
+  pub(crate) fn new(mut stream: TlsStream<C, T>) -> Self {
+    stream.conn.send_close_notify();
+    Self { session: Some(Session::new(stream)) }
+  }
+}
+
+impl<C, D, T> OpModel for Shutdown<C, T>
+where
+  C: DerefMut<Target = ConnectionCommon<D>>,
+  D: SideData,
+  T: AsHandle + 'static,
+{
+  type Item = io::Result<TlsStream<C, T>>;
+
+  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
+    let Some(mut session) = self.session.take() else {
+      panic!("TLS shutdown polled after it was done");
+    };
+    match session.poll_flush(cx) {
+      Step::Pending(p) => {
+        self.session = Some(session);
+        Step::Pending(p)
+      }
+      Step::Done(result, next_cx) => {
+        Step::Done(result.map(|()| session.into_stream()), next_cx)
       }
     }
   }
