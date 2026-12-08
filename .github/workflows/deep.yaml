@@ -1,0 +1,83 @@
+name: Deep tests
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  miri:
+    name: miri-${{ matrix.borrows }}-part-${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        borrows: [stacked, tree]
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Install nightly + miri
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri
+
+      - name: miri
+        env:
+          BORROWS: ${{ matrix.borrows == 'tree' && '-Zmiri-tree-borrows' || '' }}
+          SEED: ${{ github.run_number }}
+          SHARD: ${{ matrix.part }}/4
+        run: cargo xtask miri
+
+  mutants:
+    name: mutants-${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mutants
+
+      - name: mutants
+        env:
+          SHARD: ${{ matrix.shard }}/11
+        run: cargo xtask mutants
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-out-${{ matrix.shard }}
+          path: mutants.out
+
+  advisories:
+    name: advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: advisories
+        run: cargo deny check advisories
