@@ -46,7 +46,7 @@
   },
   "scope": {
     "kind": "selected_unit",
-    "roots": ["buf::BufSlice::as_slice"]
+    "roots": ["handle::FixedSlot::from_raw"]
   },
   "proof": {
     "source_root": ".",

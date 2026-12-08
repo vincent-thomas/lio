@@ -2,10 +2,28 @@
   "schema_version": 1,
   "units": [
     {
-      "id": "buf_slice_as_slice",
-      "request": "buf_slice_as_slice/request.json",
-      "receipt_out": "/tmp/r-buf-slice-as-slice.json",
-      "artifacts": "/tmp/a-buf-slice-as-slice"
+      "id": "fixed_slot_from_raw",
+      "request": "fixed_slot_from_raw/request.json",
+      "receipt_out": "/tmp/r-fixed_slot_from_raw.json",
+      "artifacts": "/tmp/a-fixed_slot_from_raw"
+    },
+    {
+      "id": "handle_borrow_raw",
+      "request": "handle_borrow_raw/request.json",
+      "receipt_out": "/tmp/r-handle_borrow_raw.json",
+      "artifacts": "/tmp/a-handle_borrow_raw"
+    },
+    {
+      "id": "send_handle_borrow_raw",
+      "request": "send_handle_borrow_raw/request.json",
+      "receipt_out": "/tmp/r-send_handle_borrow_raw.json",
+      "artifacts": "/tmp/a-send_handle_borrow_raw"
+    },
+    {
+      "id": "raw_close_fn_call",
+      "request": "raw_close_fn_call/request.json",
+      "receipt_out": "/tmp/r-raw_close_fn_call.json",
+      "artifacts": "/tmp/a-raw_close_fn_call"
     }
   ]
 }
