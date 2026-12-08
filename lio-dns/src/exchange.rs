@@ -3,7 +3,7 @@
 
 use std::{io, mem, net::SocketAddr, time::Duration};
 
-use hickory_proto::op::{Edns, Message, MessageType, Query, ResponseCode};
+use crate::proto::op::{Edns, Message, MessageType, Query, ResponseCode};
 use lio::{
   BufResult, ErrorKind, ErrorStdExt, Handle, Io,
   api::{self, SockDomain, SockProto, SockType, ops},

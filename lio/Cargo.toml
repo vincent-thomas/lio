@@ -32,9 +32,6 @@ libc = { workspace = true, optional = true }
 [target.'cfg(unix)'.build-dependencies]
 cbindgen = { version = "0.29", default-features = false, optional = true }
 
-[dev-dependencies]
-lio-test = { path = "../lio-test" }
-
 [[example]]
 name = "tour"
 required-features = ["backend_impls"]

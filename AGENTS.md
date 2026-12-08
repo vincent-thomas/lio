@@ -106,9 +106,9 @@ known gaps are listed at the end.
 
 ### Enforced by CI
 
-- `mise run static` runs fast workspace-wide checks on Linux: `cargo fmt --check` (across workspace and `lio-wasi-host`), `scripts/check-asserts.sh` (no `debug_assert!`, no compound `assert!` in `lio-core/`, `lio-backends/`, `lio/`), and `cargo deny`.
-- `mise run core` runs `lio-core` purity (`scripts/check-core.sh`: zero-dep/zero-feature/zero-OS purity, zero `__rust_alloc` / `__rust_dealloc` / `__rust_realloc` symbols, and `lio` `#![no_std]` feature isolation), `cargo doc -p lio-core`, and `lio-core` unit + doctests (PR-gated on `lio-core` changes).
-- `mise run os` runs per-OS checks (`lio-backends`, `lio`, and `lio-uring` on Linux) across Linux, macOS, and Windows; `mise run workspace` runs Linux-only full-workspace check, `check-clean.sh`, clippy, rustdoc, and `lio-tls`/`lio-dns`/`lio-test` tests.
+- `cargo xtask static` runs fast workspace-wide checks on Linux: `cargo fmt --check`, `scripts/check-asserts.sh` (no `debug_assert!`, no compound `assert!` in `lio-core/`, `lio-backends/`, `lio/`), and `cargo deny`.
+- `cargo xtask core` runs `lio-core` purity (`scripts/check-core.sh`: zero-dep/zero-feature/zero-OS purity, zero `__rust_alloc` / `__rust_dealloc` / `__rust_realloc` symbols, and `lio` `#![no_std]` feature isolation), `cargo doc -p lio-core`, and `lio-core` unit + doctests (PR-gated on `lio-core` changes).
+- `cargo xtask os` runs per-OS checks (`lio-backends`, `lio`, and `lio-uring` on Linux) across Linux, macOS, and Windows; `cargo xtask workspace` runs Linux-only full-workspace check, `check-clean.sh`, clippy, rustdoc, and `lio-tls`/`lio-dns`/`lio-test` tests.
 - `clippy::too_many_lines` is denied in `lio-core`, `lio-backends`, and `lio` at 70 (`clippy.toml`).
 
 ### Known gaps in existing code
@@ -127,14 +127,14 @@ known gaps are listed at the end.
 
 - When changing `lio::backend::sys::SysOp` variants or semantic wrapper types, update
   the `lio-test` backend contract macro as well as `lio` unit/integration tests.
-  `cargo test -p lio --lib` is not sufficient; run `mise run test` to compile
+  `cargo test -p lio --lib` is not sufficient; run `cargo xtask test` to compile
   integration tests and doctests that instantiate raw `SysOp` values.
 - Core bookkeeping is tested without I/O through `lio::backend::testing`
   (`ScriptedBackend`, `Checked`). Tests that need a real backend are marked
-  `#[cfg_attr(miri, ignore = "needs a real backend")]`; `mise run miri`
+  `#[cfg_attr(miri, ignore = "needs a real backend")]`; `cargo xtask miri`
   (`scripts/test-miri.sh`) runs the rest under Miri. That run is nightly
   (`.github/workflows/deep.yaml`).
-- WASI: `mise run wasi` runs what builds for `wasm32-wasip3` under wasmtime
+- WASI: `cargo xtask wasi` runs what builds for `wasm32-wasip3` under wasmtime
   (`scripts/test-wasi.sh`): the library tests, the integration tests that do
   not build fixtures from std descriptors, and the WASI examples. The
   `lio-wasi` examples do their I/O through `lio-wasi` alone: no `std::io`
@@ -150,5 +150,5 @@ known gaps are listed at the end.
 - Search sizes: `PROPTEST_CASES` (model tests) and `LIO_LIFECYCLE_DEPTH`
   (lifecycle enumeration). Nightly (`.github/workflows/deep.yaml`) runs Miri
   and every cargo-mutants mutant of the files `.cargo/mutants.toml` lists
-  (`mise run mutants`). A surviving mutant in a PR's diff fails CI
-  (`mise run mutants -- --diff`): add a test that kills it.
+  (`cargo xtask mutants`). A surviving mutant in a PR's diff fails CI
+  (`cargo xtask mutants --diff`): add a test that kills it.

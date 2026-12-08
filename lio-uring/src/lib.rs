@@ -10,8 +10,10 @@
 //! - Support for a wide variety of operations (file, network, etc.)
 //! - Advanced features like polling, registered buffers, and more
 //!
-//! This crate provides a thin, safe wrapper around liburing while maintaining
-//! high performance and full access to `io_uring` features.
+//! This crate provides a thin, safe interface directly over the Linux
+//! `io_uring` UAPI while maintaining high performance and full access to
+//! `io_uring` features. Timed waits (`wait_timeout`, `submit_and_wait_timeout`)
+//! require Linux >= 5.11 (`IORING_FEAT_EXT_ARG`).
 //!
 //! ## Basic Usage
 //!
@@ -213,7 +215,7 @@ impl Params {
   /// Requires Linux 6.1 or newer. All submissions and completion processing
   /// must remain on the thread that creates the ring. Call completion methods
   /// regularly to make progress; this also works with `try_wait` because the
-  /// task-run notification flag makes liburing enter the kernel when needed.
+  /// task-run notification flag makes ring entry enter the kernel when needed.
   /// This does not enable a polling thread or busy-waiting.
   pub fn deferred_taskrun(mut self) -> Self {
     self.flags |= bindings::IORING_SETUP_COOP_TASKRUN
@@ -313,7 +315,7 @@ impl LioUring {
   /// Whether the kernel supports every requested operation code.
   /// Returns false if probing is unavailable or fails.
   pub fn supports_opcodes(&mut self, opcodes: &[u8]) -> bool {
-    // SAFETY: liburing allocates the probe for this initialized ring.
+    // SAFETY: `io_uring_get_probe_ring` allocates the probe for this initialized ring.
     let probe =
       unsafe { bindings::io_uring_get_probe_ring(&raw mut self.ring) };
     if probe.is_null() {
@@ -382,7 +384,8 @@ impl LioUring {
     if tail.wrapping_sub(head) >= sq.ring_entries {
       return Err(Errno::new(libc::EAGAIN));
     }
-    let shift = u32::from(self.flags & bindings::IORING_SETUP_SQE128 != 0);
+    let is_sqe128 = self.flags & bindings::IORING_SETUP_SQE128 != 0;
+    let shift = u32::from(is_sqe128);
     let idx = ((tail & sq.ring_mask) << shift) as usize;
     sq.sqe_tail = tail.wrapping_add(1);
 
@@ -392,10 +395,15 @@ impl LioUring {
     sqe.flags |= flags.bits();
 
     // SAFETY: `tail.wrapping_sub(head) < sq.ring_entries`, so slot `idx` is
-    // free and within `sq.sqes`. `entry` was built from a zeroed SQE, so
-    // writing it initializes every field without a separate clear.
+    // free and within `sq.sqes` (and `idx + 1` is the upper 64 bytes of the
+    // 128-byte slot when `IORING_SETUP_SQE128` is set). `entry` was built
+    // from a zeroed SQE, so writing it initializes every field without a
+    // separate clear.
     unsafe {
       sq.sqes.add(idx).write(sqe);
+      if is_sqe128 {
+        sq.sqes.add(idx + 1).write_bytes(0, 1);
+      }
     }
 
     Ok(())
@@ -411,54 +419,21 @@ impl LioUring {
   /// # Errors
   /// Returns an error if submission fails.
   pub fn submit(&mut self) -> Result<usize, Errno> {
-    if !self.is_sqpoll() {
-      let ret =
-        unsafe { bindings::io_uring_submit_and_wait(&raw mut self.ring, 0) };
-      if ret < 0 {
-        return Err(Errno::new(-ret));
-      }
-      return Ok(ret as usize);
+    let ret =
+      unsafe { bindings::io_uring_submit_and_wait(&raw mut self.ring, 0) };
+    if ret < 0 {
+      return Err(Errno::new(-ret));
     }
-
-    // SQPOLL path: update ktail to make entries visible to kernel
-    let pending = unsafe {
-      let sq_tail = self.ring.sq.sqe_tail;
-      let sq_head = self.ring.sq.sqe_head;
-
-      if sq_head != sq_tail {
-        self.ring.sq.sqe_head = sq_tail;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        core::ptr::write_volatile(self.ring.sq.ktail, sq_tail);
-      }
-
-      sq_tail.wrapping_sub(*self.ring.sq.khead)
-    };
-
-    if pending == 0 {
-      return Ok(0);
-    }
-
-    let needs_wakeup =
-      unsafe { *self.ring.sq.kflags & bindings::IORING_SQ_NEED_WAKEUP != 0 };
-
-    if needs_wakeup {
-      let ret = unsafe { bindings::io_uring_submit(&raw mut self.ring) };
-      if ret < 0 {
-        return Err(Errno::new(-ret));
-      }
-      Ok(ret as usize)
-    } else {
-      Ok(pending as usize)
-    }
+    Ok(ret as usize)
   }
 
   /// Submit queued operations and wait for at least `want` completions.
   ///
   /// Returns the number of operations submitted.
   pub fn submit_and_wait(&mut self, want: usize) -> Result<usize, Errno> {
-    let ret = unsafe {
-      bindings::io_uring_submit_and_wait(&raw mut self.ring, want as u32)
-    };
+    let want = u32::try_from(want).map_err(|_| Errno::new(libc::EINVAL))?;
+    let ret =
+      unsafe { bindings::io_uring_submit_and_wait(&raw mut self.ring, want) };
     if ret < 0 {
       return Err(Errno::new(-ret));
     }
@@ -517,7 +492,7 @@ impl LioUring {
           errno => return Err(Errno::new(errno)),
         }
       } else if !cqe_ptr.is_null() {
-        // SAFETY: liburing returned a posted completion, not yet seen.
+        // SAFETY: the kernel posted this completion, not yet seen.
         let cqe = unsafe { &*cqe_ptr };
         let completion = Completion {
           user_data: cqe.user_data,
@@ -645,7 +620,7 @@ impl LioUring {
           errno => return Err(Errno::new(errno)),
         }
       } else if !cqe_ptr.is_null() {
-        // SAFETY: liburing returned a posted completion, not yet seen.
+        // SAFETY: the kernel posted this completion, not yet seen.
         let cqe = unsafe { &*cqe_ptr };
         let completion = Completion {
           user_data: cqe.user_data,
@@ -701,8 +676,8 @@ impl LioUring {
   /// Takes every completion the ring holds now, oldest first, handing each
   /// to `f`, and returns how many that was.
   ///
-  /// This is [`try_wait`](Self::try_wait) in a loop, without its two calls
-  /// into liburing per completion: the ring is read in place and its head
+  /// This is [`try_wait`](Self::try_wait) in a loop, without its per-completion
+  /// ring-entry overhead: the ring is read in place and its head
   /// moved once. It never enters the kernel, so completions the kernel is
   /// holding back (an overflowed queue, or task work it defers until it is
   /// asked) stay where they are. A [`try_wait`](Self::try_wait) after this
@@ -712,16 +687,6 @@ impl LioUring {
   /// stay in the ring.
   #[inline]
   pub fn drain_ready(&mut self, mut f: impl FnMut(Completion)) -> usize {
-    // A kernel without `EXT_ARG` gets liburing's own timeout entries in the
-    // ring, which liburing knows to skip.
-    if self.ring.features & bindings::IORING_FEAT_EXT_ARG == 0 {
-      let mut taken = 0;
-      while let Ok(Some(completion)) = self.try_wait() {
-        f(completion);
-        taken += 1;
-      }
-      return taken;
-    }
     let cq = &self.ring.cq;
     let shift = u32::from(self.ring.flags & bindings::IORING_SETUP_CQE32 != 0);
     // SAFETY: `khead` and `ktail` point into the ring's mapping, which lives
@@ -785,13 +750,10 @@ impl LioUring {
   /// Peek at the next completion without removing it from the queue.
   ///
   /// Returns `None` if no completions are available.
-  pub fn peek(&self) -> Result<Option<Completion>, Errno> {
+  pub fn peek(&mut self) -> Result<Option<Completion>, Errno> {
     let mut cqe_ptr = ptr::null_mut();
     let ret = unsafe {
-      bindings::io_uring_peek_cqe(
-        (&raw const self.ring).cast_mut(),
-        &raw mut cqe_ptr,
-      )
+      bindings::io_uring_peek_cqe(&raw mut self.ring, &raw mut cqe_ptr)
     };
 
     if ret < 0 {
@@ -847,11 +809,13 @@ impl LioUring {
     &mut self,
     buffers: &[libc::iovec],
   ) -> Result<(), Errno> {
+    let nr_iovecs =
+      u32::try_from(buffers.len()).map_err(|_| Errno::new(libc::EINVAL))?;
     let ret = unsafe {
       bindings::io_uring_register_buffers(
         &raw mut self.ring,
         buffers.as_ptr().cast(),
-        buffers.len() as u32,
+        nr_iovecs,
       )
     };
 
@@ -880,11 +844,13 @@ impl LioUring {
   /// # Errors
   /// Returns an error if registration fails.
   pub fn register_files(&mut self, fds: &[i32]) -> Result<(), Errno> {
+    let nr_fds =
+      u32::try_from(fds.len()).map_err(|_| Errno::new(libc::EINVAL))?;
     let ret = unsafe {
       bindings::io_uring_register_files(
         &raw mut self.ring,
         fds.as_ptr(),
-        fds.len() as u32,
+        nr_fds,
       )
     };
 
@@ -902,12 +868,14 @@ impl LioUring {
     offset: u32,
     fds: &[i32],
   ) -> Result<(), Errno> {
+    let nr_fds =
+      u32::try_from(fds.len()).map_err(|_| Errno::new(libc::EINVAL))?;
     let ret = unsafe {
       bindings::io_uring_register_files_update(
         &raw mut self.ring,
         offset,
         fds.as_ptr(),
-        fds.len() as u32,
+        nr_fds,
       )
     };
 
@@ -1143,6 +1111,7 @@ mod tests {
         | bindings::IORING_SETUP_TASKRUN_FLAG
         | bindings::IORING_SETUP_SINGLE_ISSUER
         | bindings::IORING_SETUP_DEFER_TASKRUN
+        | bindings::IORING_SETUP_SUBMIT_ALL
     );
     assert_eq!(params.flags & bindings::IORING_SETUP_SQPOLL, 0);
   }
