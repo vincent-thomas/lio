@@ -1,0 +1,51 @@
+name: Anneal
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "lio-core/**"
+      - ".github/workflows/anneal.yaml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  ANNEAL_VERSION: 0.2.0-alpha.16
+
+jobs:
+  verify-lio-core:
+    name: verify-lio-core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+
+      - name: Cache cargo-anneal and toolchain
+        id: anneal-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-anneal
+            ~/.cache/anneal
+          key: anneal-${{ runner.os }}-${{ env.ANNEAL_VERSION }}
+
+      - name: Install cargo-anneal
+        if: steps.anneal-cache.outputs.cache-hit != 'true'
+        run: cargo install "cargo-anneal@${ANNEAL_VERSION}"
+
+      - name: Setup Anneal toolchain
+        run: cargo anneal setup --clear-old < /dev/null
+
+      - name: Verify lio-core
+        run: |
+          cargo anneal verify \
+            --manifest-path lio-core/Cargo.toml \
+            --proof-dir lio-core/proof \
+            --select slab::SlabKey::as_u64
