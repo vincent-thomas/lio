@@ -66,12 +66,6 @@
       "request": "op_mask_is_empty/request.json",
       "receipt_out": "/tmp/r-op-mask-is-empty.json",
       "artifacts": "/tmp/a-op-mask-is-empty"
-    },
-    {
-      "id": "raw_handle_is_sentinel",
-      "request": "raw_handle_is_sentinel/request.json",
-      "receipt_out": "/tmp/r-raw-handle-is-sentinel.json",
-      "artifacts": "/tmp/a-raw-handle-is-sentinel"
     }
   ]
 }

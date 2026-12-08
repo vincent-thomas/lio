@@ -55,6 +55,15 @@ private theorem opMaskIsEmpty_correct (q : Query)
             cm (entryMemoryWithCaller cm)) =
           .step (stateV2
             (frameV2 0 0 1
+              [.immediate none, .immediate (some (.tuple [.scalar sv])), .immediate none])
+            cm (entryMemoryWithCaller cm)) := rfl
+      have hStep2 : evalStepV2 (entryProgForBody Captured.program 0)
+          (stateV2
+            (frameV2 0 0 1
+              [.immediate none, .immediate (some (.tuple [.scalar sv])), .immediate none])
+            cm (entryMemoryWithCaller cm)) =
+          .step (stateV2
+            (frameV2 0 0 2
               [.immediate none, .immediate (some (.tuple [.scalar sv])),
                .immediate (some (.scalar sv))])
             cm (entryMemoryWithCaller cm)) := by
@@ -62,14 +71,14 @@ private theorem opMaskIsEmpty_correct (q : Query)
           (writePlaceDestV2_immediate_ok
             (locals := [.immediate none, .immediate (some (.tuple [.scalar sv])), .immediate none])
             hScalarWf rfl rfl)
-      have hStep2 : evalStepV2 (entryProgForBody Captured.program 0)
+      have hStep3 : evalStepV2 (entryProgForBody Captured.program 0)
           (stateV2
-            (frameV2 0 0 1
+            (frameV2 0 0 2
               [.immediate none, .immediate (some (.tuple [.scalar sv])),
                .immediate (some (.scalar sv))])
             cm (entryMemoryWithCaller cm)) =
           .step (stateV2
-            (frameV2 0 0 2
+            (frameV2 0 0 3
               [.immediate (some (.bool (decodeScalar sv == 0))),
                .immediate (some (.tuple [.scalar sv])),
                .immediate (some (.scalar sv))])
@@ -80,12 +89,25 @@ private theorem opMaskIsEmpty_correct (q : Query)
               .immediate (some (.scalar sv))])
             rfl rfl rfl)
         simp [evalRvalueV2, evalOperandToSlotV2, evalBinOp, hW, hS, decodeScalar, IntWidth.beq]
-      have hStep3 : evalStepV2 (entryProgForBody Captured.program 0)
+      have hStep4 : evalStepV2 (entryProgForBody Captured.program 0)
           (stateV2
-            (frameV2 0 0 2
+            (frameV2 0 0 3
               [.immediate (some (.bool (decodeScalar sv == 0))),
                .immediate (some (.tuple [.scalar sv])),
                .immediate (some (.scalar sv))])
+            cm (entryMemoryWithCaller cm)) =
+          .step (stateV2
+            (frameV2 0 0 4
+              [.immediate (some (.bool (decodeScalar sv == 0))),
+               .immediate (some (.tuple [.scalar sv])),
+               .immediate none])
+            cm (entryMemoryWithCaller cm)) := rfl
+      have hStep5 : evalStepV2 (entryProgForBody Captured.program 0)
+          (stateV2
+            (frameV2 0 0 4
+              [.immediate (some (.bool (decodeScalar sv == 0))),
+               .immediate (some (.tuple [.scalar sv])),
+               .immediate none])
             cm (entryMemoryWithCaller cm)) =
           .done (.returned ⟨.bool (decodeScalar sv == 0), cm⟩) := by
         change StepResult.done
@@ -94,7 +116,8 @@ private theorem opMaskIsEmpty_correct (q : Query)
               extractReturnMemoryV2 cm (entryMemoryWithCaller cm) _⟩) = _
         rw [extractReturnMemoryV2_entry_eq _ hCallerValid]
       exact wellFormed_and_behaviorV2_of_runsV2 hStep0
-        (runsV2_step hStep1 (runsV2_step hStep2 (runsV2_done hStep3 rfl)))
+        (runsV2_step hStep1 (runsV2_step hStep2 (runsV2_step hStep3
+          (runsV2_step hStep4 (runsV2_done hStep5 rfl)))))
 
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
