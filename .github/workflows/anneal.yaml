@@ -58,3 +58,17 @@ jobs:
             --batch lio-core/proof/batch.json \
             --batch-jobs 4 \
             --allow-unmodeled-rust-feature allocator_api
+
+      - name: Print diagnostics on failure
+        if: failure()
+        run: |
+          for f in /tmp/r-*.json; do
+            [ -f "$f" ] || continue
+            echo "=== $f ==="
+            jq -r '.hint, .detail' "$f" || cat "$f"
+          done
+          for d in /tmp/a-*; do
+            [ -f "$d/capture/Captured.lean" ] || continue
+            echo "=== $d/capture/Captured.lean ==="
+            cat "$d/capture/Captured.lean"
+          done
