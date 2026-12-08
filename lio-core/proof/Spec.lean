@@ -15,7 +15,7 @@ def asNanosPost (p : Program) : Prop :=
     ∀ (q : Query),
       ValidEntryArgsV2 body q →
       match q.args with
-      | [.struct_ [.scalar sv]] =>
+      | [.tuple [.scalar sv]] =>
         BehaviorV2 (entryProgForBody p 0) q
           (TerminalOut.returned ⟨.scalar sv, q.callerMem⟩)
       | _ => False
