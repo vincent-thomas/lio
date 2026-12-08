@@ -13,44 +13,15 @@ This repository contains:
 - `lio-backends`: platform `IoBackend` implementations (`IoUring`, `Poller`, `Iocp`, `Wasi`) over `lio-core`
 - `lio`: the main cross-platform I/O crate (`std` extensions, C FFI, and re-exported `lio-backends` over `lio-core`)
 - `lio-uring`: the Linux `io_uring` backend crate
+- `lio-wasi`: the WASI (`wasm32-wasip3`) backend crate
+- `lio-tls`: TLS support built on `lio`
+- `lio-dns`: DNS resolution built on `lio`
+- `lio-test`: shared backend contract tests and test helpers
+- `xtask`: workspace automation and CI task runner (`cargo xtask`)
 
 The project is still evolving, but the direction is stable: stay low-level,
 preserve explicit ownership and control, and keep the abstraction close to the
 operating system.
-
-## Benchmarks
-
-```sh
-mise run bench
-```
-
-runs the two Criterion benches in order:
-
-```sh
-cargo bench -p lio --bench bookkeeping
-cargo bench -p lio --bench backends
-```
-
-`bookkeeping` is the driver with an in-memory backend: a batch round trip, the
-same batch with no driver under it, cancellation, a 256-byte buffered read
-the backend does not fill, a stream that rearms one registration, and the
-timer wheel advanced by a tick. Those numbers leave out the kernel.
-
-`backends` is one 64-byte UDP loopback transfer, repeated at the same batch
-sizes, on every real backend this OS implements. io_uring is Linux, the
-poller (epoll or kqueue) is Linux, macOS, and the BSDs, and IOCP is Windows.
-Those numbers include the kernel. A backend this OS does not implement is not
-compiled in. The module docs on `lio/benches/bookkeeping.rs` and
-`lio/benches/backends.rs` say what each group includes.
-
-Criterion flags go after `--`, for example
-`cargo bench -p lio --bench bookkeeping -- --sample-size 100`.
-
-`cargo bench -p lio --bench vs_tokio` runs UDP and TCP loopback transfers
-and a file read on lio's backends and on tokio's current-thread runtime.
-On a busy machine, `VS_TOKIO_INTERLEAVE=<rounds>` alternates the two in one
-process and prints the median ratio instead; the module docs on
-`lio/benches/vs_tokio.rs` say why.
 
 ## Documentation
 

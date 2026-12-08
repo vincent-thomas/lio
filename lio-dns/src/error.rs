@@ -1,6 +1,6 @@
 use std::{fmt, io};
 
-use hickory_proto::{ProtoError, op::ResponseCode};
+use crate::proto::{ProtoError, op::ResponseCode};
 
 /// Why a lookup has no answer.
 #[derive(Debug)]

@@ -446,7 +446,9 @@ pub const IO_URING_OP_SUPPORTED: u16 = 1 << 0;
 
 pub const SOCKET_URING_OP_SETSOCKOPT: u32 = 3;
 
-const LIBURING_UDATA_TIMEOUT: u64 = u64::MAX;
+// Kernel sigset_t size (_NSIG / 8 = 8 bytes on Linux x86_64/aarch64;
+// glibc's libc::sigset_t is 128 bytes and rejected with EINVAL).
+const KERNEL_SIGSET_SIZE: u32 = 8;
 
 const IORING_OFF_SQ_RING: libc::off_t = 0;
 const IORING_OFF_CQ_RING: libc::off_t = 0x8000_0000;
@@ -766,7 +768,11 @@ unsafe fn sq_ring_needs_enter(
 unsafe fn cq_ring_needs_enter(ring: *mut io_uring) -> bool {
   let kflags =
     unsafe { AtomicU32::from_ptr((*ring).sq.kflags) }.load(Ordering::Relaxed);
-  kflags & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN) != 0
+  let needs_flush = kflags & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN) != 0;
+  let iopoll_only = (unsafe { (*ring).flags }
+    & (IORING_SETUP_IOPOLL | IORING_SETUP_SQPOLL))
+    == IORING_SETUP_IOPOLL;
+  needs_flush || iopoll_only
 }
 
 pub unsafe fn io_uring_submit_and_wait(
@@ -829,11 +835,7 @@ pub unsafe fn io_uring_submit_and_wait_timeout(
   let mut to_submit = unsafe { sq_flush(ring) };
   let mut arg = io_uring_getevents_arg {
     sigmask: sigmask as usize as u64,
-    sigmask_sz: if sigmask.is_null() {
-      0
-    } else {
-      size_of::<libc::sigset_t>() as u32
-    },
+    sigmask_sz: if sigmask.is_null() { 0 } else { KERNEL_SIGSET_SIZE },
     min_wait_usec: 0,
     ts: ts as usize as u64,
   };
@@ -859,6 +861,9 @@ pub unsafe fn io_uring_submit_and_wait_timeout(
     }
 
     let ret = if !ts.is_null() || !sigmask.is_null() {
+      if unsafe { (*ring).features } & IORING_FEAT_EXT_ARG == 0 {
+        return -libc::ENOSYS;
+      }
       flags |= IORING_ENTER_EXT_ARG;
       unsafe {
         sys_io_uring_enter(
@@ -1037,7 +1042,6 @@ unsafe fn io_uring_peek_cqe_local(
   let shift = u32::from(unsafe { (*ring).flags } & IORING_SETUP_CQE32 != 0);
   let ktail = unsafe { AtomicU32::from_ptr(cq.ktail) };
   let khead = unsafe { AtomicU32::from_ptr(cq.khead) };
-  let mut err = 0;
 
   // Bounded by the kernel's completion ring entries.
   let cqe = loop {
@@ -1048,31 +1052,15 @@ unsafe fn io_uring_peek_cqe_local(
     }
     let entry = unsafe { cq.cqes.add(((head & mask) << shift) as usize) };
     let flags = unsafe { (*entry).flags };
-    let skip = if flags & IORING_CQE_F_SKIP != 0 {
-      true
-    } else if unsafe { (*ring).features } & IORING_FEAT_EXT_ARG != 0 {
-      false
-    } else if unsafe { (*entry).user_data } == LIBURING_UDATA_TIMEOUT {
-      let res = unsafe { (*entry).res };
-      if res < 0 {
-        err = res;
-      }
-      true
-    } else {
-      false
-    };
-    if !skip {
+    if flags & IORING_CQE_F_SKIP == 0 {
       break entry;
     }
     let nr = 1u32 << u32::from(flags & IORING_CQE_F_32 != 0);
     unsafe { io_uring_cq_advance(ring, nr) };
-    if err != 0 {
-      break ptr::null_mut();
-    }
   };
 
   unsafe { *cqe_ptr = cqe };
-  err
+  0
 }
 
 #[inline]
