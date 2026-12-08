@@ -55,14 +55,5 @@ jobs:
       - name: Verify lio-core
         run: |
           cargo anneal verify \
-            --request lio-core/proof/request.json \
-            --allow-unmodeled-rust-feature allocator_api \
-            --artifacts /tmp/anneal-artifacts
-
-      - name: Dump captured MIR on failure
-        if: failure()
-        run: |
-          echo "=== Expected.lean ==="
-          cat /tmp/anneal-artifacts/generated/Expected.lean || true
-          echo "=== Captured.lean ==="
-          cat /tmp/anneal-artifacts/capture/Captured.lean || true
+            --batch lio-core/proof/batch.json \
+            --allow-unmodeled-rust-feature allocator_api

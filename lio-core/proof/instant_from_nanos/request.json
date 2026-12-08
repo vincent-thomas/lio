@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "compilation": {
-    "source_root": "..",
+    "source_root": "../..",
     "crate_root": "src/lib.rs",
     "crate_name": "lio_core",
     "edition": "2024",
@@ -46,7 +46,7 @@
   },
   "scope": {
     "kind": "selected_unit",
-    "roots": ["time::Instant::as_nanos"]
+    "roots": ["time::Instant::from_nanos"]
   },
   "proof": {
     "source_root": ".",

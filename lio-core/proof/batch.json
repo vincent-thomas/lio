@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "units": [
+    { "id": "instant_as_nanos", "request": "instant_as_nanos/request.json" },
+    { "id": "instant_from_nanos", "request": "instant_from_nanos/request.json" },
+    { "id": "slab_key_slot", "request": "slab_key_slot/request.json" },
+    { "id": "slab_key_generation", "request": "slab_key_generation/request.json" }
+  ]
+}
