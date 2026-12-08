@@ -1,8 +1,3 @@
-#![allow(
-  clippy::undocumented_unsafe_blocks,
-  clippy::unnecessary_safety_comment
-)]
-
 //! # `lio` C API
 //!
 //! The C API is built around an opaque `lio_t` handle that wraps a [`Lio`]
@@ -48,7 +43,6 @@
 //! Memory lio allocates and hands out has exactly one release function, which
 //! takes only the pointer: [`lio_buf_free`] for bytes, [`lio_dir_entries_free`]
 //! for directory entries and [`lio_sockaddr_free`] for addresses.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::{
   mem::{self, MaybeUninit},
@@ -58,8 +52,7 @@ use std::{
 };
 
 use crate::{
-  Error, ErrorKind, Handle, HandleOsExt, IoStreamStdExt, Lio, LioConfig,
-  LioOsExt,
+  Error, ErrorKind, Handle, HandleOsExt, Lio, LioConfig, LioOsExt,
   api::{
     self, CPath, FileStat, FileType, ReadDirBuf, ShutdownHow, SockDomain,
     SockProto, SockType,
@@ -68,7 +61,7 @@ use crate::{
   buf::{IoBytes, IoBytesMut},
 };
 #[cfg(unix)]
-use lio_backends::raw::from_raw_fd;
+use lio_backends::raw::{from_raw_fd, to_raw_fd};
 
 #[cfg(unix)]
 use std::os::fd::RawFd;
@@ -106,15 +99,16 @@ pub struct lio_handle_t {
   inner: Lio,
 }
 
-/// Cast a raw `*mut lio_handle_t` back to `&mut lio_handle_t`.
+/// Cast a raw `*mut lio_handle_t` back to `&lio_handle_t`, returning `None` if
+/// null.
 ///
 /// # Safety
-/// `ptr` must be non-null and point to a valid, live `lio_handle_t` returned by
-/// `lio_create`.
+/// If non-null, `ptr` must point to a valid, live `lio_handle_t` returned by
+/// `lio_create` that outlives `'a`.
 #[inline]
-unsafe fn handle(ptr: *mut lio_handle_t) -> &'static mut lio_handle_t {
-  // SAFETY: caller guarantees validity
-  unsafe { &mut *ptr }
+unsafe fn handle<'a>(ptr: *mut lio_handle_t) -> Option<&'a lio_handle_t> {
+  // SAFETY: caller guarantees validity when non-null.
+  unsafe { ptr.as_ref() }
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -130,8 +124,18 @@ unsafe fn fd_to_borrowed_resource(fd: libc::intptr_t) -> Handle {
 }
 
 #[cfg(unix)]
-fn resource_to_fd(r: &Handle) -> libc::intptr_t {
-  r.try_as_raw_fd().unwrap_or(-1) as libc::intptr_t
+fn handle_into_raw_fd(handle: Handle) -> libc::intptr_t {
+  match handle.into_send() {
+    Ok(send_handle) => {
+      let (raw, _close) = send_handle.into_raw();
+      to_raw_fd(raw) as libc::intptr_t
+    }
+    Err((_, handle)) => {
+      let fd = handle.try_as_raw_fd().unwrap_or(-1) as libc::intptr_t;
+      let _ = mem::ManuallyDrop::new(handle);
+      fd
+    }
+  }
 }
 
 /// Allocate `len` zeroed bytes.
@@ -142,7 +146,7 @@ fn resource_to_fd(r: &Handle) -> libc::intptr_t {
 /// Returns null if the allocation fails.
 #[unsafe(no_mangle)]
 pub extern "C" fn lio_buf_alloc(len: usize) -> *mut u8 {
-  // At least one byte, so null always means failure.
+  // SAFETY: `calloc` with a non-zero count is safe; null is returned on OOM.
   unsafe { libc::calloc(len.max(1), 1) }.cast()
 }
 
@@ -157,6 +161,7 @@ pub extern "C" fn lio_buf_alloc(len: usize) -> *mut u8 {
 /// after this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lio_buf_free(buf: *mut u8) {
+  // SAFETY: caller guarantees `buf` is null or from `lio_buf_alloc`/malloc.
   unsafe { libc::free(buf.cast()) };
 }
 
@@ -260,6 +265,7 @@ unsafe fn lend_filled(
   len: usize,
   callback: extern "C" fn(libc::c_int, *mut u8, usize),
 ) -> Option<CBuf> {
+  // SAFETY: caller guarantees `buf` is valid for `len` initialized bytes.
   let lent = unsafe { CBuf::filled(buf, len) };
   if lent.is_none() {
     callback(-libc::EINVAL, buf, 0);
@@ -277,6 +283,7 @@ unsafe fn lend_empty(
   cap: usize,
   callback: extern "C" fn(libc::c_int, *mut u8, usize),
 ) -> Option<CBuf> {
+  // SAFETY: caller guarantees `buf` is valid for `cap` writable bytes.
   let lent = unsafe { CBuf::empty(buf, cap) };
   if lent.is_none() {
     callback(-libc::EINVAL, buf, 0);
@@ -307,6 +314,7 @@ pub unsafe extern "C" fn lio_sockaddr_free(
   addr: *const libc::sockaddr_storage,
 ) {
   if !addr.is_null() {
+    // SAFETY: caller guarantees `addr` was allocated by `Box::into_raw` in lio.
     drop(unsafe { Box::from_raw(addr.cast_mut()) });
   }
 }
@@ -318,6 +326,7 @@ pub unsafe extern "C" fn lio_sockaddr_free(
 /// before. The entries must not be used after this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lio_dir_entries_free(entries: *mut lio_dir_entry_t) {
+  // SAFETY: caller guarantees `entries` is null or from `malloc_copy`.
   unsafe { libc::free(entries.cast()) };
 }
 
@@ -331,6 +340,7 @@ fn malloc_copy<T: Copy>(items: &[T]) -> Option<*mut T> {
   if items.is_empty() {
     return Some(ptr::null_mut());
   }
+  // SAFETY: `malloc` with a non-zero byte size is safe; null is checked below.
   let out = unsafe { libc::malloc(size_of_val(items)) }.cast::<T>();
   if out.is_null() {
     return None;
@@ -371,6 +381,7 @@ unsafe fn cstr_to_owned(ptr: *const libc::c_char) -> Option<CPath> {
     return None;
   }
   Some(CPath::from_cstr_in(
+    // SAFETY: caller guarantees `ptr` is a valid NUL-terminated C string.
     unsafe { std::ffi::CStr::from_ptr(ptr) },
     crate::alloc::global(),
   ))
@@ -536,8 +547,11 @@ pub unsafe extern "C" fn lio_destroy(lio: *mut lio_handle_t) {
 /// `lio` must be a valid handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lio_tick(lio: *mut lio_handle_t) -> libc::c_int {
-  // SAFETY: caller guarantees lio is valid per fn contract
-  unsafe { handle(lio) }.inner.try_run().map_or(-1, |n| n as libc::c_int)
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    return -1;
+  };
+  lio.inner.try_run().map_or(-1, |n| n as libc::c_int)
 }
 
 // ─── Socket / fd operations ───────────────────────────────────────────────────
@@ -611,9 +625,15 @@ pub unsafe extern "C" fn lio_shutdown(
       return;
     }
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
+  // SAFETY: caller guarantees fd is valid per fn contract.
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   api::shutdown(&resource, how)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| callback(errno_result(res)));
 }
 
@@ -628,9 +648,15 @@ pub unsafe extern "C" fn lio_fsync(
   fd: libc::intptr_t,
   callback: extern "C" fn(libc::c_int),
 ) {
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
+  // SAFETY: caller guarantees fd is valid per fn contract.
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   api::fsync(&resource)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| callback(errno_result(res)));
 }
 
@@ -652,9 +678,15 @@ pub unsafe extern "C" fn lio_bind(
     callback(-libc::EINVAL);
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
+  // SAFETY: caller guarantees fd is valid per fn contract.
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   api::bind(&resource, addr)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| callback(errno_result(res)));
 }
 
@@ -670,9 +702,15 @@ pub unsafe extern "C" fn lio_listen(
   backlog: libc::c_int,
   callback: extern "C" fn(libc::c_int),
 ) {
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
+  // SAFETY: caller guarantees fd is valid per fn contract.
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   api::listen(&resource, backlog)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| callback(errno_result(res)));
 }
 
@@ -706,11 +744,19 @@ pub unsafe extern "C" fn lio_write_at(
   let Some(buf) = (unsafe { lend_filled(buf, buf_len, callback) }) else {
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    return_buf(
+      callback,
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
+      buf,
+    );
+    return;
+  };
   // SAFETY: caller guarantees fd is valid per fn contract
   let resource = unsafe { fd_to_borrowed_resource(fd) };
-  // SAFETY: caller guarantees lio is valid per fn contract
   api::write_at(&resource, buf, offset)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
 
@@ -745,11 +791,19 @@ pub unsafe extern "C" fn lio_read_at(
   let Some(buf) = (unsafe { lend_empty(buf, buf_len, callback) }) else {
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    return_buf(
+      callback,
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
+      buf,
+    );
+    return;
+  };
   // SAFETY: caller guarantees fd is valid per fn contract
   let resource = unsafe { fd_to_borrowed_resource(fd) };
-  // SAFETY: caller guarantees lio is valid per fn contract
   api::read_at(&resource, buf, offset)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
 
@@ -776,22 +830,20 @@ pub unsafe extern "C" fn lio_socket(
     }
   };
 
-  // SAFETY: caller guarantees lio is valid per fn contract
-  api::socket(domain, ty, proto)
-    .os_handle()
-    .with_lio(&unsafe { handle(lio) }.inner)
-    .when_done(move |res| {
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-(libc::EINVAL as libc::intptr_t));
+    return;
+  };
+
+  api::socket(domain, ty, proto).os_handle().with_lio(&lio.inner).when_done(
+    move |res| {
       callback(match res {
-        Ok(r) => {
-          let fd = resource_to_fd(&r);
-          // Prevent Resource from being dropped (which would close the fd).
-          // C caller now owns the fd and is responsible for closing it.
-          let _ = mem::ManuallyDrop::new(r);
-          fd
-        }
+        Ok(r) => handle_into_raw_fd(r),
         Err(e) => -e.raw_os_error().unwrap_or(1) as libc::intptr_t,
       });
-    });
+    },
+  );
 }
 
 /// Accept a connection.
@@ -808,31 +860,27 @@ pub unsafe extern "C" fn lio_accept(
   fd: libc::intptr_t,
   callback: extern "C" fn(libc::intptr_t, *const libc::sockaddr_storage),
 ) {
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-(libc::EINVAL as libc::intptr_t), ptr::null());
+    return;
+  };
   // SAFETY: caller guarantees fd is valid per fn contract
   let resource = unsafe { fd_to_borrowed_resource(fd) };
-  // SAFETY: caller guarantees lio is valid per fn contract
-  api::accept(&resource)
-    .os_handle()
-    .with_lio(&unsafe { handle(lio) }.inner)
-    .when_done(move |res| {
+  api::accept(&resource).os_handle().with_lio(&lio.inner).when_done(
+    move |res| {
       let (code, addr_ptr) = match res {
-        Ok((new_res, addr)) => {
-          let fd = resource_to_fd(&new_res);
-          // Prevent Resource from being dropped (which would close the fd).
-          // C caller now owns the fd and is responsible for closing it.
-          let _ = mem::ManuallyDrop::new(new_res);
-          (
-            fd,
-            Box::into_raw(Box::new(std_socketaddr_into_libc(addr)))
-              .cast_const(),
-          )
-        }
+        Ok((new_res, addr)) => (
+          handle_into_raw_fd(new_res),
+          Box::into_raw(Box::new(std_socketaddr_into_libc(addr))).cast_const(),
+        ),
         Err(e) => {
           (-e.raw_os_error().unwrap_or(1) as libc::intptr_t, ptr::null())
         }
       };
       callback(code, addr_ptr);
-    });
+    },
+  );
 }
 
 /// Send data on a connected socket.
@@ -869,9 +917,19 @@ pub unsafe extern "C" fn lio_send(
     );
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    return_buf(
+      callback,
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
+      buf,
+    );
+    return;
+  };
+  // SAFETY: caller guarantees fd is valid per fn contract.
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   api::send(&resource, buf, Some(flags))
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
 
@@ -908,9 +966,19 @@ pub unsafe extern "C" fn lio_recv(
     );
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    return_buf(
+      callback,
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
+      buf,
+    );
+    return;
+  };
+  // SAFETY: caller guarantees fd is valid per fn contract.
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   api::recv(&resource, buf, Some(flags))
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
 
@@ -943,6 +1011,7 @@ pub unsafe extern "C" fn lio_recvfrom(
     *const libc::sockaddr_storage,
   ),
 ) {
+  // SAFETY: caller lends `buf_len` writable bytes per fn contract.
   let Some(buf) = (unsafe { CBuf::empty(buf, buf_len) }) else {
     callback(-libc::EINVAL, buf, 0, ptr::null());
     return;
@@ -951,10 +1020,15 @@ pub unsafe extern "C" fn lio_recvfrom(
     callback(-libc::EINVAL, buf.ptr, 0, ptr::null());
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL, buf.ptr, 0, ptr::null());
+    return;
+  };
+  // SAFETY: caller guarantees fd is valid per fn contract.
   let resource = unsafe { fd_to_borrowed_resource(fd) };
-  api::recvfrom(&resource, buf, Some(flags))
-    .with_lio(&unsafe { handle(lio) }.inner)
-    .when_done(move |(res, buf, addr)| {
+  api::recvfrom(&resource, buf, Some(flags)).with_lio(&lio.inner).when_done(
+    move |(res, buf, addr)| {
       let (code, addr_ptr): (libc::c_int, *const libc::sockaddr_storage) =
         match res {
           Ok(n) => {
@@ -967,7 +1041,8 @@ pub unsafe extern "C" fn lio_recvfrom(
           Err(e) => (-e.raw_os_error().unwrap_or(1), ptr::null()),
         };
       callback(code, buf.ptr, buf.len, addr_ptr);
-    });
+    },
+  );
 }
 
 /// Wait for `millis` milliseconds.
@@ -982,9 +1057,13 @@ pub unsafe extern "C" fn lio_sleep(
   millis: libc::c_uint,
   callback: extern "C" fn(libc::c_int),
 ) {
-  // SAFETY: caller guarantees lio is valid per fn contract
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
   api::sleep(Duration::from_millis(u64::from(millis)))
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| callback(errno_result(res)));
 }
 
@@ -998,16 +1077,14 @@ pub unsafe extern "C" fn lio_interval(
   millis: libc::c_uint,
   callback: extern "C" fn(libc::c_int),
 ) {
-  let receiver = api::interval(Duration::from_millis(u64::from(millis)))
-    .with_lio(&unsafe { handle(lio) }.inner)
-    .send();
-  std::thread::spawn(move || {
-    // Runs as long as the interval does: the loop ends when the driver
-    // drops the sender.
-    while let Ok(res) = receiver.recv() {
-      callback(errno_result(res));
-    }
-  });
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
+  api::interval(Duration::from_millis(u64::from(millis)))
+    .with_lio(&lio.inner)
+    .for_each(move |res| callback(errno_result(res)));
 }
 
 /// A no-op that completes immediately.
@@ -1023,9 +1100,13 @@ pub unsafe extern "C" fn lio_nop(
   lio: *mut lio_handle_t,
   callback: extern "C" fn(libc::c_int),
 ) {
-  // SAFETY: caller guarantees lio is valid per fn contract
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
   api::nop()
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| callback(errno_result(res)));
 }
 
@@ -1048,11 +1129,15 @@ pub unsafe extern "C" fn lio_connect(
     callback(-libc::EINVAL);
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
   // SAFETY: caller guarantees fd is valid per fn contract
   let resource = unsafe { fd_to_borrowed_resource(fd) };
-  // SAFETY: caller guarantees lio is valid per fn contract
   api::connect(&resource, socket_addr)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| callback(errno_result(res)));
 }
 
@@ -1101,9 +1186,19 @@ pub unsafe extern "C" fn lio_sendto(
     );
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    return_buf(
+      callback,
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
+      buf,
+    );
+    return;
+  };
+  // SAFETY: caller guarantees fd is valid per fn contract.
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   api::sendto(&resource, buf, socket_addr, Some(flags))
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
 
@@ -1132,25 +1227,25 @@ pub unsafe extern "C" fn lio_openat(
     return;
   };
 
-  // SAFETY: caller guarantees dir_fd is valid per fn contract
-  let dir_resource = unsafe { fd_to_borrowed_resource(dir_fd) };
   let (Some(flags), Some(mode)) =
     (open_flags_from_posix(flags), file_mode_from_posix(mode))
   else {
     callback(-libc::EINVAL as libc::intptr_t);
     return;
   };
-  // SAFETY: caller guarantees lio is valid per fn contract
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL as libc::intptr_t);
+    return;
+  };
+  // SAFETY: caller guarantees dir_fd is valid per fn contract
+  let dir_resource = unsafe { fd_to_borrowed_resource(dir_fd) };
   api::openat(&dir_resource, path_owned, flags, mode)
     .os_handle()
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| {
       callback(match res {
-        Ok(r) => {
-          let fd = resource_to_fd(&r);
-          let _ = mem::ManuallyDrop::new(r);
-          fd
-        }
+        Ok(r) => handle_into_raw_fd(r),
         Err(e) => -e.raw_os_error().unwrap_or(1) as libc::intptr_t,
       });
     });
@@ -1175,11 +1270,19 @@ pub unsafe extern "C" fn lio_read(
   let Some(buf) = (unsafe { lend_empty(buf, buf_len, callback) }) else {
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    return_buf(
+      callback,
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
+      buf,
+    );
+    return;
+  };
   // SAFETY: caller guarantees fd is valid per fn contract
   let resource = unsafe { fd_to_borrowed_resource(fd) };
-  // SAFETY: caller guarantees lio is valid per fn contract
   api::read(&resource, buf)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
 
@@ -1202,11 +1305,19 @@ pub unsafe extern "C" fn lio_write(
   let Some(buf) = (unsafe { lend_filled(buf, buf_len, callback) }) else {
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    return_buf(
+      callback,
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
+      buf,
+    );
+    return;
+  };
   // SAFETY: caller guarantees fd is valid per fn contract
   let resource = unsafe { fd_to_borrowed_resource(fd) };
-  // SAFETY: caller guarantees lio is valid per fn contract
   api::write(&resource, buf)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
 
@@ -1231,9 +1342,13 @@ pub unsafe extern "C" fn lio_linkat(
   new_path: *const libc::c_char,
   callback: extern "C" fn(libc::c_int),
 ) {
-  let (Some(source_path_cstr), Some(new_path_cstr)) =
-    (unsafe { cstr_to_owned(source_path) }, unsafe { cstr_to_owned(new_path) })
-  else {
+  // SAFETY: caller guarantees `source_path` is null or a valid C string.
+  let Some(source_path_cstr) = (unsafe { cstr_to_owned(source_path) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
+  // SAFETY: caller guarantees `new_path` is null or a valid C string.
+  let Some(new_path_cstr) = (unsafe { cstr_to_owned(new_path) }) else {
     callback(-libc::EINVAL);
     return;
   };
@@ -1241,7 +1356,14 @@ pub unsafe extern "C" fn lio_linkat(
     callback(-libc::EINVAL);
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
+  // SAFETY: caller guarantees dir fds are valid per fn contract.
   let source_dir_res = unsafe { fd_to_borrowed_resource(source_dir_fd) };
+  // SAFETY: caller guarantees dir fds are valid per fn contract.
   let new_dir_res = unsafe { fd_to_borrowed_resource(new_dir_fd) };
   api::linkat(
     &source_dir_res,
@@ -1250,7 +1372,7 @@ pub unsafe extern "C" fn lio_linkat(
     new_path_cstr,
     kind,
   )
-  .with_lio(&unsafe { handle(lio) }.inner)
+  .with_lio(&lio.inner)
   .when_done(move |res| callback(errno_result(res)));
 }
 
@@ -1272,20 +1394,25 @@ pub unsafe extern "C" fn lio_unlinkat(
   callback: extern "C" fn(libc::c_int),
 ) {
   // SAFETY: caller guarantees string is valid per fn contract
+  // SAFETY: caller guarantees `path` is null or a valid C string.
   let Some(path_cstr) = (unsafe { cstr_to_owned(path) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
     callback(-libc::EINVAL);
     return;
   };
   // SAFETY: caller guarantees dir_fd is valid per fn contract
   let dir_res = unsafe { fd_to_borrowed_resource(dir_fd) };
-  // SAFETY: caller guarantees lio is valid per fn contract
   let kind = if flags & libc::AT_REMOVEDIR != 0 {
     api::UnlinkKind::Directory
   } else {
     api::UnlinkKind::File
   };
   api::unlinkat(&dir_res, path_cstr, kind)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| callback(errno_result(res)));
 }
 
@@ -1308,16 +1435,27 @@ pub unsafe extern "C" fn lio_renameat(
   new_path: *const libc::c_char,
   callback: extern "C" fn(libc::c_int),
 ) {
-  let (Some(old_path_cstr), Some(new_path_cstr)) =
-    (unsafe { cstr_to_owned(old_path) }, unsafe { cstr_to_owned(new_path) })
-  else {
+  // SAFETY: caller guarantees `old_path` is null or a valid C string.
+  let Some(old_path_cstr) = (unsafe { cstr_to_owned(old_path) }) else {
     callback(-libc::EINVAL);
     return;
   };
+  // SAFETY: caller guarantees `new_path` is null or a valid C string.
+  let Some(new_path_cstr) = (unsafe { cstr_to_owned(new_path) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
+  // SAFETY: caller guarantees dir fds are valid per fn contract.
   let old_dir_res = unsafe { fd_to_borrowed_resource(old_dir_fd) };
+  // SAFETY: caller guarantees dir fds are valid per fn contract.
   let new_dir_res = unsafe { fd_to_borrowed_resource(new_dir_fd) };
   api::renameat(&old_dir_res, old_path_cstr, &new_dir_res, new_path_cstr)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| callback(errno_result(res)));
 }
 
@@ -1338,17 +1476,24 @@ pub unsafe extern "C" fn lio_mkdirat(
   mode: libc::mode_t,
   callback: extern "C" fn(libc::c_int),
 ) {
+  // SAFETY: caller guarantees `path` is null or a valid C string.
   let Some(path_cstr) = (unsafe { cstr_to_owned(path) }) else {
     callback(-libc::EINVAL);
     return;
   };
-  let dir_res = unsafe { fd_to_borrowed_resource(dir_fd) };
   let Some(mode) = file_mode_from_posix(mode) else {
     callback(-libc::EINVAL);
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL);
+    return;
+  };
+  // SAFETY: caller guarantees dir_fd is valid per fn contract.
+  let dir_res = unsafe { fd_to_borrowed_resource(dir_fd) };
   api::mkdirat(&dir_res, path_cstr, mode)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| callback(errno_result(res)));
 }
 
@@ -1366,13 +1511,20 @@ pub unsafe extern "C" fn lio_statat(
   follow_symlinks: libc::c_int,
   callback: extern "C" fn(libc::c_int, lio_file_stat_t),
 ) {
+  // SAFETY: caller guarantees `path` is null or a valid C string.
   let Some(path) = (unsafe { cstr_to_owned(path) }) else {
     callback(-libc::EINVAL, lio_file_stat_t::default());
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL, lio_file_stat_t::default());
+    return;
+  };
+  // SAFETY: caller guarantees dir_fd is valid per fn contract.
   let dir_res = unsafe { fd_to_borrowed_resource(dir_fd) };
   api::statat(&dir_res, path, follow_symlinks != 0)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |res| match res {
       Ok(stat) => callback(0, file_stat_to_ffi(stat)),
       Err(e) => {
@@ -1392,15 +1544,19 @@ pub unsafe extern "C" fn lio_fstat(
   fd: libc::intptr_t,
   callback: extern "C" fn(libc::c_int, lio_file_stat_t),
 ) {
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL, lio_file_stat_t::default());
+    return;
+  };
+  // SAFETY: caller guarantees fd is valid per fn contract.
   let resource = unsafe { fd_to_borrowed_resource(fd) };
-  api::fstat(&resource).with_lio(&unsafe { handle(lio) }.inner).when_done(
-    move |res| match res {
-      Ok(stat) => callback(0, file_stat_to_ffi(stat)),
-      Err(e) => {
-        callback(-e.raw_os_error().unwrap_or(1), lio_file_stat_t::default());
-      }
-    },
-  );
+  api::fstat(&resource).with_lio(&lio.inner).when_done(move |res| match res {
+    Ok(stat) => callback(0, file_stat_to_ffi(stat)),
+    Err(e) => {
+      callback(-e.raw_os_error().unwrap_or(1), lio_file_stat_t::default());
+    }
+  });
 }
 
 /// Reads the target of a symbolic link relative to a directory file descriptor.
@@ -1427,9 +1583,11 @@ pub unsafe extern "C" fn lio_readlinkat(
   buf_len: usize,
   callback: extern "C" fn(libc::c_int, *mut u8, usize),
 ) {
+  // SAFETY: caller lends `buf_len` writable bytes per fn contract.
   let Some(buf) = (unsafe { lend_empty(buf, buf_len, callback) }) else {
     return;
   };
+  // SAFETY: caller guarantees `path` is null or a valid C string.
   let Some(path) = (unsafe { cstr_to_owned(path) }) else {
     return_buf(
       callback,
@@ -1438,9 +1596,19 @@ pub unsafe extern "C" fn lio_readlinkat(
     );
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    return_buf(
+      callback,
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
+      buf,
+    );
+    return;
+  };
+  // SAFETY: caller guarantees dir_fd is valid per fn contract.
   let dir_res = unsafe { fd_to_borrowed_resource(dir_fd) };
   api::readlinkat(&dir_res, path, buf)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
 
@@ -1463,11 +1631,21 @@ pub unsafe extern "C" fn lio_getcwd(
   buf_len: usize,
   callback: extern "C" fn(libc::c_int, *mut u8, usize),
 ) {
+  // SAFETY: caller lends `buf_len` writable bytes per fn contract.
   let Some(buf) = (unsafe { lend_empty(buf, buf_len, callback) }) else {
     return;
   };
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    return_buf(
+      callback,
+      Err(Error::from_os(ErrorKind::InvalidInput, libc::EINVAL)),
+      buf,
+    );
+    return;
+  };
   api::getcwd(buf)
-    .with_lio(&unsafe { handle(lio) }.inner)
+    .with_lio(&lio.inner)
     .when_done(move |(res, buf)| return_buf(callback, res, buf));
 }
 
@@ -1498,6 +1676,12 @@ pub unsafe extern "C" fn lio_readdir(
     libc::c_int,
   ),
 ) {
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL, ptr::null_mut(), 0, ptr::null_mut(), 0, 1);
+    return;
+  };
+  // SAFETY: caller guarantees fd is valid per fn contract.
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   api::readdir(
     &resource,
@@ -1507,7 +1691,7 @@ pub unsafe extern "C" fn lio_readdir(
       crate::alloc::global(),
     ),
   )
-  .with_lio(&unsafe { handle(lio) }.inner)
+  .with_lio(&lio.inner)
   .when_done(move |res| match res {
     Ok(buf) => {
       let entries: Vec<lio_dir_entry_t> = buf
@@ -1564,6 +1748,7 @@ pub unsafe extern "C" fn lio_spawn(
   envp: *const *const libc::c_char,
   callback: extern "C" fn(libc::intptr_t),
 ) {
+  // SAFETY: caller guarantees `path` is null or a valid C string.
   let Some(path) = (unsafe { cstr_to_owned(path) }) else {
     callback(-libc::EINVAL as libc::intptr_t);
     return;
@@ -1579,11 +1764,13 @@ pub unsafe extern "C" fn lio_spawn(
     let mut out = Vec::new();
     let mut i = 0;
     loop {
+      // SAFETY: caller guarantees `ptrs` is a null-terminated pointer array.
       let ptr = unsafe { *ptrs.add(i) };
       if ptr.is_null() {
         break;
       }
       out.push(CPath::from_cstr_in(
+        // SAFETY: caller guarantees each entry is a valid NUL-terminated string.
         unsafe { std::ffi::CStr::from_ptr(ptr) },
         crate::alloc::global(),
       ));
@@ -1592,6 +1779,7 @@ pub unsafe extern "C" fn lio_spawn(
     Some(out)
   }
 
+  // SAFETY: caller guarantees `argv` is null or a null-terminated C string array.
   let Some(argv) = (unsafe { collect_cstr_array(argv) }) else {
     callback(-libc::EINVAL as libc::intptr_t);
     return;
@@ -1599,17 +1787,22 @@ pub unsafe extern "C" fn lio_spawn(
   let envp = if envp.is_null() {
     None
   } else {
+    // SAFETY: caller guarantees `envp` is a null-terminated C string array.
     Some(unsafe { collect_cstr_array(envp) }.unwrap_or_default())
   };
 
-  api::spawn(path, argv, envp)
-    .with_lio(&unsafe { handle(lio) }.inner)
-    .when_done(move |res| {
-      callback(match res {
-        Ok(pid) => pid.as_raw() as libc::intptr_t,
-        Err(e) => -e.raw_os_error().unwrap_or(1) as libc::intptr_t,
-      });
+  // SAFETY: caller guarantees lio is null or valid per fn contract.
+  let Some(lio) = (unsafe { handle(lio) }) else {
+    callback(-libc::EINVAL as libc::intptr_t);
+    return;
+  };
+
+  api::spawn(path, argv, envp).with_lio(&lio.inner).when_done(move |res| {
+    callback(match res {
+      Ok(pid) => pid.as_raw() as libc::intptr_t,
+      Err(e) => -e.raw_os_error().unwrap_or(1) as libc::intptr_t,
     });
+  });
 }
 
 const fn link_kind_from_ffi(kind: libc::c_int) -> Result<api::LinkKind, ()> {
@@ -1622,6 +1815,7 @@ const fn link_kind_from_ffi(kind: libc::c_int) -> Result<api::LinkKind, ()> {
 
 #[cfg(test)]
 #[cfg(unix)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod sockaddr_tests {
   use super::*;
   use std::sync::atomic::{AtomicI32, Ordering};
@@ -2005,6 +2199,7 @@ fn file_mode_from_posix(mode: libc::mode_t) -> Option<api::FileMode> {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod buffer_ownership_tests {
   //! lio borrows C buffers and never frees them. These tests drive the
   //! scripted backend, which writes into read buffers when an operation
@@ -2198,6 +2393,97 @@ mod buffer_ownership_tests {
       lio_dir_entries_free(ptr::null_mut());
       lio_sockaddr_free(ptr::null());
     }
+  }
+}
+
+#[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
+mod soundness_tests {
+  use super::*;
+  use std::sync::Mutex;
+  use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+  use std::thread::ThreadId;
+
+  #[test]
+  fn null_handle_is_rejected_safely() {
+    static CODE: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn on_code(code: libc::c_int) {
+      CODE.store(code, Ordering::SeqCst);
+    }
+
+    assert_eq!(unsafe { lio_tick(ptr::null_mut()) }, -1);
+
+    CODE.store(0, Ordering::SeqCst);
+    unsafe { lio_nop(ptr::null_mut(), on_code) };
+    assert_eq!(CODE.load(Ordering::SeqCst), -libc::EINVAL);
+
+    CODE.store(0, Ordering::SeqCst);
+    unsafe { lio_interval(ptr::null_mut(), 10, on_code) };
+    assert_eq!(CODE.load(Ordering::SeqCst), -libc::EINVAL);
+  }
+
+  #[test]
+  fn reentrant_ffi_call_inside_tick_callback() {
+    static HANDLE: Mutex<usize> = Mutex::new(0);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn on_first(code: libc::c_int) {
+      assert_eq!(code, 0);
+      CALLS.fetch_add(1, Ordering::SeqCst);
+      let lio = *HANDLE.lock().unwrap() as *mut lio_handle_t;
+      unsafe { lio_nop(lio, on_second) };
+    }
+    extern "C" fn on_second(code: libc::c_int) {
+      assert_eq!(code, 0);
+      CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let lio = lio_create(16);
+    assert!(!lio.is_null());
+    *HANDLE.lock().unwrap() = lio as usize;
+    CALLS.store(0, Ordering::SeqCst);
+
+    unsafe { lio_nop(lio, on_first) };
+    for _ in 0..100 {
+      if CALLS.load(Ordering::SeqCst) == 2 {
+        break;
+      }
+      unsafe { lio_tick(lio) };
+    }
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    unsafe { lio_destroy(lio) };
+  }
+
+  #[test]
+  #[cfg_attr(miri, ignore = "needs a real backend")]
+  fn interval_runs_on_tick_thread_and_stops_after_destroy() {
+    static TICKS: AtomicUsize = AtomicUsize::new(0);
+    static TICK_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
+    extern "C" fn on_tick(code: libc::c_int) {
+      assert_eq!(code, 0);
+      *TICK_THREAD.lock().unwrap() = Some(std::thread::current().id());
+      TICKS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let lio = lio_create(16);
+    assert!(!lio.is_null());
+    TICKS.store(0, Ordering::SeqCst);
+    *TICK_THREAD.lock().unwrap() = None;
+
+    unsafe { lio_interval(lio, 5, on_tick) };
+    for _ in 0..200 {
+      if TICKS.load(Ordering::SeqCst) >= 2 {
+        break;
+      }
+      unsafe { lio_tick(lio) };
+      std::thread::sleep(Duration::from_millis(2));
+    }
+    let count_before_destroy = TICKS.load(Ordering::SeqCst);
+    assert!(count_before_destroy >= 2);
+    assert_eq!(*TICK_THREAD.lock().unwrap(), Some(std::thread::current().id()));
+
+    unsafe { lio_destroy(lio) };
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(TICKS.load(Ordering::SeqCst), count_before_destroy);
   }
 }
 
