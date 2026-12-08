@@ -1753,7 +1753,6 @@ impl BufRings for IoUring {
     let Some(pos) = self.buf_rings.iter().position(|e| e.group == group) else {
       return Err(from_os_code(libc::ENOENT));
     };
-    let entry = self.buf_rings.remove(pos);
     let reg = IoUringBufReg {
       ring_addr: 0,
       ring_entries: 0,
@@ -1772,9 +1771,13 @@ impl BufRings for IoUring {
         1u32,
       )
     };
-    // SAFETY: kernel unregistration finished, so unmapping `entry.ptr` is safe.
+    if rc < 0 {
+      return Err(last_os_error());
+    }
+    let entry = self.buf_rings.remove(pos);
+    // SAFETY: kernel unregistration succeeded, so unmapping `entry.ptr` is safe.
     unsafe { libc::munmap(entry.ptr.as_ptr().cast(), entry.mmap_len) };
-    if rc < 0 { Err(last_os_error()) } else { Ok(()) }
+    Ok(())
   }
 }
 
@@ -1963,6 +1966,9 @@ impl Drop for IoUring {
         Ok(Some(c)) => self.reap_completion(c, None),
         _ => break,
       }
+    }
+    if self.pending_count > 0 {
+      let _ = core::mem::ManuallyDrop::new(core::mem::take(&mut self.pending));
     }
     let groups: Vec<u16> = self.buf_rings.iter().map(|e| e.group).collect();
     for g in groups {

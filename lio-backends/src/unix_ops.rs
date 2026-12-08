@@ -250,11 +250,25 @@ pub fn shutdown(fd: RawFd, how: ShutdownHow) -> isize {
   syscall!(raw shutdown(fd, how))
 }
 
-pub fn spawn(program: &CStr, args: &[&CStr], env: Option<&[&CStr]>) -> isize {
+#[cfg(target_os = "macos")]
+fn default_environ() -> *const *mut libc::c_char {
+  unsafe extern "C" {
+    fn _NSGetEnviron() -> *mut *mut *mut libc::c_char;
+  }
+  // SAFETY: `_NSGetEnviron` returns a valid pointer to the process's `environ`.
+  unsafe { (*_NSGetEnviron()).cast_const() }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_environ() -> *const *mut libc::c_char {
   unsafe extern "C" {
     static mut environ: *mut *mut libc::c_char;
   }
+  // SAFETY: `environ` is libc's process-global environment vector.
+  unsafe { environ.cast_const() }
+}
 
+pub fn spawn(program: &CStr, args: &[&CStr], env: Option<&[&CStr]>) -> isize {
   let mut argv_ptrs: Vec<*mut libc::c_char> = args
     .iter()
     .map(|arg| arg.as_ptr().cast_mut())
@@ -269,13 +283,9 @@ pub fn spawn(program: &CStr, args: &[&CStr], env: Option<&[&CStr]>) -> isize {
   });
 
   let mut pid: libc::pid_t = 0;
-  let envp = env_ptrs.as_mut().map_or_else(
-    || {
-      // SAFETY: `environ` is libc's process-global environment vector.
-      unsafe { environ.cast_const() }
-    },
-    |vars| vars.as_mut_ptr().cast_const(),
-  );
+  let envp = env_ptrs
+    .as_mut()
+    .map_or_else(default_environ, |vars| vars.as_mut_ptr().cast_const());
   // SAFETY: C strings and pointer arrays stay valid for the duration of `posix_spawn`.
   let rc = unsafe {
     libc::posix_spawn(
