@@ -8,7 +8,7 @@ namespace Spec
 
 open Trusted.MirAst Trusted.MirSemantics
 
-noncomputable def specs : Specs := ⟨fun _ _ => True, fun _ => True⟩
+noncomputable def specs : SpecsV2 := ⟨fun _ _ => True, fun _ => True⟩
 
 end Spec
 
