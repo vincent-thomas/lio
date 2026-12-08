@@ -2,7 +2,7 @@
 
 use std::{net::IpAddr, sync::Arc};
 
-use hickory_proto::{
+use crate::proto::{
   op::{Message, Query, ResponseCode},
   rr::{Name, RData, RecordType},
 };

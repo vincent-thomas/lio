@@ -5,7 +5,7 @@ use std::{
   time::Duration,
 };
 
-use hickory_proto::rr::Name;
+use crate::proto::rr::Name;
 
 use crate::Hosts;
 
@@ -107,7 +107,7 @@ impl ResolverConfig {
 #[cfg(test)]
 mod tests {
   use super::{DNS_PORT, ResolverConfig};
-  use hickory_proto::rr::Name;
+  use crate::proto::rr::Name;
   use std::{net::SocketAddr, time::Duration};
 
   fn names(list: &[Name]) -> Vec<String> {
