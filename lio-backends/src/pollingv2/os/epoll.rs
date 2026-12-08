@@ -121,18 +121,26 @@ impl ReadinessPoll for OsPoller {
     events: &mut [Self::NativeEvent],
     timeout: Option<Duration>,
   ) -> io::Result<usize> {
-    // `epoll_pwait2` takes the timeout to the nanosecond.
-    let timeout = super::timespec(timeout);
-
-    let n = epoll_pwait2_raw(
-      self.epoll_fd.as_raw_fd(),
-      events.as_mut_ptr(),
-      events.len() as i32,
-      timeout.as_ref().map_or(ptr::null(), ptr::from_ref),
-      ptr::null(),
-    )?;
-
-    Ok(n as usize)
+    let started =
+      timeout.filter(|t| !t.is_zero()).map(|_| std::time::Instant::now());
+    loop {
+      let remaining = match (timeout, started) {
+        (Some(t), Some(start)) => Some(t.saturating_sub(start.elapsed())),
+        _ => timeout,
+      };
+      let ts = super::timespec(remaining);
+      match epoll_pwait2_raw(
+        self.epoll_fd.as_raw_fd(),
+        events.as_mut_ptr(),
+        events.len() as i32,
+        ts.as_ref().map_or(ptr::null(), ptr::from_ref),
+        ptr::null(),
+      ) {
+        Ok(n) => return Ok(n as usize),
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+        Err(err) => return Err(err),
+      }
+    }
   }
 
   fn event_key(event: &Self::NativeEvent) -> u64 {
@@ -140,20 +148,17 @@ impl ReadinessPoll for OsPoller {
   }
 
   fn event_interest(event: &Self::NativeEvent) -> Interest {
-    // epoll can return both read and write in a single event
     let readable = (event.events & libc::EPOLLIN as u32) != 0;
     let writable = (event.events & libc::EPOLLOUT as u32) != 0;
-
-    // EPOLLHUP, EPOLLERR, and EPOLLRDHUP should be treated as making the fd readable
-    // so that operations can be attempted and will return appropriate errors
     let is_hup = (event.events & libc::EPOLLHUP as u32) != 0;
     let is_err = (event.events & libc::EPOLLERR as u32) != 0;
     let is_rdhup = (event.events & libc::EPOLLRDHUP as u32) != 0;
 
-    let error_or_hup = is_hup || is_err || is_rdhup;
-    let effective_readable = readable || error_or_hup;
+    let error_or_hup = is_hup || is_err;
+    let effective_readable = readable || error_or_hup || is_rdhup;
+    let effective_writable = writable || error_or_hup;
 
-    match (effective_readable, writable) {
+    match (effective_readable, effective_writable) {
       (true, true) => Interest::READ_AND_WRITE,
       (false, true) => Interest::WRITE,
       (true | false, false) => Interest::READ,

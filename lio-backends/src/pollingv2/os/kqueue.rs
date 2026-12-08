@@ -350,16 +350,11 @@ impl ReadinessPoll for OsPoller {
     events: &mut [Self::NativeEvent],
     timeout: Option<Duration>,
   ) -> io::Result<usize> {
-    let timeout_storage = super::timespec(timeout);
-    let timeout_ptr = timeout_storage
-      .as_ref()
-      .map_or(std::ptr::null(), std::ptr::from_ref::<libc::timespec>);
-
     // What the kernel refused earlier is reported first, and then there is
     // something to report without waiting.
     let carried = self.wait_carried(events);
-    let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    let timeout_ptr = if carried > 0 { &raw const zero } else { timeout_ptr };
+    let effective_timeout =
+      if carried > 0 { Some(Duration::ZERO) } else { timeout };
     let room = &mut events[carried..];
 
     // The queued registrations go in with the wait. One the kernel refuses
@@ -367,25 +362,44 @@ impl ReadinessPoll for OsPoller {
     // each: `add` keeps the queue shorter than a wait's buffer, and a wait
     // given less room than that submits them on their own first.
     if self.pending.borrow().len() > room.len() {
-      self.submit_pending()?;
+      loop {
+        match self.submit_pending() {
+          Ok(()) => break,
+          Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+          Err(error) => return Err(error),
+        }
+      }
     }
     let mut changes = std::mem::take(&mut *self.pending.borrow_mut());
-    let ret = syscall!(kevent(
-      self.kq_fd.as_raw_fd(),
-      changes.as_ptr(),
-      changes.len() as libc::c_int,
-      room.as_mut_ptr(),
-      room.len() as i32,
-      timeout_ptr,
-    ));
-    let ret = match ret {
-      Ok(ret) => ret,
-      Err(error) => {
-        // Nothing says which registrations the kernel took, and a refusal
-        // among them was not reported. All stay queued: adding one the
-        // kernel has again changes nothing, and a refusal is made again.
-        self.requeue(changes);
-        return Err(error);
+    let started = effective_timeout
+      .filter(|t| !t.is_zero())
+      .map(|_| std::time::Instant::now());
+    let ret = loop {
+      let remaining = match (effective_timeout, started) {
+        (Some(t), Some(start)) => Some(t.saturating_sub(start.elapsed())),
+        _ => effective_timeout,
+      };
+      let timeout_storage = super::timespec(remaining);
+      let timeout_ptr = timeout_storage
+        .as_ref()
+        .map_or(std::ptr::null(), std::ptr::from_ref::<libc::timespec>);
+      match syscall!(kevent(
+        self.kq_fd.as_raw_fd(),
+        changes.as_ptr(),
+        changes.len() as libc::c_int,
+        room.as_mut_ptr(),
+        room.len() as i32,
+        timeout_ptr,
+      )) {
+        Ok(ret) => break ret,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+        Err(error) => {
+          // Nothing says which registrations the kernel took, and a refusal
+          // among them was not reported. All stay queued: adding one the
+          // kernel has again changes nothing, and a refusal is made again.
+          self.requeue(changes);
+          return Err(error);
+        }
       }
     };
     changes.clear();

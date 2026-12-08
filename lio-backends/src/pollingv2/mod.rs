@@ -293,6 +293,26 @@ const SPIN_MAX: Duration = Duration::from_micros(50);
 const EAGAIN_NEG: isize = -(libc::EAGAIN as isize);
 const EWOULDBLOCK_NEG: isize = -(libc::EWOULDBLOCK as isize);
 
+fn wait_retry_eintr(
+  sys: &sys::OsPoller,
+  events: &mut Events,
+  timeout: Option<Duration>,
+) -> io::Result<usize> {
+  let started =
+    timeout.filter(|t| !t.is_zero()).map(|_| std::time::Instant::now());
+  loop {
+    let remaining = match (timeout, started) {
+      (Some(t), Some(start)) => Some(t.saturating_sub(start.elapsed())),
+      _ => timeout,
+    };
+    match sys.wait(events.as_buf(), remaining) {
+      Ok(count) => return Ok(count),
+      Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+      Err(err) => return Err(err),
+    }
+  }
+}
+
 fn look_then_sleep(
   sys: &sys::OsPoller,
   events: &mut Events,
@@ -300,7 +320,7 @@ fn look_then_sleep(
   timeout: Option<Duration>,
 ) -> io::Result<()> {
   if timeout == Some(Duration::ZERO) {
-    let count = sys.wait(events.as_buf(), timeout)?;
+    let count = wait_retry_eintr(sys, events, timeout)?;
     // SAFETY: `sys.wait` initialized `count` entries.
     unsafe { events.set_len(count) };
     return Ok(());
@@ -310,7 +330,7 @@ fn look_then_sleep(
   let mut count = 0;
   if !look.is_zero() {
     loop {
-      count = sys.wait(events.as_buf(), Some(Duration::ZERO))?;
+      count = wait_retry_eintr(sys, events, Some(Duration::ZERO))?;
       if count > 0 || started.elapsed() >= look {
         break;
       }
@@ -318,7 +338,7 @@ fn look_then_sleep(
   }
   if count == 0 {
     let left = timeout.map(|t| t.saturating_sub(started.elapsed()));
-    count = sys.wait(events.as_buf(), left)?;
+    count = wait_retry_eintr(sys, events, left)?;
   }
   let took = started.elapsed();
   *spin = if count > 0 && took <= SPIN_MAX {

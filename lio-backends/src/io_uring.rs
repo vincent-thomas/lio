@@ -1662,18 +1662,47 @@ impl IoUring {
       loop {
         match self.ring_mut().submit_and_wait(1) {
           Ok(_) => break,
-          Err(e) if e.raw() == libc::EINTR => continue,
+          Err(e) if e.raw() == libc::EINTR => {}
           Err(e) => return Err(from_os_code(e.raw())),
         }
       }
       self.needs_submit = false;
       let _ = self.drain_cq(Some(done))?;
     } else {
-      let c = self.ring_mut().wait().map_err(|e| from_os_code(e.raw()))?;
+      let c = loop {
+        match self.ring_mut().wait() {
+          Ok(c) => break c,
+          Err(e) if e.raw() == libc::EINTR => {}
+          Err(e) => return Err(from_os_code(e.raw())),
+        }
+      };
       self.reap_completion(c, Some(done));
       let _ = self.drain_cq(Some(done))?;
     }
     Ok(())
+  }
+
+  fn wait_timeout_retry(
+    &mut self,
+    dur: Duration,
+  ) -> Result<Option<Completion>> {
+    let started = StdInstant::now();
+    loop {
+      let remaining = dur.saturating_sub(started.elapsed());
+      let res = if self.needs_submit {
+        self.ring_mut().submit_and_wait_timeout(remaining)
+      } else {
+        self.ring_mut().wait_timeout(remaining)
+      };
+      match res {
+        Ok(c) => {
+          self.needs_submit = false;
+          return Ok(c);
+        }
+        Err(e) if e.raw() == libc::EINTR => {}
+        Err(e) => return Err(from_os_code(e.raw())),
+      }
+    }
   }
 }
 
@@ -1880,18 +1909,7 @@ impl IoBackend for IoUring {
         let _ = self.drain_cq(Some(done))?;
       }
       Some(dur) => {
-        let first = if self.needs_submit {
-          self.needs_submit = false;
-          self
-            .ring_mut()
-            .submit_and_wait_timeout(dur)
-            .map_err(|e| from_os_code(e.raw()))?
-        } else {
-          self
-            .ring_mut()
-            .wait_timeout(dur)
-            .map_err(|e| from_os_code(e.raw()))?
-        };
+        let first = self.wait_timeout_retry(dur)?;
         if let Some(c) = first {
           self.reap_completion(c, Some(done));
           let _ = self.drain_cq(Some(done))?;
