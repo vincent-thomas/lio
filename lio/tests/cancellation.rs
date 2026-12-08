@@ -129,7 +129,7 @@ fn receiver_outliving_its_driver_never_completes() {
   let message = recv.unwrap_err();
   let message = message.downcast_ref::<&str>().map_or_else(
     || message.downcast_ref::<String>().cloned().unwrap_or_default(),
-    |m| m.to_string(),
+    std::string::ToString::to_string,
   );
   assert!(message.contains("dropped before the operation completed"));
 }
@@ -146,7 +146,7 @@ fn dropped_sleep_is_removed_at_once() {
   drop(future);
 
   // Timers live in the driver, not the backend.
-  assert!(backend.cancelled().is_empty());
+  assert_eq!(backend.cancelled(), [] as [lio::backend::OpId; 0]);
   assert!(!lio.is_full());
 }
 
@@ -172,6 +172,7 @@ impl OpStream for Endless {
 struct DropOnWake(RefCell<Option<Items<Endless>>>);
 
 // SAFETY: the test drives everything on one thread.
+#[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl Send for DropOnWake {}
 // SAFETY: as above.
 unsafe impl Sync for DropOnWake {}

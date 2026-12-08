@@ -205,7 +205,7 @@ impl LookupIp {
     Self { state: LookupIpState::Asking(Box::new(join((v4, v6)))) }
   }
 
-  fn known(result: Result<Vec<IpAddr>, Error>) -> Self {
+  const fn known(result: Result<Vec<IpAddr>, Error>) -> Self {
     Self { state: LookupIpState::Known(Some(result)) }
   }
 }

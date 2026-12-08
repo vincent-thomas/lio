@@ -216,7 +216,7 @@ impl CBuf {
   }
 
   /// The start of the region, which slices need non-null even when empty.
-  fn base(&self) -> *mut u8 {
+  const fn base(&self) -> *mut u8 {
     if self.ptr.is_null() { NonNull::dangling().as_ptr() } else { self.ptr }
   }
 }
@@ -327,11 +327,11 @@ pub unsafe extern "C" fn lio_dir_entries_free(entries: *mut lio_dir_entry_t) {
 /// Returns null for an empty slice, and `None` if the allocation fails.
 fn malloc_copy<T: Copy>(items: &[T]) -> Option<*mut T> {
   // `malloc` aligns for every fundamental type, which covers 8 bytes.
-  const { assert!(mem::align_of::<T>() <= 8) };
+  const { assert!(align_of::<T>() <= 8) };
   if items.is_empty() {
     return Some(ptr::null_mut());
   }
-  let out = unsafe { libc::malloc(mem::size_of_val(items)) }.cast::<T>();
+  let out = unsafe { libc::malloc(size_of_val(items)) }.cast::<T>();
   if out.is_null() {
     return None;
   }
@@ -341,7 +341,7 @@ fn malloc_copy<T: Copy>(items: &[T]) -> Option<*mut T> {
   Some(out)
 }
 
-fn file_type_to_ffi(file_type: FileType) -> libc::c_int {
+const fn file_type_to_ffi(file_type: FileType) -> libc::c_int {
   match file_type {
     FileType::Unknown => 0,
     FileType::File => 1,
@@ -354,7 +354,7 @@ fn file_type_to_ffi(file_type: FileType) -> libc::c_int {
   }
 }
 
-fn file_stat_to_ffi(stat: FileStat) -> lio_file_stat_t {
+const fn file_stat_to_ffi(stat: FileStat) -> lio_file_stat_t {
   lio_file_stat_t {
     file_type: file_type_to_ffi(stat.file_type),
     size: stat.size,
@@ -376,7 +376,7 @@ unsafe fn cstr_to_owned(ptr: *const libc::c_char) -> Option<CPath> {
   ))
 }
 
-/// Decode a C address. Non-null pointers must be readable for addr_len bytes,
+/// Decode a C address. Non-null pointers must be readable for `addr_len` bytes,
 /// but need not be aligned.
 fn sockaddr_to_socketaddr(
   raw_addr_ptr: *const libc::sockaddr,
@@ -389,22 +389,25 @@ fn sockaddr_to_socketaddr(
   // On some platforms sa_family is not the first byte (sa_len precedes it).
   // Check the field's complete byte range before reading even the family.
   let family_offset = mem::offset_of!(libc::sockaddr, sa_family);
-  if (addr_len as usize) < family_offset + mem::size_of::<libc::sa_family_t>() {
+  if (addr_len as usize) < family_offset + size_of::<libc::sa_family_t>() {
     return None;
   }
   // SAFETY: The field lies within the caller-provided readable range. The
   // address may be unaligned, so do not dereference a sockaddr reference.
-  let family = unsafe {
-    (raw_addr_ptr.cast::<u8>().add(family_offset) as *const libc::sa_family_t)
+  let family = i32::from(unsafe {
+    raw_addr_ptr
+      .cast::<u8>()
+      .add(family_offset)
+      .cast::<libc::sa_family_t>()
       .read_unaligned()
-  } as i32;
+  });
 
   match family {
     libc::AF_INET => {
-      if addr_len < mem::size_of::<libc::sockaddr_in>() as libc::socklen_t {
+      if addr_len < size_of::<libc::sockaddr_in>() as libc::socklen_t {
         return None;
       }
-      let raw_v4 = raw_addr_ptr as *const libc::sockaddr_in;
+      let raw_v4 = raw_addr_ptr.cast::<libc::sockaddr_in>();
       // SAFETY: The full structure is readable, but alignment is not guaranteed.
       let sockaddr_v4 = unsafe { raw_v4.read_unaligned() };
       let port = u16::from_be(sockaddr_v4.sin_port);
@@ -412,10 +415,10 @@ fn sockaddr_to_socketaddr(
       Some(SocketAddr::V4(SocketAddrV4::new(ipv4_addr, port)))
     }
     libc::AF_INET6 => {
-      if addr_len < mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t {
+      if addr_len < size_of::<libc::sockaddr_in6>() as libc::socklen_t {
         return None;
       }
-      let raw_v6 = raw_addr_ptr as *const libc::sockaddr_in6;
+      let raw_v6 = raw_addr_ptr.cast::<libc::sockaddr_in6>();
       // SAFETY: The full structure is readable, but alignment is not guaranteed.
       let sockaddr_v6 = unsafe { raw_v6.read_unaligned() };
       let port = u16::from_be(sockaddr_v6.sin6_port);
@@ -433,7 +436,7 @@ fn sockaddr_to_socketaddr(
 }
 
 #[cfg(unix)]
-fn std_socketaddr_into_libc(addr: SocketAddr) -> libc::sockaddr_storage {
+const fn std_socketaddr_into_libc(addr: SocketAddr) -> libc::sockaddr_storage {
   // SAFETY: `sockaddr_storage` is plain old data; all-zero is valid.
   let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
   match addr {
@@ -451,7 +454,7 @@ fn std_socketaddr_into_libc(addr: SocketAddr) -> libc::sockaddr_storage {
         target_os = "dragonfly"
       ))]
       {
-        out.sin_len = mem::size_of::<libc::sockaddr_in>() as u8;
+        out.sin_len = size_of::<libc::sockaddr_in>() as u8;
       }
       out.sin_family = libc::AF_INET as _;
       out.sin_port = v4.port().to_be();
@@ -474,7 +477,7 @@ fn std_socketaddr_into_libc(addr: SocketAddr) -> libc::sockaddr_storage {
         target_os = "dragonfly"
       ))]
       {
-        out.sin6_len = mem::size_of::<libc::sockaddr_in6>() as u8;
+        out.sin6_len = size_of::<libc::sockaddr_in6>() as u8;
       }
       out.sin6_family = libc::AF_INET6 as _;
       out.sin6_port = v6.port().to_be();
@@ -498,10 +501,9 @@ fn std_socketaddr_into_libc(addr: SocketAddr) -> libc::sockaddr_storage {
 #[unsafe(no_mangle)]
 pub extern "C" fn lio_create(capacity: libc::c_uint) -> *mut lio_handle_t {
   let cfg = LioConfig::with_capacity(capacity as usize).growable_tasks(true);
-  match Lio::with_config(cfg) {
-    Ok(inner) => Box::into_raw(Box::new(lio_handle_t { inner })),
-    Err(_) => ptr::null_mut(),
-  }
+  Lio::with_config(cfg).map_or(ptr::null_mut(), |inner| {
+    Box::into_raw(Box::new(lio_handle_t { inner }))
+  })
 }
 
 /// Destroy a lio handle created by [`lio_create`].
@@ -535,10 +537,7 @@ pub unsafe extern "C" fn lio_destroy(lio: *mut lio_handle_t) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lio_tick(lio: *mut lio_handle_t) -> libc::c_int {
   // SAFETY: caller guarantees lio is valid per fn contract
-  match unsafe { handle(lio) }.inner.try_run() {
-    Ok(n) => n as libc::c_int,
-    Err(_) => -1,
-  }
+  unsafe { handle(lio) }.inner.try_run().map_or(-1, |n| n as libc::c_int)
 }
 
 // ─── Socket / fd operations ───────────────────────────────────────────────────
@@ -550,7 +549,7 @@ fn errno_result(res: crate::Result<impl Sized>) -> libc::c_int {
   }
 }
 
-fn socket_parts_from_ffi(
+const fn socket_parts_from_ffi(
   domain: libc::c_int,
   ty: libc::c_int,
   proto: libc::c_int,
@@ -581,9 +580,8 @@ fn socket_parts_from_ffi(
   }
   if !matches!(
     (ty, proto),
-    (SockType::STREAM, SockProto::DEFAULT)
+    (SockType::STREAM | SockType::DGRAM, SockProto::DEFAULT)
       | (SockType::STREAM, SockProto::TCP)
-      | (SockType::DGRAM, SockProto::DEFAULT)
       | (SockType::DGRAM, SockProto::UDP)
   ) {
     return Err(libc::EINVAL);
@@ -650,12 +648,9 @@ pub unsafe extern "C" fn lio_bind(
   sock_len: libc::socklen_t,
   callback: extern "C" fn(libc::c_int),
 ) {
-  let addr = match sockaddr_to_socketaddr(sock, sock_len) {
-    Some(a) => a,
-    None => {
-      callback(-libc::EINVAL);
-      return;
-    }
+  let Some(addr) = sockaddr_to_socketaddr(sock, sock_len) else {
+    callback(-libc::EINVAL);
+    return;
   };
   let resource = unsafe { fd_to_borrowed_resource(fd) };
   api::bind(&resource, addr)
@@ -791,7 +786,7 @@ pub unsafe extern "C" fn lio_socket(
           let fd = resource_to_fd(&r);
           // Prevent Resource from being dropped (which would close the fd).
           // C caller now owns the fd and is responsible for closing it.
-          std::mem::forget(r);
+          let _ = mem::ManuallyDrop::new(r);
           fd
         }
         Err(e) => -e.raw_os_error().unwrap_or(1) as libc::intptr_t,
@@ -825,10 +820,11 @@ pub unsafe extern "C" fn lio_accept(
           let fd = resource_to_fd(&new_res);
           // Prevent Resource from being dropped (which would close the fd).
           // C caller now owns the fd and is responsible for closing it.
-          std::mem::forget(new_res);
+          let _ = mem::ManuallyDrop::new(new_res);
           (
             fd,
-            Box::into_raw(Box::new(std_socketaddr_into_libc(addr))) as *const _,
+            Box::into_raw(Box::new(std_socketaddr_into_libc(addr)))
+              .cast_const(),
           )
         }
         Err(e) => {
@@ -962,12 +958,10 @@ pub unsafe extern "C" fn lio_recvfrom(
       let (code, addr_ptr): (libc::c_int, *const libc::sockaddr_storage) =
         match res {
           Ok(n) => {
-            let addr_ptr = addr
-              .map(|addr| {
-                Box::into_raw(Box::new(std_socketaddr_into_libc(addr)))
-                  as *const _
-              })
-              .unwrap_or(ptr::null());
+            let addr_ptr = addr.map_or(ptr::null(), |addr| {
+              Box::into_raw(Box::new(std_socketaddr_into_libc(addr)))
+                .cast_const()
+            });
             (ffi_count(n), addr_ptr)
           }
           Err(e) => (-e.raw_os_error().unwrap_or(1), ptr::null()),
@@ -989,7 +983,7 @@ pub unsafe extern "C" fn lio_sleep(
   callback: extern "C" fn(libc::c_int),
 ) {
   // SAFETY: caller guarantees lio is valid per fn contract
-  api::sleep(Duration::from_millis(millis as u64))
+  api::sleep(Duration::from_millis(u64::from(millis)))
     .with_lio(&unsafe { handle(lio) }.inner)
     .when_done(move |res| callback(errno_result(res)));
 }
@@ -1004,7 +998,7 @@ pub unsafe extern "C" fn lio_interval(
   millis: libc::c_uint,
   callback: extern "C" fn(libc::c_int),
 ) {
-  let receiver = api::interval(Duration::from_millis(millis as u64))
+  let receiver = api::interval(Duration::from_millis(u64::from(millis)))
     .with_lio(&unsafe { handle(lio) }.inner)
     .send();
   std::thread::spawn(move || {
@@ -1050,12 +1044,9 @@ pub unsafe extern "C" fn lio_connect(
   addr_len: libc::socklen_t,
   callback: extern "C" fn(libc::c_int),
 ) {
-  let socket_addr = match sockaddr_to_socketaddr(addr, addr_len) {
-    Some(a) => a,
-    None => {
-      callback(-libc::EINVAL);
-      return;
-    }
+  let Some(socket_addr) = sockaddr_to_socketaddr(addr, addr_len) else {
+    callback(-libc::EINVAL);
+    return;
   };
   // SAFETY: caller guarantees fd is valid per fn contract
   let resource = unsafe { fd_to_borrowed_resource(fd) };
@@ -1119,12 +1110,12 @@ pub unsafe extern "C" fn lio_sendto(
 /// Open a file relative to a directory fd.
 ///
 /// - `path`: null-terminated path string
-/// - `flags`: open flags (O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, etc.)
-/// - `mode`: permission bits if O_CREAT is set; other bits fail with `EINVAL`
+/// - `flags`: open flags (`O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, etc.)
+/// - `mode`: permission bits if `O_CREAT` is set; other bits fail with `EINVAL`
 /// - `callback(result)`: new fd on success, negative errno on error
 ///
 /// # Safety
-/// `lio` must be valid; `dir_fd` must be a valid directory fd or AT_FDCWD;
+/// `lio` must be valid; `dir_fd` must be a valid directory fd or `AT_FDCWD`;
 /// `path` must be a valid null-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lio_openat(
@@ -1157,7 +1148,7 @@ pub unsafe extern "C" fn lio_openat(
       callback(match res {
         Ok(r) => {
           let fd = resource_to_fd(&r);
-          std::mem::forget(r);
+          let _ = mem::ManuallyDrop::new(r);
           fd
         }
         Err(e) => -e.raw_os_error().unwrap_or(1) as libc::intptr_t,
@@ -1265,9 +1256,9 @@ pub unsafe extern "C" fn lio_linkat(
 
 /// Remove a file or directory.
 ///
-/// - `dir_fd`: Directory fd (or AT_FDCWD for current directory)
+/// - `dir_fd`: Directory fd (or `AT_FDCWD` for current directory)
 /// - `path`: Path to remove (null-terminated)
-/// - `flags`: 0 for files, AT_REMOVEDIR for directories
+/// - `flags`: 0 for files, `AT_REMOVEDIR` for directories
 /// - `callback(result)`: 0 on success, negative errno on error
 ///
 /// # Safety
@@ -1332,7 +1323,7 @@ pub unsafe extern "C" fn lio_renameat(
 
 /// Create a directory.
 ///
-/// - `dir_fd`: Directory fd (or AT_FDCWD for current directory)
+/// - `dir_fd`: Directory fd (or `AT_FDCWD` for current directory)
 /// - `path`: Path to create (null-terminated)
 /// - `mode`: Permission bits (e.g., 0755); other bits fail with `EINVAL`
 /// - `callback(result)`: 0 on success, negative errno on error
@@ -1385,7 +1376,7 @@ pub unsafe extern "C" fn lio_statat(
     .when_done(move |res| match res {
       Ok(stat) => callback(0, file_stat_to_ffi(stat)),
       Err(e) => {
-        callback(-e.raw_os_error().unwrap_or(1), lio_file_stat_t::default())
+        callback(-e.raw_os_error().unwrap_or(1), lio_file_stat_t::default());
       }
     });
 }
@@ -1406,7 +1397,7 @@ pub unsafe extern "C" fn lio_fstat(
     move |res| match res {
       Ok(stat) => callback(0, file_stat_to_ffi(stat)),
       Err(e) => {
-        callback(-e.raw_os_error().unwrap_or(1), lio_file_stat_t::default())
+        callback(-e.raw_os_error().unwrap_or(1), lio_file_stat_t::default());
       }
     },
   );
@@ -1526,7 +1517,7 @@ pub unsafe extern "C" fn lio_readdir(
         .map(|entry| lio_dir_entry_t {
           name_offset: entry.name_offset,
           name_len: entry.name_len,
-          file_type: entry.file_type.map(file_type_to_ffi).unwrap_or(0),
+          file_type: entry.file_type.map_or(0, file_type_to_ffi),
           has_ino: i32::from(entry.ino.is_some()),
           ino: entry.ino.unwrap_or(0),
         })
@@ -1535,7 +1526,7 @@ pub unsafe extern "C" fn lio_readdir(
       let eof = i32::from(buf.result.eof);
       match (malloc_copy(raw), malloc_copy(&entries)) {
         (Some(raw_ptr), Some(entries_ptr)) => {
-          callback(0, raw_ptr, raw.len(), entries_ptr, entries.len(), eof)
+          callback(0, raw_ptr, raw.len(), entries_ptr, entries.len(), eof);
         }
         (raw_ptr, entries_ptr) => {
           // SAFETY: whichever copy succeeded is ours alone and unused.
@@ -1543,7 +1534,7 @@ pub unsafe extern "C" fn lio_readdir(
             lio_buf_free(raw_ptr.unwrap_or(ptr::null_mut()));
             lio_dir_entries_free(entries_ptr.unwrap_or(ptr::null_mut()));
           }
-          callback(-libc::ENOMEM, ptr::null_mut(), 0, ptr::null_mut(), 0, 1)
+          callback(-libc::ENOMEM, ptr::null_mut(), 0, ptr::null_mut(), 0, 1);
         }
       }
     }
@@ -1578,6 +1569,7 @@ pub unsafe extern "C" fn lio_spawn(
     return;
   };
 
+  #[allow(clippy::unnecessary_wraps, clippy::items_after_statements)]
   unsafe fn collect_cstr_array(
     ptrs: *const *const libc::c_char,
   ) -> Option<Vec<CPath>> {
@@ -1620,7 +1612,7 @@ pub unsafe extern "C" fn lio_spawn(
     });
 }
 
-fn link_kind_from_ffi(kind: libc::c_int) -> Result<api::LinkKind, ()> {
+const fn link_kind_from_ffi(kind: libc::c_int) -> Result<api::LinkKind, ()> {
   match kind {
     0 => Ok(api::LinkKind::Hard),
     1 => Ok(api::LinkKind::Soft),
@@ -1697,8 +1689,8 @@ mod sockaddr_tests {
   /// it, both directly and through the FFI calls that take an address.
   fn short_and_unaligned_addresses_parse(addr: SocketAddr) {
     let len = match addr {
-      SocketAddr::V4(_) => mem::size_of::<libc::sockaddr_in>(),
-      SocketAddr::V6(_) => mem::size_of::<libc::sockaddr_in6>(),
+      SocketAddr::V4(_) => size_of::<libc::sockaddr_in>(),
+      SocketAddr::V6(_) => size_of::<libc::sockaddr_in6>(),
     };
     let storage = std_socketaddr_into_libc(addr);
     let mut bytes = vec![0u8; len + 1];
@@ -1713,7 +1705,7 @@ mod sockaddr_tests {
     let raw = unsafe { bytes.as_ptr().add(1) }.cast::<libc::sockaddr>();
     assert_eq!(sockaddr_to_socketaddr(raw, len as libc::socklen_t), Some(addr));
     let family_end = mem::offset_of!(libc::sockaddr, sa_family)
-      + mem::size_of::<libc::sa_family_t>();
+      + size_of::<libc::sa_family_t>();
     for short in [0, family_end - 1, family_end, len - 1] {
       assert_eq!(sockaddr_to_socketaddr(raw, short as libc::socklen_t), None);
     }
@@ -1732,7 +1724,7 @@ mod sockaddr_tests {
   ) {
     INVALID_ADDR_RESULT.store(PENDING, Ordering::SeqCst);
     unsafe {
-      lio_bind(ptr::null_mut(), -1, raw, (len - 1) as _, invalid_addr_callback)
+      lio_bind(ptr::null_mut(), -1, raw, (len - 1) as _, invalid_addr_callback);
     };
     assert_eq!(INVALID_ADDR_RESULT.load(Ordering::SeqCst), -libc::EINVAL);
     INVALID_ADDR_RESULT.store(PENDING, Ordering::SeqCst);
@@ -1743,7 +1735,7 @@ mod sockaddr_tests {
         raw,
         (len - 1) as _,
         invalid_addr_callback,
-      )
+      );
     };
     assert_eq!(INVALID_ADDR_RESULT.load(Ordering::SeqCst), -libc::EINVAL);
     INVALID_ADDR_RESULT.store(PENDING, Ordering::SeqCst);
@@ -1757,7 +1749,7 @@ mod sockaddr_tests {
         raw,
         (len - 1) as _,
         invalid_sendto_callback,
-      )
+      );
     };
     assert_eq!(INVALID_ADDR_RESULT.load(Ordering::SeqCst), -libc::EINVAL);
   }
@@ -1766,7 +1758,7 @@ mod sockaddr_tests {
   fn unaligned_ipv4_bind_route() {
     let addr = SocketAddr::from(([127, 0, 0, 1], 0));
     let storage = std_socketaddr_into_libc(addr);
-    let len = mem::size_of::<libc::sockaddr_in>();
+    let len = size_of::<libc::sockaddr_in>();
     let mut bytes = vec![0u8; len + 1];
     unsafe {
       ptr::copy_nonoverlapping(
@@ -1841,7 +1833,8 @@ mod rw_offset_tests {
   #[test]
   #[cfg_attr(miri, ignore = "needs a real backend")]
   fn read_write_at_past_4_gib() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial =
+      SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     const OFFSET: u64 = 5 << 30;
     let data = b"past 4 GiB";
     let path = std::env::temp_dir()
@@ -1865,7 +1858,7 @@ mod rw_offset_tests {
     let zeros = vec![0; data.len()];
     // SAFETY: as above.
     unsafe {
-      lio_read_at(lio, fd, buf_with(&zeros), data.len(), OFFSET, on_rw)
+      lio_read_at(lio, fd, buf_with(&zeros), data.len(), OFFSET, on_rw);
     };
     assert_eq!(wait(lio), (data.len() as libc::c_int, data.to_vec()));
 
@@ -1877,9 +1870,9 @@ mod rw_offset_tests {
         fd,
         buf_with(data),
         data.len(),
-        OFFSET as u32 as u64,
+        u64::from(OFFSET as u32),
         on_rw,
-      )
+      );
     };
     assert_eq!(wait(lio), (data.len() as libc::c_int, zeros));
 
@@ -1894,17 +1887,18 @@ mod rw_offset_tests {
   /// reports `len = buf_len`, a failed read `len = 0`.
   #[test]
   fn offset_past_int64_max_is_einval() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial =
+      SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for offset in [i64::MAX as u64 + 1, u64::MAX] {
       // SAFETY: rejected before `lio` or the fd are used; the buffer comes
       // from `lio_buf_alloc`.
       unsafe {
-        lio_write_at(ptr::null_mut(), -1, buf_with(b"data"), 4, offset, on_rw)
+        lio_write_at(ptr::null_mut(), -1, buf_with(b"data"), 4, offset, on_rw);
       };
       assert_eq!(wait(ptr::null_mut()), (-libc::EINVAL, b"data".to_vec()));
       // SAFETY: as above.
       unsafe {
-        lio_read_at(ptr::null_mut(), -1, buf_with(b"data"), 4, offset, on_rw)
+        lio_read_at(ptr::null_mut(), -1, buf_with(b"data"), 4, offset, on_rw);
       };
       assert_eq!(wait(ptr::null_mut()), (-libc::EINVAL, Vec::new()));
     }

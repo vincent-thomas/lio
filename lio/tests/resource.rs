@@ -12,11 +12,11 @@ fn will_close() {
 
   assert!(resource.will_close());
 
-  let _r2 = resource.clone();
+  let r2 = resource.clone();
 
   assert!(!resource.will_close());
-  assert!(!_r2.will_close());
-  drop(_r2);
+  assert!(!r2.will_close());
+  drop(r2);
 
   assert!(resource.will_close());
 

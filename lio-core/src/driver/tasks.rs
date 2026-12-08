@@ -14,19 +14,19 @@ const TASK_INLINE_BYTES: usize = TASK_INLINE_WORDS * size_of::<u64>();
 const TASK_INLINE_ALIGN: usize = align_of::<u64>();
 
 #[repr(C, align(8))]
-pub(crate) struct TaskBlock {
+pub struct TaskBlock {
   inline: [MaybeUninit<u64>; TASK_INLINE_WORDS],
 }
 
-pub(crate) enum TaskStep {
+pub enum TaskStep {
   Pending,
   Done,
 }
 
-pub(crate) type TaskPollFn = unsafe fn(*mut u8, Cx<'_>) -> TaskStep;
-pub(crate) type TaskDropFn = unsafe fn(*mut u8);
+pub type TaskPollFn = unsafe fn(*mut u8, Cx<'_>) -> TaskStep;
+pub type TaskDropFn = unsafe fn(*mut u8);
 
-pub(crate) struct TaskStorage {
+pub struct TaskStorage {
   heap: Option<(NonNull<u8>, Layout)>,
   drop_fn: Option<TaskDropFn>,
 }
@@ -94,7 +94,7 @@ impl TaskStorage {
   }
 }
 
-pub(crate) struct DetachedTaskDrop {
+pub struct DetachedTaskDrop {
   ptr: *mut u8,
   drop_fn: Option<TaskDropFn>,
   heap: Option<(NonNull<u8>, Layout)>,
@@ -125,7 +125,7 @@ unsafe fn drop_task_erased<T>(ptr: *mut u8) {
   unsafe { core::ptr::drop_in_place(typed) };
 }
 
-pub(crate) enum TaskFlavor {
+pub enum TaskFlavor {
   Empty,
   Managed {
     poll_fn: TaskPollFn,
@@ -143,7 +143,8 @@ pub(crate) enum TaskFlavor {
   },
 }
 
-pub(crate) struct TaskSlot {
+#[allow(clippy::struct_excessive_bools)]
+pub struct TaskSlot {
   pub(crate) storage: TaskStorage,
   pub(crate) flavor: TaskFlavor,
   pub(crate) polling: bool,
@@ -185,7 +186,7 @@ impl TaskSlot {
   }
 }
 
-pub(crate) struct TaskPool {
+pub struct TaskPool {
   pub(crate) slots: SlotPool<TaskSlot>,
   blocks_ptr: NonNull<TaskBlock>,
   blocks_cap: usize,
@@ -349,7 +350,6 @@ impl TaskPool {
     slot.op_waiter_next = NO_IDX;
     if self.op_waiter_tail == NO_IDX {
       self.op_waiter_head = idx;
-      self.op_waiter_tail = idx;
     } else {
       let tail = self.op_waiter_tail;
       if let Some(tail_key) = self.slots.active_key(tail)
@@ -357,8 +357,8 @@ impl TaskPool {
       {
         tail_slot.op_waiter_next = idx;
       }
-      self.op_waiter_tail = idx;
     }
+    self.op_waiter_tail = idx;
   }
 
   pub(crate) fn pop_op_waiter(&mut self) -> Option<SlabKey> {

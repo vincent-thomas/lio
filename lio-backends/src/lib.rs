@@ -1,5 +1,6 @@
 //! Platform [`IoBackend`](lio_core::backend::IoBackend) implementations (`IoUring`, `Poller`, `Iocp`, `Wasi`) for [`lio_core`].
 
+#![allow(clippy::redundant_pub_crate)]
 #![deny(
   clippy::unnecessary_safety_comment,
   clippy::unsafe_removed_from_name,
@@ -120,10 +121,8 @@ pub fn new_default_driver<A: core::alloc::Allocator + Clone + 'static>(
 ) -> Result<Lio> {
   #[cfg(target_os = "linux")]
   {
-    match Lio::new_with_config(IoUring::new(), config, alloc.clone()) {
-      Ok(lio) => Ok(lio),
-      Err(_) => Lio::new_with_config(Poller::new(), config, alloc),
-    }
+    Lio::new_with_config(IoUring::new(), config, alloc.clone())
+      .or_else(|_| Lio::new_with_config(Poller::new(), config, alloc))
   }
   #[cfg(any(
     target_os = "macos",

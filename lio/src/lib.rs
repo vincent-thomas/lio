@@ -1,4 +1,12 @@
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
+#![cfg_attr(
+  test,
+  allow(
+    clippy::items_after_statements,
+    clippy::option_if_let_else,
+    clippy::significant_drop_in_scrutinee
+  )
+)]
 #![allow(private_bounds, private_interfaces)]
 #![deny(
   clippy::unnecessary_safety_comment,

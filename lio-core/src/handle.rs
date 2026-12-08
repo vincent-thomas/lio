@@ -108,10 +108,10 @@ pub enum OpTarget {
   Fixed(FixedSlot),
 }
 
-pub(crate) type FixedReleaseFn =
+pub type FixedReleaseFn =
   unsafe fn(driver_ptr: *mut (), slot: FixedSlot, opened: bool);
 
-pub(crate) struct DriverLease {
+pub struct DriverLease {
   driver_ptr: Cell<*mut ()>,
   release_fixed: FixedReleaseFn,
 }
@@ -151,7 +151,7 @@ impl Drop for OsInner {
   }
 }
 
-pub(crate) struct FixedInner {
+pub struct FixedInner {
   slot: FixedSlot,
   opened: Cell<bool>,
   handled: Cell<bool>,
@@ -293,7 +293,7 @@ impl Handle {
 
   pub(crate) fn deferred_in(
     alloc: AllocHandle,
-  ) -> (Self, AllocRc<RefCell<Option<Handle>>>) {
+  ) -> (Self, AllocRc<RefCell<Option<Self>>>) {
     let slot = AllocRc::new_in(RefCell::new(None), alloc);
     let h =
       Self { repr: HandleRepr::Deferred(slot.clone()), _not_send: PhantomData };
@@ -306,10 +306,10 @@ impl Handle {
       HandleRepr::Static(raw) => OpTarget::Os(*raw),
       HandleRepr::Os(inner) => OpTarget::Os(inner.raw),
       HandleRepr::Fixed(inner) => OpTarget::Fixed(inner.slot),
-      HandleRepr::Deferred(slot) => match slot.borrow().as_ref() {
-        Some(inner) => inner.target(),
-        None => OpTarget::Os(RawHandle::INVALID),
-      },
+      HandleRepr::Deferred(slot) => slot
+        .borrow()
+        .as_ref()
+        .map_or(OpTarget::Os(RawHandle::INVALID), Self::target),
     }
   }
 
@@ -333,12 +333,10 @@ impl Handle {
           ))
         }
       }
-      HandleRepr::Deferred(slot) => match slot.borrow().as_ref() {
-        Some(inner) => inner.checked_target(driver_ptr),
-        None => {
-          Err(Error::with_reason(ErrorKind::InvalidInput, Reason::Closed))
-        }
-      },
+      HandleRepr::Deferred(slot) => slot.borrow().as_ref().map_or_else(
+        || Err(Error::with_reason(ErrorKind::InvalidInput, Reason::Closed)),
+        |inner| inner.checked_target(driver_ptr),
+      ),
     }
   }
 
@@ -347,7 +345,7 @@ impl Handle {
     match &self.repr {
       HandleRepr::Fixed(_) => true,
       HandleRepr::Deferred(s) => {
-        s.borrow().as_ref().is_some_and(Handle::is_fixed)
+        s.borrow().as_ref().is_some_and(Self::is_fixed)
       }
       HandleRepr::Static(_) | HandleRepr::Os(_) => false,
     }
@@ -359,7 +357,7 @@ impl Handle {
       HandleRepr::Static(raw) => Some(*raw),
       HandleRepr::Os(inner) => Some(inner.raw),
       HandleRepr::Fixed(_) => None,
-      HandleRepr::Deferred(s) => s.borrow().as_ref().and_then(Handle::raw),
+      HandleRepr::Deferred(s) => s.borrow().as_ref().and_then(Self::raw),
     }
   }
 
@@ -368,9 +366,7 @@ impl Handle {
     match &self.repr {
       HandleRepr::Fixed(inner) => Some(inner.slot),
       HandleRepr::Static(_) | HandleRepr::Os(_) => None,
-      HandleRepr::Deferred(s) => {
-        s.borrow().as_ref().and_then(Handle::fixed_slot)
-      }
+      HandleRepr::Deferred(s) => s.borrow().as_ref().and_then(Self::fixed_slot),
     }
   }
 
@@ -380,7 +376,7 @@ impl Handle {
       HandleRepr::Static(_) => 1,
       HandleRepr::Os(inner) => AllocRc::strong_count(inner),
       HandleRepr::Fixed(inner) => AllocRc::strong_count(inner),
-      HandleRepr::Deferred(s) => s.borrow().as_ref().map_or(1, Handle::count),
+      HandleRepr::Deferred(s) => s.borrow().as_ref().map_or(1, Self::count),
     }
   }
 
@@ -397,7 +393,7 @@ impl Handle {
           && AllocRc::strong_count(inner) == 1
       }
       HandleRepr::Deferred(s) => {
-        s.borrow().as_ref().is_some_and(Handle::will_close)
+        s.borrow().as_ref().is_some_and(Self::will_close)
       }
     }
   }
@@ -500,12 +496,12 @@ impl SendHandle {
 
   pub fn into_local_in(self, alloc: AllocHandle) -> Handle {
     let (raw, close) = self.into_raw();
-    match close {
+    close.map_or_else(
       // SAFETY: `close == None` comes from a static/borrowed handle.
-      None => unsafe { Handle::borrow_raw(raw) },
+      || unsafe { Handle::borrow_raw(raw) },
       // SAFETY: `raw` was uniquely owned by `self` and paired with `close`.
-      Some(close) => unsafe { Handle::from_raw_in(raw, close, alloc) },
-    }
+      |close| unsafe { Handle::from_raw_in(raw, close, alloc) },
+    )
   }
 }
 

@@ -40,7 +40,7 @@ fn test_socket_simple() {
   )
   .os_handle()
   .with_lio(&mut lio)
-  .send_with(sender.clone());
+  .send_with(sender);
 
   let sock = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create TCP IPv4 socket");
@@ -242,7 +242,7 @@ fn test_socket_multiple() {
   )
   .os_handle()
   .with_lio(&mut lio)
-  .send_with(sender.clone());
+  .send_with(sender);
 
   let sock1 = poll_until_local_recv(&mut lio, &receiver)
     .expect("Failed to create first socket");

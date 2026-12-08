@@ -1,3 +1,4 @@
+#![allow(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 //! Measure `api::sleep()` timing accuracy for one requested duration.
 //!
 //! Usage:
@@ -35,7 +36,7 @@ fn main() -> io::Result<()> {
 
   let drift = elapsed.abs_diff(requested);
   let signed_drift_ms =
-    elapsed.as_secs_f64() * 1_000.0 - requested.as_secs_f64() * 1_000.0;
+    requested.as_secs_f64().mul_add(-1_000.0, elapsed.as_secs_f64() * 1_000.0);
 
   println!("requested: {:.6}s", requested.as_secs_f64());
   println!("elapsed:   {:.6}s", elapsed.as_secs_f64());

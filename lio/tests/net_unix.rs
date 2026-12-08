@@ -1,3 +1,8 @@
+#![allow(
+  clippy::similar_names,
+  clippy::items_after_statements,
+  clippy::option_if_let_else
+)]
 #![cfg(all(feature = "backend_impls", unix))]
 
 mod common;

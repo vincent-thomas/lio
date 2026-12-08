@@ -1,4 +1,14 @@
 #![no_std]
+#![cfg_attr(
+  test,
+  allow(
+    clippy::items_after_statements,
+    clippy::assert_is_empty,
+    clippy::similar_names,
+    clippy::option_if_let_else,
+    clippy::redundant_pub_crate
+  )
+)]
 #![allow(private_bounds, private_interfaces)]
 #![deny(
   clippy::unnecessary_safety_comment,

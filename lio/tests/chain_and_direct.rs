@@ -1,3 +1,8 @@
+#![allow(
+  clippy::similar_names,
+  clippy::items_after_statements,
+  clippy::option_if_let_else
+)]
 #![cfg(feature = "backend_impls")]
 
 mod common;
@@ -45,7 +50,7 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
   dir
 }
 
-fn cstr(s: &'static str) -> &'static str {
+const fn cstr(s: &'static str) -> &'static str {
   s
 }
 
@@ -193,7 +198,7 @@ fn chain_openat_error_cancels_read_without_leaking_slots() {
     );
     assert_eq!(open_res.unwrap_err().kind(), ErrorKind::NotFound);
     assert!(read_res.is_err());
-    assert!(buf.is_empty());
+    assert_eq!(buf, [] as [u8; 0]);
     assert_eq!(buf.capacity(), 32);
     lio.try_run().unwrap();
   }
@@ -220,7 +225,7 @@ fn chain_read_eisdir_still_releases_slot() {
     );
     drop(open_res.unwrap());
     assert!(read_res.is_err());
-    assert!(buf.is_empty());
+    assert_eq!(buf, [] as [u8; 0]);
     lio.try_run().unwrap();
   }
 

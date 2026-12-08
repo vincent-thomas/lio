@@ -1,17 +1,17 @@
 //! # lio-uring
 //!
-//! A safe, ergonomic Rust interface to Linux's io_uring asynchronous I/O framework.
+//! A safe, ergonomic Rust interface to Linux's `io_uring` asynchronous I/O framework.
 //!
 //! ## Overview
 //!
-//! io_uring is a high-performance asynchronous I/O interface for Linux that provides:
+//! `io_uring` is a high-performance asynchronous I/O interface for Linux that provides:
 //! - Zero-copy I/O operations
 //! - Batched submission and completion
 //! - Support for a wide variety of operations (file, network, etc.)
 //! - Advanced features like polling, registered buffers, and more
 //!
 //! This crate provides a thin, safe wrapper around liburing while maintaining
-//! high performance and full access to io_uring features.
+//! high performance and full access to `io_uring` features.
 //!
 //! ## Basic Usage
 //!
@@ -34,7 +34,7 @@
 //!
 //! ## Safety
 //!
-//! Most operations in io_uring involve raw pointers to user data. This crate marks
+//! Most operations in `io_uring` involve raw pointers to user data. This crate marks
 //! the `push()` method as `unsafe` because the caller must ensure:
 //! - All pointers in operations remain valid until the operation completes
 //! - Buffers are not accessed mutably while operations are in flight
@@ -42,7 +42,11 @@
 
 // Tests use std's prelude (`vec!`, `println!`) and fixtures.
 #![cfg_attr(not(test), no_std)]
-#![allow(clippy::new_without_default, clippy::module_inception)]
+#![allow(
+  clippy::new_without_default,
+  clippy::module_inception,
+  clippy::undocumented_unsafe_blocks
+)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 #[cfg(all(feature = "std", not(test)))]
@@ -170,12 +174,12 @@ impl Entry {
   }
 }
 
-/// Configuration parameters for io_uring initialization
+/// Configuration parameters for `io_uring` initialization
 #[derive(Debug, Clone)]
 pub struct Params {
   /// Number of entries in the submission queue
   pub sq_entries: u32,
-  /// Additional flags for io_uring setup
+  /// Additional flags for `io_uring` setup
   pub flags: u32,
   /// CPU affinity for SQPOLL thread
   pub sq_thread_cpu: u32,
@@ -234,10 +238,10 @@ impl Params {
   }
 }
 
-/// A Linux io_uring instance for high-performance async I/O.
+/// A Linux `io_uring` instance for high-performance async I/O.
 ///
 /// This struct provides access to both submission and completion operations
-/// on a single io_uring instance.
+/// on a single `io_uring` instance.
 pub struct LioUring {
   ring: bindings::io_uring,
   flags: u32,
@@ -250,22 +254,22 @@ impl Drop for LioUring {
 }
 
 impl LioUring {
-  /// Create a new io_uring instance with the specified capacity.
+  /// Create a new `io_uring` instance with the specified capacity.
   ///
   /// The capacity determines the size of the submission queue. The kernel
   /// may adjust this value.
   ///
   /// # Errors
-  /// Returns an error if io_uring initialization fails (e.g., insufficient
-  /// permissions, kernel doesn't support io_uring, or out of resources).
+  /// Returns an error if `io_uring` initialization fails (e.g., insufficient
+  /// permissions, kernel doesn't support `io_uring`, or out of resources).
   pub fn new(capacity: u32) -> Result<Self, Errno> {
     Self::with_params(Params { sq_entries: capacity, ..Default::default() })
   }
 
-  /// Create a new io_uring instance with custom parameters.
+  /// Create a new `io_uring` instance with custom parameters.
   ///
   /// # Errors
-  /// Returns an error if io_uring initialization fails.
+  /// Returns an error if `io_uring` initialization fails.
   pub fn with_params(params: Params) -> Result<Self, Errno> {
     let mut ring = MaybeUninit::zeroed();
     let mut raw_params = bindings::io_uring_params {
@@ -317,7 +321,9 @@ impl LioUring {
     }
     let supported = opcodes.iter().all(|&opcode| {
       // SAFETY: the probe remains live throughout these read-only queries.
-      unsafe { bindings::io_uring_opcode_supported(probe, opcode as i32) != 0 }
+      unsafe {
+        bindings::io_uring_opcode_supported(probe, i32::from(opcode)) != 0
+      }
     });
     // SAFETY: free exactly the probe allocated above, after all queries.
     unsafe { bindings::io_uring_free_probe(probe) };
@@ -489,7 +495,7 @@ impl LioUring {
       let mut cqe_ptr = ptr::null_mut();
       let mut ts = bindings::__kernel_timespec {
         tv_sec: remaining.as_secs() as i64,
-        tv_nsec: remaining.subsec_nanos() as i64,
+        tv_nsec: i64::from(remaining.subsec_nanos()),
       };
       // SAFETY: the ring is initialized, and `cqe_ptr` and `ts` are valid
       // for the call. No signal mask is passed.
@@ -619,7 +625,7 @@ impl LioUring {
       let mut cqe_ptr = ptr::null_mut();
       let mut ts = bindings::__kernel_timespec {
         tv_sec: remaining.as_secs() as i64,
-        tv_nsec: remaining.subsec_nanos() as i64,
+        tv_nsec: i64::from(remaining.subsec_nanos()),
       };
 
       // SAFETY: the ring is initialized, and `cqe_ptr` and `ts` are valid
@@ -733,10 +739,12 @@ impl LioUring {
     let mut head = khead.load(core::sync::atomic::Ordering::Relaxed);
     /// Gives the kernel back the room of the entries read, also when `f`
     /// panics.
+    #[allow(clippy::items_after_statements)]
     struct Advance<'a> {
       khead: &'a core::sync::atomic::AtomicU32,
       head: u32,
     }
+    #[allow(clippy::items_after_statements)]
     impl Drop for Advance<'_> {
       fn drop(&mut self) {
         // Release: the entries are read before the kernel may reuse them.
@@ -769,7 +777,7 @@ impl LioUring {
     }
     if head == start {
       // Nothing read: nothing to give back.
-      core::mem::forget(advance);
+      let _ = core::mem::ManuallyDrop::new(advance);
     }
     taken
   }
@@ -781,7 +789,7 @@ impl LioUring {
     let mut cqe_ptr = ptr::null_mut();
     let ret = unsafe {
       bindings::io_uring_peek_cqe(
-        &self.ring as *const _ as *mut _,
+        (&raw const self.ring).cast_mut(),
         &raw mut cqe_ptr,
       )
     };
@@ -831,7 +839,7 @@ impl LioUring {
   ///
   /// # Safety
   /// Each `iovec` must describe memory that stays valid, and is not moved,
-  /// until it is unregistered or the io_uring instance is dropped.
+  /// until it is unregistered or the `io_uring` instance is dropped.
   ///
   /// # Errors
   /// Returns an error if registration fails (e.g., insufficient resources).
@@ -997,8 +1005,8 @@ mod tests {
 
   #[test]
   fn test_completion_user_data() {
-    let c = Completion { user_data: 0xDEADBEEF, res: 0, flags: 0 };
-    assert_eq!(c.user_data(), 0xDEADBEEF);
+    let c = Completion { user_data: 0xDEAD_BEEF, res: 0, flags: 0 };
+    assert_eq!(c.user_data(), 0xDEAD_BEEF);
 
     let c = Completion { user_data: u64::MAX, res: 0, flags: 0 };
     assert_eq!(c.user_data(), u64::MAX);
@@ -1022,9 +1030,9 @@ mod tests {
 
   #[test]
   fn test_completion_buffer_id_some() {
-    let buffer_id: u16 = 42;
+    let buffer_id: u32 = 42;
     let flags = bindings::IORING_CQE_F_BUFFER
-      | ((buffer_id as u32) << bindings::IORING_CQE_BUFFER_SHIFT);
+      | (buffer_id << bindings::IORING_CQE_BUFFER_SHIFT);
     let c = Completion { user_data: 1, res: 0, flags };
     assert_eq!(c.buffer_id(), Some(42));
   }

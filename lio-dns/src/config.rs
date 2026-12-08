@@ -140,7 +140,7 @@ mod tests {
   #[test]
   fn with_no_nameserver_the_local_host_is_asked() {
     let config = ResolverConfig::from_resolv_conf("search example\n");
-    assert!(!config.nameservers.is_empty());
+    assert_ne!(config.nameservers, [] as [std::net::SocketAddr; 0]);
     assert!(config.nameservers.iter().all(|addr| addr.ip().is_loopback()));
   }
 

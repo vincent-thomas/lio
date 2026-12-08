@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, clippy::print_stdout)]
+
 fn main() {
   #[cfg(all(unix, feature = "unstable_ffi"))]
   generate_c_bindings();

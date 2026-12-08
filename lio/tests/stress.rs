@@ -50,11 +50,8 @@ fn test_concurrent_nop_1000() {
   }
 
   let elapsed = start.elapsed();
-  let ops_per_sec = total_ops as f64 / elapsed.as_secs_f64();
-  eprintln!(
-    "1000 nops completed in {:?} ({:.0} ops/sec)",
-    elapsed, ops_per_sec
-  );
+  let ops_per_sec = f64::from(total_ops) / elapsed.as_secs_f64();
+  eprintln!("1000 nops completed in {elapsed:?} ({ops_per_sec:.0} ops/sec)");
 }
 
 #[test]
@@ -94,11 +91,8 @@ fn test_concurrent_nop_10000() {
   }
 
   let elapsed = start.elapsed();
-  let ops_per_sec = total_ops as f64 / elapsed.as_secs_f64();
-  eprintln!(
-    "10000 nops completed in {:?} ({:.0} ops/sec)",
-    elapsed, ops_per_sec
-  );
+  let ops_per_sec = f64::from(total_ops) / elapsed.as_secs_f64();
+  eprintln!("10000 nops completed in {elapsed:?} ({ops_per_sec:.0} ops/sec)");
 }
 
 // ============================================================================
@@ -114,16 +108,15 @@ fn test_concurrent_file_writes_256() {
   let (sender_write, receiver_write) = mpsc::channel();
 
   let num_files = 256;
+  #[allow(clippy::collection_is_never_read)]
   let mut temps = Vec::new();
 
   for i in 0..num_files {
-    let temp = TempFile::new(&format!("stress_write_{}", i));
+    let temp = TempFile::new(&format!("stress_write_{i}"));
     api::openat(
       &cwd,
       temp.path.clone(),
-      lio::api::OpenFlags::WRITE
-        | lio::api::OpenFlags::CREATE
-        | lio::api::OpenFlags::TRUNCATE,
+      api::OpenFlags::WRITE | api::OpenFlags::CREATE | api::OpenFlags::TRUNCATE,
       common::file_mode(0o666),
     )
     .with_lio(&mut lio)
@@ -134,14 +127,14 @@ fn test_concurrent_file_writes_256() {
   let mut fds = Vec::new();
   for i in 0..num_files {
     let fd = common::poll_until_local_recv(&mut lio, &receiver_open)
-      .expect(&format!("Failed to open file {}", i));
+      .expect(&format!("Failed to open file {i}"));
     fds.push(fd);
   }
 
   // Write to all files concurrently
   let start = Instant::now();
   for (i, fd) in fds.iter().enumerate() {
-    let data = format!("Data for file {}\n", i).into_bytes();
+    let data = format!("Data for file {i}\n").into_bytes();
     api::write(fd, data)
       .with_lio(&mut lio)
       .send_with(mpsc_sender(sender_write.clone()));
@@ -150,13 +143,13 @@ fn test_concurrent_file_writes_256() {
   // Wait for all writes to complete
   for i in 0..num_files {
     let (result, _) = poll_until_recv(&mut lio, &receiver_write);
-    result.expect(&format!("Failed to write to file {}", i));
+    result.expect(&format!("Failed to write to file {i}"));
   }
 
   let elapsed = start.elapsed();
-  eprintln!("256 concurrent file writes completed in {:?}", elapsed);
+  eprintln!("256 concurrent file writes completed in {elapsed:?}");
 
-  std::mem::forget(cwd);
+  let _ = std::mem::ManuallyDrop::new(cwd);
 }
 
 // ============================================================================
@@ -182,12 +175,12 @@ fn test_concurrent_connections_100() {
   }
 
   let connect_elapsed = start.elapsed();
-  eprintln!("100 connections established in {:?}", connect_elapsed);
+  eprintln!("100 connections established in {connect_elapsed:?}");
 
   // Send data on all connections
   let (sender_send, receiver_send) = mpsc::channel();
   for (i, pair) in pairs.iter().enumerate() {
-    let data = format!("Message from connection {}", i).into_bytes();
+    let data = format!("Message from connection {i}").into_bytes();
     api::send(&pair.client_sock, data, None)
       .with_lio(&mut lio)
       .send_with(mpsc_sender(sender_send.clone()));
@@ -196,11 +189,11 @@ fn test_concurrent_connections_100() {
   // Wait for all sends
   for i in 0..num_connections {
     let (result, _) = poll_until_recv(&mut lio, &receiver_send);
-    result.expect(&format!("Send {} failed", i));
+    result.expect(&format!("Send {i} failed"));
   }
 
   let send_elapsed = start.elapsed();
-  eprintln!("All sends completed in {:?}", send_elapsed);
+  eprintln!("All sends completed in {send_elapsed:?}");
 
   // Receive on all connections
   let (sender_recv, receiver_recv) = mpsc::channel();
@@ -213,14 +206,14 @@ fn test_concurrent_connections_100() {
   // Wait for all receives
   for i in 0..num_connections {
     let (result, buf) = poll_until_recv(&mut lio, &receiver_recv);
-    let bytes = result.expect(&format!("Recv {} failed", i)) as usize;
+    let bytes = result.expect(&format!("Recv {i} failed")) as usize;
     assert!(bytes > 0, "Should receive data");
     let msg = String::from_utf8_lossy(&buf[..bytes]);
     assert!(msg.starts_with("Message from connection"));
   }
 
   let total_elapsed = start.elapsed();
-  eprintln!("100 connections total time: {:?}", total_elapsed);
+  eprintln!("100 connections total time: {total_elapsed:?}");
 }
 
 // ============================================================================
@@ -238,7 +231,7 @@ fn test_sequential_nop_200() {
     let (sender, receiver) = mpsc::channel();
     api::nop().with_lio(&mut lio).send_with(mpsc_sender(sender));
     let result = poll_until_recv(&mut lio, &receiver);
-    result.expect(&format!("Op {} failed", i));
+    result.expect(&format!("Op {i} failed"));
   }
 
   let elapsed = start.elapsed();
@@ -246,7 +239,7 @@ fn test_sequential_nop_200() {
     "{} sequential nops in {:?} ({:.0} ops/sec)",
     num_ops,
     elapsed,
-    num_ops as f64 / elapsed.as_secs_f64()
+    f64::from(num_ops) / elapsed.as_secs_f64()
   );
 }
 
@@ -311,5 +304,5 @@ fn test_sequential_nop_200() {
 //     ops_completed as f64 / elapsed.as_secs_f64()
 //   );
 //
-//   std::mem::forget(cwd);
+//   let _ = std::mem::ManuallyDrop::new(cwd);
 // }

@@ -1,9 +1,7 @@
 #[allow(unused_imports)]
-pub(crate) use lio_core::Handle;
+pub use lio_core::Handle;
 #[allow(unused_imports)]
-pub(crate) use lio_core::backend::{
-  FixedSlot, OpTarget, RawCloseFn, RawHandle,
-};
+pub use lio_core::backend::{FixedSlot, OpTarget, RawCloseFn, RawHandle};
 
 #[cfg(feature = "std")]
 mod shared {
@@ -40,7 +38,7 @@ mod shared {
     pub fn into_local_in(
       self,
       alloc: AllocHandle,
-    ) -> core::result::Result<Handle, (Error, Self)> {
+    ) -> Result<Handle, (Error, Self)> {
       match Arc::try_unwrap(self.0) {
         Ok(send) => Ok(send.into_local_in(alloc)),
         Err(arc) => Err((Error::new(ErrorKind::ResourceBusy), Self(arc))),
@@ -48,7 +46,7 @@ mod shared {
     }
 
     #[inline]
-    pub fn into_local(self) -> core::result::Result<Handle, (Error, Self)> {
+    pub fn into_local(self) -> Result<Handle, (Error, Self)> {
       self.into_local_in(crate::alloc::global())
     }
   }
@@ -66,15 +64,12 @@ mod shared {
   impl sealed::Sealed for Handle {}
 
   pub trait HandleSharedExt: sealed::Sealed + Sized {
-    fn into_shared(self)
-    -> core::result::Result<SharedHandle, (Error, Handle)>;
+    fn into_shared(self) -> Result<SharedHandle, (Error, Handle)>;
   }
 
   impl HandleSharedExt for Handle {
     #[inline]
-    fn into_shared(
-      self,
-    ) -> core::result::Result<SharedHandle, (Error, Handle)> {
+    fn into_shared(self) -> Result<SharedHandle, (Error, Handle)> {
       self.into_send().map(SharedHandle::from_send)
     }
   }
@@ -89,7 +84,7 @@ mod tests {
   use lio_core::backend::{RawCloseFn, RawHandle};
   use lio_core::{ErrorKind, Handle};
 
-  unsafe fn noop_close(_raw: RawHandle) {}
+  const unsafe fn noop_close(_raw: RawHandle) {}
 
   #[test]
   fn shared_handle_debug_raw_and_refcount_errors() {

@@ -48,7 +48,7 @@ fn write_truncates_longer_existing_file() {
   assert_eq!(std::fs::read(&path).unwrap(), b"short");
 
   run_write(&mut lio, &path, "", false).unwrap();
-  assert!(std::fs::read(&path).unwrap().is_empty());
+  assert_eq!(std::fs::read(&path).unwrap(), [] as [u8; 0]);
 
   std::fs::remove_file(&path).unwrap();
 }

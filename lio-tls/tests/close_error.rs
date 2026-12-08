@@ -31,15 +31,14 @@ fn handshake_fails_if_peer_closes_tcp_before_tls_handshake() -> io::Result<()> {
     Ok(())
   });
 
-  let err = match common::block_on(&lio, async {
+  let Err(err) = common::block_on(&lio, async {
     let tcp = TcpStream::connect(addr)
       .on_global()
       .await
       .map_err(ErrorStdExt::into_io_error)?;
     TlsConnector::new(client_cfg).connect("localhost", tcp).on_global().await
-  }) {
-    Ok(_) => panic!("TLS connection unexpectedly succeeded"),
-    Err(err) => err,
+  }) else {
+    panic!("TLS connection unexpectedly succeeded");
   };
 
   assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);

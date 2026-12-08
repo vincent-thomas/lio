@@ -12,8 +12,8 @@ pub(crate) use sys::{SockLen, Storage};
 
 #[cfg(unix)]
 mod sys {
-  pub(crate) type Storage = libc::sockaddr_storage;
-  pub(crate) type SockLen = libc::socklen_t;
+  pub type Storage = libc::sockaddr_storage;
+  pub type SockLen = libc::socklen_t;
   pub(super) type SockaddrIn = libc::sockaddr_in;
   pub(super) type SockaddrIn6 = libc::sockaddr_in6;
   pub(super) type SockaddrUn = libc::sockaddr_un;
@@ -54,7 +54,7 @@ mod sys {
   pub(super) const ENAMETOOLONG: i32 = ws::WSAENAMETOOLONG;
 }
 
-pub(crate) fn socket_to_raw(
+pub fn socket_to_raw(
   domain: SockDomain,
   ty: SockType,
   proto: SockProto,
@@ -81,7 +81,7 @@ pub(crate) fn socket_to_raw(
   Ok((domain, ty, proto))
 }
 
-pub(crate) fn zeroed_storage() -> Storage {
+pub fn zeroed_storage() -> Storage {
   // SAFETY: `sockaddr_storage` is plain old data; all-zero is valid.
   unsafe { mem::zeroed() }
 }
@@ -89,20 +89,20 @@ pub(crate) fn zeroed_storage() -> Storage {
 fn write_into<T: Copy>(storage: &mut Storage, value: T) {
   const { assert!(mem::size_of::<T>() <= mem::size_of::<Storage>()) };
   // SAFETY: `T` fits in `Storage` and `Storage` is aligned for every sockaddr.
-  unsafe { (storage as *mut Storage).cast::<T>().write(value) };
+  unsafe { std::ptr::from_mut::<Storage>(storage).cast::<T>().write(value) };
 }
 
 fn read_from<T: Copy>(storage: &Storage) -> T {
   const { assert!(mem::size_of::<T>() <= mem::size_of::<Storage>()) };
   // SAFETY: `T` fits in `Storage` and every sockaddr type is plain old data.
-  unsafe { (storage as *const Storage).cast::<T>().read() }
+  unsafe { std::ptr::from_ref::<Storage>(storage).cast::<T>().read() }
 }
 
 fn family(storage: &Storage) -> i32 {
-  storage.ss_family as i32
+  i32::from(storage.ss_family)
 }
 
-pub(crate) fn socket_addr_to_storage(addr: SocketAddr) -> (Storage, SockLen) {
+pub fn socket_addr_to_storage(addr: SocketAddr) -> (Storage, SockLen) {
   let mut storage = zeroed_storage();
   let len = match addr {
     SocketAddr::V4(v4) => {
@@ -117,7 +117,7 @@ pub(crate) fn socket_addr_to_storage(addr: SocketAddr) -> (Storage, SockLen) {
   (storage, len as SockLen)
 }
 
-pub(crate) fn net_addr_to_storage(addr: NetAddr) -> Result<(Storage, SockLen)> {
+pub fn net_addr_to_storage(addr: NetAddr) -> Result<(Storage, SockLen)> {
   match addr {
     NetAddr::V4(v4) => Ok(socket_addr_to_storage(SocketAddr::V4(v4))),
     NetAddr::V6(v6) => Ok(socket_addr_to_storage(SocketAddr::V6(v6))),
@@ -127,7 +127,7 @@ pub(crate) fn net_addr_to_storage(addr: NetAddr) -> Result<(Storage, SockLen)> {
   }
 }
 
-pub(crate) fn net_addr_from_storage(
+pub fn net_addr_from_storage(
   storage: &Storage,
   len: SockLen,
 ) -> Result<NetAddr> {
@@ -306,7 +306,7 @@ fn socket_addr_v6(addr: &sys::SockaddrIn6) -> SocketAddrV6 {
   )
 }
 
-pub(crate) fn exec_sock_name(
+pub fn exec_sock_name(
   target: OpTarget,
   peer: bool,
   out: *mut Option<NetAddr>,
@@ -327,7 +327,7 @@ fn query_sock_name(
 ) -> core::result::Result<NetAddr, i32> {
   let mut storage = zeroed_storage();
   let mut len = mem::size_of::<Storage>() as SockLen;
-  let addr = (&mut storage as *mut Storage).cast();
+  let addr = (&raw mut storage).cast();
 
   #[cfg(unix)]
   {
@@ -337,9 +337,9 @@ fn query_sock_name(
     // SAFETY: `storage` and `len` are valid output storage for `getsockname`/`getpeername`.
     let rc = unsafe {
       if peer {
-        libc::getpeername(fd, addr, &mut len)
+        libc::getpeername(fd, addr, &raw mut len)
       } else {
-        libc::getsockname(fd, addr, &mut len)
+        libc::getsockname(fd, addr, &raw mut len)
       }
     };
     if rc != 0 {
@@ -357,9 +357,9 @@ fn query_sock_name(
     // SAFETY: `storage` and `len` are valid output storage for `getsockname`/`getpeername`.
     let rc = unsafe {
       if peer {
-        ws::getpeername(s, addr, &mut len)
+        ws::getpeername(s, addr, &raw mut len)
       } else {
-        ws::getsockname(s, addr, &mut len)
+        ws::getsockname(s, addr, &raw mut len)
       }
     };
     if rc != 0 {

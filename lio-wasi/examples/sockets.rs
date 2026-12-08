@@ -1,3 +1,8 @@
+#![allow(
+  clippy::similar_names,
+  clippy::items_after_statements,
+  clippy::option_if_let_else
+)]
 //! Runs TCP and UDP over loopback through a [`lio_wasi::WaitableSet`], with
 //! both ends of each conversation in this one component.
 //!
@@ -21,11 +26,11 @@ mod common;
 
 use common::Out;
 
-fn loopback(port: u16) -> IpSocketAddress {
+const fn loopback(port: u16) -> IpSocketAddress {
   IpSocketAddress::Ipv4(Ipv4SocketAddress { port, address: (127, 0, 0, 1) })
 }
 
-fn port_of(address: IpSocketAddress) -> u16 {
+const fn port_of(address: IpSocketAddress) -> u16 {
   match address {
     IpSocketAddress::Ipv4(v4) => v4.port,
     IpSocketAddress::Ipv6(v6) => v6.port,

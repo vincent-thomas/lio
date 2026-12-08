@@ -25,7 +25,7 @@ pub fn generate_test_certs()
 -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
   init_crypto();
   let cert =
-    rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
   let key = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
   let cert = vec![CertificateDer::from(cert.cert.der().to_vec())];
   (cert, key)
@@ -62,15 +62,16 @@ fn noop_waker() -> Waker {
   unsafe fn clone(_: *const ()) -> RawWaker {
     raw_waker()
   }
-  unsafe fn wake(_: *const ()) {}
-  unsafe fn wake_by_ref(_: *const ()) {}
-  unsafe fn drop(_: *const ()) {}
+  const unsafe fn wake(_: *const ()) {}
+  const unsafe fn wake_by_ref(_: *const ()) {}
+  const unsafe fn drop(_: *const ()) {}
   fn raw_waker() -> RawWaker {
     RawWaker::new(
       std::ptr::null(),
       &RawWakerVTable::new(clone, wake, wake_by_ref, drop),
     )
   }
+  // SAFETY: no-op vtable with null data pointer is safe to clone/wake/drop.
   unsafe { Waker::from_raw(raw_waker()) }
 }
 

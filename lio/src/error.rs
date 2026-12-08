@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-pub(crate) use lio_core::{Error, ErrorKind, Reason, Result};
+pub use lio_core::{Error, ErrorKind, Reason, Result};
 
 #[cfg(feature = "std")]
 mod std_conv {
@@ -128,24 +128,23 @@ mod std_conv {
 
     #[inline]
     fn into_io_error(self) -> io::Error {
-      match self.raw_os_error() {
-        Some(raw) => io::Error::from_raw_os_error(raw),
-        None => io::Error::from(self.kind().to_io_error_kind()),
-      }
+      self.raw_os_error().map_or_else(
+        || io::Error::from(self.kind().to_io_error_kind()),
+        io::Error::from_raw_os_error,
+      )
     }
 
     #[inline]
     fn from_io_error(err: io::Error) -> Self {
       let kind = ErrorKind::from_io_error_kind(err.kind());
-      match err.raw_os_error() {
-        Some(raw) => Error::from_os(kind, raw),
-        None => Error::new(kind),
-      }
+      err
+        .raw_os_error()
+        .map_or_else(|| Self::new(kind), |raw| Self::from_os(kind, raw))
     }
 
     #[inline]
     fn from_io_error_kind(kind: io::ErrorKind) -> Self {
-      Error::new(ErrorKind::from_io_error_kind(kind))
+      Self::new(ErrorKind::from_io_error_kind(kind))
     }
   }
 }

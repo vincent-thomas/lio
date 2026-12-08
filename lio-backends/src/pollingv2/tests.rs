@@ -90,7 +90,7 @@ fn parked_receive_wakes_on_readiness_and_cancel_clears_waiter() {
     ];
     io.submit(&batch, &mut Completions::new(&mut out)).unwrap();
   }
-  assert!(out.is_empty());
+  assert_eq!(out, [] as [lio_core::backend::Cqe; 0]);
   assert_eq!(io.inner().parked_len(), 2);
 
   io.cancel(OpId(2), &mut Completions::new(&mut out));
@@ -221,7 +221,7 @@ pub fn test_read_becomes_ready<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   // Write data to sock2, making sock1 readable
   let data = b"hello";
   let written =
-    syscall!(write(fd2, data.as_ptr() as *const libc::c_void, data.len()))?;
+    syscall!(write(fd2, data.as_ptr().cast::<libc::c_void>(), data.len()))?;
   assert!(written > 0, "Failed to write data");
 
   poller.add(fd1, 1, Interest::READ)?;
@@ -325,7 +325,7 @@ pub fn test_multiple_fds<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   poller.add(fd2, 20, Interest::WRITE)?;
 
   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-  assert!(n >= 2, "Expected at least 2 events for 2 fds, got {}", n);
+  assert!(n >= 2, "Expected at least 2 events for 2 fds, got {n}");
 
   let mut found_fd1 = false;
   let mut found_fd2 = false;
@@ -345,6 +345,7 @@ pub fn test_multiple_fds<P: ReadinessPoll>(poller: P) -> io::Result<()> {
 }
 
 /// Test that deleting non-existent fd returns ENOENT error
+#[allow(clippy::unnecessary_wraps)]
 pub fn test_delete_nonexistent_fd<P: ReadinessPoll>(
   poller: P,
 ) -> io::Result<()> {
@@ -409,6 +410,7 @@ pub fn test_zero_timeout<P: ReadinessPoll>(poller: P) -> io::Result<()> {
 /// Test handling many file descriptors
 pub fn test_many_fds<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let mut events = zeroed_events(128);
+  #[allow(clippy::collection_is_never_read)]
   let mut sockets = Vec::new();
 
   // Create 20 socket pairs
@@ -421,7 +423,7 @@ pub fn test_many_fds<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   }
 
   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
-  assert!(n >= 20, "Should get events for most/all fds, got {}", n);
+  assert!(n >= 20, "Should get events for most/all fds, got {n}");
 
   Ok(())
 }
@@ -458,7 +460,7 @@ pub fn test_close_registered_fd<P: ReadinessPoll>(poller: P) -> io::Result<()> {
 
   // Close the fd while it's registered
   let _ = syscall!(close(fd1));
-  std::mem::forget(sock1); // Don't double-close
+  let _ = std::mem::ManuallyDrop::new(sock1); // Don't double-close
 
   // Wait should not crash
   let _n = poller.wait(&mut events, Some(Duration::from_millis(10)))?;
@@ -503,7 +505,7 @@ pub fn test_simultaneous_read_write<P: ReadinessPoll>(
   // Write data to make sock1 readable
   let data = b"hello";
   let _ =
-    syscall!(write(fd2, data.as_ptr() as *const libc::c_void, data.len()));
+    syscall!(write(fd2, data.as_ptr().cast::<libc::c_void>(), data.len()));
 
   // Register for both read and write (write should be immediately ready, read should be ready too)
   let both = Interest::READ_AND_WRITE;
@@ -533,7 +535,7 @@ pub fn test_peer_closed<P: ReadinessPoll>(poller: P) -> io::Result<()> {
 
   // Close the peer socket
   let _ = syscall!(close(fd2));
-  std::mem::forget(sock2);
+  let _ = std::mem::ManuallyDrop::new(sock2);
 
   // Should get an event indicating the peer closed (usually shows as readable with 0-byte read)
   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
@@ -557,6 +559,7 @@ pub fn test_buffer_smaller_than_ready_events<P: ReadinessPoll>(
   poller: P,
 ) -> io::Result<()> {
   // Create 10 sockets, all will be immediately writable
+  #[allow(clippy::collection_is_never_read)]
   let mut sockets = Vec::new();
   for i in 0..10 {
     let (sock, _) = create_socket_pair()?;
@@ -634,7 +637,7 @@ pub fn test_add_duplicate_fd<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   // The first registration still is.
   let data = b"hello";
   let written =
-    syscall!(write(fd2, data.as_ptr() as *const libc::c_void, data.len()))?;
+    syscall!(write(fd2, data.as_ptr().cast::<libc::c_void>(), data.len()))?;
   assert!(written > 0, "Failed to write data");
   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
   assert_eq!(n, 1, "Expected the first registration's read event");
@@ -711,6 +714,7 @@ pub fn test_wait_empty_buffer<P: ReadinessPoll>(poller: P) -> io::Result<()> {
 }
 
 /// Test adding invalid file descriptor (should fail gracefully)
+#[allow(clippy::unnecessary_wraps)]
 pub fn test_add_invalid_fd<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   // Try to add invalid file descriptor (-1)
   let result = poller.add(-1, 1, Interest::READ);
@@ -718,7 +722,7 @@ pub fn test_add_invalid_fd<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   // Should either fail with an error or succeed but not crash
   // We just verify it doesn't panic
   match result {
-    Ok(_) => {
+    Ok(()) => {
       // Some implementations might not validate fd at add time
       // That's acceptable as long as it doesn't crash
     }
@@ -741,7 +745,7 @@ pub fn test_add_closed_fd<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   unsafe {
     libc::close(fd1);
   }
-  std::mem::forget(sock1); // Don't double-close
+  let _ = std::mem::ManuallyDrop::new(sock1); // Don't double-close
 
   // Try to add closed fd - should fail or handle gracefully
   let result = poller.add(fd1, 1, Interest::READ);
@@ -829,7 +833,7 @@ pub fn test_read_interest_filtering<P: ReadinessPoll>(
   // SAFETY: `fd2` is a live socket and `data` points to a stable buffer for
   // the duration of this synchronous write used to make `fd1` readable.
   let _ = unsafe {
-    libc::write(fd2, data.as_ptr() as *const libc::c_void, data.len())
+    libc::write(fd2, data.as_ptr().cast::<libc::c_void>(), data.len())
   };
 
   // Now we should get a read event
@@ -870,7 +874,7 @@ pub fn test_fd_reuse_after_delete<P: ReadinessPoll>(
   // SAFETY: `fd2` is a live socket and `data` points to a stable buffer for
   // the duration of this synchronous write used to seed readability.
   let _ = unsafe {
-    libc::write(fd2, data.as_ptr() as *const libc::c_void, data.len())
+    libc::write(fd2, data.as_ptr().cast::<libc::c_void>(), data.len())
   };
 
   // Verify we get the event
@@ -896,7 +900,7 @@ pub fn test_fd_reuse_after_delete<P: ReadinessPoll>(
   // SAFETY: `fd4` is a live socket and `data` points to a stable buffer for
   // the duration of this synchronous write used to seed readability.
   let _ = unsafe {
-    libc::write(fd4, data.as_ptr() as *const libc::c_void, data.len())
+    libc::write(fd4, data.as_ptr().cast::<libc::c_void>(), data.len())
   };
 
   // Wait for events
@@ -919,7 +923,7 @@ pub fn test_fd_reuse_after_delete<P: ReadinessPoll>(
 /// Writes `data` to the socket `fd`.
 fn send_bytes(fd: RawFd, data: &[u8]) -> io::Result<()> {
   let written =
-    syscall!(write(fd, data.as_ptr() as *const libc::c_void, data.len()))?;
+    syscall!(write(fd, data.as_ptr().cast::<libc::c_void>(), data.len()))?;
   assert_eq!(written as usize, data.len(), "a short write");
   Ok(())
 }

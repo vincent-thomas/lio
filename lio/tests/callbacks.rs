@@ -158,6 +158,7 @@ struct SchedulingWaker {
 }
 
 // SAFETY: the test drives everything on one thread.
+#[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl Send for SchedulingWaker {}
 // SAFETY: as above.
 unsafe impl Sync for SchedulingWaker {}
@@ -198,6 +199,7 @@ struct PollingWaker {
 }
 
 // SAFETY: the test drives everything on one thread.
+#[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl Send for PollingWaker {}
 // SAFETY: as above.
 unsafe impl Sync for PollingWaker {}

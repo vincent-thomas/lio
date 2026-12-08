@@ -27,10 +27,10 @@ pub struct SlabKey {
 }
 
 impl SlabKey {
-  /// Pack into a u64 for storage in kernel user_data fields.
+  /// Pack into a u64 for storage in kernel `user_data` fields.
   #[inline]
   pub fn as_u64(self) -> u64 {
-    ((self.generation as u64) << 32) | (self.slot as u64)
+    (u64::from(self.generation) << 32) | u64::from(self.slot)
   }
 
   /// Unpack from a u64.
@@ -70,7 +70,7 @@ enum Status {
 }
 
 /// Slot storage with generation tracking.
-pub(crate) struct Slot<T> {
+pub struct Slot<T> {
   generation: u32,
   next_free: u32,
   state: T,
@@ -85,7 +85,7 @@ impl<T> Slot<T> {
 }
 
 /// Generic generational slot pool with stable per-slot state.
-pub(crate) struct SlotPool<T> {
+pub struct SlotPool<T> {
   slots: Vec<Slot<T>, AllocHandle>,
   /// Slots replacing spent ones, at the indices after `slots`. Boxed: this
   /// grows, and a slot must not move while its state is in use.
@@ -362,28 +362,22 @@ impl<T> SlotPool<T> {
         None => slot.status = Status::Exhausted,
       }
       self.retired += 1;
+    } else if let Some(generation) = slot.generation.checked_add(1) {
+      slot.generation = generation;
+      slot.status = Status::Free;
+      slot.next_free = free_head;
+      self.free_head = slot_idx;
     } else {
-      match slot.generation.checked_add(1) {
-        Some(generation) => {
-          slot.generation = generation;
-          slot.status = Status::Free;
-          slot.next_free = free_head;
-          self.free_head = slot_idx;
-        }
-        None => {
-          slot.status = Status::Spent;
-          // The new slot takes over the state, such as arenas already grown.
-          let replacement = match init_slot(&self.alloc) {
-            Ok(state) => state,
-            Err(AllocError) => oom(Layout::new::<Slot<T>>()),
-          };
-          let state =
-            core::mem::replace(&mut self.at(slot_idx).state, replacement);
-          if let Some(free) = self.add_spare(state) {
-            self.at(free).next_free = free_head;
-            self.free_head = free;
-          }
-        }
+      slot.status = Status::Spent;
+      // The new slot takes over the state, such as arenas already grown.
+      let replacement = match init_slot(&self.alloc) {
+        Ok(state) => state,
+        Err(AllocError) => oom(Layout::new::<Slot<T>>()),
+      };
+      let state = core::mem::replace(&mut self.at(slot_idx).state, replacement);
+      if let Some(free) = self.add_spare(state) {
+        self.at(free).next_free = free_head;
+        self.free_head = free;
       }
     }
     if retire {
@@ -464,10 +458,10 @@ impl<T> SlotPool<T> {
   #[inline]
   fn slot_ref(&self, index: u32) -> Option<&Slot<T>> {
     let index = index as usize;
-    match index.checked_sub(self.slots.len()) {
-      None => Some(&self.slots[index]),
-      Some(spare) => self.spares.get(spare).map(|spare| &**spare),
-    }
+    index.checked_sub(self.slots.len()).map_or_else(
+      || Some(&self.slots[index]),
+      |spare| self.spares.get(spare).map(|spare| &**spare),
+    )
   }
 
   /// The slot at `index`, which must exist.
@@ -601,8 +595,8 @@ mod tests {
   #[should_panic(expected = "released slot 0, which is not retired")]
   fn releasing_a_slot_twice_panics() {
     let mut pool: SlotPool<()> = SlotPool::with_capacity(2, |_| Ok(()));
-    let (key, _) = pool.allocate().unwrap();
-    pool.remove_with(key, |_| ()).unwrap();
+    let (key, ()) = pool.allocate().unwrap();
+    pool.remove_with(key, |()| ()).unwrap();
     pool.release(key.slot());
   }
 
@@ -610,7 +604,7 @@ mod tests {
   #[should_panic(expected = "released slot 0, which is not retired")]
   fn releasing_an_occupied_slot_panics() {
     let mut pool: SlotPool<()> = SlotPool::with_capacity(2, |_| Ok(()));
-    let (key, _) = pool.allocate().unwrap();
+    let (key, ()) = pool.allocate().unwrap();
     pool.release(key.slot());
   }
 
@@ -628,7 +622,7 @@ mod tests {
   #[should_panic(expected = "allocated slot 0, which is not free")]
   fn an_occupied_slot_is_not_free() {
     let mut pool: SlotPool<()> = SlotPool::with_capacity(1, |_| Ok(()));
-    let (key, _) = pool.allocate().unwrap();
+    let (key, ()) = pool.allocate().unwrap();
     pool.assert_free(key.slot());
   }
 
@@ -641,11 +635,11 @@ mod tests {
   #[test]
   fn a_retired_slot_is_reused_only_after_release() {
     let mut pool: SlotPool<()> = SlotPool::with_capacity(1, |_| Ok(()));
-    let (key, _) = pool.allocate().unwrap();
-    pool.retire_with(key, |_| ()).unwrap();
+    let (key, ()) = pool.allocate().unwrap();
+    pool.retire_with(key, |()| ()).unwrap();
     assert!(pool.allocate().is_none(), "retired, not free");
     pool.release(key.slot());
-    let (again, _) = pool.allocate().unwrap();
+    let (again, ()) = pool.allocate().unwrap();
     assert_eq!((again.slot(), again.generation()), (0, 1));
   }
 

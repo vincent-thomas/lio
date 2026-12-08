@@ -17,7 +17,7 @@ fn test_shutdown_write() {
 
   bind_recv.recv().expect("Failed to bind");
 
-  let bound_addr = super::common::get_bound_addr(&server_sock);
+  let bound_addr = common::get_bound_addr(&server_sock);
 
   let listen_recv = api::listen(&server_sock, 128).with_lio(&mut lio).send();
 
@@ -85,7 +85,7 @@ fn test_shutdown_read() {
 
   bind_recv.recv().expect("Failed to bind");
 
-  let bound_addr = super::common::get_bound_addr(&server_sock);
+  let bound_addr = common::get_bound_addr(&server_sock);
 
   let listen_recv = api::listen(&server_sock, 128).with_lio(&mut lio).send();
 
@@ -144,7 +144,7 @@ fn test_shutdown_both() {
 
   poll_recv(&mut lio, &mut bind_recv).expect("Failed to bind");
 
-  let bound_addr = super::common::get_bound_addr(&server_sock);
+  let bound_addr = common::get_bound_addr(&server_sock);
 
   let mut listen_recv =
     api::listen(&server_sock, 128).with_lio(&mut lio).send();
@@ -201,7 +201,7 @@ fn test_shutdown_invalid_fd() {
 
   // Try to shutdown an invalid file descriptor
   let mut shutdown_recv =
-    api::shutdown(&super::common::invalid_resource(), ShutdownHow::Both)
+    api::shutdown(&common::invalid_resource(), ShutdownHow::Both)
       .with_lio(&mut lio)
       .send();
 
@@ -222,7 +222,7 @@ fn test_shutdown_after_close() {
 
   bind_recv.recv().expect("Failed to bind");
 
-  let bound_addr = super::common::get_bound_addr(&server_sock);
+  let bound_addr = common::get_bound_addr(&server_sock);
 
   let listen_recv = api::listen(&server_sock, 128).with_lio(&mut lio).send();
 
@@ -243,7 +243,7 @@ fn test_shutdown_after_close() {
   // Try to shutdown after close (should fail)
   // Note: We create a new Resource with the same (now invalid) fd for testing
   let mut shutdown_recv =
-    api::shutdown(&super::common::invalid_resource(), ShutdownHow::Both)
+    api::shutdown(&common::invalid_resource(), ShutdownHow::Both)
       .with_lio(&mut lio)
       .send();
 
@@ -266,7 +266,7 @@ fn test_shutdown_twice() {
 
   bind_recv.recv().expect("Failed to bind");
 
-  let bound_addr = super::common::get_bound_addr(&server_sock);
+  let bound_addr = common::get_bound_addr(&server_sock);
 
   let listen_recv = api::listen(&server_sock, 128).with_lio(&mut lio).send();
 
@@ -318,7 +318,7 @@ fn test_shutdown_sequential_directions() {
 
   bind_recv.recv().expect("Failed to bind");
 
-  let bound_addr = super::common::get_bound_addr(&server_sock);
+  let bound_addr = common::get_bound_addr(&server_sock);
 
   let listen_recv = api::listen(&server_sock, 128).with_lio(&mut lio).send();
 
@@ -385,7 +385,7 @@ fn test_shutdown_before_data_sent() {
 
   bind_recv.recv().expect("Failed to bind");
 
-  let bound_addr = super::common::get_bound_addr(&server_sock);
+  let bound_addr = common::get_bound_addr(&server_sock);
 
   let listen_recv = api::listen(&server_sock, 128).with_lio(&mut lio).send();
 
@@ -437,7 +437,7 @@ fn test_shutdown_ipv6() {
 
   bind_recv.recv().expect("Failed to bind IPv6");
 
-  let bound_addr = super::common::get_bound_addr(&server_sock);
+  let bound_addr = common::get_bound_addr(&server_sock);
 
   let listen_recv = api::listen(&server_sock, 128).with_lio(&mut lio).send();
 
@@ -490,7 +490,7 @@ fn test_shutdown_concurrent() {
 
     poll_recv(&mut lio, &mut bind_recv).expect("Failed to bind");
 
-    let bound_addr = super::common::get_bound_addr(&server_sock);
+    let bound_addr = common::get_bound_addr(&server_sock);
 
     let mut listen_recv =
       api::listen(&server_sock, 128).with_lio(&mut lio).send();
@@ -534,7 +534,7 @@ fn test_shutdown_with_pending_data() {
 
   bind_recv.recv().expect("Failed to bind");
 
-  let bound_addr = super::common::get_bound_addr(&server_sock);
+  let bound_addr = common::get_bound_addr(&server_sock);
 
   let listen_recv = api::listen(&server_sock, 128).with_lio(&mut lio).send();
 

@@ -11,7 +11,7 @@ use lio::{
 fn open_file(
   lio: &mut Lio,
   path: CPath,
-  flags: lio::api::OpenFlags,
+  flags: api::OpenFlags,
   mode: u32,
 ) -> lio::Result<Handle> {
   let receiver =
@@ -25,17 +25,17 @@ fn open_rw_file(lio: &mut Lio, path: CPath) -> Handle {
   open_file(
     lio,
     path,
-    lio::api::OpenFlags::READ
-      | lio::api::OpenFlags::WRITE
-      | lio::api::OpenFlags::CREATE
-      | lio::api::OpenFlags::TRUNCATE,
+    api::OpenFlags::READ
+      | api::OpenFlags::WRITE
+      | api::OpenFlags::CREATE
+      | api::OpenFlags::TRUNCATE,
     0o644,
   )
   .unwrap()
 }
 
 fn open_ro_file(lio: &mut Lio, path: CPath) -> Handle {
-  open_file(lio, path, lio::api::OpenFlags::READ, 0).unwrap()
+  open_file(lio, path, api::OpenFlags::READ, 0).unwrap()
 }
 
 fn unlink_file(lio: &mut Lio, path: CPath) {
@@ -152,6 +152,7 @@ fn read_large_buffer() {
   #[cfg(miri)]
   const LARGE_READ_LEN: usize = 16 * 1024;
   #[cfg(not(miri))]
+  #[allow(clippy::items_after_statements)]
   const LARGE_READ_LEN: usize = 1024 * 1024;
 
   let large_data: Vec<u8> =
@@ -173,7 +174,7 @@ fn read_concurrent() {
   let files: Vec<_> = (0..10)
     .map(|i| {
       let path = common::temp_cpath(&format!("read_concurrent_{i}"));
-      let data = format!("Data for file {}", i).into_bytes();
+      let data = format!("Data for file {i}").into_bytes();
       let writer = open_rw_file(&mut lio, path.clone());
       let _ = write_all_at(&mut lio, &writer, &data, 0);
       (path, data)
@@ -339,12 +340,11 @@ fn read_partial_buffer() {
 fn read_nonexistent_file() {
   let mut lio = Lio::new(64).unwrap();
   let path = common::temp_cpath("nonexistent_12345_abcdef");
-  let err =
-    open_file(&mut lio, path, lio::api::OpenFlags::READ, 0).unwrap_err();
+  let err = open_file(&mut lio, path, api::OpenFlags::READ, 0).unwrap_err();
   assert_eq!(err.kind(), ErrorKind::NotFound);
 }
 
-fn next_u64(state: &mut u64) -> u64 {
+const fn next_u64(state: &mut u64) -> u64 {
   *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
   let mut z = *state;
   z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -410,8 +410,10 @@ fn write_large_buffer() {
   let mut lio = Lio::new(64).unwrap();
 
   #[cfg(miri)]
+  #[allow(clippy::items_after_statements)]
   const LARGE_WRITE_LEN: usize = 16 * 1024;
   #[cfg(not(miri))]
+  #[allow(clippy::items_after_statements)]
   const LARGE_WRITE_LEN: usize = 16 * 1024;
 
   let path = common::temp_cpath("write_large");
@@ -433,7 +435,7 @@ fn write_concurrent() {
 
   for i in 0..10 {
     let path = common::temp_cpath(&format!("write_concurrent_{i}"));
-    let data = format!("Task {}", i).into_bytes();
+    let data = format!("Task {i}").into_bytes();
 
     let fd = open_rw_file(&mut lio, path.clone());
     let returned_buf = write_all_at(&mut lio, &fd, &data, 0);

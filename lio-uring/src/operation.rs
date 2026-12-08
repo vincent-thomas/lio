@@ -1,7 +1,7 @@
-//! io_uring operations
+//! `io_uring` operations
 //!
-//! This module defines all supported io_uring operations. Each operation implements
-//! the `UringOperation` trait which allows it to be submitted to an io_uring instance.
+//! This module defines all supported `io_uring` operations. Each operation implements
+//! the `UringOperation` trait which allows it to be submitted to an `io_uring` instance.
 //!
 //! # Safety
 //!
@@ -68,6 +68,7 @@ macro_rules! opcode {
         $( #[$build_meta:meta] )*
         pub fn build($self:ident) -> $entry:ty $build_block:block
     ) => {
+        #[allow(clippy::struct_field_names)]
         $( #[$outer] )*
         pub struct $name {
             $( $field : opcode!(@type $( $tnt )*), )*
@@ -106,15 +107,16 @@ macro_rules! opcode {
 }
 
 /// inline zeroed to improve codegen
-#[inline(always)]
+#[inline]
 fn sqe_zeroed() -> bindings::io_uring_sqe {
+  // SAFETY: `io_uring_sqe` is plain old data; all-zeros is a valid initial state.
   unsafe { mem::zeroed() }
 }
 
 opcode! {
     /// Do not perform any I/O.
     ///
-    /// This is useful for testing the performance of the io_uring implementation itself.
+    /// This is useful for testing the performance of the `io_uring` implementation itself.
     #[derive(Debug)]
     pub struct Nop { ;; }
 
@@ -217,7 +219,7 @@ impl FsyncFlags {
   pub fn empty() -> Self {
     Self(0)
   }
-  fn bits(&self) -> u32 {
+  fn bits(self) -> u32 {
     self.0
   }
 }
@@ -348,7 +350,7 @@ opcode! {
     ///
     /// If multi is set, the poll will work in multi shot mode instead. That means it will
     /// repeatedly trigger when the requested event becomes true, and hence multiple CQEs can be
-    /// generated from this single submission. The CQE flags field will have IORING_CQE_F_MORE set
+    /// generated from this single submission. The CQE flags field will have `IORING_CQE_F_MORE` set
     /// on completion if the application should expect further CQE entries from the original
     /// request. If this flag isn't set on completion, then the poll request has been terminated
     /// and no further events will be generated. This mode is available since 5.13.
@@ -511,17 +513,17 @@ opcode! {
     /// Receive multiple messages on a socket, equivalent to `recvmsg(2)`.
     ///
     /// Parameters:
-    ///     msg:       For this multishot variant of ResvMsg, only the msg_namelen and msg_controllen
+    ///     msg:       For this multishot variant of `ResvMsg`, only the `msg_namelen` and `msg_controllen`
     ///                fields are relevant.
-    ///     buf_group: The id of the provided buffer pool to use for each received message.
+    ///     `buf_group`: The id of the provided buffer pool to use for each received message.
     ///
     /// See also the description of [`SendMsg`] and `io_uring_recvmsg_out`.
     ///
     /// The multishot version allows the application to issue a single receive request, which
-    /// repeatedly posts a CQE when data is available. It requires the MSG_WAITALL flag is not set.
+    /// repeatedly posts a CQE when data is available. It requires the `MSG_WAITALL` flag is not set.
     /// Each CQE will take a buffer out of a provided buffer pool for receiving. The application
     /// should check the flags of each CQE, regardless of its result. If a posted CQE does not have
-    /// the IORING_CQE_F_MORE flag set then the multishot receive will be done and the application
+    /// the `IORING_CQE_F_MORE` flag set then the multishot receive will be done and the application
     /// should issue a new request.
     ///
     /// Unlike [`RecvMsg`], this multishot recvmsg will prepend a struct which describes the layout
@@ -571,7 +573,7 @@ pub struct TimeoutFlags(u32);
 ///
 /// The default behavior when the timeout expires is to sever dependent links, as a failed
 /// request normally would. To keep the links untouched include [`TimeoutFlags::ETIME_SUCCESS`].
-/// CQE will still contain -libc::ETIME in the res field
+/// CQE will still contain `-libc::ETIME` in the res field
 impl TimeoutFlags {
   pub const ABS: Self = Self(bindings::IORING_TIMEOUT_ABS);
 
@@ -625,7 +627,7 @@ opcode! {
         sqe.fd = -1;
         sqe.__bindgen_anon_2.addr = timespec as _;
         sqe.len = 1;
-        sqe.__bindgen_anon_1.off = count as _;
+        sqe.__bindgen_anon_1.off = count.into();
         sqe.__bindgen_anon_3.timeout_flags = flags.bits();
         Entry(sqe)
     }
@@ -802,7 +804,7 @@ opcode! {
         sqe.opcode = Self::CODE;
         sqe.fd = fd;
         sqe.__bindgen_anon_2.addr = addr as _;
-        sqe.__bindgen_anon_1.off = addrlen as _;
+        sqe.__bindgen_anon_1.off = addrlen.into();
         Entry(sqe)
     }
 }
@@ -893,7 +895,7 @@ opcode! {
 opcode! {
     /// This command is an alternative to using
     /// [`LioUring::register_files_update`](crate::LioUring::register_files_update) which then
-    /// works in an async fashion, like the rest of the io_uring commands.
+    /// works in an async fashion, like the rest of the `io_uring` commands.
     pub struct FilesUpdate {
         fds: { *const RawFd },
         len: { u32 },
@@ -1157,14 +1159,14 @@ opcode! {
     /// Receive multiple messages from a socket, equivalent to `recv(2)`.
     ///
     /// Parameter:
-    ///     buf_group: The id of the provided buffer pool to use for each received message.
+    ///     `buf_group`: The id of the provided buffer pool to use for each received message.
     ///
-    /// MSG_WAITALL should not be set in flags.
+    /// `MSG_WAITALL` should not be set in flags.
     ///
     /// The multishot version allows the application to issue a single receive request, which
     /// repeatedly posts a CQE when data is available. Each CQE will take a buffer out of a
     /// provided buffer pool for receiving. The application should check the flags of each CQE,
-    /// regardless of its result. If a posted CQE does not have the IORING_CQE_F_MORE flag set then
+    /// regardless of its result. If a posted CQE does not have the `IORING_CQE_F_MORE` flag set then
     /// the multishot receive will be done and the application should issue a new request.
     ///
     /// Multishot variants are available since kernel 6.0.
@@ -1302,10 +1304,10 @@ opcode! {
 
         let mut sqe = sqe_zeroed();
         sqe.opcode = Self::CODE;
-        sqe.fd = nbufs as _;
+        sqe.fd = nbufs.into();
         sqe.__bindgen_anon_2.addr = addr as _;
         sqe.len = len as _;
-        sqe.__bindgen_anon_1.off = bid as _;
+        sqe.__bindgen_anon_1.off = bid.into();
         sqe.__bindgen_anon_4.buf_group = bgid;
         Entry(sqe)
     }
@@ -1327,7 +1329,7 @@ opcode! {
 
         let mut sqe = sqe_zeroed();
         sqe.opcode = Self::CODE;
-        sqe.fd = nbufs as _;
+        sqe.fd = nbufs.into();
         sqe.__bindgen_anon_4.buf_group = bgid;
         Entry(sqe)
     }
@@ -1710,6 +1712,7 @@ opcode! {
         sqe.__bindgen_anon_6.cmd = cmd;
         if let Some(buf_index) = buf_index {
             sqe.__bindgen_anon_4.buf_index = buf_index;
+            // SAFETY: union field `uring_cmd_flags` is active for uring_cmd opcodes.
             unsafe {
                 sqe.__bindgen_anon_3.uring_cmd_flags |= bindings::IORING_URING_CMD_FIXED;
             }
@@ -1871,7 +1874,7 @@ opcode! {
         /// The `buf_index` is an index into an array of fixed buffers, and is only valid if fixed
         /// buffers were registered.
         ///
-        /// The buf and len arguments must fall within a region specified by buf_index in the
+        /// The buf and len arguments must fall within a region specified by `buf_index` in the
         /// previously registered buffer. The buffer need not be aligned with the start of the
         /// registered buffer.
         buf_index: Option<u16> = None,
@@ -2173,7 +2176,7 @@ opcode! {
     /// Receive a bundle of buffers from a socket.
     ///
     /// Parameter
-    ///     buf_group: The id of the provided buffer pool to use for the bundle.
+    ///     `buf_group`: The id of the provided buffer pool to use for the bundle.
     ///
     /// Note that as of kernel 6.10 first recv always gets a single buffer, while second
     /// obtains the bundle of remaining buffers. This behavior may change in the future.
@@ -2206,14 +2209,14 @@ opcode! {
     /// Receive multiple messages from a socket as a bundle.
     ///
     /// Parameter:
-    ///     buf_group: The id of the provided buffer pool to use for each received message.
+    ///     `buf_group`: The id of the provided buffer pool to use for each received message.
     ///
-    /// MSG_WAITALL should not be set in flags.
+    /// `MSG_WAITALL` should not be set in flags.
     ///
     /// The multishot version allows the application to issue a single receive request, which
     /// repeatedly posts a CQE when data is available. Each CQE will take a bundle of buffers
     /// out of a provided buffer pool for receiving. The application should check the flags of each CQE,
-    /// regardless of its result. If a posted CQE does not have the IORING_CQE_F_MORE flag set then
+    /// regardless of its result. If a posted CQE does not have the `IORING_CQE_F_MORE` flag set then
     /// the multishot receive will be done and the application should issue a new request.
     ///
     /// Note that as of kernel 6.10 first CQE always gets a single buffer, while second
@@ -2264,7 +2267,7 @@ opcode! {
         sqe.opcode = Self::CODE;
         sqe.fd = fd;
         sqe.__bindgen_anon_2.addr = addr as _;
-        sqe.__bindgen_anon_1.off = addrlen as _;
+        sqe.__bindgen_anon_1.off = addrlen.into();
         Entry(sqe)
     }
 }
@@ -2887,6 +2890,7 @@ opcode! {
 // } => io_uring_prep_futex_waitv(futex, nr_futex, flags));
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks, clippy::as_ptr_cast_mut)]
 mod smoke_tests {
   use super::*;
   use std::fs::File;
@@ -2958,7 +2962,7 @@ mod smoke_tests {
     let mut ring = crate::LioUring::new(2).unwrap();
     let file = File::create("/tmp/lio_uring_test_close").unwrap();
     let fd = file.as_raw_fd();
-    core::mem::forget(file); // Don't close it normally
+    let _ = core::mem::ManuallyDrop::new(file); // Don't close it normally
     let op = Close::new(fd);
     unsafe { ring.push(op.build(), 0x1234) }.unwrap();
     ring.submit().unwrap();

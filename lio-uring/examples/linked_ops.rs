@@ -1,3 +1,10 @@
+#![allow(
+  clippy::print_stdout,
+  clippy::print_stderr,
+  clippy::undocumented_unsafe_blocks,
+  clippy::pedantic,
+  clippy::nursery
+)]
 //! Linked operations example using io_uring.
 
 use std::io;
@@ -80,7 +87,7 @@ fn main() -> io::Result<()> {
   assert_eq!(&read_buf[..bytes_read], expected);
 
   let raw_fd = file.as_raw_fd();
-  std::mem::forget(file);
+  let _ = std::mem::ManuallyDrop::new(file);
 
   let close = Close::new(raw_fd).build();
   unsafe { ring.push(close, 39)? };

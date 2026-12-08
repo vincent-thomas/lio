@@ -1,3 +1,4 @@
+#![allow(clippy::print_stdout, clippy::print_stderr)]
 //! Looks up the addresses of the hosts named on the command line with the
 //! system's resolver configuration.
 //!

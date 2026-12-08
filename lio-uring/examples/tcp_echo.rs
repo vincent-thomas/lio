@@ -1,3 +1,10 @@
+#![allow(
+  clippy::print_stdout,
+  clippy::print_stderr,
+  clippy::undocumented_unsafe_blocks,
+  clippy::pedantic,
+  clippy::nursery
+)]
 //! Minimal TCP echo server using io_uring.
 
 use std::io;

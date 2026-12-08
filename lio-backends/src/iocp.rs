@@ -1,3 +1,4 @@
+#![allow(clippy::pedantic, clippy::nursery)]
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -1954,7 +1955,7 @@ fn stat_handle(handle: HANDLE) -> io::Result<FileStat> {
   // SAFETY: `info` is valid output storage.
   let has_info =
     unsafe { GetFileInformationByHandle(handle, &mut info) } != FALSE;
-  let (nlink, dev, ino, mut accessed, mut modified) = if has_info {
+  let (nlink, dev, inode, mut accessed, mut modified) = if has_info {
     (
       u64::from(info.nNumberOfLinks),
       Some(u64::from(info.dwVolumeSerialNumber)),
@@ -1986,11 +1987,11 @@ fn stat_handle(handle: HANDLE) -> io::Result<FileStat> {
   }
   let ft = metadata.file_type();
   let (file_type, type_bits) = if ft.is_symlink() {
-    (FileType::Symlink, 0o120000)
+    (FileType::Symlink, 0o12_0000)
   } else if ft.is_dir() {
-    (FileType::Directory, 0o040000)
+    (FileType::Directory, 0o04_0000)
   } else {
-    (FileType::File, 0o100000)
+    (FileType::File, 0o10_0000)
   };
   let mut permissions =
     if metadata.permissions().readonly() { 0o444 } else { 0o644 };
@@ -2006,7 +2007,7 @@ fn stat_handle(handle: HANDLE) -> io::Result<FileStat> {
     uid: 0,
     gid: 0,
     dev,
-    ino,
+    ino: inode,
     accessed,
     modified,
     changed,

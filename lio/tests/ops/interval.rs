@@ -12,9 +12,10 @@ fn run_until_recv<T>(
     match recv.try_recv() {
       Ok(item) => return item,
       Err(std::sync::mpsc::TryRecvError::Empty) => {
-        if start.elapsed() > timeout {
-          panic!("timed out waiting for interval item after {:?}", timeout);
-        }
+        assert!(
+          start.elapsed() <= timeout,
+          "timed out waiting for interval item after {timeout:?}"
+        );
         lio.run_timeout(Duration::from_millis(5)).unwrap();
       }
       Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -53,9 +54,7 @@ fn spacing_is_roughly_periodic() {
 
   assert!(
     first_elapsed >= period,
-    "first tick should not arrive before period: {:?} >= {:?}",
-    first_elapsed,
-    period,
+    "first tick should not arrive before period: {first_elapsed:?} >= {period:?}",
   );
   assert!(
     second_elapsed >= period * 2,

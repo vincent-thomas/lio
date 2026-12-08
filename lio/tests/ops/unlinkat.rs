@@ -7,7 +7,7 @@ use lio::{
 fn open_file(
   lio: &mut Lio,
   path: CPath,
-  flags: lio::api::OpenFlags,
+  flags: api::OpenFlags,
   mode: u32,
 ) -> Handle {
   let receiver =
@@ -25,7 +25,7 @@ fn mkdir(lio: &mut Lio, path: CPath) {
   common::poll_recv(lio, &mut receiver).unwrap();
 }
 
-fn stat_path(lio: &mut Lio, path: CPath) -> lio::Result<lio::api::FileStat> {
+fn stat_path(lio: &mut Lio, path: CPath) -> lio::Result<api::FileStat> {
   let mut receiver =
     api::statat(&DirHandle::cwd(), path, true).with_lio(lio).send();
   common::poll_recv(lio, &mut receiver)
@@ -39,9 +39,7 @@ fn test_unlinkat_file() {
   let file = open_file(
     &mut lio,
     path.clone(),
-    lio::api::OpenFlags::WRITE
-      | lio::api::OpenFlags::CREATE
-      | lio::api::OpenFlags::TRUNCATE,
+    api::OpenFlags::WRITE | api::OpenFlags::CREATE | api::OpenFlags::TRUNCATE,
     0o644,
   );
   drop(file);

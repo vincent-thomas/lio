@@ -10,7 +10,7 @@ fn open_file(
   lio: &mut Lio,
   dir: &impl AsDirHandle,
   path: CPath,
-  flags: lio::api::OpenFlags,
+  flags: api::OpenFlags,
   mode: u32,
 ) -> lio::Result<Handle> {
   let receiver = api::openat(dir, path, flags, common::file_mode(mode))
@@ -39,10 +39,9 @@ fn write_all_at(lio: &mut Lio, fd: &Handle, bytes: &[u8], offset: u64) {
   let mut written_total = 0usize;
   while written_total < bytes.len() {
     let chunk = bytes[written_total..].to_vec();
-    let mut receiver =
-      api::write_at(fd, chunk.clone(), offset + written_total as u64)
-        .with_lio(lio)
-        .send();
+    let mut receiver = api::write_at(fd, chunk, offset + written_total as u64)
+      .with_lio(lio)
+      .send();
     let (result, returned_buf) = common::poll_recv(lio, &mut receiver);
     let bytes_written = result.unwrap();
     assert!(bytes_written > 0);
@@ -82,7 +81,7 @@ fn test_openat_with_directory_fd() {
     &mut lio,
     &DirHandle::cwd(),
     dir_path.clone(),
-    lio::api::OpenFlags::READ | lio::api::OpenFlags::DIRECTORY,
+    api::OpenFlags::READ | api::OpenFlags::DIRECTORY,
     0,
   )
   .expect("Failed to open directory");
@@ -93,10 +92,10 @@ fn test_openat_with_directory_fd() {
     &mut lio,
     &dir_handle,
     file_path,
-    lio::api::OpenFlags::READ
-      | lio::api::OpenFlags::WRITE
-      | lio::api::OpenFlags::CREATE
-      | lio::api::OpenFlags::TRUNCATE,
+    api::OpenFlags::READ
+      | api::OpenFlags::WRITE
+      | api::OpenFlags::CREATE
+      | api::OpenFlags::TRUNCATE,
     0o666,
   )
   .expect("Failed to open file with directory fd");
@@ -124,10 +123,10 @@ fn test_openat_concurrent() {
       &mut lio,
       &DirHandle::cwd(),
       path.clone(),
-      lio::api::OpenFlags::READ
-        | lio::api::OpenFlags::WRITE
-        | lio::api::OpenFlags::CREATE
-        | lio::api::OpenFlags::TRUNCATE,
+      api::OpenFlags::READ
+        | api::OpenFlags::WRITE
+        | api::OpenFlags::CREATE
+        | api::OpenFlags::TRUNCATE,
       0o666,
     )
     .expect("Failed to open file");
@@ -153,10 +152,10 @@ fn test_openat_append_mode() {
     &mut lio,
     &DirHandle::cwd(),
     path.clone(),
-    lio::api::OpenFlags::READ
-      | lio::api::OpenFlags::WRITE
-      | lio::api::OpenFlags::CREATE
-      | lio::api::OpenFlags::TRUNCATE,
+    api::OpenFlags::READ
+      | api::OpenFlags::WRITE
+      | api::OpenFlags::CREATE
+      | api::OpenFlags::TRUNCATE,
     0o644,
   )
   .unwrap();
@@ -166,7 +165,7 @@ fn test_openat_append_mode() {
     &mut lio,
     &DirHandle::cwd(),
     path.clone(),
-    lio::api::OpenFlags::WRITE | lio::api::OpenFlags::APPEND,
+    api::OpenFlags::WRITE | api::OpenFlags::APPEND,
     0,
   )
   .expect("Failed to open append mode file");
@@ -179,7 +178,7 @@ fn test_openat_append_mode() {
     &mut lio,
     &DirHandle::cwd(),
     path.clone(),
-    lio::api::OpenFlags::READ,
+    api::OpenFlags::READ,
     0,
   )
   .unwrap();
@@ -198,7 +197,7 @@ fn test_openat_excl_flag() {
     &mut lio,
     &DirHandle::cwd(),
     path.clone(),
-    lio::api::OpenFlags::READ | lio::api::OpenFlags::WRITE | lio::api::OpenFlags::CREATE | lio::api::OpenFlags::EXCLUSIVE,
+    api::OpenFlags::READ | api::OpenFlags::WRITE | api::OpenFlags::CREATE | api::OpenFlags::EXCLUSIVE,
     0o666,
   )
   .expect("First lio::api::OpenFlags::READ | lio::api::OpenFlags::EXCLUSIVE create should succeed");
@@ -208,10 +207,10 @@ fn test_openat_excl_flag() {
     &mut lio,
     &DirHandle::cwd(),
     path.clone(),
-    lio::api::OpenFlags::READ
-      | lio::api::OpenFlags::WRITE
-      | lio::api::OpenFlags::CREATE
-      | lio::api::OpenFlags::EXCLUSIVE,
+    api::OpenFlags::READ
+      | api::OpenFlags::WRITE
+      | api::OpenFlags::CREATE
+      | api::OpenFlags::EXCLUSIVE,
     0o666,
   );
   assert_eq!(result.unwrap_err().kind(), ErrorKind::AlreadyExists);
@@ -228,7 +227,7 @@ fn test_openat_directory() {
     &mut lio,
     &DirHandle::cwd(),
     path,
-    lio::api::OpenFlags::READ | lio::api::OpenFlags::DIRECTORY,
+    api::OpenFlags::READ | api::OpenFlags::DIRECTORY,
     0,
   )
   .expect("Failed to open directory");
@@ -243,10 +242,10 @@ fn test_openat_directory_flag_on_file() {
     &mut lio,
     &DirHandle::cwd(),
     path.clone(),
-    lio::api::OpenFlags::READ
-      | lio::api::OpenFlags::WRITE
-      | lio::api::OpenFlags::CREATE
-      | lio::api::OpenFlags::TRUNCATE,
+    api::OpenFlags::READ
+      | api::OpenFlags::WRITE
+      | api::OpenFlags::CREATE
+      | api::OpenFlags::TRUNCATE,
     0o644,
   )
   .unwrap();
@@ -255,7 +254,7 @@ fn test_openat_directory_flag_on_file() {
     &mut lio,
     &DirHandle::cwd(),
     path.clone(),
-    lio::api::OpenFlags::READ | lio::api::OpenFlags::DIRECTORY,
+    api::OpenFlags::READ | api::OpenFlags::DIRECTORY,
     0,
   );
   assert_eq!(result.unwrap_err().kind(), ErrorKind::NotADirectory);

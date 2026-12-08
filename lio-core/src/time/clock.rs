@@ -10,11 +10,11 @@ use crate::alloc::{
 pub type TimerId = u64;
 
 /// Time resolution: 1ms per tick.
-pub(crate) const TICK_MS: u64 = 1;
+pub const TICK_MS: u64 = 1;
 
 /// The time `ticks` ticks span.
 #[inline]
-pub(crate) fn ticks_duration(ticks: u64) -> Duration {
+pub fn ticks_duration(ticks: u64) -> Duration {
   Duration::from_millis(ticks * TICK_MS)
 }
 
@@ -986,7 +986,7 @@ mod tests {
       .enumerate()
       .map(|(id, &deadline)| (deadline, id as TimerId))
       .collect();
-    sorted.sort();
+    sorted.sort_unstable();
     for (deadline, id) in sorted {
       assert_eq!(clock.earliest_active_deadline(), Some(deadline));
       clock.advance_to(deadline - 1);
@@ -1395,14 +1395,13 @@ mod tests {
     /// A [`Step::Poll`] of [`run`]: what is delivered is due, once, and
     /// in deadline order.
     fn run_poll(model: &mut Model, limit: Option<usize>) {
-      let got: Vec<TimerId> = match limit {
-        Some(limit) => model.clock.poll_expired().take(limit).collect(),
+      let got: Vec<TimerId> = if let Some(limit) = limit {
+        model.clock.poll_expired().take(limit).collect()
+      } else {
         // `for_each` takes the iterator's `fold`, as the driver does.
-        None => {
-          let mut got = Vec::new();
-          model.clock.poll_expired().for_each(|id| got.push(id));
-          got
-        }
+        let mut got = Vec::new();
+        model.clock.poll_expired().for_each(|id| got.push(id));
+        got
       };
       let now = model.now;
       for &id in &got {

@@ -31,7 +31,7 @@ impl core::error::Error for Errno {}
 #[cfg(feature = "std")]
 impl From<Errno> for std::io::Error {
   fn from(errno: Errno) -> Self {
-    std::io::Error::from_raw_os_error(errno.0)
+    Self::from_raw_os_error(errno.0)
   }
 }
 

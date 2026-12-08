@@ -13,3 +13,6 @@ resolv-conf = "0.7.6"
 
 [dev-dependencies]
 lio = { path = "../lio" }
+
+[lints]
+workspace = true

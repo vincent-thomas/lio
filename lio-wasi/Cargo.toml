@@ -21,3 +21,6 @@ wasip3 = { version = "0.10.0", default-features = false, features = ["bitflags"]
 # Gives the WASI error codes their `core::error::Error` impls, which
 # `wasip3` only provides with its own `std` feature.
 std = ["wasip3/std"]
+
+[lints]
+workspace = true

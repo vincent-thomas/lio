@@ -67,7 +67,7 @@ fn multiple() {
     setup_tcp_pair(&mut lio);
 
   for i in 0..10 {
-    let data = format!("Message {}", i).into_bytes();
+    let data = format!("Message {i}").into_bytes();
     let expected = data.clone();
 
     let (sender_send, receiver_send) = mpsc::channel();
@@ -120,7 +120,7 @@ fn concurrent_pairs() {
   let mut expected = Vec::new();
 
   for (i, pair) in pairs.iter().enumerate() {
-    let data = format!("Client {} data", i).into_bytes();
+    let data = format!("Client {i} data").into_bytes();
     expected.push((i, data.clone()));
     let (sender_send, receiver_send) = mpsc::channel();
     api::send(&pair.client_sock, data, None)

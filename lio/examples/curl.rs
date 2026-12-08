@@ -1,3 +1,4 @@
+#![allow(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 //! A very small `curl`-like example using plain HTTP over `lio`.
 //!
 //! Usage:
@@ -109,8 +110,8 @@ impl HttpRequest {
     })?;
 
     let (authority, path) = match rest.split_once('/') {
-      Some((authority, path)) => (authority, format!("/{}", path)),
-      None => (rest, "/".to_string()),
+      Some((authority, path)) => (authority, format!("/{path}")),
+      None => (rest, "/".to_owned()),
     };
 
     if authority.is_empty() {
@@ -125,9 +126,9 @@ impl HttpRequest {
         let port = port_str.parse::<u16>().map_err(|_| {
           io::Error::new(io::ErrorKind::InvalidInput, "invalid URL port")
         })?;
-        (host.to_string(), port)
+        (host.to_owned(), port)
       }
-      _ => (authority.to_string(), 80),
+      _ => (authority.to_owned(), 80),
     };
 
     Ok(Self { host, port, path })
@@ -135,9 +136,12 @@ impl HttpRequest {
 }
 
 fn resolve_first(host: &str, port: u16) -> io::Result<SocketAddr> {
-  (host, port).to_socket_addrs()?.find(|addr| addr.is_ipv4()).ok_or_else(|| {
-    io::Error::new(io::ErrorKind::AddrNotAvailable, "no IPv4 address found")
-  })
+  (host, port)
+    .to_socket_addrs()?
+    .find(std::net::SocketAddr::is_ipv4)
+    .ok_or_else(|| {
+      io::Error::new(io::ErrorKind::AddrNotAvailable, "no IPv4 address found")
+    })
 }
 
 fn print_help(lio: &Lio) -> io::Result<()> {
@@ -194,7 +198,7 @@ fn parse_http_response(response: Vec<u8>) -> io::Result<HttpResponse> {
     .ok_or_else(|| {
       io::Error::new(io::ErrorKind::InvalidData, "missing HTTP version")
     })?
-    .to_string();
+    .to_owned();
   let status = status_parts
     .next()
     .ok_or_else(|| {
@@ -204,7 +208,7 @@ fn parse_http_response(response: Vec<u8>) -> io::Result<HttpResponse> {
     .map_err(|_| {
       io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status")
     })?;
-  let reason = status_parts.next().unwrap_or("").to_string();
+  let reason = status_parts.next().unwrap_or("").to_owned();
 
   let mut parsed_headers = Vec::new();
   let mut is_chunked = false;
@@ -215,8 +219,8 @@ fn parse_http_response(response: Vec<u8>) -> io::Result<HttpResponse> {
     let (name, value) = line.split_once(':').ok_or_else(|| {
       io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP header")
     })?;
-    let name = name.trim().to_string();
-    let value = value.trim().to_string();
+    let name = name.trim().to_owned();
+    let value = value.trim().to_owned();
     if name.eq_ignore_ascii_case("transfer-encoding")
       && value.to_ascii_lowercase().contains("chunked")
     {

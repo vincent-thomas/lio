@@ -123,7 +123,7 @@ fn copy_reads_the_next_chunk_while_it_writes_the_last() {
 
   finish_ok(&backend, &lio, writes(&backend)[0], 4);
   assert_eq!(items.borrow_mut().pop().unwrap().unwrap(), 9);
-  assert!(backend.in_flight().is_empty());
+  assert_eq!(backend.in_flight(), [] as [lio::backend::OpId; 0]);
   assert_eq!(backend.pushed().len(), 6, "three reads and three writes");
 }
 
@@ -167,7 +167,7 @@ fn copy_stops_at_the_first_error() {
   assert_eq!(backend.cancelled(), ahead, "the read beside it is cancelled");
   backend.complete_all(Err(Error::new(ErrorKind::Cancelled)));
   lio.try_run().unwrap();
-  assert!(backend.in_flight().is_empty());
+  assert_eq!(backend.in_flight(), [] as [lio::backend::OpId; 0]);
 
   let (items, _task) = collect(&lio, lio::io::copy(&stdin, &stdout));
   finish_only(&backend, &lio, 4);
@@ -244,7 +244,7 @@ fn cancelling_a_task_cancels_what_it_has_in_flight() {
   backend.complete_all(Err(Error::new(ErrorKind::Cancelled)));
   lio.try_run().unwrap();
   assert!(items.borrow().is_empty());
-  assert!(backend.in_flight().is_empty());
+  assert_eq!(backend.in_flight(), [] as [lio::backend::OpId; 0]);
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn a_dropped_future_cancels_its_model() {
   let (backend, lio) = scripted(4);
   let stdin = Handle::stdin();
   let read = api::read(&stdin, Vec::<u8>::with_capacity(8)).with_lio(&lio);
-  let mut future = Box::pin(std::future::IntoFuture::into_future(read));
+  let mut future = Box::pin(IntoFuture::into_future(read));
   let mut cx = Context::from_waker(Waker::noop());
   assert!(future.as_mut().poll(&mut cx).is_pending());
   lio.try_run().unwrap();
@@ -269,7 +269,7 @@ fn a_future_resolves_to_the_item() {
   let (backend, lio) = scripted(4);
   let stdin = Handle::stdin();
   let read = api::read(&stdin, Vec::<u8>::with_capacity(8)).with_lio(&lio);
-  let mut future = Box::pin(std::future::IntoFuture::into_future(read));
+  let mut future = Box::pin(IntoFuture::into_future(read));
   let mut cx = Context::from_waker(Waker::noop());
   assert!(future.as_mut().poll(&mut cx).is_pending());
 
@@ -323,7 +323,7 @@ fn a_stream_yields_until_it_is_done() {
   let lens: Vec<usize> =
     items.borrow().iter().map(|(_, buf)| buf.len()).collect();
   assert_eq!(lens, [4, 2, 0]);
-  assert!(backend.in_flight().is_empty());
+  assert_eq!(backend.in_flight(), [] as [lio::backend::OpId; 0]);
 }
 
 #[test]
@@ -388,7 +388,7 @@ fn a_model_s_next_step_reuses_the_slot_its_last_one_freed() {
 }
 
 struct Leaks {
-  nop: Option<Io<lio::api::ops::Nop>>,
+  nop: Option<Io<api::ops::Nop>>,
   read: Option<ReadOp>,
   out: Rc<RefCell<Option<ReadOp>>>,
 }
@@ -430,7 +430,7 @@ fn an_operation_in_flight_can_move_to_another_model() {
 }
 
 struct HandsOut {
-  nop: Option<Io<lio::api::ops::Nop>>,
+  nop: Option<Io<api::ops::Nop>>,
   first: Option<ReadOp>,
   second: Option<ReadOp>,
   out: Rc<RefCell<Option<ReadOp>>>,
@@ -488,7 +488,7 @@ fn an_operation_waiting_for_a_slot_can_move_to_another_model() {
 
 struct TwoNops {
   left: u8,
-  nop: Io<lio::api::ops::Nop>,
+  nop: Io<api::ops::Nop>,
 }
 
 impl TwoNops {
@@ -527,9 +527,8 @@ fn io_runs_a_model_of_your_own_like_one_of_lio_s() {
   finish_only(&backend, &lio, 0);
   assert_eq!(done.borrow_mut().take().unwrap().unwrap(), 2);
 
-  let mut future = Box::pin(std::future::IntoFuture::into_future(
-    Io::new(TwoNops::new()).with_lio(&lio),
-  ));
+  let mut future =
+    Box::pin(IntoFuture::into_future(Io::new(TwoNops::new()).with_lio(&lio)));
   let mut cx = Context::from_waker(Waker::noop());
   assert!(future.as_mut().poll(&mut cx).is_pending());
   finish_only(&backend, &lio, 0);

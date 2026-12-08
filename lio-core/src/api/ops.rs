@@ -31,7 +31,13 @@ use crate::sync::IntoLeaf;
 use crate::time::Instant;
 
 mod state {
-  use super::*;
+  use super::{
+    AllocHandle, BuildCtx, CPath, CStr, Cqe, DirHandle, FileMode, FileStat,
+    FileTimeUpdate, FinishCtx, Handle, IoBuf, IoBufMut, IoBytesMut, LinkKind,
+    NetAddr, OpenFlags, ReadDirBuf, ReadFlags, RecvFlags, Result, SendFlags,
+    ShutdownHow, SockDomain, SockProto, SockType, SpawnSpec, SysOp, TargetSpec,
+    UnlinkKind, Vec, WriteFlags,
+  };
 
   pub struct CloseState {
     pub(super) handle: Option<Handle>,
@@ -215,7 +221,14 @@ mod state {
   }
 }
 
-use state::*;
+use state::{
+  AcceptState, AddrOpState, CloseState, FsyncState, FtruncateState,
+  GetCwdState, LazyChainState, LinkAtState, ListenState, MkdirAtState,
+  OpenAtState, ReadDirState, ReadState, ReadlinkAtState, RecvFromState,
+  RecvState, RenameAtState, SendState, SendToState, SetTimesState,
+  ShutdownState, SockNameState, SocketState, SpawnState, StatState, TargetInit,
+  UnlinkAtState, WriteState,
+};
 
 macro_rules! impl_leaf_op {
   ($name:ident, $state:ty, $out:ty, $mask:expr) => {
@@ -349,13 +362,13 @@ fn adopt_created_handle(
   fh: Option<Handle>,
   fctx: &FinishCtx<'_>,
 ) -> Handle {
-  match fh {
-    Some(h) => {
+  fh.map_or_else(
+    || fctx.adopt_raw_handle(raw),
+    |h| {
       h.mark_fixed_opened(true);
       h
-    }
-    None => fctx.adopt_raw_handle(raw),
-  }
+    },
+  )
 }
 
 #[inline]
@@ -425,7 +438,7 @@ impl crate::model::sealed::Sealed for Sleep {
     duration: Duration,
     timed: &mut TimedDriverState,
   ) -> Step<'a, Result<()>> {
-    if let TimedStateInner::Init { cancel_requested: true } = timed.0 {
+    if matches!(timed.0, TimedStateInner::Init { cancel_requested: true }) {
       self.cancel_inner();
     }
     if duration < self.duration {
@@ -663,12 +676,10 @@ fn finish_accept_ip(
 ) -> Result<(Handle, SocketAddr)> {
   let raw = cqe.result?;
   let handle = adopt_created_handle(raw, fh, fctx);
-  match s.peer.and_then(NetAddr::to_socket_addr) {
-    Some(addr) => Ok((handle, addr)),
-    None => {
-      Err(Error::with_reason(ErrorKind::Unsupported, Reason::InvalidAddress))
-    }
-  }
+  s.peer.and_then(NetAddr::to_socket_addr).map_or_else(
+    || Err(Error::with_reason(ErrorKind::Unsupported, Reason::InvalidAddress)),
+    |addr| Ok((handle, addr)),
+  )
 }
 
 impl_leaf_op!(
@@ -806,12 +817,10 @@ fn finish_sockname_ip(
   _fctx: &FinishCtx<'_>,
 ) -> Result<SocketAddr> {
   let _ = cqe.result?;
-  match s.out.and_then(NetAddr::to_socket_addr) {
-    Some(addr) => Ok(addr),
-    None => {
-      Err(Error::with_reason(ErrorKind::Unsupported, Reason::InvalidAddress))
-    }
-  }
+  s.out.and_then(NetAddr::to_socket_addr).map_or_else(
+    || Err(Error::with_reason(ErrorKind::Unsupported, Reason::InvalidAddress)),
+    Ok,
+  )
 }
 
 fn build_recv<'a, B: IoBufMut>(
@@ -1214,13 +1223,11 @@ fn finish_lazy_chain<Init, S, Out>(
   fh: Option<Handle>,
   fctx: &FinishCtx<'_>,
 ) -> Out {
-  let state = match lcs.state.take() {
-    Some(s) => s,
-    None => {
-      let (init, make_state) =
-        lcs.init.take().unwrap_or_else(|| unreachable!());
-      make_state(init, fctx.alloc())
-    }
+  let state = if let Some(s) = lcs.state.take() {
+    s
+  } else {
+    let (init, make_state) = lcs.init.take().unwrap_or_else(|| unreachable!());
+    make_state(init, fctx.alloc())
   };
   (lcs.finish)(cqe, state, fh, fctx)
 }
@@ -1274,10 +1281,7 @@ impl<P: IntoPath> OpenAt<P> {
     Self(LazyLeaf::new(
       (dir, Err(Error::cancelled()), Some(path), flags, mode),
       |(dir, pre, raw, flags, mode), alloc| {
-        let path = match raw {
-          Some(p) => p.into_cpath_in(alloc),
-          None => pre,
-        };
+        let path = raw.map_or(pre, |p| p.into_cpath_in(alloc));
         OpenAtState { dir, path, flags, mode }
       },
       build_openat,
@@ -1589,10 +1593,7 @@ impl<B: IoBytesMut + 'static, P: IntoPath> ReadlinkAt<B, P> {
     Self(LazyLeaf::new(
       (dir, Err(Error::cancelled()), Some(path), buf),
       |(dir, pre, raw, buf), alloc| {
-        let path = match raw {
-          Some(p) => p.into_cpath_in(alloc),
-          None => pre,
-        };
+        let path = raw.map_or(pre, |p| p.into_cpath_in(alloc));
         ReadlinkAtState { dir, path, buf }
       },
       build_readlinkat::<B>,
@@ -1782,10 +1783,7 @@ impl<P: IntoPath> UnlinkAt<P> {
       (dir, Err(Error::cancelled()), Some(path), kind),
       |(dir, pre, raw, kind), alloc| UnlinkAtState {
         dir,
-        path: match raw {
-          Some(p) => p.into_cpath_in(alloc),
-          None => pre,
-        },
+        path: raw.map_or(pre, |p| p.into_cpath_in(alloc)),
         kind,
       },
       build_unlinkat,
@@ -1994,9 +1992,9 @@ where
   E: IntoIterator<Item = P>,
 {
   let program = path.into_cpath_in(alloc.clone())?;
-  let mut args = Vec::new_in(alloc.clone());
+  let mut collected = Vec::new_in(alloc.clone());
   for arg in argv {
-    args.push(arg.into_cpath_in(alloc.clone())?);
+    collected.push(arg.into_cpath_in(alloc.clone())?);
   }
   let env = match envp {
     Some(list) => {
@@ -2008,7 +2006,7 @@ where
     }
     None => None,
   };
-  Ok(SpawnSpec { program, args, env })
+  Ok(SpawnSpec { program, args: collected, env })
 }
 
 fn finish_spawn(
@@ -2020,12 +2018,12 @@ fn finish_spawn(
   cqe.result.map(|raw| Pid::from_raw(raw as i64))
 }
 
-impl<P, I> Spawn<P, I, I>
+impl<P, A> Spawn<P, A, A>
 where
   P: IntoPath,
-  I: IntoIterator<Item = P>,
+  A: IntoIterator<Item = P>,
 {
-  pub(crate) fn new_lazy(path: P, argv: I, envp: Option<I>) -> Self {
+  pub(crate) fn new_lazy(path: P, argv: A, envp: Option<A>) -> Self {
     Self::new_lazy_env(path, argv, envp)
   }
 }
@@ -2099,6 +2097,7 @@ unsafe fn build_accept_multi(
   lease_id: *const (),
   _alloc: &AllocHandle,
 ) -> Result<SysOp<'static>> {
+  #[allow(clippy::cast_ptr_alignment)]
   // SAFETY: `ptr` points to `MultiAcceptSlot` pinned in `OpSlot`.
   let slot = unsafe { &mut *ptr.cast::<MultiAcceptSlot>() };
   let fd = slot.listener.checked_target(lease_id)?;
@@ -2337,6 +2336,7 @@ unsafe fn build_recv_multi(
   lease_id: *const (),
   _alloc: &AllocHandle,
 ) -> Result<SysOp<'static>> {
+  #[allow(clippy::cast_ptr_alignment)]
   // SAFETY: `ptr` points to `MultiRecvSlot` pinned in `OpSlot`.
   let slot = unsafe { &mut *ptr.cast::<MultiRecvSlot>() };
   let fd = slot.socket.checked_target(lease_id)?;
@@ -2537,7 +2537,7 @@ mod tests {
   #[test]
   fn vectored_rw_and_invalid_offsets_or_timestamps_or_nul_paths() {
     let backend = ScriptedBackend::auto(Ok(5));
-    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8).unwrap();
+    let lio = Lio::new_with_backend(Checked::new(backend), 8).unwrap();
     let fd = Handle::stdin();
 
     let bufs = (Vec::<u8>::with_capacity(3), Vec::<u8>::with_capacity(4));

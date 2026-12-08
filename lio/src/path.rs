@@ -39,7 +39,8 @@ mod std_path {
     }
   }
 
-  pub(crate) fn bytes_to_path(bytes: &[u8]) -> Option<&Path> {
+  #[allow(clippy::unnecessary_wraps)]
+  pub fn bytes_to_path(bytes: &[u8]) -> Option<&Path> {
     #[cfg(unix)]
     {
       use std::os::unix::ffi::OsStrExt;
@@ -51,7 +52,7 @@ mod std_path {
     }
   }
 
-  pub(crate) fn bytes_to_os_string(bytes: &[u8]) -> OsString {
+  pub fn bytes_to_os_string(bytes: &[u8]) -> OsString {
     #[cfg(unix)]
     {
       use std::os::unix::ffi::OsStringExt;
@@ -95,7 +96,7 @@ mod std_path {
       path: impl AsRef<Path>,
       alloc: AllocHandle,
     ) -> Result<Self> {
-      CPath::new_in(path.as_ref().as_os_str().as_encoded_bytes(), alloc)
+      Self::new_in(path.as_ref().as_os_str().as_encoded_bytes(), alloc)
     }
 
     #[inline]

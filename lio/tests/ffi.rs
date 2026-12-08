@@ -1,3 +1,4 @@
+#![allow(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 //! Integration tests for the lio FFI (C API).
 //!
 //! These tests compile the C test programs in tests/ffi/ with both C and C++
@@ -18,7 +19,7 @@ fn ensure_staticlib_built() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     let workspace_dir =
       PathBuf::from(&manifest_dir).parent().unwrap().to_path_buf();
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let status = Command::new(cargo)
       .args([
         "rustc",
@@ -160,22 +161,22 @@ fn run_cpp_test(test_name: &str) {
 
 fn run_test_with_compiler(test_name: &str, compiler: &str, lang: &str) {
   let ffi_test_dir = get_ffi_test_dir();
-  let source = ffi_test_dir.join(format!("{}.c", test_name));
+  let source = ffi_test_dir.join(format!("{test_name}.c"));
 
   assert!(source.exists(), "Test source not found: {}", source.display());
 
   let temp_dir = env::temp_dir().join("lio_ffi_tests");
   std::fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
 
-  let output_binary = temp_dir.join(format!("{}_{}", test_name, lang));
+  let output_binary = temp_dir.join(format!("{test_name}_{lang}"));
 
   let compile_result = compile_test(&source, &output_binary, compiler);
 
   if !compile_result.status.success() {
-    eprintln!("=== {} compilation failed for {} ===", lang, test_name);
+    eprintln!("=== {lang} compilation failed for {test_name} ===");
     eprintln!("stdout: {}", String::from_utf8_lossy(&compile_result.stdout));
     eprintln!("stderr: {}", String::from_utf8_lossy(&compile_result.stderr));
-    panic!("{} compilation failed for {}", lang, test_name);
+    panic!("{lang} compilation failed for {test_name}");
   }
 
   let run_result = run_test_binary(&output_binary);
@@ -183,13 +184,13 @@ fn run_test_with_compiler(test_name: &str, compiler: &str, lang: &str) {
   let stderr = String::from_utf8_lossy(&run_result.stderr);
 
   if !stdout.is_empty() {
-    println!("{}", stdout);
+    println!("{stdout}");
   }
 
   if !run_result.status.success() {
-    eprintln!("=== {} test failed: {} ===", lang, test_name);
+    eprintln!("=== {lang} test failed: {test_name} ===");
     if !stderr.is_empty() {
-      eprintln!("stderr: {}", stderr);
+      eprintln!("stderr: {stderr}");
     }
     panic!(
       "{} test {} failed with exit code: {:?}",

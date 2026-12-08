@@ -11,42 +11,42 @@ use wasip3::wit_bindgen::rt::async_support::StreamVtable;
 use wasip3::wit_stream::StreamPayload;
 
 /// A stream call could not finish at once. Its result arrives as an event.
-pub(crate) const BLOCKED: u32 = 0xffff_ffff;
+pub const BLOCKED: u32 = 0xffff_ffff;
 
 /// Low four bits of a stream result: the operation transferred its items.
-pub(crate) const COMPLETED: u32 = 0x0;
+pub const COMPLETED: u32 = 0x0;
 /// Low four bits of a stream result: the other end is gone.
-pub(crate) const DROPPED: u32 = 0x1;
+pub const DROPPED: u32 = 0x1;
 /// Low four bits of a stream result: the operation was cancelled.
-pub(crate) const CANCELLED: u32 = 0x2;
+pub const CANCELLED: u32 = 0x2;
 
 /// `waitable-set.poll` found nothing ready.
-pub(crate) const EVENT_NONE: u32 = 0;
+pub const EVENT_NONE: u32 = 0;
 /// A call to an async import changed state.
-pub(crate) const EVENT_SUBTASK: u32 = 1;
+pub const EVENT_SUBTASK: u32 = 1;
 /// A blocked `stream.read` finished.
-pub(crate) const EVENT_STREAM_READ: u32 = 2;
+pub const EVENT_STREAM_READ: u32 = 2;
 /// A blocked `stream.write` finished.
-pub(crate) const EVENT_STREAM_WRITE: u32 = 3;
+pub const EVENT_STREAM_WRITE: u32 = 3;
 /// A blocked `future.read` finished.
-pub(crate) const EVENT_FUTURE_READ: u32 = 4;
+pub const EVENT_FUTURE_READ: u32 = 4;
 
 /// A call's state: the callee has not taken the arguments yet.
-pub(crate) const STATUS_STARTING: u32 = 0;
+pub const STATUS_STARTING: u32 = 0;
 /// A call's state: the callee has the arguments and is running.
-pub(crate) const STATUS_STARTED: u32 = 1;
+pub const STATUS_STARTED: u32 = 1;
 /// A call's state: the results are written.
-pub(crate) const STATUS_RETURNED: u32 = 2;
+pub const STATUS_RETURNED: u32 = 2;
 /// A call's state: cancelled before the callee took the arguments.
-pub(crate) const STATUS_STARTED_CANCELLED: u32 = 3;
+pub const STATUS_STARTED_CANCELLED: u32 = 3;
 /// A call's state: cancelled before the callee wrote results.
-pub(crate) const STATUS_RETURNED_CANCELLED: u32 = 4;
+pub const STATUS_RETURNED_CANCELLED: u32 = 4;
 
 /// The canonical ABI caps one stream read or write at this many items.
-pub(crate) const MAX_LENGTH: usize = (1 << 28) - 1;
+pub const MAX_LENGTH: usize = (1 << 28) - 1;
 
 /// The intrinsics for `stream<u8>`.
-pub(crate) fn byte_stream() -> &'static StreamVtable<u8> {
+pub const fn byte_stream() -> &'static StreamVtable<u8> {
   <u8 as StreamPayload>::VTABLE
 }
 
@@ -104,13 +104,13 @@ mod imports {
 ///
 /// Returns the state it stopped in. The subtask must not be in a waitable
 /// set.
-pub(crate) fn subtask_cancel(subtask: u32) -> u32 {
+pub fn subtask_cancel(subtask: u32) -> u32 {
   // SAFETY: a handle; a bad one traps instead of corrupting memory.
   unsafe { imports::subtask_cancel(subtask) }
 }
 
 /// Drops the handle of a call that has returned or been cancelled.
-pub(crate) fn subtask_drop(subtask: u32) {
+pub fn subtask_drop(subtask: u32) {
   // SAFETY: a handle; a bad one traps instead of corrupting memory.
   unsafe { imports::subtask_drop(subtask) }
 }
@@ -118,7 +118,7 @@ pub(crate) fn subtask_drop(subtask: u32) {
 /// One event from a waitable set: its kind, the waitable it is about, and
 /// that waitable's result code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RawEvent {
+pub struct RawEvent {
   pub(crate) kind: u32,
   pub(crate) waitable: u32,
   pub(crate) code: u32,
@@ -128,7 +128,7 @@ pub(crate) struct RawEvent {
 ///
 /// Dropping a set that still has waitables joined traps, so the owner must
 /// [`leave`](Self::leave) each one first.
-pub(crate) struct RawSet(NonZeroU32);
+pub struct RawSet(NonZeroU32);
 
 impl RawSet {
   pub(crate) fn new() -> Self {
@@ -156,7 +156,7 @@ impl RawSet {
   pub(crate) fn wait(&self) -> RawEvent {
     let mut payload = [0u32; 2];
     // SAFETY: `payload` is valid for the two words the host writes.
-    let kind = unsafe { imports::set_wait(self.0.get(), &mut payload) };
+    let kind = unsafe { imports::set_wait(self.0.get(), &raw mut payload) };
     RawEvent { kind, waitable: payload[0], code: payload[1] }
   }
 
@@ -164,7 +164,7 @@ impl RawSet {
   pub(crate) fn poll(&self) -> Option<RawEvent> {
     let mut payload = [0u32; 2];
     // SAFETY: `payload` is valid for the two words the host writes.
-    let kind = unsafe { imports::set_poll(self.0.get(), &mut payload) };
+    let kind = unsafe { imports::set_poll(self.0.get(), &raw mut payload) };
     (kind != EVENT_NONE).then_some(RawEvent {
       kind,
       waitable: payload[0],

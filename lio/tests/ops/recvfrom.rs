@@ -70,7 +70,7 @@ fn multiple() {
   let UdpPair { receiver, sender, sender_addr } = setup_udp_pair();
 
   for i in 0..10 {
-    let data = format!("Datagram {}", i).into_bytes();
+    let data = format!("Datagram {i}").into_bytes();
     sender.send(&data).expect("peer send failed");
 
     let (sender_recv, receiver_recv) = mpsc::channel();

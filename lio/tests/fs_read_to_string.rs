@@ -64,7 +64,7 @@ fn read_to_string_reads_a_fifo() {
 }
 
 /// The polling backend reports a read at an offset of a FIFO as an error,
-/// where io_uring reads it from where it is.
+/// where `io_uring` reads it from where it is.
 #[cfg(target_os = "linux")]
 #[test]
 fn read_to_string_reads_a_fifo_on_the_polling_backend() {

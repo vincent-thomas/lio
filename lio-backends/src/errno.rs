@@ -1,7 +1,7 @@
 use crate::error::{Error, ErrorKind};
 use crate::time::Instant;
 
-pub(crate) fn from_io_error_kind(kind: std::io::ErrorKind) -> ErrorKind {
+pub fn from_io_error_kind(kind: std::io::ErrorKind) -> ErrorKind {
   use std::io::ErrorKind as K;
   match kind {
     K::NotFound => ErrorKind::NotFound,
@@ -47,17 +47,16 @@ pub(crate) fn from_io_error_kind(kind: std::io::ErrorKind) -> ErrorKind {
 }
 
 #[cfg(any(unix, windows))]
-pub(crate) fn from_io_error(err: std::io::Error) -> Error {
+pub fn from_io_error(err: std::io::Error) -> Error {
   let kind = from_io_error_kind(err.kind());
-  match err.raw_os_error() {
-    Some(raw) => Error::from_os(kind, raw),
-    None => Error::new(kind),
-  }
+  err
+    .raw_os_error()
+    .map_or_else(|| Error::new(kind), |raw| Error::from_os(kind, raw))
 }
 
 #[cfg(any(unix, target_os = "wasi"))]
 #[allow(unreachable_patterns)]
-pub(crate) fn from_os_code(code: i32) -> Error {
+pub fn from_os_code(code: i32) -> Error {
   if code <= 0 {
     return Error::new(ErrorKind::Other);
   }
@@ -128,11 +127,11 @@ pub(crate) fn last_os_error() -> Error {
 }
 
 #[inline]
-pub(crate) fn decode_raw_result(res: isize) -> crate::error::Result<usize> {
+pub fn decode_raw_result(res: isize) -> crate::error::Result<usize> {
   if res >= 0 { Ok(res as usize) } else { Err(from_os_code((-res) as i32)) }
 }
 
-pub(crate) fn monotonic_now() -> Instant {
+pub fn monotonic_now() -> Instant {
   #[cfg(unix)]
   {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };

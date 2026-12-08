@@ -47,7 +47,7 @@ pub fn from_raw_fd(fd: std::os::fd::RawFd) -> RawHandle {
 
 #[cfg(any(unix, target_os = "wasi"))]
 #[inline]
-pub(crate) fn from_raw_fd_val(fd: std::os::fd::RawFd) -> RawHandle {
+pub fn from_raw_fd_val(fd: std::os::fd::RawFd) -> RawHandle {
   if fd == -1 {
     return RawHandle::INVALID;
   }
@@ -64,7 +64,7 @@ pub(crate) fn from_raw_fd_val(fd: std::os::fd::RawFd) -> RawHandle {
 
 #[cfg(unix)]
 #[inline]
-pub(crate) fn target_fd(target: OpTarget) -> Result<std::os::fd::RawFd> {
+pub fn target_fd(target: OpTarget) -> Result<std::os::fd::RawFd> {
   match target {
     OpTarget::Os(raw) => Ok(to_raw_fd(raw)),
     OpTarget::Fixed(_) => Err(Error::unsupported()),
@@ -130,7 +130,7 @@ pub(crate) fn target_handle(
   }
 }
 
-pub(crate) unsafe fn close_os_handle(raw: RawHandle) {
+pub unsafe fn close_os_handle(raw: RawHandle) {
   #[cfg(any(unix, target_os = "wasi"))]
   {
     let fd = to_raw_fd(raw);
@@ -164,7 +164,7 @@ pub const fn os_raw_close() -> RawCloseFn {
 }
 
 #[cfg(unix)]
-pub(crate) fn open_flags(flags: OpenFlags) -> Result<i32> {
+pub fn open_flags(flags: OpenFlags) -> Result<i32> {
   let mut bits = match (flags.reads(), flags.writes()) {
     (true, false) => libc::O_RDONLY,
     (false, true) => libc::O_WRONLY,
@@ -187,7 +187,7 @@ pub(crate) fn open_flags(flags: OpenFlags) -> Result<i32> {
 }
 
 #[cfg(unix)]
-pub(crate) fn file_mode(mode: FileMode) -> libc::mode_t {
+pub fn file_mode(mode: FileMode) -> libc::mode_t {
   let mut bits = 0;
   for (flag, native) in [
     (FileMode::OWNER_READ, libc::S_IRUSR),
@@ -211,7 +211,7 @@ pub(crate) fn file_mode(mode: FileMode) -> libc::mode_t {
 }
 
 #[cfg(unix)]
-pub(crate) fn recv_flags(flags: RecvFlags) -> i32 {
+pub fn recv_flags(flags: RecvFlags) -> i32 {
   let mut bits = 0;
   for (flag, native) in
     [(RecvFlags::PEEK, libc::MSG_PEEK), (RecvFlags::OOB, libc::MSG_OOB)]
@@ -224,7 +224,7 @@ pub(crate) fn recv_flags(flags: RecvFlags) -> i32 {
 }
 
 #[cfg(unix)]
-pub(crate) fn send_flags(flags: SendFlags) -> i32 {
+pub fn send_flags(flags: SendFlags) -> i32 {
   let mut bits = libc::MSG_NOSIGNAL;
   for (flag, native) in [
     (SendFlags::OOB, libc::MSG_OOB),

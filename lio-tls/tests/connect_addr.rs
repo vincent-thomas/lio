@@ -126,10 +126,9 @@ fn connect_addr_rejects_invalid_dns_name_without_io() -> io::Result<()> {
     .when_done(move |res| *sink.borrow_mut() = Some(res));
 
   lio.try_run().map_err(ErrorStdExt::into_io_error)?;
-  assert!(backend.pushed().is_empty());
-  let err = match done.borrow_mut().take().unwrap() {
-    Ok(_) => panic!("connect_addr unexpectedly succeeded"),
-    Err(err) => err,
+  assert_eq!(backend.pushed(), [] as [lio::backend::OpId; 0]);
+  let Err(err) = done.borrow_mut().take().unwrap() else {
+    panic!("connect_addr unexpectedly succeeded");
   };
   assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
   Ok(())
@@ -145,14 +144,13 @@ fn connect_addr_reports_connection_refused() -> io::Result<()> {
   let addr = listener.local_addr()?;
   drop(listener);
 
-  let err = match common::block_on(&lio, async {
+  let Err(err) = common::block_on(&lio, async {
     TlsConnector::new(client_cfg)
       .connect_addr("localhost", addr)
       .on_global()
       .await
-  }) {
-    Ok(_) => panic!("connect_addr unexpectedly succeeded"),
-    Err(err) => err,
+  }) else {
+    panic!("connect_addr unexpectedly succeeded");
   };
   assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
   Ok(())
@@ -250,9 +248,8 @@ fn connect_addr_resumes_after_short_client_hello_send() -> io::Result<()> {
   }
   assert!(saw_recv);
 
-  let err = match done.borrow_mut().take().unwrap() {
-    Ok(_) => panic!("connect_addr unexpectedly succeeded after EOF"),
-    Err(err) => err,
+  let Err(err) = done.borrow_mut().take().unwrap() else {
+    panic!("connect_addr unexpectedly succeeded after EOF");
   };
   assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
   Ok(())

@@ -373,12 +373,12 @@ void lio_sendto(struct lio_handle_t *lio,
  * Open a file relative to a directory fd.
  *
  * - `path`: null-terminated path string
- * - `flags`: open flags (O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, etc.)
- * - `mode`: permission bits if O_CREAT is set; other bits fail with `EINVAL`
+ * - `flags`: open flags (`O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, etc.)
+ * - `mode`: permission bits if `O_CREAT` is set; other bits fail with `EINVAL`
  * - `callback(result)`: new fd on success, negative errno on error
  *
  * # Safety
- * `lio` must be valid; `dir_fd` must be a valid directory fd or AT_FDCWD;
+ * `lio` must be valid; `dir_fd` must be a valid directory fd or `AT_FDCWD`;
  * `path` must be a valid null-terminated string.
  */
 void lio_openat(struct lio_handle_t *lio,
@@ -442,9 +442,9 @@ void lio_linkat(struct lio_handle_t *lio,
 /**
  * Remove a file or directory.
  *
- * - `dir_fd`: Directory fd (or AT_FDCWD for current directory)
+ * - `dir_fd`: Directory fd (or `AT_FDCWD` for current directory)
  * - `path`: Path to remove (null-terminated)
- * - `flags`: 0 for files, AT_REMOVEDIR for directories
+ * - `flags`: 0 for files, `AT_REMOVEDIR` for directories
  * - `callback(result)`: 0 on success, negative errno on error
  *
  * # Safety
@@ -478,7 +478,7 @@ void lio_renameat(struct lio_handle_t *lio,
 /**
  * Create a directory.
  *
- * - `dir_fd`: Directory fd (or AT_FDCWD for current directory)
+ * - `dir_fd`: Directory fd (or `AT_FDCWD` for current directory)
  * - `path`: Path to create (null-terminated)
  * - `mode`: Permission bits (e.g., 0755); other bits fail with `EINVAL`
  * - `callback(result)`: 0 on success, negative errno on error

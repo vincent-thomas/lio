@@ -1,10 +1,10 @@
 #[inline]
-pub(crate) fn last_os_error_code() -> i32 {
+pub fn last_os_error_code() -> i32 {
   std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
 }
 
 #[inline]
-pub(crate) fn neg_errno(err: &std::io::Error) -> isize {
+pub fn neg_errno(err: &std::io::Error) -> isize {
   -(err.raw_os_error().unwrap_or(libc::EIO) as isize)
 }
 

@@ -116,7 +116,7 @@ fn ipv6() {
 fn dropped_accept_frees_its_slot() {
   // An accept with no client never completes on its own.
   let lio = Lio::new(1).unwrap();
-  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
   listener.set_nonblocking(true).unwrap();
   let listener = socket_resource(listener);
 

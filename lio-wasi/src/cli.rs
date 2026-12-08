@@ -89,9 +89,10 @@ impl ReadableFuture for StreamStatus {}
 
 impl sealed::Future for StreamStatus {
   unsafe fn start_read(&mut self) -> FutureStart {
-    if self.finished || self.reply.get_mut()[0] != NO_RESULT {
-      panic!("a stream's status was read again after it was delivered");
-    }
+    assert!(
+      !(self.finished || self.reply.get_mut()[0] != NO_RESULT),
+      "a stream's status was read again after it was delivered"
+    );
     // SAFETY: the handle is this future's readable end with no read in
     // flight, and the caller keeps `self`, which the host writes into, in
     // place until the read ends.

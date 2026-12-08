@@ -11,10 +11,10 @@ fn open_rw_file(lio: &mut Lio, path: CPath) -> Handle {
   let receiver = api::openat(
     &DirHandle::cwd(),
     path,
-    lio::api::OpenFlags::READ
-      | lio::api::OpenFlags::WRITE
-      | lio::api::OpenFlags::CREATE
-      | lio::api::OpenFlags::TRUNCATE,
+    api::OpenFlags::READ
+      | api::OpenFlags::WRITE
+      | api::OpenFlags::CREATE
+      | api::OpenFlags::TRUNCATE,
     common::file_mode(0o644),
   )
   .with_lio(lio)
@@ -26,10 +26,9 @@ fn write_all_at(lio: &mut Lio, fd: &Handle, bytes: &[u8], offset: u64) {
   let mut written_total = 0usize;
   while written_total < bytes.len() {
     let chunk = bytes[written_total..].to_vec();
-    let mut receiver =
-      api::write_at(fd, chunk.clone(), offset + written_total as u64)
-        .with_lio(lio)
-        .send();
+    let mut receiver = api::write_at(fd, chunk, offset + written_total as u64)
+      .with_lio(lio)
+      .send();
     let (result, returned_buf) = common::poll_recv(lio, &mut receiver);
     let bytes_written = result.unwrap();
     assert!(bytes_written > 0);
@@ -93,12 +92,10 @@ fn basic() {
 
   let elapsed = start.elapsed();
 
-  assert!(result.is_ok(), "Timeout should complete successfully: {:?}", result);
+  assert!(result.is_ok(), "Timeout should complete successfully: {result:?}");
   assert!(
     elapsed >= timeout_duration,
-    "Timeout should wait at least the specified duration: {:?} >= {:?}",
-    elapsed,
-    timeout_duration,
+    "Timeout should wait at least the specified duration: {elapsed:?} >= {timeout_duration:?}",
   );
   assert!(
     elapsed < timeout_duration + Duration::from_millis(200),
@@ -151,18 +148,15 @@ fn multiple() {
 
   assert!(
     elapsed1 >= Duration::from_millis(50),
-    "First timeout elapsed: {:?}",
-    elapsed1
+    "First timeout elapsed: {elapsed1:?}"
   );
   assert!(
     elapsed2 >= Duration::from_millis(100),
-    "Second timeout elapsed: {:?}",
-    elapsed2
+    "Second timeout elapsed: {elapsed2:?}"
   );
   assert!(
     elapsed3 >= Duration::from_millis(150),
-    "Third timeout elapsed: {:?}",
-    elapsed3
+    "Third timeout elapsed: {elapsed3:?}"
   );
 }
 
@@ -183,8 +177,7 @@ fn zero_duration() {
   assert!(result.is_ok(), "Zero timeout should complete successfully");
   assert!(
     elapsed < Duration::from_millis(100),
-    "Zero timeout should complete quickly: {:?}",
-    elapsed
+    "Zero timeout should complete quickly: {elapsed:?}"
   );
 }
 
@@ -205,9 +198,7 @@ fn short_duration() {
   assert!(result.is_ok(), "Short timeout should complete successfully");
   assert!(
     elapsed >= timeout_duration,
-    "Should wait at least {:?}, waited {:?}",
-    timeout_duration,
-    elapsed
+    "Should wait at least {timeout_duration:?}, waited {elapsed:?}"
   );
 }
 
@@ -233,7 +224,7 @@ fn concurrent_same_duration() {
       lio.run_timeout(Duration::from_millis(10)).unwrap();
       match receiver.try_recv() {
         Ok(result) => {
-          assert!(result.is_ok(), "Timeout {} should succeed", i);
+          assert!(result.is_ok(), "Timeout {i} should succeed");
           break;
         }
         Err(mpsc::TryRecvError::Empty) => {}
@@ -245,14 +236,12 @@ fn concurrent_same_duration() {
   let elapsed = start.elapsed();
   assert!(
     elapsed >= timeout_duration,
-    "All timeouts should wait at least {:?}",
-    timeout_duration
+    "All timeouts should wait at least {timeout_duration:?}"
   );
   // Allow some slack for processing all 5
   assert!(
     elapsed < timeout_duration + Duration::from_millis(200),
-    "All timeouts with same duration should complete close together: {:?}",
-    elapsed
+    "All timeouts with same duration should complete close together: {elapsed:?}"
   );
 }
 
@@ -363,15 +352,13 @@ fn many_concurrent() {
   while completed < 50 {
     lio.run_timeout(Duration::from_millis(10)).unwrap();
     while let Ok(result) = receiver.try_recv() {
-      assert!(result.is_ok(), "Timeout {} should succeed", completed);
+      assert!(result.is_ok(), "Timeout {completed} should succeed");
       completed += 1;
     }
-    if start.elapsed() > Duration::from_secs(5) {
-      panic!(
-        "Timed out waiting for all timeouts to complete: only {} of 50",
-        completed
-      );
-    }
+    assert!(
+      start.elapsed() <= Duration::from_secs(5),
+      "Timed out waiting for all timeouts to complete: only {completed} of 50"
+    );
   }
 
   let elapsed = start.elapsed();
@@ -379,8 +366,7 @@ fn many_concurrent() {
   // Longest is 50 + 9*10 = 140ms, plus some slack
   assert!(
     elapsed < Duration::from_millis(500),
-    "All timeouts should complete in reasonable time: {:?}",
-    elapsed
+    "All timeouts should complete in reasonable time: {elapsed:?}"
   );
 }
 
