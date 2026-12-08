@@ -25,8 +25,10 @@ private theorem opMaskIsEmpty_correct (q : Query)
         simpa [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] using hMatch
       cases sv with
       | mk w s b =>
-        cases w <;> cases s <;>
-          try (simp [checkValV2, checkVal, Val.ty?, MirTy.beq, IntWidth.beq] at hScalarWf)
+        have hWS : w = .i32 ∧ s = false := by
+          cases w <;> cases s <;>
+            simp [checkValV2, checkVal, Val.ty?, IntWidth.beq] at hScalarWf ⊢
+        rcases hWS with ⟨rfl, rfl⟩
         have hStep0 :
             initStateV2 (entryProgForBody Captured.program 0)
               ⟨[.tuple [.scalar ⟨.i32, false, b⟩]], cm⟩ =
