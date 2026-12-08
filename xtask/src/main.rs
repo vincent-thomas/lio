@@ -140,7 +140,7 @@ fn run_workspace() -> Result<(), String> {
   )?;
   run(
     "cargo",
-    &["test", "-p", "lio", "-p", "lio-tls", "-p", "lio-dns", "--tests"],
+    &["test", "-p", "lio", "-p", "lio-tls", "-p", "lio-dns", "--all-targets"],
     &env,
   )?;
   run(
@@ -210,7 +210,7 @@ fn run_test() -> Result<(), String> {
       "lio-tls",
       "-p",
       "lio-dns",
-      "--tests",
+      "--all-targets",
     ],
     &env,
   )?;
