@@ -27,8 +27,9 @@ private theorem opMaskIsEmpty_correct (q : Query)
       | mk w s b =>
         have hWS : w = .i32 ∧ s = false := by
           cases w <;> cases s <;>
-            simp [checkValV2, checkVal, Val.ty?, IntWidth.beq] at hScalarWf ⊢
-        rcases hWS with ⟨rfl, rfl⟩
+            (simp [checkValV2, checkVal, Val.ty?] at hScalarWf ⊢;
+             try (split at hScalarWf <;> simp [MirTy.beq, IntWidth.beq] at hScalarWf))
+        have hW := hWS.1; have hS := hWS.2; subst hW; subst hS
         have hStep0 :
             initStateV2 (entryProgForBody Captured.program 0)
               ⟨[.tuple [.scalar ⟨.i32, false, b⟩]], cm⟩ =
