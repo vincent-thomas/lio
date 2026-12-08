@@ -1,0 +1,297 @@
+use std::env;
+use std::process::{Command, ExitCode};
+
+fn main() -> ExitCode {
+  let mut args = env::args().skip(1);
+  let Some(cmd) = args.next() else {
+    print_usage();
+    return ExitCode::SUCCESS;
+  };
+  let rest: Vec<String> = args.collect();
+
+  let result = match cmd.as_str() {
+    "static" => run_static(),
+    "core" => run_core(),
+    "os" => run_os(),
+    "workspace" => run_workspace(),
+    "ffi" => run_ffi(),
+    "wasi" => {
+      ensure_wasmtime().and_then(|()| run_script("scripts/test-wasi.sh", &rest))
+    }
+    "test" => run_test(),
+    "ci" => run_static().and_then(|()| run_core()).and_then(|()| run_os()),
+    "miri" => {
+      ensure_miri().and_then(|()| run_script("scripts/test-miri.sh", &rest))
+    }
+    "mutants" => ensure_cargo_tool("mutants", "cargo-mutants")
+      .and_then(|()| run_script("scripts/mutants.sh", &rest)),
+    "-h" | "--help" | "help" => {
+      print_usage();
+      Ok(())
+    }
+    other => Err(format!("unknown subcommand: {other}")),
+  };
+
+  match result {
+    Ok(()) => ExitCode::SUCCESS,
+    Err(err) => {
+      eprintln!("error: {err}");
+      ExitCode::FAILURE
+    }
+  }
+}
+
+fn print_usage() {
+  eprintln!(
+    "\
+Usage: cargo xtask <command>
+
+Commands:
+  static     rustfmt, assert rules, and cargo-deny
+  core       lio-core purity, rustdoc, and tests
+  os         OS-coupled crates check, clippy, and tests
+  workspace  Linux full-workspace check, clean-rebuild, clippy, doc, and extra crate tests
+  ffi        build C ABI, verify lio.h, and run C/C++ FFI tests
+  wasi       wasm32-wasip3 tests and examples under wasmtime
+  test       full core and workspace test suites
+  ci         local CI loop (static + core + os)
+  miri       core bookkeeping tests under Miri
+  mutants    cargo-mutants (pass --diff for PR diff)"
+  );
+}
+
+fn run_static() -> Result<(), String> {
+  run("cargo", &["fmt", "--check"], &[])?;
+  run_script("scripts/check-asserts.sh", &[])?;
+  ensure_cargo_tool("deny", "cargo-deny")?;
+  run("cargo", &["deny", "check", "licenses", "bans", "sources"], &[])
+}
+
+fn run_core() -> Result<(), String> {
+  let env = [("RUSTFLAGS", "-Dwarnings"), ("RUSTDOCFLAGS", "-Dwarnings")];
+  run_script("scripts/check-core.sh", &[])?;
+  run("cargo", &["doc", "--no-deps", "-p", "lio-core"], &env)?;
+  run("cargo", &["test", "-p", "lio-core", "--all-targets"], &env)?;
+  run("cargo", &["test", "--doc", "-p", "lio-core"], &env)
+}
+
+fn run_os() -> Result<(), String> {
+  let env = [("RUSTFLAGS", "-Dwarnings")];
+  let mut check_args = vec!["check", "-p", "lio-backends", "-p", "lio"];
+  let mut clippy_args = vec!["clippy", "-p", "lio-backends", "-p", "lio"];
+  if cfg!(target_os = "linux") {
+    check_args.extend(["-p", "lio-uring"]);
+    clippy_args.extend(["-p", "lio-uring"]);
+  }
+  check_args.extend(["--all-targets", "--all-features"]);
+  clippy_args.extend(["--all-targets", "--all-features"]);
+
+  run("cargo", &check_args, &env)?;
+  run("cargo", &clippy_args, &env)?;
+  run("cargo", &["test", "-p", "lio-backends", "-p", "lio", "--tests"], &env)?;
+  run(
+    "cargo",
+    &["test", "--doc", "-p", "lio-backends", "-p", "lio", "--all-features"],
+    &env,
+  )
+}
+
+fn run_workspace() -> Result<(), String> {
+  let env = [("RUSTFLAGS", "-Dwarnings"), ("RUSTDOCFLAGS", "-Dwarnings")];
+  run(
+    "cargo",
+    &["check", "--workspace", "--all-targets", "--all-features"],
+    &env,
+  )?;
+  run("bash", &["scripts/check-clean.sh"], &env)?;
+  run(
+    "cargo",
+    &["clippy", "--workspace", "--all-targets", "--all-features"],
+    &env,
+  )?;
+  run(
+    "cargo",
+    &[
+      "doc",
+      "--no-deps",
+      "--workspace",
+      "--exclude",
+      "lio-wasi-example",
+      "--all-features",
+    ],
+    &env,
+  )?;
+  run("cargo", &["test", "-p", "lio-tls", "-p", "lio-dns", "--tests"], &env)?;
+  run(
+    "cargo",
+    &[
+      "test",
+      "--doc",
+      "-p",
+      "lio-test",
+      "-p",
+      "lio-tls",
+      "-p",
+      "lio-dns",
+      "--all-features",
+    ],
+    &env,
+  )
+}
+
+fn run_ffi() -> Result<(), String> {
+  run(
+    "cargo",
+    &[
+      "rustc",
+      "-p",
+      "lio",
+      "--crate-type",
+      "dylib,staticlib",
+      "--features",
+      "unstable_ffi",
+      "--release",
+    ],
+    &[],
+  )?;
+  run("git", &["diff", "--exit-code", "lio/include/lio.h"], &[])?;
+  run(
+    "cargo",
+    &[
+      "test",
+      "-p",
+      "lio",
+      "--features",
+      "unstable_ffi",
+      "--release",
+      "--test",
+      "ffi",
+    ],
+    &[],
+  )
+}
+
+fn run_test() -> Result<(), String> {
+  let env = [("RUSTFLAGS", "-Dwarnings")];
+  run("cargo", &["test", "-p", "lio-core", "--all-targets"], &env)?;
+  run("cargo", &["test", "--doc", "-p", "lio-core"], &env)?;
+  run(
+    "cargo",
+    &[
+      "test",
+      "-p",
+      "lio-backends",
+      "-p",
+      "lio",
+      "-p",
+      "lio-tls",
+      "-p",
+      "lio-dns",
+      "--tests",
+    ],
+    &env,
+  )?;
+  run(
+    "cargo",
+    &[
+      "test",
+      "--doc",
+      "-p",
+      "lio-backends",
+      "-p",
+      "lio",
+      "-p",
+      "lio-test",
+      "-p",
+      "lio-tls",
+      "-p",
+      "lio-dns",
+      "--all-features",
+    ],
+    &env,
+  )
+}
+
+fn has_tool(program: &str) -> bool {
+  Command::new(program)
+    .arg("--version")
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .status()
+    .is_ok_and(|s| s.success())
+}
+
+fn ensure_cargo_tool(subcmd: &str, crate_name: &str) -> Result<(), String> {
+  let ok = Command::new("cargo")
+    .args([subcmd, "--version"])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .status()
+    .is_ok_and(|s| s.success());
+  if ok {
+    return Ok(());
+  }
+  if has_tool("cargo-binstall") {
+    run("cargo", &["binstall", "-y", crate_name], &[])
+  } else {
+    run("cargo", &["install", "--locked", crate_name], &[])
+  }
+}
+
+fn ensure_wasmtime() -> Result<(), String> {
+  if has_tool("wasmtime") {
+    return Ok(());
+  }
+  run("bash", &["-c", "curl https://wasmtime.dev/install.sh -sSf | bash"], &[])
+}
+
+fn ensure_miri() -> Result<(), String> {
+  let ok = Command::new("cargo")
+    .args(["+nightly", "miri", "--version"])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .status()
+    .is_ok_and(|s| s.success());
+  if ok {
+    return Ok(());
+  }
+  run(
+    "rustup",
+    &[
+      "toolchain",
+      "install",
+      "nightly",
+      "--profile",
+      "minimal",
+      "--component",
+      "miri,rust-src",
+    ],
+    &[],
+  )
+}
+
+fn run_script(script: &str, args: &[String]) -> Result<(), String> {
+  let mut full_args = Vec::with_capacity(1 + args.len());
+  full_args.push(script);
+  full_args.extend(args.iter().map(String::as_str));
+  run("bash", &full_args, &[])
+}
+
+fn run(
+  program: &str,
+  args: &[&str],
+  envs: &[(&str, &str)],
+) -> Result<(), String> {
+  eprintln!("$ {program} {}", args.join(" "));
+  let status = Command::new(program)
+    .args(args)
+    .env_remove("RUSTUP_TOOLCHAIN")
+    .envs(envs.iter().copied())
+    .status()
+    .map_err(|e| format!("failed to spawn {program}: {e}"))?;
+  if status.success() {
+    Ok(())
+  } else {
+    Err(format!("{program} exited with {status}"))
+  }
+}
