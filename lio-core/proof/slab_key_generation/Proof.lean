@@ -69,6 +69,9 @@ private theorem generation_correct (q : Query)
         rw [extractReturnMemoryV2_entry_eq _ hCallerValid]
       exact wellFormed_and_behaviorV2_of_runsV2 hStep0
         (runsV2_step hStep1 (runsV2_done hStep2 rfl))
+    | _, hMatch =>
+      exfalso
+      simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] at hMatch
 
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩

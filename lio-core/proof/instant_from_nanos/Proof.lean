@@ -21,13 +21,16 @@ private theorem fromNanos_correct (q : Query)
   | ⟨args, cm⟩, ⟨hCallerValid, hArgsMatch, hRefs, hDisj⟩ =>
     match args, hArgsMatch with
     | [.scalar sv], hMatch =>
+      have hScalarWf : checkValV2 (.scalar sv) (.int .i64 false) = true := by
+        simpa [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] using hMatch
       have hRetWf : checkValV2 (.tuple [.scalar sv])
           (MirTy.struct_ (StructLayout.mk 2586025579 8 3 [0]) [.int .i64 false]) = true := by
         simpa [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] using hMatch
       have hStep0 :
           initStateV2 (entryProgForBody Captured.program 0) ⟨[.scalar sv], cm⟩ =
             .ok (stateV2
-              (frameV2 0 0 0 [.immediate none, .immediate (some (.scalar sv))])
+              (frameV2 0 0 0
+                [.immediate none, .immediate (some (.scalar sv)), .immediate none])
               cm (entryMemoryWithCaller cm)) := by
         have hEntryEq :
             entryMemoryForArgsV2 cm
@@ -40,20 +43,36 @@ private theorem fromNanos_correct (q : Query)
           hMatch hRefs hDisj
       have hStep1 : evalStepV2 (entryProgForBody Captured.program 0)
           (stateV2
-            (frameV2 0 0 0 [.immediate none, .immediate (some (.scalar sv))])
+            (frameV2 0 0 0
+              [.immediate none, .immediate (some (.scalar sv)), .immediate none])
             cm (entryMemoryWithCaller cm)) =
           .step (stateV2
             (frameV2 0 0 1
-              [.immediate (some (.tuple [.scalar sv])), .immediate (some (.scalar sv))])
+              [.immediate none, .immediate (some (.scalar sv)), .immediate (some (.scalar sv))])
             cm (entryMemoryWithCaller cm)) := by
         refine evalStepV2_assign_local rfl rfl rfl rfl rfl
           (writePlaceDestV2_immediate_ok
-            (locals := [.immediate none, .immediate (some (.scalar sv))])
-            hRetWf rfl rfl)
+            (locals := [.immediate none, .immediate (some (.scalar sv)), .immediate none])
+            hScalarWf rfl rfl)
       have hStep2 : evalStepV2 (entryProgForBody Captured.program 0)
           (stateV2
             (frameV2 0 0 1
-              [.immediate (some (.tuple [.scalar sv])), .immediate (some (.scalar sv))])
+              [.immediate none, .immediate (some (.scalar sv)), .immediate (some (.scalar sv))])
+            cm (entryMemoryWithCaller cm)) =
+          .step (stateV2
+            (frameV2 0 0 2
+              [.immediate (some (.tuple [.scalar sv])), .immediate (some (.scalar sv)),
+               .immediate (some (.scalar sv))])
+            cm (entryMemoryWithCaller cm)) := by
+        refine evalStepV2_assign_local rfl rfl rfl rfl rfl
+          (writePlaceDestV2_immediate_ok
+            (locals := [.immediate none, .immediate (some (.scalar sv)), .immediate (some (.scalar sv))])
+            hRetWf rfl rfl)
+      have hStep3 : evalStepV2 (entryProgForBody Captured.program 0)
+          (stateV2
+            (frameV2 0 0 2
+              [.immediate (some (.tuple [.scalar sv])), .immediate (some (.scalar sv)),
+               .immediate (some (.scalar sv))])
             cm (entryMemoryWithCaller cm)) =
           .done (.returned ⟨.tuple [.scalar sv], cm⟩) := by
         change StepResult.done
@@ -62,7 +81,10 @@ private theorem fromNanos_correct (q : Query)
               extractReturnMemoryV2 cm (entryMemoryWithCaller cm) _⟩) = _
         rw [extractReturnMemoryV2_entry_eq _ hCallerValid]
       exact wellFormed_and_behaviorV2_of_runsV2 hStep0
-        (runsV2_step hStep1 (runsV2_done hStep2 rfl))
+        (runsV2_step hStep1 (runsV2_step hStep2 (runsV2_done hStep3 rfl)))
+    | _, hMatch =>
+      exfalso
+      simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] at hMatch
 
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
