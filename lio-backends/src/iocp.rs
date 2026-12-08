@@ -1423,9 +1423,10 @@ impl IoBackend for Iocp {
       }
       return Ok(());
     };
-    let deadline = StdInstant::now() + timeout;
+    let deadline = StdInstant::now().checked_add(timeout);
     loop {
-      let rem = deadline.saturating_duration_since(StdInstant::now());
+      let rem = deadline
+        .map_or(timeout, |d| d.saturating_duration_since(StdInstant::now()));
       let ms = rem.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128 - 1);
       if self.reap(ms as u32, Some(done)).map_err(from_io_error)?
         || rem.is_zero()
