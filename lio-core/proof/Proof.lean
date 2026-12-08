@@ -22,7 +22,7 @@ private theorem asNanos_correct (q : Query)
     match args, hArgsMatch with
     | [.tuple [.scalar sv]], hMatch =>
       have hScalarWf : checkValV2 (.scalar sv) (.int .i64 false) = true := by
-        simpa [checkArgsV2, checkValV2, Captured.body_0] using hMatch
+        simpa [checkArgsMatchV2, checkValV2, Captured.body_0] using hMatch
       have hStep0 :
           initStateV2 (entryProgForBody Captured.program 0) ⟨[.tuple [.scalar sv]], cm⟩ =
             .ok (stateV2
