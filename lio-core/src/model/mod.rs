@@ -1092,7 +1092,7 @@ impl<S: 'static, Out> Leaf<S, Out> {
     cx: &Cx<'_>,
     d: &mut DriverInner,
     key: SlabKey,
-    block: core::ptr::NonNull<crate::driver::ops::OpBlock>,
+    block: Option<core::ptr::NonNull<crate::driver::ops::OpBlock>>,
     alloc: &AllocHandle,
     fixed_handle: Option<Handle>,
     cleanup: RacedCleanup,

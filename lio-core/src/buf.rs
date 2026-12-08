@@ -615,11 +615,6 @@ impl<B> Slice<B> {
   pub fn get_ref(&self) -> &B {
     &self.buf
   }
-
-  #[inline]
-  pub fn get_mut(&mut self) -> &mut B {
-    &mut self.buf
-  }
 }
 
 // SAFETY: `Slice<B>` projects a sub-range of `B::as_slice()`.
@@ -1254,14 +1249,13 @@ mod tests {
     let updated = win.into_inner();
     assert_eq!(updated.as_slice(), b"abxyz");
 
-    let mut sub = Slice::from_offset(updated, 2);
+    let sub = Slice::from_offset(updated, 2);
     assert_eq!(sub.start(), 2);
     assert_eq!(sub.end(), 5);
     assert_eq!(sub.get_ref().as_slice(), b"abxyz");
-    sub.get_mut()[2] = b'X';
-    assert_eq!(IoBytes::as_slice(&sub), b"Xyz");
+    assert_eq!(IoBytes::as_slice(&sub), b"xyz");
     let back = sub.into_inner();
-    assert_eq!(back.as_slice(), b"abXyz");
+    assert_eq!(back.as_slice(), b"abxyz");
   }
 
   #[test]

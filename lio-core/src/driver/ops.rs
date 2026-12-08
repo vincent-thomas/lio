@@ -35,15 +35,18 @@ impl PinnedState {
   pub(crate) unsafe fn store<S: 'static>(
     &mut self,
     value: S,
-    inline_block: NonNull<OpBlock>,
+    inline_block: Option<NonNull<OpBlock>>,
     alloc: &AllocHandle,
   ) -> *mut S {
     assert!(self.drop_fn.is_none(), "PinnedState already occupied");
     let layout = Layout::new::<S>();
     let ptr = if layout.size() == 0 {
       NonNull::<S>::dangling().as_ptr()
-    } else if layout.size() <= INLINE_BYTES && layout.align() <= INLINE_ALIGN {
-      inline_block.as_ptr().cast::<S>()
+    } else if layout.size() <= INLINE_BYTES
+      && layout.align() <= INLINE_ALIGN
+      && let Some(block) = inline_block
+    {
+      block.as_ptr().cast::<S>()
     } else {
       let Ok(raw) = alloc.allocate(layout) else {
         crate::alloc::oom(layout);
@@ -59,10 +62,16 @@ impl PinnedState {
   }
 
   #[inline]
-  pub(crate) fn raw_ptr(&self, inline_block: NonNull<OpBlock>) -> *mut u8 {
-    match self.heap {
-      Some((ptr, _)) => ptr.as_ptr(),
-      None => inline_block.as_ptr().cast::<u8>(),
+  pub(crate) fn raw_ptr(
+    &self,
+    inline_block: Option<NonNull<OpBlock>>,
+  ) -> *mut u8 {
+    if let Some((ptr, _)) = self.heap {
+      ptr.as_ptr()
+    } else if let Some(block) = inline_block {
+      block.as_ptr().cast::<u8>()
+    } else {
+      NonNull::<u8>::dangling().as_ptr()
     }
   }
 
@@ -72,7 +81,7 @@ impl PinnedState {
   /// `inline_block`.
   pub(crate) unsafe fn take<S: 'static>(
     &mut self,
-    inline_block: NonNull<OpBlock>,
+    inline_block: Option<NonNull<OpBlock>>,
     alloc: &AllocHandle,
   ) -> S {
     assert!(self.drop_fn.is_some(), "PinnedState::take on empty slot");
@@ -97,17 +106,27 @@ impl PinnedState {
   /// value.
   pub(crate) unsafe fn drop_stored(
     &mut self,
-    inline_block: NonNull<OpBlock>,
+    inline_block: Option<NonNull<OpBlock>>,
     alloc: &AllocHandle,
   ) {
+    struct HeapDeallocGuard<'a> {
+      heap: Option<(NonNull<u8>, Layout)>,
+      alloc: &'a AllocHandle,
+    }
+    impl Drop for HeapDeallocGuard<'_> {
+      fn drop(&mut self) {
+        if let Some((heap_ptr, layout)) = self.heap.take() {
+          // SAFETY: `heap_ptr` was allocated with `layout` in `self.alloc`.
+          unsafe { self.alloc.deallocate(heap_ptr, layout) };
+        }
+      }
+    }
+
+    let ptr = self.raw_ptr(inline_block);
+    let _guard = HeapDeallocGuard { heap: self.heap.take(), alloc };
     if let Some(drop_fn) = self.drop_fn.take() {
-      let ptr = self.raw_ptr(inline_block);
       // SAFETY: `drop_fn` matches the type written by `store`.
       unsafe { drop_fn(ptr) };
-    }
-    if let Some((heap_ptr, layout)) = self.heap.take() {
-      // SAFETY: `heap_ptr` was allocated with `layout` in `alloc`.
-      unsafe { alloc.deallocate(heap_ptr, layout) };
     }
   }
 }
@@ -209,10 +228,13 @@ impl OpPool {
   }
 
   #[inline]
-  pub(crate) fn inline_block(&self, slot_idx: u32) -> NonNull<OpBlock> {
-    // SAFETY: `self.slots` never grows beyond `blocks_ptr`'s capacity.
-    unsafe {
-      NonNull::new_unchecked(self.blocks_ptr.as_ptr().add(slot_idx as usize))
+  pub(crate) fn inline_block(&self, slot_idx: u32) -> Option<NonNull<OpBlock>> {
+    let idx = slot_idx as usize;
+    if idx < self.blocks_cap {
+      // SAFETY: `idx < blocks_cap` lies within the `blocks_ptr` allocation.
+      Some(unsafe { NonNull::new_unchecked(self.blocks_ptr.as_ptr().add(idx)) })
+    } else {
+      None
     }
   }
 
@@ -233,12 +255,16 @@ impl OpPool {
 
   pub(crate) fn alloc_slot(
     &mut self,
-  ) -> Option<(SlabKey, NonNull<OpBlock>, &mut OpSlot)> {
+  ) -> Option<(SlabKey, Option<NonNull<OpBlock>>, &mut OpSlot)> {
     let blocks_ptr = self.blocks_ptr;
+    let blocks_cap = self.blocks_cap;
     let (key, slot) = self.slots.allocate()?;
-    // SAFETY: `self.slots` never grows beyond `blocks_ptr`'s capacity.
-    let block = unsafe {
-      NonNull::new_unchecked(blocks_ptr.as_ptr().add(key.slot() as usize))
+    let idx = key.slot() as usize;
+    let block = if idx < blocks_cap {
+      // SAFETY: `idx < blocks_cap` lies within the `blocks_ptr` allocation.
+      Some(unsafe { NonNull::new_unchecked(blocks_ptr.as_ptr().add(idx)) })
+    } else {
+      None
     };
     Some((key, block, slot))
   }
@@ -279,9 +305,10 @@ impl FixedTable {
     count: u32,
     alloc: AllocHandle,
   ) -> core::result::Result<Self, AllocError> {
+    let end = base.checked_add(count).ok_or(AllocError)?;
     let mut free =
       crate::alloc::try_vec_with_capacity_in(count as usize, alloc.clone())?;
-    for idx in (base..base + count).rev() {
+    for idx in (base..end).rev() {
       free.push(idx);
     }
     let pending_closes = Vec::new_in(alloc);
@@ -291,7 +318,7 @@ impl FixedTable {
   #[inline]
   pub(crate) fn owns(&self, slot: FixedSlot) -> bool {
     let raw = slot.as_raw();
-    raw >= self.base && raw < self.base + self.count
+    raw.checked_sub(self.base).is_some_and(|offset| offset < self.count)
   }
 
   #[inline]
@@ -451,3 +478,110 @@ pub type ErasedBuildFn =
     *const (),
     &AllocHandle,
   ) -> Result<crate::backend::sys::SysOp<'static>>;
+
+#[cfg(test)]
+mod tests {
+  use core::alloc::{AllocError, Allocator, Layout};
+  use core::cell::Cell;
+  use core::ptr::NonNull;
+
+  use super::*;
+  use crate::alloc::{AllocHandle, test_alloc};
+
+  #[test]
+  fn op_pool_inline_block_bounds_checked_and_heap_fallback() {
+    let alloc = test_alloc();
+    let mut pool = OpPool::try_new_in(2, alloc.clone()).unwrap();
+    assert!(pool.inline_block(0).is_some());
+    assert!(pool.inline_block(1).is_some());
+    assert!(pool.inline_block(2).is_none());
+    assert!(pool.inline_block(u32::MAX).is_none());
+
+    // Boundary check for `alloc_slot`: when `slot == blocks_cap`, block is `None`.
+    let saved_cap = pool.blocks_cap;
+    pool.blocks_cap = 0;
+    let (key, block, _) = pool.alloc_slot().unwrap();
+    assert_eq!(key.slot(), 0);
+    assert!(block.is_none());
+    pool.blocks_cap = saved_cap;
+    pool.release_slot(key);
+
+    let mut state = PinnedState::empty();
+    // SAFETY: `inline_block` is `None`, forcing heap storage.
+    let _ptr = unsafe { state.store(0xDEAD_BEEFu64, None, &alloc) };
+    assert!(state.heap.is_some());
+    // SAFETY: matches `store::<u64>` above.
+    let val = unsafe { state.take::<u64>(None, &alloc) };
+    assert_eq!(val, 0xDEAD_BEEF);
+    assert!(state.heap.is_none());
+  }
+
+  #[test]
+  #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic")]
+  fn pinned_state_drop_stored_deallocates_heap_on_unwind() {
+    struct CountingAlloc {
+      inner: AllocHandle,
+      live: alloc_crate::rc::Rc<Cell<usize>>,
+    }
+    // SAFETY: delegates to `inner` while counting live allocations.
+    unsafe impl Allocator for CountingAlloc {
+      fn allocate(
+        &self,
+        layout: Layout,
+      ) -> core::result::Result<NonNull<[u8]>, AllocError> {
+        let ptr = self.inner.allocate(layout)?;
+        self.live.set(self.live.get() + 1);
+        Ok(ptr)
+      }
+
+      unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        self.live.set(self.live.get() - 1);
+        // SAFETY: forwarded to `inner` with the original pointer and layout.
+        unsafe { self.inner.deallocate(ptr, layout) };
+      }
+    }
+
+    struct PanicOnDrop(#[allow(dead_code)] [u64; INLINE_WORDS + 1]);
+    impl Drop for PanicOnDrop {
+      fn drop(&mut self) {
+        panic!("boom in drop");
+      }
+    }
+
+    let live = alloc_crate::rc::Rc::new(Cell::new(0usize));
+    let alloc = AllocHandle::new(CountingAlloc {
+      inner: test_alloc(),
+      live: live.clone(),
+    })
+    .unwrap();
+    let before = live.get();
+
+    let mut state = PinnedState::empty();
+    // SAFETY: `None` forces heap allocation for `PanicOnDrop`.
+    let _ =
+      unsafe { state.store(PanicOnDrop([0; INLINE_WORDS + 1]), None, &alloc) };
+    assert_eq!(live.get(), before + 1);
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      // SAFETY: matches `store::<PanicOnDrop>` above.
+      unsafe { state.drop_stored(None, &alloc) };
+    }));
+    assert!(res.is_err());
+    assert_eq!(live.get(), before);
+  }
+
+  #[test]
+  fn fixed_table_rejects_base_plus_count_overflow() {
+    let alloc = test_alloc();
+    assert!(FixedTable::try_new_in(u32::MAX, 1, alloc.clone()).is_err());
+    assert!(FixedTable::try_new_in(u32::MAX - 2, 3, alloc.clone()).is_err());
+
+    let table = FixedTable::try_new_in(u32::MAX - 1, 1, alloc).unwrap();
+    // SAFETY: test slot values only.
+    assert!(table.owns(unsafe { FixedSlot::from_raw(u32::MAX - 1) }));
+    // SAFETY: test slot values only.
+    assert!(!table.owns(unsafe { FixedSlot::from_raw(u32::MAX) }));
+    // SAFETY: test slot values only.
+    assert!(!table.owns(unsafe { FixedSlot::from_raw(0) }));
+  }
+}
