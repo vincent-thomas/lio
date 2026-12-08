@@ -1,7 +1,10 @@
 //! One query to one nameserver: over UDP, then over TCP if the answer did
 //! not fit, within a timeout.
 
-use std::{io, mem, net::SocketAddr, time::Duration};
+use std::{
+  collections::hash_map::RandomState, hash::BuildHasher, io, mem,
+  net::SocketAddr, time::Duration,
+};
 
 use crate::proto::op::{Edns, Message, MessageType, Query, ResponseCode};
 use lio::{
@@ -19,7 +22,7 @@ const UDP_PAYLOAD: u16 = 1232;
 const UDP_RECV: usize = 4096;
 const TCP_RECV: usize = 4096;
 
-type ExchangeChainOp = Io<
+type UdpChainOp = Io<
   Chain<(
     Io<ops::Socket>,
     Io<ops::Connect>,
@@ -28,12 +31,11 @@ type ExchangeChainOp = Io<
   )>,
 >;
 
-type ExchangeChainOut = (
-  lio::Result<Handle>,
-  lio::Result<()>,
-  BufResult<usize, Vec<u8>>,
-  BufResult<usize, Vec<u8>>,
-);
+type TcpChainOp =
+  Io<Chain<(Io<ops::Socket>, Io<ops::Connect>, Io<ops::Send<Vec<u8>>>)>>;
+
+type TcpChainOut =
+  (lio::Result<Handle>, lio::Result<()>, BufResult<usize, Vec<u8>>);
 
 pub struct Exchange {
   server: SocketAddr,
@@ -48,7 +50,7 @@ enum State {
   Start,
   UdpChain {
     socket: Handle,
-    chain: ExchangeChainOp,
+    chain: Box<UdpChainOp>,
     deadline: Instant,
   },
   UdpRetry {
@@ -58,7 +60,7 @@ enum State {
   },
   TcpChain {
     socket: Handle,
-    chain: Option<ExchangeChainOp>,
+    chain: Box<Option<TcpChainOp>>,
     timer: Option<Io<ops::Sleep>>,
   },
   TcpSend {
@@ -88,6 +90,7 @@ impl Exchange {
     timeout: Duration,
   ) -> Result<Self, Error> {
     let mut message = Message::query();
+    message.metadata.id = next_query_id();
     message.metadata.recursion_desired = true;
     message.add_query(query.clone());
     let mut edns = Edns::new();
@@ -133,7 +136,7 @@ impl Exchange {
         (sock, chain)
       },
     );
-    State::UdpChain { socket, chain, deadline }
+    State::UdpChain { socket, chain: Box::new(chain), deadline }
   }
 
   #[allow(clippy::unused_self)]
@@ -196,7 +199,6 @@ impl Exchange {
         let chain = c
           .push(api::connect(&sock, server))
           .push(api::send(&sock, framed, None))
-          .push(api::recv(&sock, Vec::with_capacity(TCP_RECV), None))
           .build();
         (sock, chain)
       },
@@ -204,7 +206,7 @@ impl Exchange {
     Advance::Next(
       State::TcpChain {
         socket,
-        chain: Some(chain),
+        chain: Box::new(Some(chain)),
         timer: Some(api::sleep(self.timeout)),
       },
       cx,
@@ -214,7 +216,7 @@ impl Exchange {
   fn advance_udp_chain<'a>(
     &self,
     socket: Handle,
-    mut chain: ExchangeChainOp,
+    mut chain: Box<UdpChainOp>,
     deadline: Instant,
     cx: Cx<'a>,
   ) -> Advance<'a> {
@@ -261,51 +263,25 @@ impl Exchange {
     }
   }
 
+  #[allow(clippy::unused_self)]
   fn advance_tcp_chain<'a>(
     &self,
     socket: Handle,
-    mut chain: Option<ExchangeChainOp>,
+    mut chain: Box<Option<TcpChainOp>>,
     mut timer: Option<Io<ops::Sleep>>,
     cx: Cx<'a>,
   ) -> Advance<'a> {
-    let step = select((&mut chain, &mut timer)).poll(cx);
+    let step = select((&mut *chain, &mut timer)).poll(cx);
     match step {
       Step::Pending(p) => {
         Advance::Wait(State::TcpChain { socket, chain, timer }, p)
       }
       Step::Done(Either::Left(out), next_cx) => {
-        self.finish_tcp_chain(socket, out, timer, next_cx)
+        finish_tcp_chain(socket, out, timer, next_cx)
       }
       Step::Done(Either::Right(res), next_cx) => {
         Advance::Done(Err(map_timer_result(res)), next_cx)
       }
-    }
-  }
-
-  fn finish_tcp_chain<'a>(
-    &self,
-    socket: Handle,
-    out: ExchangeChainOut,
-    timer: Option<Io<ops::Sleep>>,
-    cx: Cx<'a>,
-  ) -> Advance<'a> {
-    let (sock_res, conn_res, (send_res, mut rest), (recv_res, buf)) = out;
-    if let Err(err) = sock_res.map(|_| ()).and(conn_res) {
-      return Advance::Done(Err(Error::Io(err.into_io_error())), cx);
-    }
-    match send_res {
-      Ok(0) => {
-        Advance::Done(Err(Error::Io(io::ErrorKind::WriteZero.into())), cx)
-      }
-      Ok(written) if written < rest.len() => {
-        rest.drain(..written);
-        let send = Some(api::send(&socket, rest, None));
-        Advance::Next(State::TcpSend { socket, send, timer }, cx)
-      }
-      Ok(_) => {
-        self.handle_tcp_recv(socket, recv_res, buf, Vec::new(), timer, cx)
-      }
-      Err(err) => Advance::Done(Err(Error::Io(err.into_io_error())), cx),
     }
   }
 
@@ -451,6 +427,24 @@ impl OpModel for Exchange {
   }
 }
 
+fn finish_tcp_chain(
+  socket: Handle,
+  out: TcpChainOut,
+  timer: Option<Io<ops::Sleep>>,
+  cx: Cx<'_>,
+) -> Advance<'_> {
+  let (sock_res, conn_res, (send_res, rest)) = out;
+  if let Err(err) = sock_res.map(|_| ()).and(conn_res) {
+    return Advance::Done(Err(Error::Io(err.into_io_error())), cx);
+  }
+  handle_tcp_send(socket, send_res, rest, timer, cx)
+}
+
+fn next_query_id() -> u16 {
+  let [a, b, ..] = RandomState::new().hash_one(0u8).to_ne_bytes();
+  u16::from_ne_bytes([a, b])
+}
+
 fn handle_tcp_send(
   socket: Handle,
   send_res: lio::Result<usize>,
@@ -497,4 +491,35 @@ const fn domain(server: SocketAddr) -> SockDomain {
 
 fn invalid_data(msg: impl Into<String>) -> Error {
   Error::Io(io::Error::new(io::ErrorKind::InvalidData, msg.into()))
+}
+
+#[cfg(test)]
+mod tests {
+  use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    str::FromStr,
+    time::Duration,
+  };
+
+  use ::hickory_proto::rr::{Name, RecordType};
+
+  use super::*;
+
+  #[test]
+  fn query_ids_are_randomized() {
+    let server = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
+    let query =
+      Query::query(Name::from_str("example.com.").unwrap(), RecordType::A);
+    let ids: HashSet<u16> = (0..16)
+      .map(|_| {
+        let exchange =
+          Exchange::new(server, query.clone(), Duration::from_secs(1)).unwrap();
+        let decoded = Message::from_vec(&exchange.bytes).unwrap();
+        assert_eq!(decoded.metadata.id, exchange.id);
+        exchange.id
+      })
+      .collect();
+    assert!(ids.len() > 1);
+  }
 }
