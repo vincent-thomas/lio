@@ -18,7 +18,7 @@ pub const CLIENT_PING: &[u8] = b"ping from client";
 pub const SERVER_PONG: &[u8] = b"pong from server";
 
 pub fn init_crypto() {
-  let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+  let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 pub fn generate_test_certs()
