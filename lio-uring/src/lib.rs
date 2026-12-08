@@ -10,8 +10,10 @@
 //! - Support for a wide variety of operations (file, network, etc.)
 //! - Advanced features like polling, registered buffers, and more
 //!
-//! This crate provides a thin, safe wrapper around liburing while maintaining
-//! high performance and full access to `io_uring` features.
+//! This crate provides a thin, safe interface directly over the Linux
+//! `io_uring` UAPI while maintaining high performance and full access to
+//! `io_uring` features. Timed waits (`wait_timeout`, `submit_and_wait_timeout`)
+//! require Linux >= 5.11 (`IORING_FEAT_EXT_ARG`).
 //!
 //! ## Basic Usage
 //!
@@ -213,7 +215,7 @@ impl Params {
   /// Requires Linux 6.1 or newer. All submissions and completion processing
   /// must remain on the thread that creates the ring. Call completion methods
   /// regularly to make progress; this also works with `try_wait` because the
-  /// task-run notification flag makes liburing enter the kernel when needed.
+  /// task-run notification flag makes ring entry enter the kernel when needed.
   /// This does not enable a polling thread or busy-waiting.
   pub fn deferred_taskrun(mut self) -> Self {
     self.flags |= bindings::IORING_SETUP_COOP_TASKRUN
@@ -313,7 +315,7 @@ impl LioUring {
   /// Whether the kernel supports every requested operation code.
   /// Returns false if probing is unavailable or fails.
   pub fn supports_opcodes(&mut self, opcodes: &[u8]) -> bool {
-    // SAFETY: liburing allocates the probe for this initialized ring.
+    // SAFETY: `io_uring_get_probe_ring` allocates the probe for this initialized ring.
     let probe =
       unsafe { bindings::io_uring_get_probe_ring(&raw mut self.ring) };
     if probe.is_null() {
@@ -490,7 +492,7 @@ impl LioUring {
           errno => return Err(Errno::new(errno)),
         }
       } else if !cqe_ptr.is_null() {
-        // SAFETY: liburing returned a posted completion, not yet seen.
+        // SAFETY: the kernel posted this completion, not yet seen.
         let cqe = unsafe { &*cqe_ptr };
         let completion = Completion {
           user_data: cqe.user_data,
@@ -618,7 +620,7 @@ impl LioUring {
           errno => return Err(Errno::new(errno)),
         }
       } else if !cqe_ptr.is_null() {
-        // SAFETY: liburing returned a posted completion, not yet seen.
+        // SAFETY: the kernel posted this completion, not yet seen.
         let cqe = unsafe { &*cqe_ptr };
         let completion = Completion {
           user_data: cqe.user_data,
@@ -674,8 +676,8 @@ impl LioUring {
   /// Takes every completion the ring holds now, oldest first, handing each
   /// to `f`, and returns how many that was.
   ///
-  /// This is [`try_wait`](Self::try_wait) in a loop, without its two calls
-  /// into liburing per completion: the ring is read in place and its head
+  /// This is [`try_wait`](Self::try_wait) in a loop, without its per-completion
+  /// ring-entry overhead: the ring is read in place and its head
   /// moved once. It never enters the kernel, so completions the kernel is
   /// holding back (an overflowed queue, or task work it defers until it is
   /// asked) stay where they are. A [`try_wait`](Self::try_wait) after this
@@ -685,16 +687,6 @@ impl LioUring {
   /// stay in the ring.
   #[inline]
   pub fn drain_ready(&mut self, mut f: impl FnMut(Completion)) -> usize {
-    // A kernel without `EXT_ARG` gets liburing's own timeout entries in the
-    // ring, which liburing knows to skip.
-    if self.ring.features & bindings::IORING_FEAT_EXT_ARG == 0 {
-      let mut taken = 0;
-      while let Ok(Some(completion)) = self.try_wait() {
-        f(completion);
-        taken += 1;
-      }
-      return taken;
-    }
     let cq = &self.ring.cq;
     let shift = u32::from(self.ring.flags & bindings::IORING_SETUP_CQE32 != 0);
     // SAFETY: `khead` and `ktail` point into the ring's mapping, which lives
