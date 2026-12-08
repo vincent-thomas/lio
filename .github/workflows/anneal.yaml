@@ -27,9 +27,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap
 
-      - name: Cache cargo-anneal and toolchain
+      - name: Restore cargo-anneal and toolchain cache
         id: anneal-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/bin/cargo-anneal
@@ -43,11 +43,17 @@ jobs:
       - name: Setup Anneal toolchain
         run: cargo anneal setup --clear-old < /dev/null
 
+      - name: Save cargo-anneal and toolchain cache
+        if: steps.anneal-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-anneal
+            ~/.cache/anneal
+          key: anneal-${{ runner.os }}-${{ env.ANNEAL_VERSION }}
+
       - name: Verify lio-core
         run: |
           cargo anneal verify \
-            --manifest-path lio-core/Cargo.toml \
-            --proof-dir lio-core/proof \
-            --features anneal \
-            --allow-unmodeled-rust-feature allocator_api \
-            --select slab::SlabKey::as_u64
+            --request lio-core/proof/request.json \
+            --allow-unmodeled-rust-feature allocator_api

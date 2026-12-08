@@ -21,7 +21,7 @@
   clippy::expect_used,
   clippy::too_many_lines
 )]
-#![cfg_attr(not(feature = "anneal"), doc = include_str!("crate.md"))]
+#![doc = include_str!("crate.md")]
 
 extern crate alloc as alloc_crate;
 #[cfg(test)]
