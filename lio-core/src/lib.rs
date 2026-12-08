@@ -10,14 +10,13 @@
   )
 )]
 #![allow(private_bounds, private_interfaces)]
+#![forbid(clippy::unwrap_used, clippy::expect_used)]
 #![deny(
   clippy::unnecessary_safety_comment,
   clippy::unsafe_removed_from_name,
   clippy::unnecessary_safety_doc,
   clippy::not_unsafe_ptr_arg_deref,
   clippy::undocumented_unsafe_blocks,
-  clippy::unwrap_used,
-  clippy::expect_used,
   clippy::too_many_lines
 )]
 #![doc = include_str!("crate.md")]
