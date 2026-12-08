@@ -23,7 +23,7 @@ private theorem slot_correct (q : Query)
     | [.tuple [.scalar slot, .scalar gen]], hMatch =>
       have hSlotWf : checkValV2 (.scalar slot) (.int .i32 false) = true := by
         have h := hMatch
-        simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0] at h
+        simp [checkArgsMatchV2, checkValV2, checkValV2List, Captured.body_0, Bool.and_eq_true] at h
         exact h.1
       have hStep0 :
           initStateV2 (entryProgForBody Captured.program 0)
