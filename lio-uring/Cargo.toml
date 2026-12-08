@@ -25,9 +25,5 @@ std = []
 [dependencies]
 libc.workspace = true
 
-[build-dependencies]
-# Reads the symbols liburing's objects define, to rename them.
-object = { version = "0.40", default-features = false, features = ["read_core", "elf", "std"] }
-
 [lints]
 workspace = true

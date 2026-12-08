@@ -1,3 +1,0 @@
-[submodule "lio-uring/liburing"]
-	path = lio-uring/liburing
-	url = https://github.com/axboe/liburing.git
