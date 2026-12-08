@@ -1,7 +1,6 @@
 //! A DNS stub resolver for lio.
 //!
-//! [`hickory-proto`](hickory_proto) encodes the queries and decodes the
-//! answers; lio sends and receives them. A lookup is an [`OpModel`], so it
+//! Encodes DNS queries and decodes answers; lio sends and receives them. A lookup is an [`OpModel`], so it
 //! runs the way every lio operation does: `.await` it, or run it with
 //! `send`, `when_done` or `with_lio`.
 //!
@@ -54,6 +53,7 @@ mod error;
 mod exchange;
 mod hosts;
 mod lookup;
+pub mod proto;
 mod system;
 
 use std::{path::Path, sync::Arc};
@@ -62,7 +62,6 @@ use lio::Io;
 
 pub use config::{DNS_PORT, ResolverConfig};
 pub use error::Error;
-pub use hickory_proto as proto;
 pub use hosts::Hosts;
 pub use lookup::{Lookup, LookupIp};
 pub use system::LoadSystem;
