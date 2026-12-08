@@ -63,9 +63,39 @@
     },
     {
       "id": "op_mask_is_empty",
-      "request": "op_mask_is_empty/request.json",
-      "receipt_out": "/tmp/r-op-mask-is-empty.json",
-      "artifacts": "/tmp/a-op-mask-is-empty"
+      "request": "op_mask_is_empty/request.json"
+    },
+    {
+      "id": "cqe_flags_is_empty",
+      "request": "cqe_flags_is_empty/request.json"
+    },
+    {
+      "id": "cap_flags_is_empty",
+      "request": "cap_flags_is_empty/request.json"
+    },
+    {
+      "id": "open_flags_is_empty",
+      "request": "open_flags_is_empty/request.json"
+    },
+    {
+      "id": "read_flags_is_empty",
+      "request": "read_flags_is_empty/request.json"
+    },
+    {
+      "id": "write_flags_is_empty",
+      "request": "write_flags_is_empty/request.json"
+    },
+    {
+      "id": "recv_flags_is_empty",
+      "request": "recv_flags_is_empty/request.json"
+    },
+    {
+      "id": "send_flags_is_empty",
+      "request": "send_flags_is_empty/request.json"
+    },
+    {
+      "id": "file_mode_is_empty",
+      "request": "file_mode_is_empty/request.json"
     }
   ]
 }

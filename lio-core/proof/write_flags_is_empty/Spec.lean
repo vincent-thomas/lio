@@ -8,7 +8,7 @@ namespace Spec
 
 open Trusted.MirAst Trusted.MirSemantics
 
-noncomputable def rawHandleIsSentinelPost (p : Program) : Prop :=
+noncomputable def writeFlagsIsEmptyPost (p : Program) : Prop :=
   match Trusted.MirSemantics.getElem? p.bodies 0 with
   | none => False
   | some body =>
@@ -17,10 +17,10 @@ noncomputable def rawHandleIsSentinelPost (p : Program) : Prop :=
       match q.args with
       | [.tuple [.scalar sv]] =>
         BehaviorV2 (entryProgForBody p 0) q
-          (TerminalOut.returned ⟨.bool (decide (decodeScalar sv ≥ 18446744073709551611)), q.callerMem⟩)
+          (TerminalOut.returned ⟨.bool (decodeScalar sv == 0), q.callerMem⟩)
       | _ => False
 
-noncomputable def specs : SpecsV2 := ⟨fun _ _ => True, rawHandleIsSentinelPost⟩
+noncomputable def specs : SpecsV2 := ⟨fun _ _ => True, writeFlagsIsEmptyPost⟩
 
 end Spec
 

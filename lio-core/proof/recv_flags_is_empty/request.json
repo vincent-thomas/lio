@@ -46,7 +46,7 @@
   },
   "scope": {
     "kind": "selected_unit",
-    "roots": ["handle::RawHandle::is_sentinel"]
+    "roots": ["backend::sys::RecvFlags::is_empty"]
   },
   "proof": {
     "source_root": ".",
