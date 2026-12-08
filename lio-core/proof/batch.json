@@ -40,6 +40,26 @@
     {
       "id": "open_flags_bits",
       "request": "open_flags_bits/request.json"
+    },
+    {
+      "id": "read_flags_bits",
+      "request": "read_flags_bits/request.json"
+    },
+    {
+      "id": "write_flags_bits",
+      "request": "write_flags_bits/request.json"
+    },
+    {
+      "id": "recv_flags_bits",
+      "request": "recv_flags_bits/request.json"
+    },
+    {
+      "id": "send_flags_bits",
+      "request": "send_flags_bits/request.json"
+    },
+    {
+      "id": "file_mode_bits",
+      "request": "file_mode_bits/request.json"
     }
   ]
 }
