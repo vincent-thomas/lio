@@ -448,77 +448,553 @@ pub const SOCKET_URING_OP_SETSOCKOPT: u32 = 3;
 
 const LIBURING_UDATA_TIMEOUT: u64 = u64::MAX;
 
-macro_rules! liburing_extern {
-  ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
-    unsafe extern "C" {
-      $(
-        #[link_name = concat!(
-          "lio_uring_",
-          env!("CARGO_PKG_VERSION_MAJOR"),
-          "_",
-          env!("CARGO_PKG_VERSION_MINOR"),
-          "_",
-          stringify!($name),
-        )]
-        pub fn $name($($arg: $ty),*) $(-> $ret)?;
-      )*
-    }
-  };
+const IORING_OFF_SQ_RING: libc::off_t = 0;
+const IORING_OFF_CQ_RING: libc::off_t = 0x8000_0000;
+const IORING_OFF_SQES: libc::off_t = 0x1000_0000;
+
+const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+const IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
+
+const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
+const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
+
+const IORING_REGISTER_BUFFERS: u32 = 0;
+const IORING_UNREGISTER_BUFFERS: u32 = 1;
+const IORING_REGISTER_FILES: u32 = 2;
+const IORING_UNREGISTER_FILES: u32 = 3;
+const IORING_REGISTER_FILES_UPDATE: u32 = 6;
+const IORING_REGISTER_PROBE: u32 = 8;
+const IORING_REGISTER_FILE_ALLOC_RANGE: u32 = 25;
+
+const IORING_PROBE_OPS: usize = 256;
+
+#[repr(C)]
+struct io_uring_getevents_arg {
+  sigmask: u64,
+  sigmask_sz: u32,
+  min_wait_usec: u32,
+  ts: u64,
 }
 
-liburing_extern! {
-  fn io_uring_queue_init_params(
-    entries: c_uint,
-    ring: *mut io_uring,
-    p: *mut io_uring_params,
-  ) -> c_int;
-  fn io_uring_queue_exit(ring: *mut io_uring);
-  fn io_uring_get_probe_ring(ring: *mut io_uring) -> *mut io_uring_probe;
-  fn io_uring_free_probe(probe: *mut io_uring_probe);
-  fn io_uring_submit(ring: *mut io_uring) -> c_int;
-  fn io_uring_submit_and_wait(ring: *mut io_uring, wait_nr: c_uint) -> c_int;
-  fn io_uring_submit_and_wait_timeout(
-    ring: *mut io_uring,
-    cqe_ptr: *mut *mut io_uring_cqe,
-    wait_nr: c_uint,
-    ts: *mut __kernel_timespec,
-    sigmask: *mut libc::sigset_t,
-  ) -> c_int;
-  fn io_uring_wait_cqe_timeout(
-    ring: *mut io_uring,
-    cqe_ptr: *mut *mut io_uring_cqe,
-    ts: *mut __kernel_timespec,
-  ) -> c_int;
-  fn __io_uring_get_cqe(
-    ring: *mut io_uring,
-    cqe_ptr: *mut *mut io_uring_cqe,
-    submit: c_uint,
-    wait_nr: c_uint,
-    sigmask: *mut libc::sigset_t,
-  ) -> c_int;
-  fn io_uring_register_buffers(
-    ring: *mut io_uring,
-    iovecs: *const iovec,
-    nr_iovecs: c_uint,
-  ) -> c_int;
-  fn io_uring_unregister_buffers(ring: *mut io_uring) -> c_int;
-  fn io_uring_register_files(
-    ring: *mut io_uring,
-    files: *const c_int,
-    nr_files: c_uint,
-  ) -> c_int;
-  fn io_uring_register_files_update(
-    ring: *mut io_uring,
-    off: c_uint,
-    files: *const c_int,
-    nr_files: c_uint,
-  ) -> c_int;
-  fn io_uring_unregister_files(ring: *mut io_uring) -> c_int;
-  fn io_uring_register_file_alloc_range(
-    ring: *mut io_uring,
-    off: c_uint,
-    len: c_uint,
-  ) -> c_int;
+#[repr(C)]
+struct io_uring_files_update {
+  offset: u32,
+  resv: u32,
+  fds: u64,
+}
+
+#[repr(C)]
+struct io_uring_file_index_range {
+  off: u32,
+  len: u32,
+  resv: u64,
+}
+
+#[inline]
+unsafe fn neg_errno() -> c_int {
+  -unsafe { *libc::__errno_location() }
+}
+
+#[inline]
+unsafe fn sys_io_uring_setup(
+  entries: c_uint,
+  p: *mut io_uring_params,
+) -> c_int {
+  let ret = unsafe { libc::syscall(libc::SYS_io_uring_setup, entries, p) };
+  if ret < 0 { unsafe { neg_errno() } } else { ret as c_int }
+}
+
+#[inline]
+unsafe fn sys_io_uring_enter(
+  fd: c_int,
+  to_submit: c_uint,
+  min_complete: c_uint,
+  flags: c_uint,
+  arg: *const c_void,
+  sz: usize,
+) -> c_int {
+  let ret = unsafe {
+    libc::syscall(
+      libc::SYS_io_uring_enter,
+      fd,
+      to_submit,
+      min_complete,
+      flags,
+      arg,
+      sz,
+    )
+  };
+  if ret < 0 { unsafe { neg_errno() } } else { ret as c_int }
+}
+
+#[inline]
+unsafe fn sys_io_uring_register(
+  fd: c_int,
+  opcode: c_uint,
+  arg: *const c_void,
+  nr_args: c_uint,
+) -> c_int {
+  let ret = unsafe {
+    libc::syscall(libc::SYS_io_uring_register, fd, opcode, arg, nr_args)
+  };
+  if ret < 0 { unsafe { neg_errno() } } else { ret as c_int }
+}
+
+pub unsafe fn io_uring_queue_init_params(
+  entries: c_uint,
+  ring: *mut io_uring,
+  p: *mut io_uring_params,
+) -> c_int {
+  unsafe { ptr::write_bytes(ring, 0, 1) };
+  let fd = unsafe { sys_io_uring_setup(entries, p) };
+  if fd < 0 {
+    return fd;
+  }
+
+  let params = unsafe { &*p };
+  let cqe_size = size_of::<io_uring_cqe>()
+    << usize::from(params.flags & IORING_SETUP_CQE32 != 0);
+  let sqe_size = size_of::<io_uring_sqe>()
+    << usize::from(params.flags & IORING_SETUP_SQE128 != 0);
+
+  let mut sq_ring_sz = params.sq_off.array as usize
+    + params.sq_entries as usize * size_of::<u32>();
+  let mut cq_ring_sz =
+    params.cq_off.cqes as usize + params.cq_entries as usize * cqe_size;
+  let single_mmap = params.features & IORING_FEAT_SINGLE_MMAP != 0;
+  if single_mmap {
+    let max_sz = sq_ring_sz.max(cq_ring_sz);
+    sq_ring_sz = max_sz;
+    cq_ring_sz = max_sz;
+  }
+
+  let mmap_flags = libc::MAP_SHARED | libc::MAP_POPULATE;
+  let mmap_prot = libc::PROT_READ | libc::PROT_WRITE;
+
+  let sq_ptr = unsafe {
+    libc::mmap(
+      ptr::null_mut(),
+      sq_ring_sz,
+      mmap_prot,
+      mmap_flags,
+      fd,
+      IORING_OFF_SQ_RING,
+    )
+  };
+  if sq_ptr == libc::MAP_FAILED {
+    let err = unsafe { neg_errno() };
+    unsafe { libc::close(fd) };
+    return err;
+  }
+
+  let cq_ptr = if single_mmap {
+    sq_ptr
+  } else {
+    let ptr = unsafe {
+      libc::mmap(
+        ptr::null_mut(),
+        cq_ring_sz,
+        mmap_prot,
+        mmap_flags,
+        fd,
+        IORING_OFF_CQ_RING,
+      )
+    };
+    if ptr == libc::MAP_FAILED {
+      let err = unsafe { neg_errno() };
+      unsafe {
+        libc::munmap(sq_ptr, sq_ring_sz);
+        libc::close(fd);
+      }
+      return err;
+    }
+    ptr
+  };
+
+  let sqes_sz = sqe_size * params.sq_entries as usize;
+  let sqes_ptr = unsafe {
+    libc::mmap(
+      ptr::null_mut(),
+      sqes_sz,
+      mmap_prot,
+      mmap_flags,
+      fd,
+      IORING_OFF_SQES,
+    )
+  };
+  if sqes_ptr == libc::MAP_FAILED {
+    let err = unsafe { neg_errno() };
+    unsafe {
+      if !single_mmap {
+        libc::munmap(cq_ptr, cq_ring_sz);
+      }
+      libc::munmap(sq_ptr, sq_ring_sz);
+      libc::close(fd);
+    }
+    return err;
+  }
+
+  let sq_base = sq_ptr.cast::<u8>();
+  let cq_base = cq_ptr.cast::<u8>();
+  let r = unsafe { &mut *ring };
+
+  r.sq.ring_sz = sq_ring_sz;
+  r.sq.ring_ptr = sq_ptr;
+  r.sq.khead = unsafe { sq_base.add(params.sq_off.head as usize) }.cast();
+  r.sq.ktail = unsafe { sq_base.add(params.sq_off.tail as usize) }.cast();
+  r.sq.kring_mask =
+    unsafe { sq_base.add(params.sq_off.ring_mask as usize) }.cast();
+  r.sq.kring_entries =
+    unsafe { sq_base.add(params.sq_off.ring_entries as usize) }.cast();
+  r.sq.kflags = unsafe { sq_base.add(params.sq_off.flags as usize) }.cast();
+  r.sq.kdropped = unsafe { sq_base.add(params.sq_off.dropped as usize) }.cast();
+  r.sq.array = unsafe { sq_base.add(params.sq_off.array as usize) }.cast();
+  r.sq.sqes = sqes_ptr.cast();
+  r.sq.ring_mask = unsafe { *r.sq.kring_mask };
+  r.sq.ring_entries = unsafe { *r.sq.kring_entries };
+
+  if params.flags & IORING_SETUP_NO_SQARRAY == 0 {
+    for i in 0..r.sq.ring_entries {
+      unsafe { *r.sq.array.add(i as usize) = i };
+    }
+  }
+
+  r.cq.ring_sz = cq_ring_sz;
+  r.cq.ring_ptr = cq_ptr;
+  r.cq.khead = unsafe { cq_base.add(params.cq_off.head as usize) }.cast();
+  r.cq.ktail = unsafe { cq_base.add(params.cq_off.tail as usize) }.cast();
+  r.cq.kring_mask =
+    unsafe { cq_base.add(params.cq_off.ring_mask as usize) }.cast();
+  r.cq.kring_entries =
+    unsafe { cq_base.add(params.cq_off.ring_entries as usize) }.cast();
+  r.cq.kflags = unsafe { cq_base.add(params.cq_off.flags as usize) }.cast();
+  r.cq.koverflow =
+    unsafe { cq_base.add(params.cq_off.overflow as usize) }.cast();
+  r.cq.cqes = unsafe { cq_base.add(params.cq_off.cqes as usize) }.cast();
+  r.cq.ring_mask = unsafe { *r.cq.kring_mask };
+  r.cq.ring_entries = unsafe { *r.cq.kring_entries };
+
+  r.flags = params.flags;
+  r.ring_fd = fd;
+  r.enter_ring_fd = fd;
+  r.features = params.features;
+  0
+}
+
+pub unsafe fn io_uring_queue_exit(ring: *mut io_uring) {
+  let r = unsafe { &mut *ring };
+  let sqe_size = size_of::<io_uring_sqe>()
+    << usize::from(r.flags & IORING_SETUP_SQE128 != 0);
+  if !r.sq.sqes.is_null() {
+    unsafe {
+      libc::munmap(r.sq.sqes.cast(), sqe_size * r.sq.ring_entries as usize);
+    }
+  }
+  if !r.cq.ring_ptr.is_null() && r.cq.ring_ptr != r.sq.ring_ptr {
+    unsafe { libc::munmap(r.cq.ring_ptr, r.cq.ring_sz) };
+  }
+  if !r.sq.ring_ptr.is_null() {
+    unsafe { libc::munmap(r.sq.ring_ptr, r.sq.ring_sz) };
+  }
+  unsafe { libc::close(r.ring_fd) };
+}
+
+pub unsafe fn io_uring_get_probe_ring(
+  ring: *mut io_uring,
+) -> *mut io_uring_probe {
+  let len = size_of::<io_uring_probe>()
+    + IORING_PROBE_OPS * size_of::<io_uring_probe_op>();
+  let probe = unsafe { libc::calloc(1, len) };
+  if probe.is_null() {
+    return ptr::null_mut();
+  }
+  let ret = unsafe {
+    sys_io_uring_register(
+      (*ring).ring_fd,
+      IORING_REGISTER_PROBE,
+      probe,
+      IORING_PROBE_OPS as c_uint,
+    )
+  };
+  if ret < 0 {
+    unsafe { libc::free(probe) };
+    return ptr::null_mut();
+  }
+  probe.cast()
+}
+
+pub unsafe fn io_uring_free_probe(probe: *mut io_uring_probe) {
+  unsafe { libc::free(probe.cast()) };
+}
+
+#[inline]
+unsafe fn sq_flush(ring: *mut io_uring) -> c_uint {
+  let sq = unsafe { &mut (*ring).sq };
+  let tail = sq.sqe_tail;
+  if sq.sqe_head != tail {
+    sq.sqe_head = tail;
+    unsafe { AtomicU32::from_ptr(sq.ktail) }.store(tail, Ordering::Release);
+  }
+  let khead = unsafe { AtomicU32::from_ptr(sq.khead) }.load(Ordering::Acquire);
+  tail.wrapping_sub(khead)
+}
+
+#[inline]
+unsafe fn sq_ring_needs_enter(
+  ring: *mut io_uring,
+  submit: c_uint,
+  flags: &mut c_uint,
+) -> bool {
+  if submit == 0 {
+    return false;
+  }
+  if unsafe { (*ring).flags } & IORING_SETUP_SQPOLL == 0 {
+    return true;
+  }
+  core::sync::atomic::fence(Ordering::SeqCst);
+  let kflags =
+    unsafe { AtomicU32::from_ptr((*ring).sq.kflags) }.load(Ordering::Relaxed);
+  if kflags & IORING_SQ_NEED_WAKEUP != 0 {
+    *flags |= IORING_ENTER_SQ_WAKEUP;
+    return true;
+  }
+  false
+}
+
+#[inline]
+unsafe fn cq_ring_needs_enter(ring: *mut io_uring) -> bool {
+  let kflags =
+    unsafe { AtomicU32::from_ptr((*ring).sq.kflags) }.load(Ordering::Relaxed);
+  kflags & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN) != 0
+}
+
+pub unsafe fn io_uring_submit_and_wait(
+  ring: *mut io_uring,
+  wait_nr: c_uint,
+) -> c_int {
+  let submitted = unsafe { sq_flush(ring) };
+  let mut flags = 0;
+  let sq_enter = unsafe { sq_ring_needs_enter(ring, submitted, &mut flags) };
+  let need_enter = if wait_nr > 0 || unsafe { cq_ring_needs_enter(ring) } {
+    flags |= IORING_ENTER_GETEVENTS;
+    true
+  } else {
+    sq_enter
+  };
+  if !need_enter {
+    return submitted as c_int;
+  }
+  unsafe {
+    sys_io_uring_enter(
+      (*ring).enter_ring_fd,
+      submitted,
+      wait_nr,
+      flags,
+      ptr::null(),
+      0,
+    )
+  }
+}
+
+pub unsafe fn io_uring_submit(ring: *mut io_uring) -> c_int {
+  unsafe { io_uring_submit_and_wait(ring, 0) }
+}
+
+pub unsafe fn __io_uring_get_cqe(
+  ring: *mut io_uring,
+  cqe_ptr: *mut *mut io_uring_cqe,
+  _submit: c_uint,
+  wait_nr: c_uint,
+  sigmask: *mut libc::sigset_t,
+) -> c_int {
+  unsafe {
+    io_uring_submit_and_wait_timeout(
+      ring,
+      cqe_ptr,
+      wait_nr,
+      ptr::null_mut(),
+      sigmask,
+    )
+  }
+}
+
+pub unsafe fn io_uring_submit_and_wait_timeout(
+  ring: *mut io_uring,
+  cqe_ptr: *mut *mut io_uring_cqe,
+  wait_nr: c_uint,
+  ts: *mut __kernel_timespec,
+  sigmask: *mut libc::sigset_t,
+) -> c_int {
+  let mut to_submit = unsafe { sq_flush(ring) };
+  let mut arg = io_uring_getevents_arg {
+    sigmask: sigmask as usize as u64,
+    sigmask_sz: if sigmask.is_null() {
+      0
+    } else {
+      size_of::<libc::sigset_t>() as u32
+    },
+    min_wait_usec: 0,
+    ts: ts as usize as u64,
+  };
+
+  loop {
+    let err = unsafe { io_uring_peek_cqe_local(ring, cqe_ptr) };
+    if err != 0 {
+      return err;
+    }
+    let has_cqe = !unsafe { *cqe_ptr }.is_null();
+    let mut flags = 0;
+    let sq_enter = unsafe { sq_ring_needs_enter(ring, to_submit, &mut flags) };
+    let need_enter =
+      if !has_cqe && (wait_nr > 0 || unsafe { cq_ring_needs_enter(ring) }) {
+        flags |= IORING_ENTER_GETEVENTS;
+        true
+      } else {
+        sq_enter
+      };
+
+    if !need_enter {
+      return if has_cqe { 0 } else { -libc::EAGAIN };
+    }
+
+    let ret = if !ts.is_null() || !sigmask.is_null() {
+      flags |= IORING_ENTER_EXT_ARG;
+      unsafe {
+        sys_io_uring_enter(
+          (*ring).enter_ring_fd,
+          to_submit,
+          if has_cqe { 0 } else { wait_nr },
+          flags,
+          ptr::from_ref(&arg).cast(),
+          size_of::<io_uring_getevents_arg>(),
+        )
+      }
+    } else {
+      unsafe {
+        sys_io_uring_enter(
+          (*ring).enter_ring_fd,
+          to_submit,
+          if has_cqe { 0 } else { wait_nr },
+          flags,
+          ptr::null(),
+          0,
+        )
+      }
+    };
+
+    if ret < 0 {
+      return ret;
+    }
+    to_submit = to_submit.saturating_sub(ret as c_uint);
+    if has_cqe {
+      return 0;
+    }
+    if wait_nr == 0 {
+      let err = unsafe { io_uring_peek_cqe_local(ring, cqe_ptr) };
+      if err != 0 {
+        return err;
+      }
+      return if unsafe { *cqe_ptr }.is_null() { -libc::EAGAIN } else { 0 };
+    }
+    arg.min_wait_usec = 0;
+  }
+}
+
+pub unsafe fn io_uring_wait_cqe_timeout(
+  ring: *mut io_uring,
+  cqe_ptr: *mut *mut io_uring_cqe,
+  ts: *mut __kernel_timespec,
+) -> c_int {
+  unsafe {
+    io_uring_submit_and_wait_timeout(ring, cqe_ptr, 1, ts, ptr::null_mut())
+  }
+}
+
+pub unsafe fn io_uring_register_buffers(
+  ring: *mut io_uring,
+  iovecs: *const iovec,
+  nr_iovecs: c_uint,
+) -> c_int {
+  unsafe {
+    sys_io_uring_register(
+      (*ring).ring_fd,
+      IORING_REGISTER_BUFFERS,
+      iovecs.cast(),
+      nr_iovecs,
+    )
+  }
+}
+
+pub unsafe fn io_uring_unregister_buffers(ring: *mut io_uring) -> c_int {
+  unsafe {
+    sys_io_uring_register(
+      (*ring).ring_fd,
+      IORING_UNREGISTER_BUFFERS,
+      ptr::null(),
+      0,
+    )
+  }
+}
+
+pub unsafe fn io_uring_register_files(
+  ring: *mut io_uring,
+  files: *const c_int,
+  nr_files: c_uint,
+) -> c_int {
+  unsafe {
+    sys_io_uring_register(
+      (*ring).ring_fd,
+      IORING_REGISTER_FILES,
+      files.cast(),
+      nr_files,
+    )
+  }
+}
+
+pub unsafe fn io_uring_register_files_update(
+  ring: *mut io_uring,
+  off: c_uint,
+  files: *const c_int,
+  nr_files: c_uint,
+) -> c_int {
+  let up =
+    io_uring_files_update { offset: off, resv: 0, fds: files as usize as u64 };
+  unsafe {
+    sys_io_uring_register(
+      (*ring).ring_fd,
+      IORING_REGISTER_FILES_UPDATE,
+      ptr::from_ref(&up).cast(),
+      nr_files,
+    )
+  }
+}
+
+pub unsafe fn io_uring_unregister_files(ring: *mut io_uring) -> c_int {
+  unsafe {
+    sys_io_uring_register(
+      (*ring).ring_fd,
+      IORING_UNREGISTER_FILES,
+      ptr::null(),
+      0,
+    )
+  }
+}
+
+pub unsafe fn io_uring_register_file_alloc_range(
+  ring: *mut io_uring,
+  off: c_uint,
+  len: c_uint,
+) -> c_int {
+  let range = io_uring_file_index_range { off, len, resv: 0 };
+  unsafe {
+    sys_io_uring_register(
+      (*ring).ring_fd,
+      IORING_REGISTER_FILE_ALLOC_RANGE,
+      ptr::from_ref(&range).cast(),
+      0,
+    )
+  }
 }
 
 #[inline]
