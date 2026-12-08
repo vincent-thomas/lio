@@ -766,7 +766,11 @@ unsafe fn sq_ring_needs_enter(
 unsafe fn cq_ring_needs_enter(ring: *mut io_uring) -> bool {
   let kflags =
     unsafe { AtomicU32::from_ptr((*ring).sq.kflags) }.load(Ordering::Relaxed);
-  kflags & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN) != 0
+  let needs_flush = kflags & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN) != 0;
+  let iopoll_only = (unsafe { (*ring).flags }
+    & (IORING_SETUP_IOPOLL | IORING_SETUP_SQPOLL))
+    == IORING_SETUP_IOPOLL;
+  needs_flush || iopoll_only
 }
 
 pub unsafe fn io_uring_submit_and_wait(
