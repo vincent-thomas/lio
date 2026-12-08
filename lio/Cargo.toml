@@ -33,12 +33,6 @@ cbindgen = { version = "0.29", default-features = false, optional = true }
 [dev-dependencies]
 lio-test = { path = "../lio-test" }
 
-# The benchmarks do not run on WASI: criterion needs threads there.
-[target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
-criterion = "0.5"
-# Only for the vs_tokio bench, which runs the same workloads on tokio.
-tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "macros"] }
-
 [[example]]
 name = "tour"
 required-features = ["backend_impls"]
@@ -49,18 +43,4 @@ required-features = ["backend_impls"]
 
 [[example]]
 name = "sleep_accuracy"
-required-features = ["backend_impls"]
-
-[[bench]]
-name = "bookkeeping"
-harness = false
-
-[[bench]]
-name = "backends"
-harness = false
-required-features = ["backend_impls"]
-
-[[bench]]
-name = "vs_tokio"
-harness = false
 required-features = ["backend_impls"]

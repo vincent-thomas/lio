@@ -21,7 +21,7 @@ pub mod backend;
 pub mod chain;
 mod driver;
 mod error;
-#[cfg(feature = "unstable_ffi")]
+#[cfg(all(unix, feature = "unstable_ffi"))]
 pub mod ffi;
 mod handle;
 mod handle_os;
