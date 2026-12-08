@@ -2,7 +2,7 @@ use super::common;
 
 use lio::{DirHandle, ErrorKind, IoStdExt, Lio, LioOsExt, api, api::CPath};
 
-fn stat_path(lio: &mut Lio, path: CPath) -> lio::Result<lio::api::FileStat> {
+fn stat_path(lio: &mut Lio, path: CPath) -> lio::Result<api::FileStat> {
   let mut receiver =
     api::statat(&DirHandle::cwd(), path, true).with_lio(lio).send();
   common::poll_recv(lio, &mut receiver)

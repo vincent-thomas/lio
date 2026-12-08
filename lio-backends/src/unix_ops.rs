@@ -22,24 +22,22 @@ const _: () = {
 };
 
 #[inline]
-pub(crate) fn as_iovecs(bufs: &[BufSlice<'_>]) -> *const libc::iovec {
+pub fn as_iovecs(bufs: &[BufSlice<'_>]) -> *const libc::iovec {
   bufs.as_ptr().cast::<libc::iovec>()
 }
 
 #[inline]
-pub(crate) fn as_iovecs_mut(bufs: &[BufSliceMut<'_>]) -> *const libc::iovec {
+pub fn as_iovecs_mut(bufs: &[BufSliceMut<'_>]) -> *const libc::iovec {
   bufs.as_ptr().cast::<libc::iovec>()
 }
 
 #[inline]
-pub(crate) fn resolve_fd(
-  target: OpTarget,
-) -> core::result::Result<RawFd, isize> {
+pub fn resolve_fd(target: OpTarget) -> core::result::Result<RawFd, isize> {
   target_fd(target).map_err(|_| -(libc::ENOTSUP as isize))
 }
 
 #[inline]
-pub(crate) fn ftruncate(fd: RawFd, len: u64) -> isize {
+pub fn ftruncate(fd: RawFd, len: u64) -> isize {
   if !is_valid_file_offset(Some(len)) {
     return -(libc::EINVAL as isize);
   }
@@ -50,7 +48,7 @@ pub(crate) fn ftruncate(fd: RawFd, len: u64) -> isize {
 }
 
 #[inline]
-pub(crate) fn fsync(fd: RawFd, data_only: bool) -> isize {
+pub fn fsync(fd: RawFd, data_only: bool) -> isize {
   if data_only {
     #[cfg(any(
       target_os = "linux",
@@ -76,7 +74,7 @@ pub(crate) fn fsync(fd: RawFd, data_only: bool) -> isize {
 }
 
 #[inline]
-pub(crate) fn openat(
+pub fn openat(
   dir: RawHandle,
   path: &CStr,
   flags: OpenFlags,
@@ -93,7 +91,7 @@ pub(crate) fn openat(
   }
 }
 
-pub(crate) fn stat(target: PathOrFd<'_>, out: &mut FileStat) -> isize {
+pub fn stat(target: PathOrFd<'_>, out: &mut FileStat) -> isize {
   let mut raw_stat = MaybeUninit::<libc::stat>::uninit();
   let res = match target {
     PathOrFd::Path { dir, path, follow_symlinks } => {
@@ -131,12 +129,12 @@ fn to_timespec(update: FileTimeUpdate) -> Option<libc::timespec> {
         return None;
       }
       let tv_sec = libc::time_t::try_from(time.secs).ok()?;
-      Some(libc::timespec { tv_sec, tv_nsec: time.nanos as _ })
+      Some(libc::timespec { tv_sec, tv_nsec: time.nanos.into() })
     }
   }
 }
 
-pub(crate) fn set_times(
+pub fn set_times(
   target: PathOrFd<'_>,
   accessed: FileTimeUpdate,
   modified: FileTimeUpdate,
@@ -165,7 +163,7 @@ pub(crate) fn set_times(
 }
 
 #[inline]
-pub(crate) fn unlinkat(dir: RawHandle, path: &CStr, kind: UnlinkKind) -> isize {
+pub fn unlinkat(dir: RawHandle, path: &CStr, kind: UnlinkKind) -> isize {
   let flags = match kind {
     UnlinkKind::File => 0,
     UnlinkKind::Directory => libc::AT_REMOVEDIR,
@@ -174,12 +172,12 @@ pub(crate) fn unlinkat(dir: RawHandle, path: &CStr, kind: UnlinkKind) -> isize {
 }
 
 #[inline]
-pub(crate) fn mkdirat(dir: RawHandle, path: &CStr, mode: FileMode) -> isize {
+pub fn mkdirat(dir: RawHandle, path: &CStr, mode: FileMode) -> isize {
   syscall!(raw mkdirat(to_raw_fd(dir), path.as_ptr(), file_mode(mode)))
 }
 
 #[inline]
-pub(crate) fn renameat(
+pub fn renameat(
   old_dir: RawHandle,
   old_path: &CStr,
   new_dir: RawHandle,
@@ -194,7 +192,7 @@ pub(crate) fn renameat(
 }
 
 #[inline]
-pub(crate) fn linkat(
+pub fn linkat(
   kind: LinkKind,
   source_dir: RawHandle,
   source_path: &CStr,
@@ -218,11 +216,7 @@ pub(crate) fn linkat(
 }
 
 #[inline]
-pub(crate) fn readlinkat(
-  dir: RawHandle,
-  path: &CStr,
-  buf: &BufSliceMut<'_>,
-) -> isize {
+pub fn readlinkat(dir: RawHandle, path: &CStr, buf: &BufSliceMut<'_>) -> isize {
   syscall!(raw readlinkat(
     to_raw_fd(dir),
     path.as_ptr(),
@@ -231,7 +225,7 @@ pub(crate) fn readlinkat(
   ))
 }
 
-pub(crate) fn getcwd(buf: &BufSliceMut<'_>) -> isize {
+pub fn getcwd(buf: &BufSliceMut<'_>) -> isize {
   if buf.is_empty() {
     return -(libc::EINVAL as isize);
   }
@@ -247,7 +241,7 @@ pub(crate) fn getcwd(buf: &BufSliceMut<'_>) -> isize {
 }
 
 #[inline]
-pub(crate) fn shutdown(fd: RawFd, how: ShutdownHow) -> isize {
+pub fn shutdown(fd: RawFd, how: ShutdownHow) -> isize {
   let how = match how {
     ShutdownHow::Read => libc::SHUT_RD,
     ShutdownHow::Write => libc::SHUT_WR,
@@ -256,11 +250,7 @@ pub(crate) fn shutdown(fd: RawFd, how: ShutdownHow) -> isize {
   syscall!(raw shutdown(fd, how))
 }
 
-pub(crate) fn spawn(
-  program: &CStr,
-  args: &[&CStr],
-  env: Option<&[&CStr]>,
-) -> isize {
+pub fn spawn(program: &CStr, args: &[&CStr], env: Option<&[&CStr]>) -> isize {
   unsafe extern "C" {
     static mut environ: *mut *mut libc::c_char;
   }
@@ -279,17 +269,17 @@ pub(crate) fn spawn(
   });
 
   let mut pid: libc::pid_t = 0;
-  let envp = env_ptrs
-    .as_mut()
-    .map(|vars| vars.as_mut_ptr().cast_const())
-    .unwrap_or_else(|| {
+  let envp = env_ptrs.as_mut().map_or_else(
+    || {
       // SAFETY: `environ` is libc's process-global environment vector.
-      unsafe { environ as *const *mut libc::c_char }
-    });
+      unsafe { environ.cast_const() }
+    },
+    |vars| vars.as_mut_ptr().cast_const(),
+  );
   // SAFETY: C strings and pointer arrays stay valid for the duration of `posix_spawn`.
   let rc = unsafe {
     libc::posix_spawn(
-      &mut pid,
+      &raw mut pid,
       program.as_ptr(),
       std::ptr::null(),
       std::ptr::null(),
@@ -300,7 +290,7 @@ pub(crate) fn spawn(
   if rc != 0 { -(rc as isize) } else { pid as isize }
 }
 
-pub(crate) fn read_dir(
+pub fn read_dir(
   fd: RawFd,
   buf: &mut ReadDirBuf,
   read: impl FnOnce(

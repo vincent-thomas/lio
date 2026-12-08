@@ -219,7 +219,7 @@ fn fixed_handle_allocation_close_and_foreign_driver_rejection() {
   let caps =
     Caps { flags: CapFlags::FIXED_FILES, fixed_files: 1, ..Caps::NONE };
   let backend = ScriptedBackend::auto(Ok(99)).with_caps(caps);
-  let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8).unwrap();
+  let lio = Lio::new_with_backend(Checked::new(backend), 8).unwrap();
   let other = Lio::new_with_backend(ScriptedBackend::auto(Ok(0)), 4).unwrap();
 
   let h_fixed = lio.block_on(mock_socket(true)).unwrap().unwrap();
@@ -308,6 +308,7 @@ unsafe fn build_recv_multi(
   _: &crate::alloc::AllocHandle,
 ) -> Result<SysOp<'static>> {
   // SAFETY: `ptr` points to `(Handle, u16)` pinned in `OpSlot`.
+  #[allow(clippy::cast_ptr_alignment)]
   let (h, grp) = unsafe { &*(ptr as *const (Handle, u16)) };
   let target = h.checked_target(lease)?;
   Ok(SysOp::RecvMulti {
@@ -581,32 +582,34 @@ fn counting_waker(
   static VTABLE: core::task::RawWakerVTable = core::task::RawWakerVTable::new(
     |p| {
       // SAFETY: `p` came from `Rc::into_raw` on `Counters`.
-      let c = unsafe { &*(p as *const Counters) };
+      let c = unsafe { &*p.cast::<Counters>() };
       // SAFETY: `c.1` points to `clones` for the duration of the test.
       unsafe { &*c.1 }.fetch_add(1, Ordering::SeqCst);
       // SAFETY: `p` is a live `Rc<Counters>` pointer.
-      unsafe { Rc::increment_strong_count(p as *const Counters) };
+      unsafe { Rc::increment_strong_count(p.cast::<Counters>()) };
       core::task::RawWaker::new(p, &VTABLE)
     },
     |p| {
       // SAFETY: `wake` consumes one `Rc<Counters>` refcount.
-      let rc = unsafe { Rc::from_raw(p as *const Counters) };
+      let rc = unsafe { Rc::from_raw(p.cast::<Counters>()) };
       // SAFETY: `rc.0` points to `wakes` for the duration of the test.
       unsafe { &*rc.0 }.fetch_add(1, Ordering::SeqCst);
     },
     |p| {
       // SAFETY: `p` points to a live `Counters`.
-      let c = unsafe { &*(p as *const Counters) };
+      let c = unsafe { &*p.cast::<Counters>() };
       // SAFETY: `c.0` points to `wakes` for the duration of the test.
       unsafe { &*c.0 }.fetch_add(1, Ordering::SeqCst);
     },
     |p| {
       // SAFETY: `drop` consumes one `Rc<Counters>` refcount.
-      unsafe { drop(Rc::from_raw(p as *const Counters)) };
+      unsafe { drop(Rc::from_raw(p.cast::<Counters>())) };
     },
   );
-  let raw =
-    Rc::into_raw(Rc::new(Counters(wakes as *const _, clones as *const _)));
+  let raw = Rc::into_raw(Rc::new(Counters(
+    core::ptr::from_ref(wakes),
+    core::ptr::from_ref(clones),
+  )));
   // SAFETY: `VTABLE` manages `Rc<Counters>` refcounts and upholds `RawWaker`.
   unsafe {
     core::task::Waker::from_raw(core::task::RawWaker::new(raw.cast(), &VTABLE))
@@ -631,7 +634,7 @@ fn driver_config_debug_global_and_buf_group_lifecycle() {
   let caps =
     Caps { flags: CapFlags::RECV_MULTI, max_chain_len: 3, ..Caps::NONE };
   let backend = ScriptedBackend::new().with_caps(caps);
-  let lio = Lio::new_with_backend(backend.clone(), 4).unwrap();
+  let lio = Lio::new_with_backend(backend, 4).unwrap();
   assert_eq!(lio.capabilities(), caps);
   assert_eq!(alloc_crate::format!("{:?}", crate::Full(1)), "Full(..)");
   assert_eq!(alloc_crate::format!("{lio:?}"), "Lio");

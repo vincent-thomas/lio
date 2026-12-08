@@ -11,7 +11,7 @@ use lio_core::time::Instant;
 
 static ALLOC: StaticAlloc<System> = StaticAlloc::new(System);
 
-unsafe fn noop_close(_raw: RawHandle) {}
+const unsafe fn noop_close(_raw: RawHandle) {}
 
 struct RogueWaitBackend;
 

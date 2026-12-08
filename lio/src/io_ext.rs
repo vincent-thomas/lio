@@ -37,12 +37,9 @@ mod std_chan {
     }
 
     pub fn recv(mut self) -> T {
-      match self.chan("recv").recv() {
-        Ok(val) => val,
-        Err(_) => {
-          panic!("lio: the Lio was dropped before the operation completed")
-        }
-      }
+      self.chan("recv").recv().unwrap_or_else(|_| {
+        panic!("lio: the Lio was dropped before the operation completed")
+      })
     }
 
     pub fn recv_timeout(&mut self, duration: Duration) -> Option<T> {

@@ -522,8 +522,8 @@ pub const fn is_supported_socket(
   match (domain, ty, proto) {
     (_, _, SockProto::DEFAULT) => true,
     (SockDomain::UNIX, _, _) => false,
-    (_, SockType::STREAM, SockProto::TCP) => true,
-    (_, SockType::DGRAM, SockProto::UDP) => true,
+    (_, SockType::STREAM, SockProto::TCP)
+    | (_, SockType::DGRAM, SockProto::UDP) => true,
     _ => false,
   }
 }
@@ -861,7 +861,7 @@ impl OpaqueDrop {
   }
 }
 
-pub(crate) type OpaqueDropFn = OpaqueDrop;
+pub type OpaqueDropFn = OpaqueDrop;
 
 #[derive(Debug)]
 pub struct ReadDirBuf {
@@ -872,6 +872,7 @@ pub struct ReadDirBuf {
   opaque_drop: Option<OpaqueDropFn>,
 }
 
+#[allow(clippy::non_send_fields_in_send_ty)]
 // SAFETY: `opaque` is an inert backend continuation token unless interpreted by
 // the backend that created it.
 unsafe impl Send for ReadDirBuf {}
@@ -947,6 +948,16 @@ impl ReadDirBuf {
       raw: &self.raw[..self.result.raw_written],
       iter: self.entries[..self.result.entries].iter(),
     }
+  }
+}
+
+impl<'a> IntoIterator for &'a ReadDirBuf {
+  type Item = DirEntryView<'a>;
+  type IntoIter = ReadDirIter<'a>;
+
+  #[inline]
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
   }
 }
 

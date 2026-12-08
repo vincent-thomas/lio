@@ -27,7 +27,7 @@ use crate::slab::SlabKey;
 use crate::sync::IntoLeaf;
 
 mod sealed {
-  use super::*;
+  use super::{Cx, Duration, Handle, IntoLeaf, Leaf, Link, OpMask, Step};
 
   pub trait ChainOutcome {
     fn is_chain_ok(&self) -> bool;
@@ -507,6 +507,7 @@ pub trait ChainWithHandle<C> {
 
 impl ChainBuilder<()> {
   #[inline]
+  #[allow(clippy::unused_self)]
   pub(crate) fn push_spec<L: IntoLeaf>(
     self,
     spec: StepSpec<L>,
@@ -752,9 +753,7 @@ macro_rules! impl_chain_build_and_poll {
           ChainMode::Native => {
             let mut all_done = true;
             $(
-              if !self.$idx.poll_native(&mut cx) {
-                all_done = false;
-              }
+              all_done &= self.$idx.poll_native(&mut cx);
             )+
             if all_done {
               Step::Done(($(self.$idx.take_out(),)+), cx)

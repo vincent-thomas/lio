@@ -122,7 +122,7 @@ impl ConnectHandshake {
   }
 }
 
-fn ip_domain(addr: SocketAddr) -> SockDomain {
+const fn ip_domain(addr: SocketAddr) -> SockDomain {
   match addr {
     SocketAddr::V4(_) => SockDomain::IPV4,
     SocketAddr::V6(_) => SockDomain::IPV6,
@@ -291,7 +291,7 @@ where
   D: SideData,
   T: AsHandle + 'static,
 {
-  pub(crate) fn new(stream: TlsStream<C, T>, buf: B) -> Self {
+  pub(crate) const fn new(stream: TlsStream<C, T>, buf: B) -> Self {
     Self { running: Some((Session::new(stream), buf)), written: 0 }
   }
 }
@@ -334,7 +334,7 @@ where
   D: SideData,
   T: AsHandle + 'static,
 {
-  pub(crate) fn new(stream: TlsStream<C, T>, buf: B) -> Self {
+  pub(crate) const fn new(stream: TlsStream<C, T>, buf: B) -> Self {
     Self { running: Some((Session::new(stream), buf)) }
   }
 }

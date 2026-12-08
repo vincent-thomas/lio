@@ -70,7 +70,7 @@ pub fn file_resource(file: File) -> Handle {
   Handle::from_std_file(file)
 }
 
-pub fn file_mode(octal: u32) -> lio::api::FileMode {
+pub const fn file_mode(octal: u32) -> lio::api::FileMode {
   lio::api::FileMode::from_octal(octal).expect("mode sets only permission bits")
 }
 
@@ -86,7 +86,7 @@ pub fn open_dir(path: &std::path::Path) -> DirHandle {
   DirHandle::try_from_handle(&h).expect("directory handle")
 }
 
-pub fn invalid_resource() -> Handle {
+pub const fn invalid_resource() -> Handle {
   Handle::invalid()
 }
 
@@ -275,12 +275,10 @@ pub fn poll_local<T>(lio: &mut Lio, receiver: &LocalReceiver<T>) -> T {
     if let Some(result) = receiver.try_recv() {
       return result;
     }
-    if start.elapsed() > timeout {
-      panic!(
-        "poll_local timed out after {:?} waiting for operation to complete",
-        timeout
-      );
-    }
+    assert!(
+      start.elapsed() <= timeout,
+      "poll_local timed out after {timeout:?} waiting for operation to complete"
+    );
     lio.run_timeout(Duration::from_millis(5)).unwrap();
   }
 }
@@ -307,12 +305,10 @@ pub fn poll_recv<T>(lio: &mut Lio, receiver: &mut Receiver<T>) -> T {
     if let Some(result) = receiver.try_recv() {
       return result;
     }
-    if start.elapsed() > timeout {
-      panic!(
-        "poll_recv timed out after {:?} waiting for operation to complete",
-        timeout
-      );
-    }
+    assert!(
+      start.elapsed() <= timeout,
+      "poll_recv timed out after {timeout:?} waiting for operation to complete"
+    );
     lio.run_timeout(Duration::from_millis(5)).unwrap();
   }
 }

@@ -47,27 +47,27 @@ wasm_imports!("wasi:sockets/types@0.3.2" {
 impl LiftError for ErrorCode {
   fn plain(case: u8) -> Option<Self> {
     Some(match case {
-      0 => ErrorCode::AccessDenied,
-      1 => ErrorCode::NotSupported,
-      2 => ErrorCode::InvalidArgument,
-      3 => ErrorCode::OutOfMemory,
-      4 => ErrorCode::Timeout,
-      5 => ErrorCode::InvalidState,
-      6 => ErrorCode::AddressNotBindable,
-      7 => ErrorCode::AddressInUse,
-      8 => ErrorCode::RemoteUnreachable,
-      9 => ErrorCode::ConnectionRefused,
-      10 => ErrorCode::ConnectionBroken,
-      11 => ErrorCode::ConnectionReset,
-      12 => ErrorCode::ConnectionAborted,
-      13 => ErrorCode::DatagramTooLarge,
+      0 => Self::AccessDenied,
+      1 => Self::NotSupported,
+      2 => Self::InvalidArgument,
+      3 => Self::OutOfMemory,
+      4 => Self::Timeout,
+      5 => Self::InvalidState,
+      6 => Self::AddressNotBindable,
+      7 => Self::AddressInUse,
+      8 => Self::RemoteUnreachable,
+      9 => Self::ConnectionRefused,
+      10 => Self::ConnectionBroken,
+      11 => Self::ConnectionReset,
+      12 => Self::ConnectionAborted,
+      13 => Self::DatagramTooLarge,
       14 => return None,
       other => unreachable!("unknown error-code case {other}"),
     })
   }
 
   fn other(message: Option<String>) -> Self {
-    ErrorCode::Other(message)
+    Self::Other(message)
   }
 }
 
@@ -91,11 +91,11 @@ impl AddressAbi {
     self.0[at..at + 4].copy_from_slice(&value.to_le_bytes());
   }
 
-  fn u16_at(&self, at: usize) -> u16 {
+  const fn u16_at(&self, at: usize) -> u16 {
     u16::from_le_bytes([self.0[at], self.0[at + 1]])
   }
 
-  fn u32_at(&self, at: usize) -> u32 {
+  const fn u32_at(&self, at: usize) -> u32 {
     u32::from_le_bytes([
       self.0[at],
       self.0[at + 1],
@@ -110,15 +110,15 @@ impl AddressAbi {
       IpSocketAddress::Ipv4(v4) => {
         abi.0[0] = 0;
         abi.put_u16(4, v4.port);
-        let (a, b, c, d) = v4.address;
-        abi.0[6..10].copy_from_slice(&[a, b, c, d]);
+        abi.0[6..10].copy_from_slice(&<[u8; 4]>::from(v4.address));
       }
       IpSocketAddress::Ipv6(v6) => {
         abi.0[0] = 1;
         abi.put_u16(4, v6.port);
         abi.put_u32(8, v6.flow_info);
-        let (a, b, c, d, e, f, g, h) = v6.address;
-        for (index, group) in [a, b, c, d, e, f, g, h].into_iter().enumerate() {
+        for (index, group) in
+          <[u16; 8]>::from(v6.address).into_iter().enumerate()
+        {
           abi.put_u16(12 + 2 * index, group);
         }
         abi.put_u32(28, v6.scope_id);
@@ -379,7 +379,7 @@ const _: () = {
 
 impl ReceiveReply {
   /// The words an error is lifted from.
-  fn error_words(&self) -> Words {
+  const fn error_words(&self) -> Words {
     Words {
       a: self.a,
       b: self.b,
@@ -398,7 +398,10 @@ impl ReceiveReply {
           // SAFETY: the host allocated exactly `b` bytes with alignment 1
           // through this component's allocator and handed them over. The
           // tag was cleared, so they are adopted once.
-          unsafe { Vec::from_raw_parts(self.a as *mut u8, self.b, self.b) }
+          #[allow(clippy::same_length_and_capacity)]
+          unsafe {
+            Vec::from_raw_parts(self.a as *mut u8, self.b, self.b)
+          }
         };
         Some(Ok((data, self.tail.lift())))
       }
@@ -542,7 +545,7 @@ mod tests {
     let len = datagram.len();
     let mut reply = ReceiveReply {
       tag: 0,
-      a: Box::into_raw(datagram) as *mut u8 as usize,
+      a: Box::into_raw(datagram).cast::<u8>() as usize,
       b: len,
       tail: AddressAbi::lower(IpSocketAddress::Ipv4(Ipv4SocketAddress {
         port: 9,
@@ -564,7 +567,7 @@ mod tests {
     let Some(Ok((data, _))) = reply.take() else {
       panic!("expected an empty datagram");
     };
-    assert!(data.is_empty());
+    assert_eq!(data, [] as [u8; 0]);
   }
 
   #[test]

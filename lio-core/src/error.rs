@@ -170,6 +170,7 @@ pub struct Error {
 
 const _: () = assert!(size_of::<Error>() == 8);
 
+#[allow(clippy::missing_fields_in_debug)]
 impl fmt::Debug for Error {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let mut d = f.debug_struct("Error");

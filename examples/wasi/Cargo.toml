@@ -8,3 +8,6 @@ description = "lio's WASI 0.3 backend driven through lio's own API, as a runnabl
 
 [dependencies]
 lio = { path = "../../lio" }
+
+[lints]
+workspace = true

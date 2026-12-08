@@ -35,7 +35,7 @@ type ExchangeChainOut = (
   BufResult<usize, Vec<u8>>,
 );
 
-pub(crate) struct Exchange {
+pub struct Exchange {
   server: SocketAddr,
   query: Query,
   id: u16,
@@ -136,6 +136,7 @@ impl Exchange {
     State::UdpChain { socket, chain, deadline }
   }
 
+  #[allow(clippy::unused_self)]
   fn retry_udp<'a>(
     &self,
     socket: Handle,
@@ -226,7 +227,7 @@ impl Exchange {
         next_cx,
       ) => {
         if let Err(err) =
-          sock_res.map(|_| ()).and(conn_res).and(send_res.map(|_| ()))
+          sock_res.map(|_| ()).and(conn_res).and_then(|()| send_res.map(|_| ()))
         {
           return Advance::Done(Err(Error::Io(err.into_io_error())), next_cx);
         }
@@ -296,8 +297,8 @@ impl Exchange {
       Ok(0) => {
         Advance::Done(Err(Error::Io(io::ErrorKind::WriteZero.into())), cx)
       }
-      Ok(sent) if sent < rest.len() => {
-        rest.drain(..sent);
+      Ok(written) if written < rest.len() => {
+        rest.drain(..written);
         let send = Some(api::send(&socket, rest, None));
         Advance::Next(State::TcpSend { socket, send, timer }, cx)
       }
@@ -308,6 +309,7 @@ impl Exchange {
     }
   }
 
+  #[allow(clippy::unused_self)]
   fn advance_tcp_send<'a>(
     &self,
     socket: Handle,
@@ -449,17 +451,17 @@ impl OpModel for Exchange {
   }
 }
 
-fn handle_tcp_send<'a>(
+fn handle_tcp_send(
   socket: Handle,
   send_res: lio::Result<usize>,
   mut rest: Vec<u8>,
   timer: Option<Io<ops::Sleep>>,
-  cx: Cx<'a>,
-) -> Advance<'a> {
+  cx: Cx<'_>,
+) -> Advance<'_> {
   match send_res {
     Ok(0) => Advance::Done(Err(Error::Io(io::ErrorKind::WriteZero.into())), cx),
-    Ok(sent) if sent < rest.len() => {
-      rest.drain(..sent);
+    Ok(written) if written < rest.len() => {
+      rest.drain(..written);
       let send = Some(api::send(&socket, rest, None));
       Advance::Next(State::TcpSend { socket, send, timer }, cx)
     }
@@ -486,7 +488,7 @@ fn map_recv_error(err: lio::Error) -> Error {
   }
 }
 
-fn domain(server: SocketAddr) -> SockDomain {
+const fn domain(server: SocketAddr) -> SockDomain {
   match server {
     SocketAddr::V4(_) => SockDomain::IPV4,
     SocketAddr::V6(_) => SockDomain::IPV6,

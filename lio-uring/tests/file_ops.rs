@@ -1,3 +1,4 @@
+#![allow(clippy::undocumented_unsafe_blocks, clippy::pedantic, clippy::nursery)]
 //! Integration tests for file I/O operations.
 
 use lio_uring::LioUring;
@@ -321,7 +322,7 @@ fn test_close() {
   let path = temp_path("close");
   let file = File::create(&path).unwrap();
   let fd = file.as_raw_fd();
-  std::mem::forget(file); // Don't close normally
+  let _ = std::mem::ManuallyDrop::new(file); // Don't close normally
 
   let mut ring = LioUring::new(8).unwrap();
 

@@ -189,25 +189,23 @@ pub enum StreamResult {
 
 impl StreamResult {
   /// Items moved before the operation ended.
-  pub fn count(&self) -> usize {
+  pub const fn count(&self) -> usize {
     match *self {
-      StreamResult::Completed(n)
-      | StreamResult::Dropped(n)
-      | StreamResult::Cancelled(n) => n,
+      Self::Completed(n) | Self::Dropped(n) | Self::Cancelled(n) => n,
     }
   }
 
   /// Decodes a stream result code. `BLOCKED` is not a result.
-  fn decode(code: u32) -> Option<StreamResult> {
+  fn decode(code: u32) -> Option<Self> {
     if code == sys::BLOCKED {
       return None;
     }
     // A count is at most 28 bits, so it fits a `usize` on every target.
     let count = (code >> 4) as usize;
     Some(match code & 0xf {
-      sys::COMPLETED => StreamResult::Completed(count),
-      sys::DROPPED => StreamResult::Dropped(count),
-      sys::CANCELLED => StreamResult::Cancelled(count),
+      sys::COMPLETED => Self::Completed(count),
+      sys::DROPPED => Self::Dropped(count),
+      sys::CANCELLED => Self::Cancelled(count),
       other => unreachable!("unknown stream result code {other:#x}"),
     })
   }
@@ -237,13 +235,13 @@ pub enum Cancel {
 impl Cancel {
   /// Decodes the result code of a `future` read, which delivers its one
   /// value or is cancelled. `BLOCKED` is not a result.
-  fn decode_future(code: u32) -> Option<Cancel> {
+  fn decode_future(code: u32) -> Option<Self> {
     if code == sys::BLOCKED {
       return None;
     }
     Some(match code & 0xf {
-      sys::COMPLETED => Cancel::Completed,
-      sys::CANCELLED => Cancel::Cancelled,
+      sys::COMPLETED => Self::Completed,
+      sys::CANCELLED => Self::Cancelled,
       other => unreachable!("unknown future result code {other:#x}"),
     })
   }
@@ -279,8 +277,8 @@ pub enum Error {
 impl fmt::Display for Error {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(match self {
-      Error::UnknownStream => "stream is not open in this set",
-      Error::Busy => "stream already has an operation in flight",
+      Self::UnknownStream => "stream is not open in this set",
+      Self::Busy => "stream already has an operation in flight",
     })
   }
 }
@@ -316,10 +314,12 @@ enum End {
 
 impl End {
   /// The waitable-set event that ends a blocked operation on this end.
-  fn event(self) -> u32 {
+  const fn event(self) -> u32 {
     match self {
-      End::Readable | End::Accepting | End::Listing => sys::EVENT_STREAM_READ,
-      End::Writable => sys::EVENT_STREAM_WRITE,
+      Self::Readable | Self::Accepting | Self::Listing => {
+        sys::EVENT_STREAM_READ
+      }
+      Self::Writable => sys::EVENT_STREAM_WRITE,
     }
   }
 }
@@ -386,7 +386,7 @@ impl WaitableSet {
     let handle = writer.handle();
     // The writer has no way to give up its handle. Forgetting it skips the
     // destructor that would drop the handle; it owns no heap memory.
-    core::mem::forget(writer);
+    let _ = core::mem::ManuallyDrop::new(writer);
     let ops = sys::byte_stream();
     self.adopt(handle, End::Writable, ops.cancel_write, ops.drop_writable);
     WriteStream(handle)
@@ -699,7 +699,7 @@ impl WaitableSet {
   }
 
   /// Operations in flight: each ends in an [`Event`] or by its cancel.
-  pub fn in_flight(&self) -> usize {
+  pub const fn in_flight(&self) -> usize {
     self.in_flight
   }
 
@@ -772,17 +772,14 @@ impl WaitableSet {
     let Some(Some(slot)) = self.streams.get_mut(handle as usize) else {
       unreachable!("an operation started on a stream with no slot")
     };
-    match StreamResult::decode(code) {
-      Some(result) => {
-        slot.dropped |= matches!(result, StreamResult::Dropped(_));
-        Started::Done(result)
-      }
-      None => {
-        slot.blocked = true;
-        self.set.join(handle);
-        self.in_flight += 1;
-        Started::Blocked
-      }
+    if let Some(result) = StreamResult::decode(code) {
+      slot.dropped |= matches!(result, StreamResult::Dropped(_));
+      Started::Done(result)
+    } else {
+      slot.blocked = true;
+      self.set.join(handle);
+      self.in_flight += 1;
+      Started::Blocked
     }
   }
 

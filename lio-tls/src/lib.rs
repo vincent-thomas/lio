@@ -94,7 +94,7 @@ pub struct TlsConnector {
 
 impl TlsConnector {
   /// Creates a new TLS connector with the given configuration.
-  pub fn new(config: Arc<ClientConfig>) -> Self {
+  pub const fn new(config: Arc<ClientConfig>) -> Self {
     Self { config }
   }
 
@@ -103,7 +103,7 @@ impl TlsConnector {
     domain: &str,
   ) -> io::Result<ClientConnection> {
     let server_name =
-      rustls::pki_types::ServerName::try_from(domain.to_string()).map_err(
+      rustls::pki_types::ServerName::try_from(domain.to_owned()).map_err(
         |_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS name"),
       )?;
     ClientConnection::new(self.config.clone(), server_name)
@@ -142,7 +142,7 @@ pub struct TlsAcceptor {
 
 impl TlsAcceptor {
   /// Creates a new TLS acceptor with the given configuration.
-  pub fn new(config: Arc<ServerConfig>) -> Self {
+  pub const fn new(config: Arc<ServerConfig>) -> Self {
     Self { config }
   }
 
@@ -178,7 +178,7 @@ impl<C, T> TlsStream<C, T> {
     Self::from_parts(transport, conn, Vec::new(), Vec::with_capacity(RECV_SIZE))
   }
 
-  pub(crate) fn from_parts(
+  pub(crate) const fn from_parts(
     transport: T,
     conn: C,
     send_buf: Vec<u8>,
@@ -187,21 +187,21 @@ impl<C, T> TlsStream<C, T> {
     Self { transport, conn, send_buf, recv_buf }
   }
 
-  pub fn transport(&self) -> &T {
+  pub const fn transport(&self) -> &T {
     &self.transport
   }
 
   /// Returns a reference to the rustls connection, to read what the
   /// handshake agreed on (the protocol version, ALPN, the peer's
   /// certificates).
-  pub fn connection(&self) -> &C {
+  pub const fn connection(&self) -> &C {
     &self.conn
   }
 }
 
 impl<C> TlsStream<C, TcpStream> {
   /// Returns a reference to the underlying TCP socket.
-  pub fn get_ref(&self) -> &TcpStream {
+  pub const fn get_ref(&self) -> &TcpStream {
     &self.transport
   }
 }
@@ -277,7 +277,7 @@ where
   D: SideData,
   T: AsHandle + 'static,
 {
-  fn new(stream: TlsStream<C, T>) -> Self {
+  const fn new(stream: TlsStream<C, T>) -> Self {
     Self { stream, sending: None, receiving: None }
   }
 
@@ -457,8 +457,7 @@ mod tests {
   -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
     init_crypto();
     let cert =
-      rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-        .unwrap();
+      rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let key = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
     let cert = vec![CertificateDer::from(cert.cert.der().to_vec())];
     (cert, key)

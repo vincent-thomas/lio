@@ -1,3 +1,10 @@
+#![allow(
+  clippy::print_stdout,
+  clippy::print_stderr,
+  clippy::undocumented_unsafe_blocks,
+  clippy::pedantic,
+  clippy::nursery
+)]
 //! Registered buffers example using the current `LioUring` API.
 
 use lio_uring::{LioUring, operation::*};

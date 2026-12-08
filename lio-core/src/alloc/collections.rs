@@ -36,7 +36,7 @@ impl<T> Drop for DropSliceGuard<T> {
   }
 }
 
-pub(crate) fn try_box_in<T>(
+pub fn try_box_in<T>(
   value: T,
   alloc: AllocHandle,
 ) -> Result<Box<T, AllocHandle>, AllocError> {
@@ -56,7 +56,7 @@ pub(crate) fn try_box_in<T>(
 
 /// Creates an empty [`Vec`] backed by `alloc` with capacity for at least `cap`
 /// elements, returning [`AllocError`] on allocation failure.
-pub(crate) fn try_vec_with_capacity_in<T>(
+pub fn try_vec_with_capacity_in<T>(
   cap: usize,
   alloc: AllocHandle,
 ) -> Result<Vec<T, AllocHandle>, AllocError> {
@@ -67,7 +67,7 @@ pub(crate) fn try_vec_with_capacity_in<T>(
 
 /// Resizes `vec` to `new_len`, creating new elements with `f` and returning
 /// [`AllocError`] on allocation failure without panicking.
-pub(crate) fn try_vec_resize_with<T>(
+pub fn try_vec_resize_with<T>(
   vec: &mut Vec<T, AllocHandle>,
   new_len: usize,
   mut f: impl FnMut() -> Result<T, AllocError>,
@@ -120,12 +120,12 @@ unsafe fn dealloc_rc_box<T>(ptr: NonNull<RcBox<T>>) {
 }
 
 /// Single-threaded reference-counted pointer backed by [`AllocHandle`].
-pub(crate) struct AllocRc<T> {
+pub struct AllocRc<T> {
   ptr: NonNull<RcBox<T>>,
 }
 
 /// Non-owning counterpart to [`AllocRc`].
-pub(crate) struct AllocWeak<T> {
+pub struct AllocWeak<T> {
   ptr: Option<NonNull<RcBox<T>>>,
 }
 
@@ -201,7 +201,7 @@ impl<T> AllocRc<T> {
       return Err(this);
     }
     let ptr = this.ptr;
-    core::mem::forget(this);
+    let _ = ManuallyDrop::new(this);
     // SAFETY: `strong == 1`, so `this` had exclusive ownership of `value`.
     let value = unsafe {
       (*ptr.as_ptr()).strong.set(0);
@@ -400,7 +400,7 @@ impl<T> Drop for AllocWeak<T> {
 // ============================================================================
 
 /// Power-of-two ring buffer backed by [`AllocHandle`].
-pub(crate) struct AllocDeque<T> {
+pub struct AllocDeque<T> {
   ptr: NonNull<T>,
   /// Always 0 or a power of two when `size_of::<T>() > 0`; `usize::MAX` for ZSTs.
   cap: usize,
@@ -515,7 +515,7 @@ impl<T> AllocDeque<T> {
   #[cold]
   #[inline(never)]
   fn grow_one(&mut self) {
-    if let Err(AllocError) = self.try_reserve(1) {
+    if self.try_reserve(1) == Err(AllocError) {
       oom(Layout::new::<T>());
     }
   }
@@ -543,7 +543,7 @@ impl<T> AllocDeque<T> {
     if count == 0 {
       return;
     }
-    if let Err(AllocError) = self.try_reserve(count) {
+    if self.try_reserve(count) == Err(AllocError) {
       oom(Layout::new::<T>());
     }
     if size_of::<T>() != 0 {

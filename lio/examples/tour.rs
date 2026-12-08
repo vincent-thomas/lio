@@ -1,3 +1,4 @@
+#![allow(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 //! A tour of lio's public API, one section per idea.
 //!
 //! Run it with `cargo run -p lio --example tour`.
@@ -399,6 +400,6 @@ fn block_on<F: IntoFuture>(lio: &Lio, future: F) -> F::Output {
   }
 }
 
-fn mode(octal: u32) -> FileMode {
+const fn mode(octal: u32) -> FileMode {
   FileMode::from_octal(octal).expect("permission bits only")
 }

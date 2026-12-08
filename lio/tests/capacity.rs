@@ -144,7 +144,7 @@ fn cancelling_a_future_frees_its_slot_for_a_waiter() {
 
 struct OneShotStream {
   sent: u32,
-  nop: Io<lio::api::ops::Nop>,
+  nop: Io<api::ops::Nop>,
 }
 
 impl OneShotStream {
@@ -173,7 +173,7 @@ impl OpStream for OneShotStream {
 fn stream_over_capacity_waits_instead_of_ending() {
   let lio = lio_growable(1);
   let woken = Arc::new(Flag::default());
-  let waker = Waker::from(woken.clone());
+  let waker = Waker::from(woken);
   let mut cx = Context::from_waker(&waker);
 
   // Occupy the only slot.
@@ -209,5 +209,5 @@ fn zero_capacity_is_rejected() {
     0,
   )
   .err();
-  assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+  assert_eq!(err.map(lio::Error::kind), Some(ErrorKind::InvalidInput));
 }

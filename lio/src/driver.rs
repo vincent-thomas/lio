@@ -81,7 +81,7 @@ impl LioOsExt for Lio {
 
 #[cfg(feature = "std")]
 mod global {
-  use super::*;
+  use super::{Io, IoStream, Lio};
   use core::cell::{Cell, RefCell};
 
   std::thread_local! {

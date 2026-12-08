@@ -229,7 +229,7 @@ impl ScriptedBackend {
         let sr = &mut *s;
         // SAFETY: `pos` is in flight, so its DMA regions remain valid.
         unsafe {
-          touch_op(&sr.in_flight[pos], result.is_ok(), &mut sr.bytes_read)
+          touch_op(&sr.in_flight[pos], result.is_ok(), &mut sr.bytes_read);
         };
       }
     } else {
@@ -342,6 +342,7 @@ fn record_fs_or_spawn(op: &SysOp<'_>, rec: &mut RecordedOp) {
       }
       rec.stat_out = Some(out.as_mut_ptr());
     }
+    #[allow(clippy::match_same_arms)]
     SysOp::OpenAt { path, .. }
     | SysOp::MkdirAt { path, .. }
     | SysOp::UnlinkAt { path, .. } => {

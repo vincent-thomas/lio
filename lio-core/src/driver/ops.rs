@@ -15,11 +15,11 @@ const INLINE_BYTES: usize = INLINE_WORDS * size_of::<u64>();
 const INLINE_ALIGN: usize = align_of::<u64>();
 
 #[repr(C, align(8))]
-pub(crate) struct OpBlock {
+pub struct OpBlock {
   inline: [MaybeUninit<u64>; INLINE_WORDS],
 }
 
-pub(crate) struct PinnedState {
+pub struct PinnedState {
   heap: Option<(NonNull<u8>, Layout)>,
   drop_fn: Option<unsafe fn(*mut u8)>,
 }
@@ -123,7 +123,7 @@ unsafe fn drop_in_place_erased<S>(ptr: *mut u8) {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) enum RacedCleanup {
+pub enum RacedCleanup {
   #[default]
   None,
   CloseRawHandle,
@@ -135,9 +135,9 @@ pub(crate) enum RacedCleanup {
   },
 }
 
-pub(crate) const NO_IDX: u32 = u32::MAX;
+pub const NO_IDX: u32 = u32::MAX;
 
-pub(crate) enum OpKind {
+pub enum OpKind {
   Empty,
   Single {
     cqe: Option<Cqe>,
@@ -162,7 +162,7 @@ pub(crate) enum OpKind {
   },
 }
 
-pub(crate) struct OpSlot {
+pub struct OpSlot {
   pub(crate) state: PinnedState,
   pub(crate) kind: OpKind,
   pub(crate) parent_task: SlabKey,
@@ -180,7 +180,7 @@ impl OpSlot {
   }
 }
 
-pub(crate) struct OpPool {
+pub struct OpPool {
   pub(crate) slots: SlotPool<OpSlot>,
   blocks_ptr: NonNull<OpBlock>,
   blocks_cap: usize,
@@ -266,7 +266,7 @@ impl Drop for OpPool {
   }
 }
 
-pub(crate) struct FixedTable {
+pub struct FixedTable {
   base: u32,
   count: u32,
   free: Vec<u32, AllocHandle>,
@@ -322,7 +322,7 @@ impl FixedTable {
   }
 }
 
-pub(crate) struct BufGroupTable {
+pub struct BufGroupTable {
   groups: Vec<(u16, AllocRc<BufPoolInner>), AllocHandle>,
   alloc: AllocHandle,
 }
@@ -401,7 +401,7 @@ impl BufGroupTable {
   }
 }
 
-pub(crate) fn cleanup_raced_cqe(
+pub fn cleanup_raced_cqe(
   cqe: Cqe,
   cleanup: &RacedCleanup,
   raw_close: RawCloseFn,
@@ -445,7 +445,7 @@ pub(crate) fn cleanup_raced_cqe(
   }
 }
 
-pub(crate) type ErasedBuildFn =
+pub type ErasedBuildFn =
   unsafe fn(
     *mut u8,
     *const (),

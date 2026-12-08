@@ -100,11 +100,11 @@ impl Add<Duration> for Instant {
   }
 }
 
-impl Sub<Instant> for Instant {
+impl Sub<Self> for Instant {
   type Output = Duration;
 
   #[inline]
-  fn sub(self, rhs: Instant) -> Self::Output {
+  fn sub(self, rhs: Self) -> Self::Output {
     self.saturating_duration_since(rhs)
   }
 }

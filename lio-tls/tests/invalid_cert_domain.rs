@@ -30,15 +30,14 @@ fn client_rejects_untrusted_server_certificate() -> io::Result<()> {
   let client_cfg = common::client_config_without_trusting_server_cert();
   let (addr, server) = spawn_accepting_rustls_server(server_cfg)?;
 
-  let err = match common::block_on(&lio, async {
+  let Err(err) = common::block_on(&lio, async {
     let tcp = TcpStream::connect(addr)
       .on_global()
       .await
       .map_err(ErrorStdExt::into_io_error)?;
     TlsConnector::new(client_cfg).connect("localhost", tcp).on_global().await
-  }) {
-    Ok(_) => panic!("TLS connection unexpectedly succeeded"),
-    Err(err) => err,
+  }) else {
+    panic!("TLS connection unexpectedly succeeded");
   };
 
   assert_eq!(err.kind(), io::ErrorKind::Other);
@@ -52,7 +51,7 @@ fn client_rejects_certificate_for_wrong_dns_name() -> io::Result<()> {
   let (server_cfg, client_cfg) = common::configs();
   let (addr, server) = spawn_accepting_rustls_server(server_cfg)?;
 
-  let err = match common::block_on(&lio, async {
+  let Err(err) = common::block_on(&lio, async {
     let tcp = TcpStream::connect(addr)
       .on_global()
       .await
@@ -61,9 +60,8 @@ fn client_rejects_certificate_for_wrong_dns_name() -> io::Result<()> {
       .connect("not-localhost.example", tcp)
       .on_global()
       .await
-  }) {
-    Ok(_) => panic!("TLS connection unexpectedly succeeded"),
-    Err(err) => err,
+  }) else {
+    panic!("TLS connection unexpectedly succeeded");
   };
 
   assert_eq!(err.kind(), io::ErrorKind::Other);
@@ -83,15 +81,14 @@ fn client_rejects_syntactically_invalid_dns_name() -> io::Result<()> {
     Ok(())
   });
 
-  let err = match common::block_on(&lio, async {
+  let Err(err) = common::block_on(&lio, async {
     let tcp = TcpStream::connect(addr)
       .on_global()
       .await
       .map_err(ErrorStdExt::into_io_error)?;
     TlsConnector::new(client_cfg).connect("", tcp).on_global().await
-  }) {
-    Ok(_) => panic!("TLS connection unexpectedly succeeded"),
-    Err(err) => err,
+  }) else {
+    panic!("TLS connection unexpectedly succeeded");
   };
 
   assert_eq!(err.kind(), io::ErrorKind::InvalidInput);

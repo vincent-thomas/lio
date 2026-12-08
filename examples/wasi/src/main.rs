@@ -1,3 +1,9 @@
+#![allow(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
+#![allow(
+  clippy::similar_names,
+  clippy::items_after_statements,
+  clippy::option_if_let_else
+)]
 //! lio on WebAssembly: the WASI 0.3 backend driven through lio's own API.
 //!
 //! Everything here asserts what it did, so the run doubles as a test of the
@@ -35,11 +41,11 @@ fn block_on<F: IntoFuture>(lio: &Lio, future: F) -> F::Output {
   }
 }
 
-fn c(path: &str) -> &str {
+const fn c(path: &str) -> &str {
   path
 }
 
-fn mode(octal: u32) -> FileMode {
+const fn mode(octal: u32) -> FileMode {
   FileMode::from_octal(octal).expect("permission bits only")
 }
 
@@ -279,6 +285,7 @@ fn main() -> Result<()> {
 }
 
 /// TCP and UDP over loopback, with both ends in this program.
+#[allow(clippy::future_not_send)]
 async fn sockets() -> Result<()> {
   let listener =
     TcpListener::bind(([127, 0, 0, 1], 0).into()).on_global().await?;
@@ -349,7 +356,7 @@ async fn sockets() -> Result<()> {
   drop((server, client, listener));
   let refused = TcpStream::connect(addr).on_global().await;
   assert_eq!(
-    refused.err().map(|error| error.kind()),
+    refused.err().map(lio::Error::kind),
     Some(ErrorKind::ConnectionRefused)
   );
   println!("tcp connect to a closed port: refused");

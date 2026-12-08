@@ -46,3 +46,6 @@ required-features = ["backend_impls"]
 [[example]]
 name = "sleep_accuracy"
 required-features = ["backend_impls"]
+
+[lints]
+workspace = true

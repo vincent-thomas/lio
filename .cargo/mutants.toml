@@ -43,6 +43,12 @@ exclude_re = [
   # Level 3's first slot is one of its busy slots, which the loop after the
   # one over the lower levels looks at anyway.
   "replace - with / in Clock::earliest_active_deadline",
+  # Making DriverInner::drop a no-op leaves in-flight ops open, hanging tests
+  # until timeout instead of failing fast.
+  "replace <impl Drop for DriverInner>::drop with \\(\\)",
+  # Returning None unconditionally from slot_ref makes polling loops spin
+  # until timeout instead of failing fast.
+  "replace SlotPool<T>::slot_ref -> Option<&Slot<T>> with None",
 ]
 # Each mutant builds and runs these only: the core suites, which drive the
 # scripted backend. The real-backend integration suites barely touch the
@@ -66,4 +72,4 @@ additional_cargo_args = [
 # that leaves operations unreported makes every driver dropped with one wait
 # out its shutdown grace. The floor leaves room for that.
 timeout_multiplier = 3.0
-minimum_test_timeout = 60
+minimum_test_timeout = 15

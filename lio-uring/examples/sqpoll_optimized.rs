@@ -1,3 +1,10 @@
+#![allow(
+  clippy::print_stdout,
+  clippy::print_stderr,
+  clippy::undocumented_unsafe_blocks,
+  clippy::pedantic,
+  clippy::nursery
+)]
 //! Minimal example demonstrating the current SQPOLL configuration API.
 
 use lio_uring::{LioUring, Params, SqeFlags, operation::*};

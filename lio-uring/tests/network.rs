@@ -1,3 +1,4 @@
+#![allow(clippy::undocumented_unsafe_blocks, clippy::pedantic, clippy::nursery)]
 //! Integration tests for network operations.
 
 use lio_uring::LioUring;

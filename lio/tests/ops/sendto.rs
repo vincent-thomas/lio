@@ -81,7 +81,7 @@ fn multiple() {
   let UdpPair { sender, receiver, receiver_addr } = setup_udp_pair();
 
   for i in 0..10 {
-    let data = format!("Message {}", i).into_bytes();
+    let data = format!("Message {i}").into_bytes();
     let expected = data.clone();
 
     let (sender_send, receiver_send) = mpsc::channel();

@@ -57,7 +57,7 @@ pub struct WaitUntil {
 
 impl WaitUntil {
   /// A timer for the moment the clock reads `mark`.
-  pub fn new(mark: Mark) -> Self {
+  pub const fn new(mark: Mark) -> Self {
     Self { mark }
   }
 }

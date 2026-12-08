@@ -35,3 +35,6 @@ windows-sys = { version = "0.61", features = [
   "Win32_Networking_WinSock",
   "Win32_Media",
 ] }
+
+[lints]
+workspace = true

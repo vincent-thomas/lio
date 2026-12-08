@@ -38,7 +38,7 @@ fn test_listen_basic() {
 
   api::listen(&sock, 128)
     .with_lio(&mut lio)
-    .send_with(mpsc_sender(sender_unit.clone()));
+    .send_with(mpsc_sender(sender_unit));
 
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen on socket");
@@ -61,9 +61,7 @@ fn test_listen_with_backlog() {
 
   poll_until_recv(&mut lio, &receiver_unit).expect("Failed to bind socket");
 
-  api::listen(&sock, 10)
-    .with_lio(&mut lio)
-    .send_with(mpsc_sender(sender_unit.clone()));
+  api::listen(&sock, 10).with_lio(&mut lio).send_with(mpsc_sender(sender_unit));
 
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen with backlog 10");
@@ -88,7 +86,7 @@ fn test_listen_large_backlog() {
 
   api::listen(&sock, 1024)
     .with_lio(&mut lio)
-    .send_with(mpsc_sender(sender_unit.clone()));
+    .send_with(mpsc_sender(sender_unit));
 
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen with large backlog");
@@ -104,9 +102,7 @@ fn test_listen_without_bind() {
 
   let (sender_l, receiver_l) = mpsc::channel::<lio::Result<()>>();
 
-  api::listen(&sock, 128)
-    .with_lio(&mut lio)
-    .send_with(mpsc_sender(sender_l.clone()));
+  api::listen(&sock, 128).with_lio(&mut lio).send_with(mpsc_sender(sender_l));
 
   let _ = poll_until_recv(&mut lio, &receiver_l);
 }
@@ -129,7 +125,7 @@ fn test_listen_ipv6() {
 
   api::listen(&sock, 128)
     .with_lio(&mut lio)
-    .send_with(mpsc_sender(sender_unit.clone()));
+    .send_with(mpsc_sender(sender_unit));
 
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen on IPv6 socket");
@@ -146,17 +142,13 @@ fn test_listen_on_udp() {
 
   let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-  api::bind(&sock, addr)
-    .with_lio(&mut lio)
-    .send_with(mpsc_sender(sender_unit.clone()));
+  api::bind(&sock, addr).with_lio(&mut lio).send_with(mpsc_sender(sender_unit));
 
   poll_until_recv(&mut lio, &receiver_unit).expect("Failed to bind UDP socket");
 
   let (sender_l, receiver_l) = mpsc::channel::<lio::Result<()>>();
 
-  api::listen(&sock, 128)
-    .with_lio(&mut lio)
-    .send_with(mpsc_sender(sender_l.clone()));
+  api::listen(&sock, 128).with_lio(&mut lio).send_with(mpsc_sender(sender_l));
 
   let result = poll_until_recv(&mut lio, &receiver_l);
 
@@ -180,16 +172,14 @@ fn test_listen_twice() {
 
   api::listen(&sock, 128)
     .with_lio(&mut lio)
-    .send_with(mpsc_sender(sender_unit.clone()));
+    .send_with(mpsc_sender(sender_unit));
 
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("First listen should succeed");
 
   let (sender_l2, receiver_l2) = mpsc::channel::<lio::Result<()>>();
 
-  api::listen(&sock, 256)
-    .with_lio(&mut lio)
-    .send_with(mpsc_sender(sender_l2.clone()));
+  api::listen(&sock, 256).with_lio(&mut lio).send_with(mpsc_sender(sender_l2));
 
   let _ = poll_until_recv(&mut lio, &receiver_l2);
 }
@@ -209,9 +199,7 @@ fn test_listen_zero_backlog() {
 
   poll_until_recv(&mut lio, &receiver_unit).expect("Failed to bind socket");
 
-  api::listen(&sock, 0)
-    .with_lio(&mut lio)
-    .send_with(mpsc_sender(sender_unit.clone()));
+  api::listen(&sock, 0).with_lio(&mut lio).send_with(mpsc_sender(sender_unit));
 
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen with backlog 0");
@@ -298,7 +286,7 @@ fn test_listen_on_all_interfaces() {
 
   api::listen(&sock, 128)
     .with_lio(&mut lio)
-    .send_with(mpsc_sender(sender_unit.clone()));
+    .send_with(mpsc_sender(sender_unit));
 
   poll_until_recv(&mut lio, &receiver_unit)
     .expect("Failed to listen on all interfaces");

@@ -65,6 +65,6 @@ impl From<Error> for io::Error {
       Error::Io(err) => err.kind(),
       _ => io::ErrorKind::Other,
     };
-    io::Error::new(kind, err)
+    Self::new(kind, err)
   }
 }

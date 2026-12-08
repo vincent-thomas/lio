@@ -118,14 +118,14 @@ impl Task {
 
 impl fmt::Debug for Task {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("Task").field("key", &self.key).finish()
+    f.debug_struct("Task").field("key", &self.key).finish_non_exhaustive()
   }
 }
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Unbound;
 
-pub(crate) trait ResolveDriver {
+pub trait ResolveDriver {
   fn resolve_lio(self) -> Lio;
 }
 
@@ -313,12 +313,9 @@ impl<M: OpModel + 'static, D: ResolveDriver> Io<M, D> {
   where
     F: FnOnce(M::Item) + 'static,
   {
-    match self.try_when_done(cb) {
-      Ok(task) => task,
-      Err(_) => {
-        panic!("Lio task capacity full; use try_when_done or growable_tasks")
-      }
-    }
+    self.try_when_done(cb).unwrap_or_else(|_| {
+      panic!("Lio task capacity full; use try_when_done or growable_tasks")
+    })
   }
 
   pub fn try_send_with<Tx>(
@@ -336,12 +333,9 @@ impl<M: OpModel + 'static, D: ResolveDriver> Io<M, D> {
   where
     Tx: Sender<M::Item> + 'static,
   {
-    match self.try_send_with(tx) {
-      Ok(task) => task,
-      Err(_) => {
-        panic!("Lio task capacity full; use try_send_with or growable_tasks")
-      }
-    }
+    self.try_send_with(tx).unwrap_or_else(|_| {
+      panic!("Lio task capacity full; use try_send_with or growable_tasks")
+    })
   }
 
   pub fn send_local(self) -> LocalReceiver<M::Item> {
@@ -726,25 +720,22 @@ fn begin_external_poll(
   let mut d = lio.inner.borrow_mut();
   let now = d.time.cached_now();
   let alloc = d.alloc.clone();
-  let key = match *task_key {
-    Some(k) => {
-      if let Some(slot) = d.tasks.slots.get_mut(k) {
-        slot.polling = true;
-        slot.woke_during_poll = false;
-      }
-      k
-    }
-    None => {
-      let Some((k, slot)) = d.tasks.try_alloc() else {
-        d.set_cap_waiter(waker.clone());
-        return None;
-      };
-      slot.flavor = TaskFlavor::ExternalFuture { waker: None };
+  let key = if let Some(k) = *task_key {
+    if let Some(slot) = d.tasks.slots.get_mut(k) {
       slot.polling = true;
       slot.woke_during_poll = false;
-      *task_key = Some(k);
-      k
     }
+    k
+  } else {
+    let Some((k, slot)) = d.tasks.try_alloc() else {
+      d.set_cap_waiter(waker.clone());
+      return None;
+    };
+    slot.flavor = TaskFlavor::ExternalFuture { waker: None };
+    slot.polling = true;
+    slot.woke_during_poll = false;
+    *task_key = Some(k);
+    k
   };
   Some((Some(key), now, alloc))
 }
@@ -846,12 +837,13 @@ fn poll_external<T>(
         let key = ensure_lazy_key(lio, &task_slot, LazyTask::External);
         *task_key = Some(key);
         let budget = has_repoll_budget(attempt);
-        match after_external_pending(lio, key, cx.waker(), budget) {
-          Some(next_now) => now = next_now,
-          None => {
-            reset.armed = false;
-            return Poll::Pending;
-          }
+        if let Some(next_now) =
+          after_external_pending(lio, key, cx.waker(), budget)
+        {
+          now = next_now;
+        } else {
+          reset.armed = false;
+          return Poll::Pending;
         }
       }
       ExternalStep::Ready { val, keep_slot } => {
@@ -1000,12 +992,9 @@ impl<S: OpStream + 'static, D: ResolveDriver> IoStream<S, D> {
   where
     F: FnMut(S::Item) -> bool + 'static,
   {
-    match self.try_send_while(cb) {
-      Ok(task) => task,
-      Err(_) => {
-        panic!("Lio task capacity full; use try_for_each or growable_tasks")
-      }
-    }
+    self.try_send_while(cb).unwrap_or_else(|_| {
+      panic!("Lio task capacity full; use try_for_each or growable_tasks")
+    })
   }
 
   pub fn try_for_each<F>(self, mut cb: F) -> core::result::Result<Task, Full<S>>

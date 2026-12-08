@@ -11,7 +11,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::os::fd::RawFd;
 
 /// A map keyed by descriptor number.
-pub(crate) type FdMap<V> = HashMap<RawFd, V, BuildHasherDefault<FdHasher>>;
+pub type FdMap<V> = HashMap<RawFd, V, BuildHasherDefault<FdHasher>>;
 
 /// 2^64 divided by the golden ratio: odd, so multiplying by it is a
 /// bijection, and it carries every bit of the key into the high bits the
@@ -20,7 +20,7 @@ const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Hashes the descriptor numbers of an [`FdMap`].
 #[derive(Default, Clone, Copy)]
-pub(crate) struct FdHasher(u64);
+pub struct FdHasher(u64);
 
 impl Hasher for FdHasher {
   fn finish(&self) -> u64 {

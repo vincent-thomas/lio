@@ -29,7 +29,10 @@ use crate::slab::SlabKey;
 use core::cell::RefCell;
 
 mod sealed {
-  use super::*;
+  use super::{
+    AllocHandle, Allocator, Cx, Handle, Leaf, OpModel, SlabKey, Step, Ticket,
+    Vec,
+  };
 
   pub trait JoinPoll {
     type Output;
@@ -181,9 +184,7 @@ macro_rules! impl_join_tuple {
       fn poll_join<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Output> {
         let mut all_done = true;
         $(
-          if !self.$idx.poll_arm(&mut cx) {
-            all_done = false;
-          }
+          all_done &= self.$idx.poll_arm(&mut cx);
         )+
         if all_done {
           Step::Done(($(self.$idx.take_done(),)+), cx)
@@ -417,6 +418,7 @@ pub use crate::slab::SlabKey as ChildId;
 
 /// Dynamic `0..N` child [`OpModel`] set yielding completions as an [`OpStream`]
 /// with $O(1)$ intrusive wakeup and structured cancellation on `Drop`.
+#[allow(clippy::struct_field_names)]
 pub struct Group<M> {
   driver: WeakDriver,
   group_id: u32,
@@ -618,10 +620,9 @@ impl<M: OpModel + 'static> Group<M> {
   }
 
   pub fn push(&mut self, cx: &mut Cx<'_>, model: M) -> ChildId {
-    match self.try_push(cx, model) {
-      Ok(key) => key,
-      Err(_) => panic!("Group::push exceeded Lio task capacity"),
-    }
+    self
+      .try_push(cx, model)
+      .unwrap_or_else(|_| panic!("Group::push exceeded Lio task capacity"))
   }
 
   pub fn cancel(&mut self, key: ChildId) -> bool {
@@ -680,19 +681,17 @@ impl<M: OpModel + 'static> Group<M> {
       };
       if gid == self.group_id {
         self.push_local_ready(&mut d, cur);
+      } else if foreign_tail == NO_IDX {
+        foreign_head = cur;
+        foreign_tail = cur;
       } else {
-        if foreign_tail == NO_IDX {
-          foreign_head = cur;
-          foreign_tail = cur;
-        } else {
-          if let Some(fk) = d.tasks.slots.active_key(foreign_tail)
-            && let Some(fs) = d.tasks.slots.get_mut(fk)
-            && let TaskFlavor::GroupChild { dirty_next, .. } = &mut fs.flavor
-          {
-            *dirty_next = cur;
-          }
-          foreign_tail = cur;
+        if let Some(fk) = d.tasks.slots.active_key(foreign_tail)
+          && let Some(fs) = d.tasks.slots.get_mut(fk)
+          && let TaskFlavor::GroupChild { dirty_next, .. } = &mut fs.flavor
+        {
+          *dirty_next = cur;
         }
+        foreign_tail = cur;
       }
       cur = next;
     }
@@ -849,7 +848,7 @@ impl<M> Drop for Group<M> {
 
 impl<M> fmt::Debug for Group<M> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("Group").field("len", &self.len).finish()
+    f.debug_struct("Group").field("len", &self.len).finish_non_exhaustive()
   }
 }
 
@@ -1020,9 +1019,7 @@ macro_rules! impl_batch_tuple {
         }
         let mut all_done = true;
         $(
-          if !self.slots.$idx.poll_slot(&mut cx) {
-            all_done = false;
-          }
+          all_done &= self.slots.$idx.poll_slot(&mut cx);
         )+
         if all_done {
           Step::Done(($(self.slots.$idx.take_out(),)+), cx)
@@ -1710,7 +1707,7 @@ mod tests {
     };
     let b_cap = ScriptedBackend::new();
     let lio_cap = Lio::new_with_config(
-      Checked::new(b_cap.clone()),
+      Checked::new(b_cap),
       cfg,
       alloc_crate::alloc::Global,
     )
@@ -1768,7 +1765,7 @@ mod tests {
         while !self.ga.is_empty() || !self.gb.is_empty() {
           match crate::ready!(cx, select((&mut self.ga, &mut self.gb))) {
             Either::Left((r, _)) | Either::Right((r, _)) => {
-              self.sum += r.unwrap()
+              self.sum += r.unwrap();
             }
           }
         }
@@ -1779,7 +1776,7 @@ mod tests {
     }
     let rx = Io::on(
       DualGroups { ga: Group::new(), gb: Group::new(), init: false, sum: 0 },
-      lio.clone(),
+      lio,
     )
     .send_local();
     let ids = b.in_flight();

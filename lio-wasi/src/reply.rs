@@ -17,7 +17,7 @@ use crate::sealed::FutureStart;
 /// Stored in a result's tag while no result is there: before the call
 /// returns, after a cancel, or once the result was taken. The host only
 /// writes `0` (ok) or `1` (error).
-pub(crate) const NO_RESULT: u8 = 0xff;
+pub const NO_RESULT: u8 = 0xff;
 
 /// The four words after a result's tag. What they mean depends on the case.
 ///
@@ -25,7 +25,7 @@ pub(crate) const NO_RESULT: u8 = 0xff;
 /// byte of its word; the host leaves the rest of the word alone.
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub(crate) struct Words {
+pub struct Words {
   pub(crate) a: usize,
   pub(crate) b: usize,
   pub(crate) c: *mut u8,
@@ -38,7 +38,7 @@ impl Words {
   }
 
   /// The one-byte field in the first word.
-  pub(crate) fn case(&self) -> u8 {
+  pub(crate) const fn case(&self) -> u8 {
     self.a.to_le_bytes()[0]
   }
 
@@ -63,11 +63,10 @@ impl Words {
   ///
   /// The host wrote an `E` there, and it is lifted once.
   pub(crate) unsafe fn error<E: LiftError>(&self) -> E {
-    match E::plain(self.case()) {
-      Some(error) => error,
+    E::plain(self.case()).unwrap_or_else(|| {
       // SAFETY: the only case with a payload carries the message.
-      None => E::other(unsafe { self.message() }),
-    }
+      E::other(unsafe { self.message() })
+    })
   }
 }
 
@@ -78,11 +77,12 @@ impl Words {
 /// For a non-zero `len`, the host allocated exactly `len` bytes with
 /// alignment 1 through this component's allocator at `ptr` and handed them
 /// over. They are adopted once.
-pub(crate) unsafe fn adopt_string(ptr: *mut u8, len: usize) -> String {
+pub unsafe fn adopt_string(ptr: *mut u8, len: usize) -> String {
   if len == 0 {
     return String::new();
   }
   // SAFETY: the caller vouches for the allocation.
+  #[allow(clippy::same_length_and_capacity)]
   let bytes = unsafe { Vec::from_raw_parts(ptr, len, len) };
   match String::from_utf8(bytes) {
     Ok(text) => text,
@@ -91,7 +91,7 @@ pub(crate) unsafe fn adopt_string(ptr: *mut u8, len: usize) -> String {
 }
 
 /// An `error-code` variant: plain cases, then one case with a message.
-pub(crate) trait LiftError: Sized {
+pub trait LiftError: Sized {
   /// The plain case numbered `case`, or `None` for the case with a message.
   fn plain(case: u8) -> Option<Self>;
   /// The case with a message.
@@ -99,7 +99,7 @@ pub(crate) trait LiftError: Sized {
 }
 
 /// The ok side of a result that fits in [`Words`].
-pub(crate) trait LiftOk: Sized {
+pub trait LiftOk: Sized {
   /// # Safety
   ///
   /// The host wrote an ok payload of this type, and it is lifted once.
@@ -136,7 +136,7 @@ const _: () = {
 };
 
 /// Storage for one `result<T, E>`.
-pub(crate) struct Slot<T: LiftOk, E: LiftError> {
+pub struct Slot<T: LiftOk, E: LiftError> {
   /// The host writes through a pointer into this.
   reply: UnsafeCell<Reply>,
   marker: PhantomData<(T, E)>,
@@ -172,13 +172,13 @@ impl<T: LiftOk, E: LiftError> Slot<T, E> {
   }
 
   /// Whether a result is here and has not been taken.
-  pub(crate) fn is_filled(&mut self) -> bool {
+  pub(crate) const fn is_filled(&mut self) -> bool {
     self.reply.get_mut().tag != NO_RESULT
   }
 
   /// Writes a result as the host would. Tests only.
   #[cfg(test)]
-  pub(crate) fn set(&mut self, tag: u8, words: Words) {
+  pub(crate) const fn set(&mut self, tag: u8, words: Words) {
     *self.reply.get_mut() = Reply { tag, words };
   }
 }
@@ -193,7 +193,7 @@ impl<T: LiftOk, E: LiftError> Drop for Slot<T, E> {
 /// The `future<result<_, E>>` that reports how a stream ended.
 ///
 /// Owns the future's readable end and the storage its value is read into.
-pub(crate) struct ResultFuture<E: LiftError + 'static> {
+pub struct ResultFuture<E: LiftError + 'static> {
   handle: u32,
   /// The value was read. A future delivers once; another read would trap.
   finished: bool,
@@ -225,9 +225,10 @@ impl<E: LiftError + 'static> ResultFuture<E> {
   /// No read is in flight. `self` stays allocated, unmoved and untouched
   /// until the read completes or is cancelled.
   pub(crate) unsafe fn start(&mut self) -> FutureStart {
-    if self.finished || self.reply.is_filled() {
-      panic!("a stream's status was read again after it was delivered");
-    }
+    assert!(
+      !(self.finished || self.reply.is_filled()),
+      "a stream's status was read again after it was delivered"
+    );
     let reply = self.reply.arm();
     // SAFETY: the handle is this future's readable end with no read in
     // flight, and the caller keeps `reply` in place.
@@ -301,14 +302,14 @@ mod tests {
   impl LiftError for Fault {
     fn plain(case: u8) -> Option<Self> {
       match case {
-        0 => Some(Fault::First),
-        1 => Some(Fault::Second),
+        0 => Some(Self::First),
+        1 => Some(Self::Second),
         2 => None,
         other => unreachable!("unknown case {other}"),
       }
     }
     fn other(message: Option<String>) -> Self {
-      Fault::Other(message)
+      Self::Other(message)
     }
   }
 

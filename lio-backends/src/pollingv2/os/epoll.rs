@@ -76,7 +76,7 @@ impl OsPoller {
       self.epoll_fd.as_raw_fd(),
       operation,
       fd,
-      &mut event as *mut libc::epoll_event,
+      &raw mut event,
     ))?;
 
     Ok(())
@@ -115,7 +115,7 @@ impl ReadinessPoll for OsPoller {
     }
   }
 
-  /// Returns [`libc::EINVAL`] if events.is_empty()
+  /// Returns [`libc::EINVAL`] if `events.is_empty()`
   fn wait(
     &self,
     events: &mut [Self::NativeEvent],
@@ -128,7 +128,7 @@ impl ReadinessPoll for OsPoller {
       self.epoll_fd.as_raw_fd(),
       events.as_mut_ptr(),
       events.len() as i32,
-      timeout.as_ref().map(|v| v as *const _).unwrap_or(ptr::null()),
+      timeout.as_ref().map_or(ptr::null(), ptr::from_ref),
       ptr::null(),
     )?;
 
@@ -155,9 +155,8 @@ impl ReadinessPoll for OsPoller {
 
     match (effective_readable, writable) {
       (true, true) => Interest::READ_AND_WRITE,
-      (true, false) => Interest::READ,
       (false, true) => Interest::WRITE,
-      (false, false) => Interest::READ, // Fallback, shouldn't happen
+      (true | false, false) => Interest::READ,
     }
   }
 }

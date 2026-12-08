@@ -1,3 +1,4 @@
+#![allow(clippy::pedantic, clippy::nursery)]
 use std::io;
 use std::mem;
 use std::os::fd::RawFd;

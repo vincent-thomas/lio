@@ -1,5 +1,5 @@
-pub(crate) mod fd_map;
-pub(crate) mod interest;
+pub mod fd_map;
+pub mod interest;
 mod os;
 
 #[cfg(target_os = "linux")]
@@ -18,7 +18,7 @@ use os::epoll as sys;
 use os::kqueue as sys;
 
 #[cfg(test)]
-pub(crate) mod tests;
+pub mod tests;
 
 use std::collections::{VecDeque, hash_map::Entry};
 use std::io;
@@ -51,7 +51,7 @@ use crate::time::Instant;
 use crate::unix_ops::{self, as_iovecs, as_iovecs_mut};
 use crate::unix_stat::file_type_from_dirent_dtype;
 
-pub(crate) trait ReadinessPoll {
+pub trait ReadinessPoll {
   type NativeEvent;
 
   fn add(&self, fd: RawFd, key: u64, interest: Interest) -> io::Result<()>;
@@ -73,7 +73,7 @@ pub(crate) trait ReadinessPoll {
   }
 }
 
-pub(crate) struct Events {
+pub struct Events {
   events: Vec<<sys::OsPoller as ReadinessPoll>::NativeEvent>,
 }
 
@@ -245,7 +245,7 @@ impl ParkedOp {
   }
 }
 
-pub(crate) struct Registration {
+pub struct Registration {
   owner: RawHandle,
   pub(crate) key: u64,
   pub(crate) watched: Interest,
@@ -579,17 +579,15 @@ impl Poller {
     };
     if iovecs.len() == 1 {
       let one = &iovecs[0];
-      return match off {
-        None => syscall!(raw read(fd, one.iov_base, one.iov_len)),
-        Some(o) => syscall!(raw pread(fd, one.iov_base, one.iov_len, o)),
-      };
+      return off.map_or_else(
+        || syscall!(raw read(fd, one.iov_base, one.iov_len)),
+        |o| syscall!(raw pread(fd, one.iov_base, one.iov_len, o)),
+      );
     }
-    match off {
-      None => syscall!(raw readv(fd, iovecs.as_ptr(), iovecs.len() as i32)),
-      Some(o) => {
-        syscall!(raw preadv(fd, iovecs.as_ptr(), iovecs.len() as i32, o))
-      }
-    }
+    off.map_or_else(
+      || syscall!(raw readv(fd, iovecs.as_ptr(), iovecs.len() as i32)),
+      |o| syscall!(raw preadv(fd, iovecs.as_ptr(), iovecs.len() as i32, o)),
+    )
   }
 
   fn do_write_iovecs(
@@ -685,8 +683,8 @@ impl Poller {
         one.iov_base,
         one.iov_len,
         os_flags,
-        (&mut storage as *mut Storage).cast(),
-        &mut len,
+        (&raw mut storage).cast(),
+        &raw mut len,
       ));
       if res >= 0
         && len > 0
@@ -705,10 +703,10 @@ impl Poller {
     hdr.msg_iov = iovecs.as_ptr().cast_mut();
     hdr.msg_iovlen = iovecs.len() as _;
     if from_out.is_some() {
-      hdr.msg_name = (&mut storage as *mut Storage).cast();
+      hdr.msg_name = (&raw mut storage).cast();
       hdr.msg_namelen = len;
     }
-    let res = syscall!(raw recvmsg(fd, &mut hdr, os_flags));
+    let res = syscall!(raw recvmsg(fd, &raw mut hdr, os_flags));
     if res >= 0
       && let Some(out) = from_out
       && hdr.msg_namelen > 0
@@ -744,7 +742,7 @@ impl Poller {
         one.iov_base,
         one.iov_len,
         os_flags,
-        (&storage as *const Storage).cast(),
+        (&raw const storage).cast(),
         len,
       ));
     }
@@ -760,10 +758,10 @@ impl Poller {
     hdr.msg_iov = iovecs.as_ptr().cast_mut();
     hdr.msg_iovlen = iovecs.len() as _;
     if let Some((storage, len)) = addr_pair.as_mut() {
-      hdr.msg_name = (storage as *mut Storage).cast();
+      hdr.msg_name = std::ptr::from_mut::<Storage>(storage).cast();
       hdr.msg_namelen = *len;
     }
-    syscall!(raw sendmsg(fd, &hdr, os_flags))
+    syscall!(raw sendmsg(fd, &raw const hdr, os_flags))
   }
 
   fn exec_accept(fd: RawFd, peer_out: Option<*mut Option<NetAddr>>) -> isize {
@@ -771,8 +769,8 @@ impl Poller {
     let mut len = mem::size_of::<Storage>() as SockLen;
     let res = syscall!(raw accept(
       fd,
-      (&mut storage as *mut Storage).cast(),
-      &mut len,
+      (&raw mut storage).cast(),
+      &raw mut len,
     ));
     if res < 0 {
       return res;
@@ -799,8 +797,8 @@ impl Poller {
       fd,
       libc::SOL_SOCKET,
       libc::SO_ERROR,
-      (&mut err as *mut i32).cast(),
-      &mut len,
+      (&raw mut err).cast(),
+      &raw mut len,
     ));
     if rc < 0 {
       rc
@@ -1008,14 +1006,14 @@ impl Poller {
         self.submit_write(sub.id, *fd, bufs, *offset, *flags, done)
       }
       SysOp::Recv { fd, bufs, from, flags } => {
-        let from_ptr = from.as_ref().map(|r| r.as_mut_ptr());
+        let from_ptr = from.as_ref().map(lio_core::backend::OutMut::as_mut_ptr);
         self.submit_recv(sub.id, *fd, bufs, from_ptr, *flags, done)
       }
       SysOp::Send { fd, bufs, to, flags } => {
         self.submit_send(sub.id, *fd, bufs, *to, *flags, done)
       }
       SysOp::Accept { fd, peer } => {
-        let peer_ptr = peer.as_ref().map(|r| r.as_mut_ptr());
+        let peer_ptr = peer.as_ref().map(lio_core::backend::OutMut::as_mut_ptr);
         self.submit_accept(sub.id, *fd, peer_ptr, done)
       }
       SysOp::AcceptMulti { fd, allocate_fixed } => {
@@ -1150,7 +1148,7 @@ impl Poller {
     match net_addr_to_storage(addr) {
       Ok((storage, len)) => syscall!(raw bind(
         raw_fd,
-        (&storage as *const Storage).cast(),
+        (&raw const storage).cast(),
         len,
       )),
       Err(err) => -(err.raw_os_error().unwrap_or(libc::EINVAL) as isize),
@@ -1389,7 +1387,7 @@ impl Poller {
           rest.cast(),
           rem,
           os_flags,
-          (st as *const Storage).cast(),
+          std::ptr::from_ref::<Storage>(st).cast(),
           *len,
         )),
       };
@@ -1504,7 +1502,7 @@ impl Poller {
     let fd = to_raw_fd(raw);
     let res = syscall!(raw connect(
       fd,
-      (&storage as *const Storage).cast(),
+      (&raw const storage).cast(),
       len,
     ));
     if res != -(libc::EINPROGRESS as isize) {

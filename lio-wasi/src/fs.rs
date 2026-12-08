@@ -87,49 +87,49 @@ wasm_imports!("wasi:filesystem/types@0.3.2" {
 impl LiftError for ErrorCode {
   fn plain(case: u8) -> Option<Self> {
     Some(match case {
-      0 => ErrorCode::Access,
-      1 => ErrorCode::Already,
-      2 => ErrorCode::BadDescriptor,
-      3 => ErrorCode::Busy,
-      4 => ErrorCode::Deadlock,
-      5 => ErrorCode::Quota,
-      6 => ErrorCode::Exist,
-      7 => ErrorCode::FileTooLarge,
-      8 => ErrorCode::IllegalByteSequence,
-      9 => ErrorCode::InProgress,
-      10 => ErrorCode::Interrupted,
-      11 => ErrorCode::Invalid,
-      12 => ErrorCode::Io,
-      13 => ErrorCode::IsDirectory,
-      14 => ErrorCode::Loop,
-      15 => ErrorCode::TooManyLinks,
-      16 => ErrorCode::MessageSize,
-      17 => ErrorCode::NameTooLong,
-      18 => ErrorCode::NoDevice,
-      19 => ErrorCode::NoEntry,
-      20 => ErrorCode::NoLock,
-      21 => ErrorCode::InsufficientMemory,
-      22 => ErrorCode::InsufficientSpace,
-      23 => ErrorCode::NotDirectory,
-      24 => ErrorCode::NotEmpty,
-      25 => ErrorCode::NotRecoverable,
-      26 => ErrorCode::Unsupported,
-      27 => ErrorCode::NoTty,
-      28 => ErrorCode::NoSuchDevice,
-      29 => ErrorCode::Overflow,
-      30 => ErrorCode::NotPermitted,
-      31 => ErrorCode::Pipe,
-      32 => ErrorCode::ReadOnly,
-      33 => ErrorCode::InvalidSeek,
-      34 => ErrorCode::TextFileBusy,
-      35 => ErrorCode::CrossDevice,
+      0 => Self::Access,
+      1 => Self::Already,
+      2 => Self::BadDescriptor,
+      3 => Self::Busy,
+      4 => Self::Deadlock,
+      5 => Self::Quota,
+      6 => Self::Exist,
+      7 => Self::FileTooLarge,
+      8 => Self::IllegalByteSequence,
+      9 => Self::InProgress,
+      10 => Self::Interrupted,
+      11 => Self::Invalid,
+      12 => Self::Io,
+      13 => Self::IsDirectory,
+      14 => Self::Loop,
+      15 => Self::TooManyLinks,
+      16 => Self::MessageSize,
+      17 => Self::NameTooLong,
+      18 => Self::NoDevice,
+      19 => Self::NoEntry,
+      20 => Self::NoLock,
+      21 => Self::InsufficientMemory,
+      22 => Self::InsufficientSpace,
+      23 => Self::NotDirectory,
+      24 => Self::NotEmpty,
+      25 => Self::NotRecoverable,
+      26 => Self::Unsupported,
+      27 => Self::NoTty,
+      28 => Self::NoSuchDevice,
+      29 => Self::Overflow,
+      30 => Self::NotPermitted,
+      31 => Self::Pipe,
+      32 => Self::ReadOnly,
+      33 => Self::InvalidSeek,
+      34 => Self::TextFileBusy,
+      35 => Self::CrossDevice,
       36 => return None,
       other => unreachable!("unknown error-code case {other}"),
     })
   }
 
   fn other(message: Option<String>) -> Self {
-    ErrorCode::Other(message)
+    Self::Other(message)
   }
 }
 
@@ -137,28 +137,28 @@ impl LiftOk for Descriptor {
   unsafe fn lift(words: &Words) -> Self {
     // SAFETY: the host returned an owned descriptor handle in the first
     // word, and it is adopted once. A handle is 32 bits.
-    unsafe { Descriptor::from_handle(words.a as u32) }
+    unsafe { Self::from_handle(words.a as u32) }
   }
 }
 
 impl LiftOk for DescriptorFlags {
   unsafe fn lift(words: &Words) -> Self {
-    DescriptorFlags::from_bits_retain(words.case())
+    Self::from_bits_retain(words.case())
   }
 }
 
 impl LiftOk for DescriptorType {
   unsafe fn lift(words: &Words) -> Self {
     match words.case() {
-      0 => DescriptorType::BlockDevice,
-      1 => DescriptorType::CharacterDevice,
-      2 => DescriptorType::Directory,
-      3 => DescriptorType::Fifo,
-      4 => DescriptorType::SymbolicLink,
-      5 => DescriptorType::RegularFile,
-      6 => DescriptorType::Socket,
+      0 => Self::BlockDevice,
+      1 => Self::CharacterDevice,
+      2 => Self::Directory,
+      3 => Self::Fifo,
+      4 => Self::SymbolicLink,
+      5 => Self::RegularFile,
+      6 => Self::Socket,
       // SAFETY: the case with a payload carries an optional name.
-      7 => DescriptorType::Other(unsafe { words.message() }),
+      7 => Self::Other(unsafe { words.message() }),
       other => unreachable!("unknown descriptor-type case {other}"),
     }
   }

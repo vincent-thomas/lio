@@ -10,7 +10,7 @@ pub(crate) mod epoll;
   target_os = "openbsd",
   target_os = "netbsd"
 ))]
-pub(crate) mod kqueue;
+pub mod kqueue;
 
 /// `timeout` as the kernel takes it, to the nanosecond. One too long to
 /// say is no timeout.
@@ -18,6 +18,6 @@ fn timespec(timeout: Option<std::time::Duration>) -> Option<libc::timespec> {
   let timeout = timeout?;
   Some(libc::timespec {
     tv_sec: libc::time_t::try_from(timeout.as_secs()).ok()?,
-    tv_nsec: timeout.subsec_nanos() as _,
+    tv_nsec: timeout.subsec_nanos().into(),
   })
 }

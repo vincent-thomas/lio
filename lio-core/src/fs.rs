@@ -401,6 +401,7 @@ impl Iterator for ReadDir {
 
 impl ExactSizeIterator for ReadDir {}
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
   read: bool,
@@ -512,7 +513,16 @@ impl OpenOptions {
 pub mod ops {
   //! Concrete [`OpModel`] state types returned by [`crate::fs`].
 
-  use super::*;
+  use super::{
+    AllocHandle, AllocString, BufResult, CPath, Chain, Cx, DEFAULT_FILE_MODE,
+    DEFAULT_READ_DIR_ENTRIES_CAP, DEFAULT_READ_DIR_SCRATCH_BYTES,
+    DEFAULT_READ_LINK_BYTES, DEFAULT_READ_TO_STRING_BYTES,
+    DEFAULT_REMOVE_DIR_ALL_ENTRIES_CAP, DEFAULT_REMOVE_DIR_ALL_SCRATCH_BYTES,
+    DirEntry, DirHandle, Directory, Error, ErrorKind, File, FileType, Handle,
+    IntoPath, Io, IoBytes, OpModel, OpenFlags, READ_TO_STRING_END_BYTES,
+    REMOVE_DIR_ALL_CONCURRENCY, ReadDir, ReadDirBuf, Result, Slice, SpareTail,
+    Step, Transition, UnlinkKind, Vec, chain, open_dir,
+  };
   use crate::api::ops;
 
   pub struct OpenFile<P = CPath> {
@@ -1068,7 +1078,7 @@ pub mod ops {
     }
 
     fn push_entries(&mut self, buf: ReadDirBuf, alloc: AllocHandle) {
-      for entry in buf.iter() {
+      for entry in &buf {
         let name = CPath::new_in(entry.name, alloc.clone())
           .unwrap_or_else(|_| unreachable!("directory entry contains NUL"));
         self.entries.push(PendingDirEntry { name, file_type: entry.file_type });

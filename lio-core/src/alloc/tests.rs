@@ -149,8 +149,8 @@ fn alloc_handle_static_and_custom_lifecycle() {
   let h_static = STATIC_GLOBAL.handle();
   assert!(AllocHandle::ptr_eq(&h_static, &h_static.clone()));
   assert_eq!(
-    STATIC_GLOBAL.allocator() as *const Global,
-    &STATIC_GLOBAL.alloc as *const Global
+    core::ptr::from_ref::<Global>(STATIC_GLOBAL.allocator()),
+    &raw const STATIC_GLOBAL.alloc
   );
   assert_eq!(format!("{h_static:?}"), "AllocHandle(Static)");
 

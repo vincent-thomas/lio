@@ -110,10 +110,8 @@ impl Copy {
 
   fn next_read(&mut self, alloc: AllocHandle) -> ops::Read<CappedBuf> {
     let len = (self.limit - self.read).min(DEFAULT_BUF_SIZE as u64) as usize;
-    let buf = match self.spare.take() {
-      Some(b) => b,
-      None => Vec::with_capacity_in(len, alloc),
-    };
+    let buf =
+      self.spare.take().unwrap_or_else(|| Vec::with_capacity_in(len, alloc));
     ops::Read::new(self.reader.clone(), CappedBuf::new(buf, len), None)
   }
 

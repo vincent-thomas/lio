@@ -1,3 +1,8 @@
+#![allow(
+  clippy::similar_names,
+  clippy::items_after_statements,
+  clippy::option_if_let_else
+)]
 //! Runs every `lio_wasi::fs` call against a scratch directory and checks
 //! what each one did.
 //!
@@ -218,7 +223,7 @@ fn main() {
 
   // A stream that fails reports why through its status.
   let (bytes, status) = read_from(set, &dir, 0);
-  assert!(bytes.is_empty());
+  assert_eq!(bytes, [] as [u8; 0]);
   assert!(status.is_err(), "reading a directory as a file succeeded");
   say!(out, "failed stream status: {status:?}");
 
@@ -472,10 +477,10 @@ fn main() {
   assert_eq!(
     found,
     [
-      ("one.txt".to_string(), false),
-      ("sub".to_string(), true),
-      ("three.txt".to_string(), false),
-      ("two.txt".to_string(), false),
+      ("one.txt".to_owned(), false),
+      ("sub".to_owned(), true),
+      ("three.txt".to_owned(), false),
+      ("two.txt".to_owned(), false),
     ]
   );
   assert!(reads >= 2, "four entries fit a two-entry buffer in one read");

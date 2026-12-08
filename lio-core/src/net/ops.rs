@@ -106,10 +106,10 @@ crate::op_states! {
       Bind(op: ops::Bind) => {
         crate::try_ready!(cx, *op);
         let h = this.handle.as_ref().unwrap_or_else(|| unreachable!()).clone();
-        if !this.listens {
-          Transition::Done(Ok(h))
-        } else {
+        if this.listens {
           Transition::Next(BindListenerState::Listen(ops::Listen::new(h, 128)))
+        } else {
+          Transition::Done(Ok(h))
         }
       }
       Listen(op: ops::Listen) => {

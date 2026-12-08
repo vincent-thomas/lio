@@ -24,7 +24,7 @@ fn test_readdir_basic() {
   let (sender, receiver) = local_channel();
   api::readdir(
     &dir_res,
-    lio::api::ReadDirBuf::with_capacity_in(4096, 32, lio::alloc::global()),
+    api::ReadDirBuf::with_capacity_in(4096, 32, lio::alloc::global()),
   )
   .with_lio(&mut lio)
   .send_with(sender);
@@ -76,7 +76,7 @@ fn test_readdir_empty_directory() {
   let (sender, receiver) = local_channel();
   api::readdir(
     &dir_res,
-    lio::api::ReadDirBuf::with_capacity_in(4096, 8, lio::alloc::global()),
+    api::ReadDirBuf::with_capacity_in(4096, 8, lio::alloc::global()),
   )
   .with_lio(&mut lio)
   .send_with(sender);
@@ -111,7 +111,7 @@ fn test_readdir_small_entries_capacity_truncates() {
   let (sender, receiver) = local_channel();
   api::readdir(
     &dir_res,
-    lio::api::ReadDirBuf::with_capacity_in(4096, 2, lio::alloc::global()),
+    api::ReadDirBuf::with_capacity_in(4096, 2, lio::alloc::global()),
   )
   .with_lio(&mut lio)
   .send_with(sender);
@@ -154,7 +154,7 @@ fn test_readdir_small_raw_buffer_requires_continuation() {
   let dir_res = open_dir(&dir);
 
   let mut buf =
-    lio::api::ReadDirBuf::with_capacity_in(192, 32, lio::alloc::global());
+    api::ReadDirBuf::with_capacity_in(192, 32, lio::alloc::global());
   let mut names = std::collections::BTreeSet::new();
   let mut rounds = 0usize;
 
@@ -164,7 +164,7 @@ fn test_readdir_small_raw_buffer_requires_continuation() {
     buf = poll_until_local_recv(&mut lio, &receiver)
       .expect("readdir should succeed");
     rounds += 1;
-    for entry in buf.iter() {
+    for entry in &buf {
       names.insert(entry.name.to_vec());
     }
     if buf.result.eof {
@@ -208,8 +208,7 @@ fn test_readdir_continuation_collects_all_entries() {
 
   let dir_res = open_dir(&dir);
 
-  let mut buf =
-    lio::api::ReadDirBuf::with_capacity_in(256, 2, lio::alloc::global());
+  let mut buf = api::ReadDirBuf::with_capacity_in(256, 2, lio::alloc::global());
   let mut names = std::collections::BTreeSet::new();
 
   loop {
@@ -218,7 +217,7 @@ fn test_readdir_continuation_collects_all_entries() {
     buf = poll_until_local_recv(&mut lio, &receiver)
       .expect("readdir should succeed");
 
-    for entry in buf.iter() {
+    for entry in &buf {
       names.insert(entry.name.to_vec());
     }
 
@@ -256,7 +255,7 @@ fn test_readdir_non_directory_fd_fails() {
   let (sender, receiver) = local_channel();
   api::readdir(
     &file_res,
-    lio::api::ReadDirBuf::with_capacity_in(4096, 8, lio::alloc::global()),
+    api::ReadDirBuf::with_capacity_in(4096, 8, lio::alloc::global()),
   )
   .with_lio(&mut lio)
   .send_with(sender);

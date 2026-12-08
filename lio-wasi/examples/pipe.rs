@@ -1,3 +1,8 @@
+#![allow(
+  clippy::similar_names,
+  clippy::items_after_statements,
+  clippy::option_if_let_else
+)]
 //! Exercises a [`lio_wasi::WaitableSet`] against an in-component stream,
 //! where both ends are in the set and every result is known exactly.
 //!
@@ -84,6 +89,7 @@ fn cancel_blocked_read(out: &mut Out) -> Result<(), Error> {
   let read = unsafe { set.read(reader, buf.as_mut_ptr(), buf.len())? };
   assert_eq!(read, Started::Blocked);
   assert_eq!(
+    // SAFETY: `buf` is valid; this second read returns `Err(Error::Busy)`.
     unsafe { set.read(reader, buf.as_mut_ptr(), buf.len()) },
     Err(Error::Busy)
   );
@@ -122,6 +128,7 @@ fn close_writer_ends_reader(out: &mut Out) -> Result<(), Error> {
   assert_eq!(set.close_writer(writer)?, None, "no write was in flight");
   assert_eq!(set.wait(), Some(Event::Read(reader, StreamResult::Dropped(0))));
   assert_eq!(
+    // SAFETY: static slice is valid; closed writer returns `Err(Error::UnknownStream)`.
     unsafe { set.write(writer, b"x".as_ptr(), 1) },
     Err(Error::UnknownStream)
   );

@@ -140,7 +140,9 @@ impl LocalWaker {
 
 impl fmt::Debug for LocalWaker {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("LocalWaker").field("task", &self.task).finish()
+    f.debug_struct("LocalWaker")
+      .field("task", &self.task)
+      .finish_non_exhaustive()
   }
 }
 
@@ -226,6 +228,7 @@ impl<'a> Cx<'a> {
   }
 
   #[inline]
+  #[allow(clippy::unused_self)]
   pub(crate) fn park(self) -> Parked<'a> {
     Parked(PhantomData, PhantomData)
   }
@@ -477,12 +480,12 @@ impl<S: 'static> MultiTicket<S> {
   }
 
   pub(crate) fn poll_next<'a>(&mut self, cx: Cx<'a>) -> MultiStep<'a, S> {
-    assert!(!self.harvested, "MultiTicket polled after terminal completion");
     enum Action<S> {
       Wait,
       More(Cqe),
       Done(Cqe, S),
     }
+    assert!(!self.harvested, "MultiTicket polled after terminal completion");
     let action = {
       let mut d = cx.driver().borrow_mut();
       let mut more_cqe = None;
@@ -615,7 +618,7 @@ pub(crate) mod sealed {
   use super::{Cqe, Cx, Step, Ticket, TimerTicket};
   use core::time::Duration;
 
-  pub(crate) enum TimedStateInner {
+  pub enum TimedStateInner {
     Init {
       cancel_requested: bool,
     },
@@ -710,10 +713,7 @@ pub struct Timed<A> {
   state: TimedDriverState,
 }
 
-impl<A: Atomic> OpModel for Timed<A>
-where
-  A: sealed::Sealed<Out = A::Item>,
-{
+impl<A: Atomic + sealed::Sealed<Out = A::Item>> OpModel for Timed<A> {
   type Item = A::Item;
 
   #[inline]
@@ -722,10 +722,7 @@ where
   }
 }
 
-impl<A: Atomic> sealed::Sealed for Timed<A>
-where
-  A: sealed::Sealed<Out = A::Item>,
-{
+impl<A: Atomic + sealed::Sealed<Out = A::Item>> sealed::Sealed for Timed<A> {
   type Out = A::Item;
 
   fn cancel_inner(&mut self) {
@@ -1366,11 +1363,11 @@ impl<S: 'static, Out> Leaf<S, Out> {
         self.cancel_inner();
         return self.poll(cx);
       }
-      let Some(timer) = cx.sleep(duration) else {
+      let Some(sleep_ticket) = cx.sleep(duration) else {
         return Step::Pending(cx.park());
       };
       timed.0 = TimedStateInner::Wheel {
-        timer: Some(timer),
+        timer: Some(sleep_ticket),
         expired: false,
         explicit_cancel: false,
       };

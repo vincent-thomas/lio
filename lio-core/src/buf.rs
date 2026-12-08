@@ -117,7 +117,9 @@ impl<'a> BufSliceMut<'a> {
 }
 
 mod scratch {
-  use super::*;
+  use super::{
+    AllocHandle, BufSlice, BufSliceMut, MaybeUninit, NonNull, PhantomData, Vec,
+  };
 
   #[repr(C)]
   #[derive(Copy, Clone, Debug)]
@@ -464,19 +466,19 @@ unsafe impl<A: Allocator> IoBytes for Vec<u8, A> {
 unsafe impl<A: Allocator> IoBytesMut for Vec<u8, A> {
   #[inline]
   fn capacity(&self) -> usize {
-    Vec::capacity(self)
+    Self::capacity(self)
   }
 
   #[inline]
   fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-    let cap = Vec::capacity(self);
+    let cap = Self::capacity(self);
     // SAFETY: `Vec` owns `cap` writable bytes at `as_mut_ptr()`.
     unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr().cast(), cap) }
   }
 
   #[inline]
   unsafe fn set_init(&mut self, len: usize) {
-    assert!(len <= Vec::capacity(self), "set_init exceeds Vec capacity");
+    assert!(len <= Self::capacity(self), "set_init exceeds Vec capacity");
     // SAFETY: caller guarantees `len` bytes were initialized, and `len <= cap`.
     unsafe { self.set_len(len) };
   }

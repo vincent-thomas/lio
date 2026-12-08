@@ -4,8 +4,8 @@
 //! registered buffer groups, and a monotonic timer wheel. Progress happens
 //! only inside [`Lio::try_run`], [`Lio::run`], or [`Lio::run_timeout`].
 
-pub(crate) mod ops;
-pub(crate) mod tasks;
+pub mod ops;
+pub mod tasks;
 
 use alloc_crate::boxed::Box;
 use alloc_crate::vec::Vec;
@@ -103,7 +103,7 @@ impl DeferredReturns {
   }
 }
 
-pub(crate) struct SharedDeferred {
+pub struct SharedDeferred {
   pub(crate) dirty: Cell<bool>,
   active_polls: Cell<u32>,
   queues: RefCell<DeferredReturns>,
@@ -137,7 +137,7 @@ impl SharedDeferred {
   }
 }
 
-pub(crate) struct PollScope(AllocRc<SharedDeferred>);
+pub struct PollScope(AllocRc<SharedDeferred>);
 
 impl PollScope {
   #[inline]
@@ -203,7 +203,7 @@ unsafe fn deferred_replenish_buf(
   shared.queues.borrow_mut().buf_returns.push((group, buf_id, buf_ptr, len));
 }
 
-pub(crate) struct DriverInner {
+pub struct DriverInner {
   pub(crate) backend: core::mem::ManuallyDrop<Box<dyn IoBackend, AllocHandle>>,
   pub(crate) caps: Caps,
   pub(crate) raw_close: RawCloseFn,
@@ -746,8 +746,8 @@ impl DriverInner {
     // SAFETY: `key` exclusively owns `block`.
     let s_ptr = unsafe { slot.state.store(state, block, &alloc) }.cast::<u8>();
     // SAFETY: `s_ptr` points to the pinned `S` just stored in `slot.state`.
-    let built = unsafe { build(s_ptr, lease_id, &alloc) };
-    match built {
+    let op_result = unsafe { build(s_ptr, lease_id, &alloc) };
+    match op_result {
       Ok(sys_op) => {
         slot.parent_task = parent_task;
         slot.kind = OpKind::Multi {
@@ -834,7 +834,7 @@ impl Drop for DriverInner {
           unreachable!("zero-capacity OpPool never allocates")
         });
       let stuck_ops = core::mem::replace(&mut self.ops, replacement);
-      core::mem::forget(stuck_ops);
+      let _ = core::mem::ManuallyDrop::new(stuck_ops);
     } else {
       // SAFETY: all in-flight operations retired; drop backend before freeing
       // pinned state memory.
@@ -844,7 +844,7 @@ impl Drop for DriverInner {
 }
 
 #[derive(Clone)]
-pub(crate) struct WeakDriver(AllocWeak<RefCell<DriverInner>>);
+pub struct WeakDriver(AllocWeak<RefCell<DriverInner>>);
 
 impl WeakDriver {
   #[inline]
@@ -1251,9 +1251,7 @@ impl Lio {
   }
 }
 
-pub(crate) fn drain_pending_wakers(
-  rc: &AllocRc<RefCell<DriverInner>>,
-) -> usize {
+pub fn drain_pending_wakers(rc: &AllocRc<RefCell<DriverInner>>) -> usize {
   let mut count = 0usize;
   loop {
     let next = match rc.try_borrow_mut() {
@@ -1269,7 +1267,7 @@ pub(crate) fn drain_pending_wakers(
   count
 }
 
-pub(crate) fn retire_finished_managed_slot(
+pub fn retire_finished_managed_slot(
   driver: &AllocRc<RefCell<DriverInner>>,
   key: SlabKey,
 ) -> bool {
@@ -1290,7 +1288,7 @@ pub(crate) fn retire_finished_managed_slot(
   cancelled
 }
 
-pub(crate) struct ManagedPollGuard<'a> {
+pub struct ManagedPollGuard<'a> {
   driver: &'a AllocRc<RefCell<DriverInner>>,
   key: SlabKey,
   armed: bool,
@@ -1337,7 +1335,7 @@ impl Drop for ManagedPollGuard<'_> {
   }
 }
 
-pub(crate) fn resolve_recv_buf(
+pub fn resolve_recv_buf(
   driver: &AllocRc<RefCell<DriverInner>>,
   group: u16,
   cqe: Cqe,

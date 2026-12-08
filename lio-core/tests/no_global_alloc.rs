@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_statements)]
+
 use core::alloc::{AllocError, Allocator, GlobalAlloc, Layout};
 use core::cell::{Cell, UnsafeCell};
 use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -97,7 +99,7 @@ unsafe impl<const N: usize> Allocator for Arena<N> {
 static STATIC_ARENA: StaticAlloc<Arena<{ 1024 * 1024 }>> =
   StaticAlloc::new(Arena::new());
 
-unsafe fn noop_close(_raw: RawHandle) {}
+const unsafe fn noop_close(_raw: RawHandle) {}
 
 fn recv_bounded<T>(lio: &Lio, rx: &lio_core::LocalReceiver<T>) -> T {
   for _ in 0..16 {

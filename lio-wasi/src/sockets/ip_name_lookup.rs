@@ -20,18 +20,18 @@ wasm_imports!("wasi:sockets/ip-name-lookup@0.3.2" {
 impl LiftError for ErrorCode {
   fn plain(case: u8) -> Option<Self> {
     Some(match case {
-      0 => ErrorCode::AccessDenied,
-      1 => ErrorCode::InvalidArgument,
-      2 => ErrorCode::NameUnresolvable,
-      3 => ErrorCode::TemporaryResolverFailure,
-      4 => ErrorCode::PermanentResolverFailure,
+      0 => Self::AccessDenied,
+      1 => Self::InvalidArgument,
+      2 => Self::NameUnresolvable,
+      3 => Self::TemporaryResolverFailure,
+      4 => Self::PermanentResolverFailure,
       5 => return None,
       other => unreachable!("unknown error-code case {other}"),
     })
   }
 
   fn other(message: Option<String>) -> Self {
-    ErrorCode::Other(message)
+    Self::Other(message)
   }
 }
 
@@ -66,7 +66,7 @@ impl LiftOk for Vec<IpAddress> {
     // A list is its pointer then its length.
     let (ptr, len) = (words.a as *mut u8, words.b);
     if len == 0 {
-      return Vec::new();
+      return Self::new();
     }
     let addresses = (0..len)
       .map(|index| {
@@ -98,7 +98,7 @@ pub struct ResolveAddresses<'a> {
 }
 
 impl<'a> ResolveAddresses<'a> {
-  pub fn new(name: &'a str) -> Self {
+  pub const fn new(name: &'a str) -> Self {
     Self { name, reply: Slot::new() }
   }
 }

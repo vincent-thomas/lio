@@ -11,6 +11,7 @@ use crate::pollingv2::interest::Interest;
 /// Helper to create a kevent struct that works across BSD variants.
 /// FreeBSD has an extra `ext` field that macOS/iOS don't have.
 #[inline]
+#[allow(clippy::similar_names)]
 fn make_kevent(
   ident: libc::uintptr_t,
   filter: i16,
@@ -53,7 +54,7 @@ struct Armed {
 ///
 /// This type is intentionally `!Send` to ensure it's only used from a single thread.
 /// Interior mutability is provided via `RefCell` for tracking registered fds.
-pub(crate) struct OsPoller {
+pub struct OsPoller {
   kq_fd: OwnedFd,
   /// The registered descriptors, to match epoll's strict add semantics,
   /// each with the filters it is watched with.
@@ -120,7 +121,7 @@ impl OsPoller {
 
     let result = syscall!(kevent(
       self.kq_fd.as_raw_fd(),
-      &kev as *const libc::kevent,
+      &raw const kev,
       1,
       std::ptr::null_mut(),
       0,
@@ -352,7 +353,7 @@ impl ReadinessPoll for OsPoller {
     let timeout_storage = super::timespec(timeout);
     let timeout_ptr = timeout_storage
       .as_ref()
-      .map_or(std::ptr::null(), |ts| ts as *const libc::timespec);
+      .map_or(std::ptr::null(), std::ptr::from_ref::<libc::timespec>);
 
     // What the kernel refused earlier is reported first, and then there is
     // something to report without waiting.
