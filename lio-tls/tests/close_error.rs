@@ -84,3 +84,74 @@ fn recv_reports_eof_when_peer_closes_without_application_data() -> io::Result<()
   assert_eq!(buf.len(), 64);
   common::join_io(server)
 }
+
+#[test]
+fn shutdown_sends_close_notify_to_peer() -> io::Result<()> {
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
+  let _guard = install_global(lio.clone());
+  let (server_cfg, client_cfg) = common::configs();
+
+  let listener = TcpListener::bind("127.0.0.1:0")?;
+  let addr = listener.local_addr()?;
+  let server = thread::spawn(move || {
+    let (tcp, _) = listener.accept()?;
+    let conn =
+      rustls::ServerConnection::new(server_cfg).map_err(io::Error::other)?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let mut buf = [0u8; 16];
+    let n = tls.read(&mut buf)?;
+    assert_eq!(n, 0);
+    Ok(())
+  });
+
+  common::block_on(&lio, async {
+    let tcp = TcpStream::connect(addr)
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)?;
+    let mut tls = TlsConnector::new(client_cfg)
+      .connect("localhost", tcp)
+      .on_global()
+      .await?;
+    assert!(!tls.connection_mut().is_handshaking());
+    let _tls = tls.shutdown().on_global().await?;
+    io::Result::Ok(())
+  })?;
+
+  common::join_io(server)
+}
+
+#[test]
+fn handshake_error_flushes_tls_alert_to_peer() -> io::Result<()> {
+  let lio = Lio::new(64).map_err(ErrorStdExt::into_io_error)?;
+  let _guard = install_global(lio.clone());
+  let (server_cfg, client_cfg) = common::configs();
+
+  let listener = TcpListener::bind("127.0.0.1:0")?;
+  let addr = listener.local_addr()?;
+  let server = thread::spawn(move || {
+    let (tcp, _) = listener.accept()?;
+    let conn =
+      rustls::ServerConnection::new(server_cfg).map_err(io::Error::other)?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let mut buf = [0u8; 16];
+    let err = tls.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    Ok(())
+  });
+
+  let Err(_err) = common::block_on(&lio, async {
+    let tcp = TcpStream::connect(addr)
+      .on_global()
+      .await
+      .map_err(ErrorStdExt::into_io_error)?;
+    TlsConnector::new(client_cfg)
+      .connect("wrong.example", tcp)
+      .on_global()
+      .await
+  }) else {
+    panic!("TLS connection unexpectedly succeeded");
+  };
+
+  common::join_io(server)
+}

@@ -83,7 +83,7 @@ use rustls::{
 
 pub mod ops;
 
-use ops::{ConnectHandshake, Handshake, Recv, Send};
+use ops::{ConnectHandshake, Handshake, Recv, Send, Shutdown};
 
 const RECV_SIZE: usize = 16 * 1024;
 
@@ -197,6 +197,10 @@ impl<C, T> TlsStream<C, T> {
   pub const fn connection(&self) -> &C {
     &self.conn
   }
+
+  pub const fn connection_mut(&mut self) -> &mut C {
+    &mut self.conn
+  }
 }
 
 impl<C> TlsStream<C, TcpStream> {
@@ -227,6 +231,10 @@ where
   /// `close_notify` (or that `buf` is empty).
   pub fn recv<B: AsMut<[u8]>>(self, buf: B) -> Io<Recv<C, B, T>> {
     Io::new(Recv::new(self, buf))
+  }
+
+  pub fn shutdown(self) -> Io<Shutdown<C, T>> {
+    Io::new(Shutdown::new(self))
   }
 }
 
@@ -269,6 +277,7 @@ struct Session<C, T = TcpStream> {
   stream: TlsStream<C, T>,
   sending: Option<Io<lio::api::ops::Send<Vec<u8>>>>,
   receiving: Option<Io<lio::api::ops::Recv<Vec<u8>>>>,
+  pending_err: Option<io::Error>,
 }
 
 impl<C, D, T> Session<C, T>
@@ -278,12 +287,12 @@ where
   T: AsHandle + 'static,
 {
   const fn new(stream: TlsStream<C, T>) -> Self {
-    Self { stream, sending: None, receiving: None }
+    Self { stream, sending: None, receiving: None, pending_err: None }
   }
 
   fn with_pending_send(stream: TlsStream<C, T>, chunk: Vec<u8>) -> Self {
     let sending = Some(lio::api::send(&stream.transport, chunk, None));
-    Self { stream, sending, receiving: None }
+    Self { stream, sending, receiving: None, pending_err: None }
   }
 
   fn into_stream(self) -> TlsStream<C, T> {
@@ -328,6 +337,17 @@ where
     }
   }
 
+  fn poll_pending_err<'a>(
+    &mut self,
+    mut cx: Cx<'a>,
+  ) -> Step<'a, io::Result<()>> {
+    let _ = ready!(cx, SessionFlush(self));
+    let Some(err) = self.pending_err.take() else {
+      unreachable!("poll_pending_err called without pending_err");
+    };
+    Step::Done(Err(err), cx)
+  }
+
   fn poll_fill<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, io::Result<()>> {
     let receiving = self.receiving.get_or_insert_with(|| {
       let mut buf = std::mem::take(&mut self.stream.recv_buf);
@@ -339,10 +359,20 @@ where
     self.receiving = None;
     let processed = process_tls_bytes(&mut self.stream.conn, result, &buf);
     self.stream.recv_buf = buf;
-    Step::Done(processed, cx)
+    if let Err(err) = processed {
+      if self.stream.conn.wants_write() {
+        self.pending_err = Some(err);
+        return self.poll_pending_err(cx);
+      }
+      return Step::Done(Err(err), cx);
+    }
+    Step::Done(Ok(()), cx)
   }
 
   fn poll_handshake<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, io::Result<()>> {
+    if self.pending_err.is_some() {
+      return self.poll_pending_err(cx);
+    }
     loop {
       tri!(cx, ready!(cx, SessionFlush(self)));
       if !self.stream.conn.is_handshaking() {
@@ -398,6 +428,12 @@ where
     if buf.is_empty() {
       return Step::Done(Ok(0), cx);
     }
+    if self.pending_err.is_some() {
+      return match self.poll_pending_err(cx) {
+        Step::Pending(p) => Step::Pending(p),
+        Step::Done(res, next_cx) => Step::Done(res.map(|()| 0), next_cx),
+      };
+    }
     loop {
       if self.receiving.is_none() {
         match self.stream.conn.reader().read(buf) {
@@ -450,7 +486,7 @@ mod tests {
   use std::sync::Arc;
 
   fn init_crypto() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = rustls::crypto::ring::default_provider().install_default();
   }
 
   fn generate_test_certs()

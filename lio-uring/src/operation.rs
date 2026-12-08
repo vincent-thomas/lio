@@ -40,6 +40,15 @@ pub type RawFd = core::ffi::c_int;
 
 use crate::{Entry, SqeFlags, bindings};
 
+#[inline]
+fn encode_file_index(slot: u32) -> u32 {
+  if slot == bindings::IORING_FILE_INDEX_ALLOC {
+    bindings::IORING_FILE_INDEX_ALLOC
+  } else {
+    slot + 1
+  }
+}
+
 macro_rules! opcode {
     (@type $name:ty ) => {
         $name
@@ -508,7 +517,6 @@ opcode! {
     }
 }
 
-// TODO
 opcode! {
     /// Receive multiple messages on a socket, equivalent to `recvmsg(2)`.
     ///
@@ -703,49 +711,17 @@ opcode! {
         sqe.__bindgen_anon_1.addr2 = addrlen as _;
         sqe.__bindgen_anon_3.accept_flags = flags as _;
         if let Some(slot) = file_index {
-            sqe.__bindgen_anon_5.file_index = slot + 1;
+            sqe.__bindgen_anon_5.file_index = encode_file_index(slot);
         }
         Entry(sqe)
     }
 }
-
-// opcode! {
-//     /// Set a socket option.
-//     pub struct SetSockOpt {
-//         fd: { RawFd },
-//         level: { u32 },
-//         optname: { u32 },
-//         optval: { *const libc::c_void },
-//         optlen: { u32 },
-//         ;;
-//         flags: u32 = 0
-//     }
-//
-//     pub const CODE = bindings::io_uring_op_IORING_OP_URING_CMD;
-//
-//     pub fn build(self) -> Entry {
-//         let SetSockOpt { fd, level, optname, optval, optlen, flags } = self;
-//         let mut sqe = sqe_zeroed();
-//         sqe.opcode = Self::CODE;
-//         sqe.fd = fd;
-//         sqe.__bindgen_anon_1.__bindgen_anon_1.cmd_op = bindings::SOCKET_URING_OP_SETSOCKOPT;
-//
-//         sqe.__bindgen_anon_2.__bindgen_anon_1.level = level;
-//         sqe.__bindgen_anon_2.__bindgen_anon_1.optname = optname;
-//         sqe.__bindgen_anon_3.uring_cmd_flags = flags;
-//         sqe.__bindgen_anon_5.optlen = optlen;
-//         unsafe { *sqe.__bindgen_anon_6.optval.as_mut() = optval as u64 };
-//         Entry(sqe)
-//     }
-// }
 
 opcode! {
     /// Attempt to cancel an already issued request.
     pub struct AsyncCancel {
         user_data: { u64 }
         ;;
-
-        // TODO flags
     }
 
     pub const CODE = bindings::io_uring_op_IORING_OP_ASYNC_CANCEL;
@@ -859,7 +835,7 @@ opcode! {
         sqe.len = mode;
         sqe.__bindgen_anon_3.open_flags = flags as _;
         if let Some(slot) = file_index {
-            sqe.__bindgen_anon_5.file_index = slot + 1;
+            sqe.__bindgen_anon_5.file_index = encode_file_index(slot);
         }
         Entry(sqe)
     }
@@ -884,7 +860,7 @@ opcode! {
         sqe.opcode = Self::CODE;
         if let Some(slot) = file_index {
             sqe.fd = 0;
-            sqe.__bindgen_anon_5.file_index = slot + 1;
+            sqe.__bindgen_anon_5.file_index = encode_file_index(slot);
         } else {
             sqe.fd = fd;
         }
@@ -1194,34 +1170,6 @@ opcode! {
     }
 }
 
-// opcode! {
-//     /// Open a file, equivalent to `openat2(2)`.
-//     pub struct OpenAt2 {
-//         dirfd: { RawFd },
-//         pathname: { *const libc::c_char },
-//         how: { *const libc::open_how }
-//         ;;
-//         file_index: Option<types::DestinationSlot> = None,
-//     }
-//
-//     pub const CODE = bindings::io_uring_op_IORING_OP_OPENAT2;
-//
-//     pub fn build(self) -> Entry {
-//         let OpenAt2 { dirfd, pathname, how, file_index } = self;
-//
-//         let mut sqe = sqe_zeroed();
-//         sqe.opcode = Self::CODE;
-//         sqe.fd = dirfd;
-//         sqe.__bindgen_anon_2.addr = pathname as _;
-//         sqe.len = mem::size_of::<bindings::open_how>() as _;
-//         sqe.__bindgen_anon_1.off = how as _;
-//         if let Some(dest) = file_index {
-//             sqe.__bindgen_anon_5.file_index = dest.kernel_index_arg();
-//         }
-//         Entry(sqe)
-//     }
-// }
-//
 opcode! {
     /// Modify an epoll file descriptor, equivalent to `epoll_ctl(2)`.
     pub struct EpollCtl {
@@ -1631,61 +1579,7 @@ opcode! {
 
 // === 5.18 ===
 
-// opcode! {
-//     /// Send a message (with data) to a target ring.
-//     pub struct MsgRingData {
-//         ring_fd: { RawFd },
-//         result: { i32 },
-//         user_data: { u64 },
-//         user_flags: { Option<u32> },
-//         ;;
-//         opcode_flags: u32 = 0
-//     }
-//
-//     pub const CODE = bindings::io_uring_op_IORING_OP_MSG_RING;
-//
-//     pub fn build(self) -> Entry {
-//         let MsgRingData { ring_fd, result, user_data, user_flags, opcode_flags } = self;
-//
-//         let mut sqe = sqe_zeroed();
-//         sqe.opcode = Self::CODE;
-//         sqe.__bindgen_anon_2.addr = bindings::io_uring_op_IORING_MSG_DATA.into();
-//         sqe.fd = ring_fd;
-//         sqe.len = result as u32;
-//         sqe.__bindgen_anon_1.off = user_data;
-//         sqe.__bindgen_anon_3.msg_ring_flags = opcode_flags;
-//         if let Some(flags) = user_flags {
-//             sqe.__bindgen_anon_5.file_index = flags;
-//             unsafe {sqe.__bindgen_anon_3.msg_ring_flags |= bindings::IORING_MSG_RING_FLAGS_PASS};
-//         }
-//         Entry(sqe)
-//     }
-// }
-
 // === 5.19 ===
-
-// opcode! {
-//     /// Attempt to cancel an already issued request, receiving a cancellation
-//     /// builder, which allows for the new cancel criterias introduced since
-//     /// 5.19.
-//     pub struct AsyncCancel2 {
-//         builder: { types::CancelBuilder }
-//         ;;
-//     }
-//
-//     pub const CODE = bindings::io_uring_op_IORING_OP_ASYNC_CANCEL;
-//
-//     pub fn build(self) -> Entry {
-//         let AsyncCancel2 { builder } = self;
-//
-//         let mut sqe = sqe_zeroed();
-//         sqe.opcode = Self::CODE;
-//         sqe.fd = builder.to_fd();
-//         sqe.__bindgen_anon_2.addr = builder.user_data.unwrap_or(0);
-//         sqe.__bindgen_anon_3.cancel_flags = builder.flags.bits();
-//         Entry(sqe)
-//     }
-// }
 
 opcode! {
     /// A file/device-specific 16-byte command, akin (but not equivalent) to `ioctl(2)`.
@@ -1721,42 +1615,6 @@ opcode! {
     }
 }
 
-// opcode! {
-//     /// A file/device-specific 80-byte command, akin (but not equivalent) to `ioctl(2)`.
-//     pub struct UringCmd80 {
-//         fd: { RawFd },
-//         cmd_op: { u32 },
-//         ;;
-//         /// The `buf_index` is an index into an array of fixed buffers,
-//         /// and is only valid if fixed buffers were registered.
-//         buf_index: Option<u16> = None,
-//         /// Arbitrary command data.
-//         cmd: [u8; 80] = [0u8; 80]
-//     }
-//
-//     pub const CODE = bindings::io_uring_op_IORING_OP_URING_CMD;
-//
-//     pub fn build(self) -> Entry128 {
-//         let UringCmd80 { fd, cmd_op, cmd, buf_index } = self;
-//
-//         let cmd1 = cmd[..16].try_into().unwrap();
-//         let cmd2 = cmd[16..].try_into().unwrap();
-//
-//         let mut sqe = sqe_zeroed();
-//         sqe.opcode = Self::CODE;
-//         sqe.fd = fd;
-//         sqe.__bindgen_anon_1.__bindgen_anon_1.cmd_op = cmd_op;
-//         unsafe { *sqe.__bindgen_anon_6.cmd.as_mut().as_mut_ptr().cast::<[u8; 16]>() = cmd1 };
-//         if let Some(buf_index) = buf_index {
-//             sqe.__bindgen_anon_4.buf_index = buf_index;
-//             unsafe {
-//                 sqe.__bindgen_anon_3.uring_cmd_flags |= bindings::IORING_URING_CMD_FIXED;
-//             }
-//         }
-//         Entry128(Entry(sqe), cmd2)
-//     }
-// }
-
 opcode! {
     /// Create an endpoint for communication, equivalent to `socket(2)`.
     ///
@@ -1782,7 +1640,7 @@ opcode! {
         sqe.len = protocol as _;
         sqe.__bindgen_anon_3.rw_flags = flags as _;
         if let Some(slot) = file_index {
-            sqe.__bindgen_anon_5.file_index = slot + 1;
+            sqe.__bindgen_anon_5.file_index = encode_file_index(slot);
         }
         Entry(sqe)
     }
@@ -1821,34 +1679,6 @@ opcode! {
 }
 
 // === 6.0 ===
-
-// opcode! {
-//     /// Send a message (with fixed FD) to a target ring.
-//     pub struct MsgRingSendFd {
-//         ring_fd: { RawFd },
-//         fixed_slot_src: { types::Fixed },
-//         dest_slot_index: { types::DestinationSlot },
-//         user_data: { u64 },
-//         ;;
-//         opcode_flags: u32 = 0
-//     }
-//
-//     pub const CODE = bindings::io_uring_op_IORING_OP_MSG_RING;
-//
-//     pub fn build(self) -> Entry {
-//         let MsgRingSendFd { ring_fd, fixed_slot_src, dest_slot_index, user_data, opcode_flags } = self;
-//
-//         let mut sqe = sqe_zeroed();
-//         sqe.opcode = Self::CODE;
-//         sqe.__bindgen_anon_2.addr = bindings::io_uring_op_IORING_MSG_SEND_FD.into();
-//         sqe.fd = ring_fd;
-//         sqe.__bindgen_anon_1.off = user_data;
-//         unsafe { sqe.__bindgen_anon_6.__bindgen_anon_1.as_mut().addr3 = fixed_slot_src.0 as u64 };
-//         sqe.__bindgen_anon_5.file_index = dest_slot_index.kernel_index_arg();
-//         sqe.__bindgen_anon_3.msg_ring_flags = opcode_flags;
-//         Entry(sqe)
-//     }
-// }
 
 // === 6.0 ===
 
@@ -2035,34 +1865,6 @@ opcode! {
     }
 }
 
-// opcode! {
-//     /// Wait on multiple futexes.
-//     ///
-//     /// Wait on multiple futexes at the same time. Futexes are given by `futexv` and `nr_futex` is
-//     /// the number of futexes in that array. Unlike `FutexWait`, the desired bitset mask and values
-//     /// are passed in `futexv`. `flags` are currently unused and hence `0` must be passed.
-//     #[derive(Debug)]
-//     pub struct FutexWaitV {
-//         futexv: { *const types::FutexWaitV },
-//         nr_futex: { u32 },
-//         ;;
-//         flags: u32 = 0
-//     }
-//
-//     pub const CODE = bindings::io_uring_op_IORING_OP_FUTEX_WAITV;
-//
-//     pub fn build(self) -> Entry {
-//         let FutexWaitV { futexv, nr_futex, flags } = self;
-//
-//         let mut sqe = sqe_zeroed();
-//         sqe.opcode = Self::CODE;
-//         sqe.__bindgen_anon_2.addr = futexv as usize as _;
-//         sqe.len = nr_futex;
-//         sqe.__bindgen_anon_3.futex_flags = flags;
-//         Entry(sqe)
-//     }
-// }
-
 opcode! {
     /// Issue the equivalent of a `waitid(2)` system call.
     ///
@@ -2092,32 +1894,6 @@ opcode! {
 }
 
 // === 6.8 ===
-
-// opcode! {
-//     /// Install a fixed file descriptor
-//     ///
-//     /// Turns a direct descriptor into a regular file descriptor that can be later used by regular
-//     /// system calls that take a normal raw file descriptor
-//     #[derive(Debug)]
-//     pub struct FixedFdInstall {
-//         fd: { types::Fixed },
-//         file_flags: { u32 },
-//         ;;
-//     }
-//
-//     pub const CODE = bindings::io_uring_op_IORING_OP_FIXED_FD_INSTALL;
-//
-//     pub fn build(self) -> Entry {
-//         let FixedFdInstall { fd, file_flags } = self;
-//
-//         let mut sqe = sqe_zeroed();
-//         sqe.opcode = Self::CODE;
-//         sqe.fd = fd.0 as _;
-//         sqe.flags = SqeFlags::FIXED_FILE.bits();
-//         sqe.__bindgen_anon_3.install_fd_flags = file_flags;
-//         Entry(sqe)
-//     }
-// }
 
 // === 6.9 ===
 
@@ -2430,464 +2206,6 @@ opcode! {
         Entry(sqe)
     }
 }
-
-// // Operations defined using the macro
-// define_operation!(Nop => io_uring_prep_nop());
-//
-// define_operation!(Read {
-//   fd: RawFd,
-//   ptr: *mut libc::c_void,
-//   len: u32,
-//   offset: u64,
-// } => io_uring_prep_read(fd, ptr, len, offset));
-
-// define_operation!(Write {
-//   fd: RawFd,
-//   ptr: *mut libc::c_void,
-//   len: u32,
-//   offset: u64,
-// }, |self, sqe| {bindings::io_uring_prep_write(&raw mut sqe, self.fd, self.ptr, self.len, self.offset)});
-
-// define_operation!(Fsync {
-//   fd: RawFd,
-//   flags: u32,
-// } => io_uring_prep_fsync(fd, flags));
-//
-// define_operation!(ReadFixed {
-//   fd: RawFd,
-//   buf: *mut libc::c_void,
-//   nbytes: u32,
-//   offset: u64,
-//   buf_index: i32,
-// } => io_uring_prep_read_fixed(fd, buf, nbytes, offset, buf_index));
-//
-// define_operation!(WriteFixed {
-//   fd: RawFd,
-//   buf: *const libc::c_void,
-//   nbytes: u32,
-//   offset: u64,
-//   buf_index: i32,
-// } => io_uring_prep_write_fixed(fd, buf, nbytes, offset, buf_index));
-//
-// define_operation!(Accept {
-//   fd: RawFd,
-//   addr: *mut bindings::sockaddr,
-//   addrlen: *mut libc::socklen_t,
-//   flags: i32,
-// } => io_uring_prep_accept(fd, addr, addrlen, flags));
-//
-// define_operation!(Connect {
-//   fd: RawFd,
-//   addr: *const bindings::sockaddr,
-//   addrlen: libc::socklen_t,
-// } => io_uring_prep_connect(fd, addr, addrlen));
-//
-// define_operation!(Recv {
-//   sockfd: i32,
-//   buf: *mut libc::c_void,
-//   len: usize,
-//   flags: i32,
-// } => io_uring_prep_recv(sockfd, buf, len, flags));
-//
-// define_operation!(Send {
-//   sockfd: i32,
-//   buf: *const libc::c_void,
-//   len: usize,
-//   flags: i32,
-// } => io_uring_prep_send(sockfd, buf, len, flags));
-//
-// define_operation!(Close {
-//   fd: RawFd,
-// } => io_uring_prep_close(fd));
-//
-// define_operation!(Openat {
-//   dfd: RawFd,
-//   path: *const libc::c_char,
-//   flags: i32,
-//   mode: libc::mode_t,
-// } => io_uring_prep_openat(dfd, path, flags, mode));
-//
-// define_operation!(PollAdd {
-//   fd: RawFd,
-//   poll_mask: u32,
-// } => io_uring_prep_poll_add(fd, poll_mask));
-//
-// define_operation!(PollRemove {
-//   user_data: u64,
-// } => io_uring_prep_poll_remove(user_data));
-//
-// define_operation!(Timeout {
-//   ts: *mut bindings::__kernel_timespec,
-//   count: u32,
-//   flags: u32,
-// } => io_uring_prep_timeout(ts, count, flags));
-//
-// define_operation!(TimeoutRemove {
-//   user_data: u64,
-//   flags: u32,
-// } => io_uring_prep_timeout_remove(user_data, flags));
-//
-// // Cancel requires casting u64 to pointer
-// pub struct Cancel {
-//   pub user_data: u64,
-//   pub flags: i32,
-// }
-//
-// impl UringOperation for Cancel {
-//   fn to_entry(&self) -> crate::submission::Entry {
-//     let mut sqe = unsafe { core::mem::zeroed() };
-//     unsafe {
-//       bindings::io_uring_prep_cancel(
-//         &mut sqe,
-//         self.user_data as *mut libc::c_void,
-//         self.flags,
-//       )
-//     };
-//     crate::submission::Entry::from_sqe(sqe)
-//   }
-// }
-//
-// define_operation!(Readv {
-//   fd: RawFd,
-//   iovecs: *const bindings::iovec,
-//   nr_vecs: u32,
-//   offset: u64,
-// } => io_uring_prep_readv(fd, iovecs, nr_vecs, offset));
-//
-// define_operation!(Writev {
-//   fd: RawFd,
-//   iovecs: *const bindings::iovec,
-//   nr_vecs: u32,
-//   offset: u64,
-// } => io_uring_prep_writev(fd, iovecs, nr_vecs, offset));
-//
-// define_operation!(Recvmsg {
-//   fd: RawFd,
-//   msg: *mut bindings::msghdr,
-//   flags: u32,
-// } => io_uring_prep_recvmsg(fd, msg, flags));
-//
-// define_operation!(Sendmsg {
-//   fd: RawFd,
-//   msg: *const bindings::msghdr,
-//   flags: u32,
-// } => io_uring_prep_sendmsg(fd, msg, flags));
-//
-// define_operation!(Fallocate {
-//   fd: RawFd,
-//   mode: i32,
-//   offset: u64,
-//   len: u64,
-// } => io_uring_prep_fallocate(fd, mode, offset, len));
-//
-// define_operation!(Fadvise {
-//   fd: RawFd,
-//   offset: u64,
-//   len: u32,
-//   advice: i32,
-// } => io_uring_prep_fadvise(fd, offset, len, advice));
-//
-// define_operation!(Madvise {
-//   addr: *mut libc::c_void,
-//   length: u32,
-//   advice: i32,
-// } => io_uring_prep_madvise(addr, length, advice));
-//
-// define_operation!(Splice {
-//   fd_in: RawFd,
-//   off_in: i64,
-//   fd_out: RawFd,
-//   off_out: i64,
-//   nbytes: u32,
-//   splice_flags: u32,
-// } => io_uring_prep_splice(fd_in, off_in, fd_out, off_out, nbytes, splice_flags));
-//
-// define_operation!(Tee {
-//   fd_in: RawFd,
-//   fd_out: RawFd,
-//   nbytes: u32,
-//   splice_flags: u32,
-// } => io_uring_prep_tee(fd_in, fd_out, nbytes, splice_flags));
-//
-// define_operation!(Shutdown {
-//   fd: RawFd,
-//   how: i32,
-// } => io_uring_prep_shutdown(fd, how));
-//
-// define_operation!(Renameat {
-//   olddfd: RawFd,
-//   oldpath: *const libc::c_char,
-//   newdfd: RawFd,
-//   newpath: *const libc::c_char,
-//   flags: u32,
-// } => io_uring_prep_renameat(olddfd, oldpath, newdfd, newpath, flags));
-//
-// define_operation!(Unlinkat {
-//   dfd: RawFd,
-//   path: *const libc::c_char,
-//   flags: i32,
-// } => io_uring_prep_unlinkat(dfd, path, flags));
-//
-// define_operation!(Mkdirat {
-//   dfd: RawFd,
-//   path: *const libc::c_char,
-//   mode: libc::mode_t,
-// } => io_uring_prep_mkdirat(dfd, path, mode));
-//
-// define_operation!(Symlinkat {
-//   target: *const libc::c_char,
-//   newdirfd: RawFd,
-//   linkpath: *const libc::c_char,
-// } => io_uring_prep_symlinkat(target, newdirfd, linkpath));
-//
-// define_operation!(Linkat {
-//   olddfd: RawFd,
-//   oldpath: *const libc::c_char,
-//   newdfd: RawFd,
-//   newpath: *const libc::c_char,
-//   flags: i32,
-// } => io_uring_prep_linkat(olddfd, oldpath, newdfd, newpath, flags));
-//
-// define_operation!(Statx {
-//   dfd: RawFd,
-//   path: *const libc::c_char,
-//   flags: i32,
-//   mask: u32,
-//   statxbuf: *mut bindings::statx,
-// } => io_uring_prep_statx(dfd, path, flags, mask, statxbuf));
-//
-// define_operation!(Fgetxattr {
-//   fd: RawFd,
-//   name: *const libc::c_char,
-//   value: *mut libc::c_char,
-//   len: u32,
-// } => io_uring_prep_fgetxattr(fd, name, value, len));
-//
-// define_operation!(Fsetxattr {
-//   fd: RawFd,
-//   name: *const libc::c_char,
-//   value: *const libc::c_char,
-//   flags: i32,
-//   len: u32,
-// } => io_uring_prep_fsetxattr(fd, name, value, flags, len));
-//
-// define_operation!(Socket {
-//   domain: i32,
-//   sock_type: i32,
-//   protocol: i32,
-//   flags: u32,
-// } => io_uring_prep_socket(domain, sock_type, protocol, flags));
-//
-// define_operation!(SocketDirect {
-//   domain: i32,
-//   sock_type: i32,
-//   protocol: i32,
-//   file_index: u32,
-//   flags: u32,
-// } => io_uring_prep_socket_direct(domain, sock_type, protocol, file_index, flags));
-//
-// define_operation!(RecvMulti {
-//   fd: RawFd,
-//   buf: *mut libc::c_void,
-//   len: usize,
-//   flags: i32,
-// } => io_uring_prep_recv_multishot(fd, buf, len, flags));
-//
-// define_operation!(AcceptMulti {
-//   fd: RawFd,
-//   addr: *mut bindings::sockaddr,
-//   addrlen: *mut libc::socklen_t,
-//   flags: i32,
-// } => io_uring_prep_multishot_accept(fd, addr, addrlen, flags));
-//
-// define_operation!(FilesUpdate {
-//   fds: *mut i32,
-//   nr_fds: u32,
-//   offset: i32,
-// } => io_uring_prep_files_update(fds, nr_fds, offset));
-//
-// define_operation!(Waitid {
-//   idtype: bindings::idtype_t,
-//   id: bindings::id_t,
-//   infop: *mut bindings::siginfo_t,
-//   options: i32,
-//   flags: u32,
-// } => io_uring_prep_waitid(idtype, id, infop, options, flags));
-//
-// define_operation!(Getxattr {
-//   name: *const libc::c_char,
-//   value: *mut libc::c_char,
-//   path: *const libc::c_char,
-//   len: u32,
-// } => io_uring_prep_getxattr(name, value, path, len));
-//
-// define_operation!(Setxattr {
-//   name: *const libc::c_char,
-//   path: *const libc::c_char,
-//   value: *const libc::c_char,
-//   flags: i32,
-//   len: u32,
-// } => io_uring_prep_setxattr(name, path, value, flags, len));
-//
-// define_operation!(SyncFileRange {
-//   fd: RawFd,
-//   len: u32,
-//   offset: u64,
-//   flags: i32,
-// } => io_uring_prep_sync_file_range(fd, len, offset, flags));
-//
-// define_operation!(Epoll {
-//   epfd: RawFd,
-//   fd: RawFd,
-//   op: i32,
-//   ev: *mut bindings::epoll_event,
-// } => io_uring_prep_epoll_ctl(epfd, fd, op, ev));
-//
-// define_operation!(ProvideBuffers {
-//   addr: *mut libc::c_void,
-//   len: i32,
-//   nr: i32,
-//   bgid: i32,
-//   bid: i32,
-// } => io_uring_prep_provide_buffers(addr, len, nr, bgid, bid));
-//
-// define_operation!(RemoveBuffers {
-//   nr: i32,
-//   bgid: i32,
-// } => io_uring_prep_remove_buffers(nr, bgid));
-//
-// define_operation!(MsgRing {
-//   fd: RawFd,
-//   len: u32,
-//   data: u64,
-//   flags: u32,
-// } => io_uring_prep_msg_ring(fd, len, data, flags));
-//
-// define_operation!(SendZc {
-//   sockfd: i32,
-//   buf: *const libc::c_void,
-//   len: usize,
-//   flags: i32,
-//   zc_flags: u32,
-// } => io_uring_prep_send_zc(sockfd, buf, len, flags, zc_flags));
-//
-// define_operation!(SendmsgZc {
-//   fd: RawFd,
-//   msg: *const bindings::msghdr,
-//   flags: u32,
-// } => io_uring_prep_sendmsg_zc(fd, msg, flags));
-//
-// define_operation!(PollUpdate {
-//   old_user_data: u64,
-//   new_user_data: u64,
-//   poll_mask: u32,
-//   flags: u32,
-// } => io_uring_prep_poll_update(old_user_data, new_user_data, poll_mask, flags));
-//
-// define_operation!(Ftruncate {
-//   fd: RawFd,
-//   len: libc::off_t,
-// } => io_uring_prep_ftruncate(fd, len));
-//
-// define_operation!(LinkTimeout {
-//   ts: *mut bindings::__kernel_timespec,
-//   flags: u32,
-// } => io_uring_prep_link_timeout(ts, flags));
-//
-// define_operation!(Bind {
-//   sockfd: i32,
-//   addr: *const bindings::sockaddr,
-//   addrlen: libc::socklen_t,
-// } => io_uring_prep_bind(sockfd, addr, addrlen));
-//
-// define_operation!(Listen {
-//   sockfd: i32,
-//   backlog: i32,
-// } => io_uring_prep_listen(sockfd, backlog));
-//
-// define_operation!(FixedFdInstall {
-//   fd: RawFd,
-//   flags: u32,
-// } => io_uring_prep_fixed_fd_install(fd, flags));
-//
-// define_operation!(SendZcFixed {
-//   sockfd: i32,
-//   buf: *const libc::c_void,
-//   len: usize,
-//   flags: i32,
-//   zc_flags: u32,
-//   buf_index: u32,
-// } => io_uring_prep_send_zc_fixed(sockfd, buf, len, flags, zc_flags, buf_index));
-//
-// define_operation!(Openat2 {
-//   dfd: RawFd,
-//   path: *const libc::c_char,
-//   how: *mut bindings::open_how,
-// } => io_uring_prep_openat2(dfd, path, how));
-//
-// define_operation!(MsgRingCqeFlags {
-//   fd: RawFd,
-//   len: u32,
-//   data: u64,
-//   flags: u32,
-//   cqe_flags: u32,
-// } => io_uring_prep_msg_ring_cqe_flags(fd, len, data, flags, cqe_flags));
-//
-// define_operation!(CloseFixed {
-//   file_index: u32,
-// } => io_uring_prep_close_direct(file_index));
-//
-// define_operation!(ReadFixed2 {
-//   fd: RawFd,
-//   buf: *mut libc::c_void,
-//   nbytes: u32,
-//   offset: u64,
-//   buf_index: i32,
-// } => io_uring_prep_read_fixed(fd, buf, nbytes, offset, buf_index));
-//
-// define_operation!(WriteFixed2 {
-//   fd: RawFd,
-//   buf: *const libc::c_void,
-//   nbytes: u32,
-//   offset: u64,
-//   buf_index: i32,
-// } => io_uring_prep_write_fixed(fd, buf, nbytes, offset, buf_index));
-//
-// // UringCmd takes op and fd only (no arg parameter in basic version)
-// pub struct UringCmd {
-//   pub op: i32,
-//   pub fd: RawFd,
-// }
-//
-// impl UringOperation for UringCmd {
-//   fn to_entry(&self) -> crate::submission::Entry {
-//     let mut sqe = unsafe { core::mem::zeroed() };
-//     unsafe { bindings::io_uring_prep_uring_cmd(&mut sqe, self.op, self.fd) };
-//     crate::submission::Entry::from_sqe(sqe)
-//   }
-// }
-//
-// define_operation!(FutexWait {
-//   futex: *mut u32,
-//   val: u64,
-//   mask: u64,
-//   futex_flags: u32,
-//   flags: u32,
-// } => io_uring_prep_futex_wait(futex, val, mask, futex_flags, flags));
-//
-// define_operation!(FutexWake {
-//   futex: *mut u32,
-//   val: u64,
-//   mask: u64,
-//   futex_flags: u32,
-//   flags: u32,
-// } => io_uring_prep_futex_wake(futex, val, mask, futex_flags, flags));
-//
-// define_operation!(FutexWaitv {
-//   futex: *mut bindings::futex_waitv,
-//   nr_futex: u32,
-//   flags: u32,
-// } => io_uring_prep_futex_waitv(futex, nr_futex, flags));
 
 #[cfg(test)]
 #[allow(clippy::undocumented_unsafe_blocks, clippy::as_ptr_cast_mut)]

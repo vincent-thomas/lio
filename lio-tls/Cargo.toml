@@ -4,13 +4,18 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+aws-lc-rs = ["rustls/aws-lc-rs"]
+ring = ["rustls/ring"]
+
 [dependencies]
 lio = { path = "../lio", default-features = false, features = ["std"] }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12"] }
 
 [dev-dependencies]
 lio = { path = "../lio" }
 rcgen = "0.13"
+rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
 
 [lints]
 workspace = true
