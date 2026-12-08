@@ -96,6 +96,12 @@
     {
       "id": "file_mode_is_empty",
       "request": "file_mode_is_empty/request.json"
+    },
+    {
+      "id": "buf_slice_as_slice",
+      "request": "buf_slice_as_slice/request.json",
+      "receipt_out": "/tmp/r-buf-slice-as-slice.json",
+      "artifacts": "/tmp/a-buf-slice-as-slice"
     }
   ]
 }
