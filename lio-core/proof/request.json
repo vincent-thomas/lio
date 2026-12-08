@@ -46,7 +46,7 @@
   },
   "scope": {
     "kind": "selected_unit",
-    "roots": ["slab::SlabKey::as_u64"]
+    "roots": ["time::Instant::as_nanos"]
   },
   "proof": {
     "source_root": ".",
