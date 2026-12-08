@@ -1,9 +1,9 @@
 fn main() {
-  #[cfg(feature = "unstable_ffi")]
+  #[cfg(all(unix, feature = "unstable_ffi"))]
   generate_c_bindings();
 }
 
-#[cfg(feature = "unstable_ffi")]
+#[cfg(all(unix, feature = "unstable_ffi"))]
 fn generate_c_bindings() {
   // Skip on docs.rs - filesystem is read-only
   if std::env::var("DOCS_RS").is_ok() {

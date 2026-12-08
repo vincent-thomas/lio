@@ -106,8 +106,9 @@ known gaps are listed at the end.
 
 ### Enforced by CI
 
-- `mise run core` runs all OS-independent checks once on Linux: `fmt` (across workspace and `lio-wasi-host`), `no-debug-assert`, `no-compound-assert` (in `lio-core/`, `lio-backends/`, and `lio/`), `check-core` (`lio-core` zero-dep/zero-feature/zero-OS purity, zero `__rust_alloc` / `__rust_dealloc` / `__rust_realloc` symbols, and `lio` `#![no_std]` feature isolation), `doc-core`, and `test-core` (`lio-core` unit, zero-global-alloc, unwind-poison, and doctests).
-- `mise run os` runs per-OS backend and ecosystem checks (`lio-backends`, `lio`, `lio-uring` on Linux, `lio-test`, `lio-tls`, `lio-dns`) across Linux, macOS, and Windows without repeating `fmt` or `lio-core` tests.
+- `mise run static` runs fast workspace-wide checks on Linux: `cargo fmt --check` (across workspace and `lio-wasi-host`), `scripts/check-asserts.sh` (no `debug_assert!`, no compound `assert!` in `lio-core/`, `lio-backends/`, `lio/`), and `cargo deny`.
+- `mise run core` runs `lio-core` purity (`scripts/check-core.sh`: zero-dep/zero-feature/zero-OS purity, zero `__rust_alloc` / `__rust_dealloc` / `__rust_realloc` symbols, and `lio` `#![no_std]` feature isolation), `cargo doc -p lio-core`, and `lio-core` unit + doctests (PR-gated on `lio-core` changes).
+- `mise run os` runs per-OS checks (`lio-backends`, `lio`, and `lio-uring` on Linux) across Linux, macOS, and Windows; `mise run workspace` runs Linux-only full-workspace check, `check-clean.sh`, clippy, rustdoc, and `lio-tls`/`lio-dns`/`lio-test` tests.
 - `clippy::too_many_lines` is denied in `lio-core`, `lio-backends`, and `lio` at 70 (`clippy.toml`).
 
 ### Known gaps in existing code
@@ -147,8 +148,7 @@ known gaps are listed at the end.
   be woken, carries
   `#[cfg_attr(target_family = "wasm", ignore = "blocks a thread")]`.
 - Search sizes: `PROPTEST_CASES` (model tests) and `LIO_LIFECYCLE_DEPTH`
-  (lifecycle enumeration). CI runs them small on PRs (`mise run test`) and
-  large nightly (`mise run search` in `.github/workflows/deep.yaml`), along
-  with every cargo-mutants mutant of the files `.cargo/mutants.toml` lists
+  (lifecycle enumeration). Nightly (`.github/workflows/deep.yaml`) runs Miri
+  and every cargo-mutants mutant of the files `.cargo/mutants.toml` lists
   (`mise run mutants`). A surviving mutant in a PR's diff fails CI
-  (`mise run mutants-diff`): add a test that kills it.
+  (`mise run mutants -- --diff`): add a test that kills it.
