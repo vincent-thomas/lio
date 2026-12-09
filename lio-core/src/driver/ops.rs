@@ -25,6 +25,7 @@ pub struct PinnedState {
 }
 
 impl PinnedState {
+  #[cfg_attr(kani, kani::ensures(|res: &Self| res.heap.is_none() && res.drop_fn.is_none()))]
   pub(crate) const fn empty() -> Self {
     Self { heap: None, drop_fn: None }
   }
@@ -633,5 +634,10 @@ mod kani_proofs {
       let _ = state.store(val, Some(block_ptr), &alloc);
       state.drop_stored(Some(block_ptr), &alloc);
     }
+  }
+
+  #[kani::proof_for_contract(PinnedState::empty)]
+  fn verify_pinned_state_empty_contract() {
+    let _ = PinnedState::empty();
   }
 }
