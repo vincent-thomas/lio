@@ -316,15 +316,7 @@ impl BufGroupTable {
     if self.groups.iter().any(|(g, _)| *g == group) {
       return Err(Error::new(ErrorKind::AlreadyExists));
     }
-    let total = (buf_size as usize)
-      .checked_mul(usize::from(count))
-      .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-    if total == 0 {
-      return Err(Error::with_reason(
-        ErrorKind::InvalidInput,
-        Reason::EmptyBuffer,
-      ));
-    }
+    let _total = super::op_flags::validate_buf_group_layout(buf_size, count)?;
     let raw_pool = BufPoolInner::try_new_in(
       buf_size,
       count,
@@ -360,9 +352,12 @@ impl BufGroupTable {
       .iter()
       .find(|(g, _)| *g == group)
       .ok_or_else(|| Error::new(ErrorKind::NotFound))?;
-    if buf_id >= pool.count() || bytes > pool.buf_size() as usize {
-      return Err(Error::new(ErrorKind::InvalidData));
-    }
+    super::op_flags::validate_buf_resolve(
+      buf_id,
+      pool.count(),
+      bytes,
+      pool.buf_size(),
+    )?;
     Ok(RecvBuf::new(pool.clone(), buf_id, bytes as u32))
   }
 
