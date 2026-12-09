@@ -108,17 +108,19 @@ impl SlabKey {
   }
 }
 
-/// Slot storage with generation tracking.
-pub struct Slot<T> {
+#[derive(Copy, Clone)]
+struct SlotHeader {
   generation: u32,
   next_free: u32,
-  state: T,
   status: Status,
 }
 
-impl<T> Slot<T> {
+impl SlotHeader {
+  const FREE: Self =
+    Self { generation: 0, next_free: u32::MAX, status: Status::Free };
+
   #[inline]
-  fn occupied(&self) -> bool {
+  fn occupied(self) -> bool {
     self.status == Status::Occupied
   }
 }
@@ -138,10 +140,11 @@ impl<T> SlotInitFn<T> {
 /// Generic generational slot pool with stable per-slot state.
 #[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(T))]
 pub struct SlotPool<T> {
-  slots: AllocVec<Slot<T>>,
-  /// Slots replacing spent ones, at the indices after `slots`. Boxed: this
-  /// grows, and a slot must not move while its state is in use.
-  spares: AllocVec<AllocBox<Slot<T>>>,
+  headers: AllocVec<SlotHeader>,
+  states: AllocVec<T>,
+  /// States replacing spent ones, at the indices after `states`. Boxed: this
+  /// grows, and a state must not move while in use.
+  spares: AllocVec<AllocBox<T>>,
   /// Allocator backing slots and spares.
   alloc: AllocHandle,
   /// Makes the state of a slot.
@@ -158,13 +161,23 @@ pub struct SlotPool<T> {
 
 impl<T> SlotPool<T> {
   #[inline]
-  fn slot_ref(&self, index: u32) -> Option<&Slot<T>> {
+  fn header_ref(&self, index: u32) -> Option<SlotHeader> {
     let index = index as usize;
-    let slots_len = self.slots.len();
-    if index < slots_len {
-      Some(self.slots.get(index))
+    if index < self.headers.len() {
+      Some(*self.headers.get(index))
     } else {
-      let spare = index - slots_len;
+      None
+    }
+  }
+
+  #[inline]
+  fn state_ref(&self, index: u32) -> Option<&T> {
+    let index = index as usize;
+    let states_len = self.states.len();
+    if index < states_len {
+      Some(self.states.get(index))
+    } else {
+      let spare = index - states_len;
       if spare < self.spares.len() {
         Some(self.spares.get(spare).get())
       } else {
@@ -175,9 +188,9 @@ impl<T> SlotPool<T> {
 
   #[inline]
   pub(crate) fn get(&self, key: SlabKey) -> Option<&T> {
-    let slot = self.slot_ref(key.slot())?;
-    if slot.occupied() && slot.generation == key.generation() {
-      Some(&slot.state)
+    let hdr = self.header_ref(key.slot())?;
+    if hdr.occupied() && hdr.generation == key.generation() {
+      self.state_ref(key.slot())
     } else {
       None
     }
@@ -185,9 +198,9 @@ impl<T> SlotPool<T> {
 
   #[inline]
   pub(crate) fn active_key(&self, index: u32) -> Option<SlabKey> {
-    let slot = self.slot_ref(index)?;
-    if slot.occupied() {
-      Some(SlabKey { slot: index, generation: slot.generation })
+    let hdr = self.header_ref(index)?;
+    if hdr.occupied() {
+      Some(SlabKey { slot: index, generation: hdr.generation })
     } else {
       None
     }
@@ -203,7 +216,7 @@ impl<T> SlotPool<T> {
     if self.free_head != u32::MAX {
       #[cfg(not(verus_keep_ghost))]
       assert!(
-        (self.free_head as usize) < self.slots.len() + self.spares.len(),
+        (self.free_head as usize) < self.headers.len(),
         "slot pool: the free list names slot {}, which does not exist",
         self.free_head
       );
@@ -228,7 +241,7 @@ impl<T> SlotPool<T> {
 
   #[inline]
   pub(crate) fn total_slots(&self) -> u32 {
-    let total = self.slots.len().saturating_add(self.spares.len());
+    let total = self.headers.len();
     if total > u32::MAX as usize { u32::MAX } else { total as u32 }
   }
 
@@ -240,7 +253,8 @@ impl<T> SlotPool<T> {
     )
   )]
   fn push_initial_slots(
-    slots: &mut AllocVec<Slot<T>>,
+    headers: &mut AllocVec<SlotHeader>,
+    states: &mut AllocVec<T>,
     alloc: &AllocHandle,
     init_slot: &SlotInitFn<T>,
     rem: u32,
@@ -252,13 +266,9 @@ impl<T> SlotPool<T> {
       Ok(s) => s,
       Err(e) => return Err(e),
     };
-    slots.push(Slot {
-      generation: 0,
-      next_free: u32::MAX,
-      state,
-      status: Status::Free,
-    });
-    Self::push_initial_slots(slots, alloc, init_slot, rem - 1)
+    headers.push(SlotHeader::FREE);
+    states.push(state);
+    Self::push_initial_slots(headers, states, alloc, init_slot, rem - 1)
   }
 
   #[allow(clippy::question_mark)]
@@ -269,19 +279,29 @@ impl<T> SlotPool<T> {
   ) -> Result<Self, AllocError> {
     let cap_u32 =
       if capacity > u32::MAX as usize { u32::MAX } else { capacity as u32 };
-    let mut slots =
+    let mut headers =
       match AllocVec::try_with_capacity_in(cap_u32 as usize, alloc.clone()) {
         Ok(v) => v,
         Err(e) => return Err(e),
       };
-    if let Err(e) =
-      Self::push_initial_slots(&mut slots, &alloc, &init_slot, cap_u32)
-    {
+    let mut states =
+      match AllocVec::try_with_capacity_in(cap_u32 as usize, alloc.clone()) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+      };
+    if let Err(e) = Self::push_initial_slots(
+      &mut headers,
+      &mut states,
+      &alloc,
+      &init_slot,
+      cap_u32,
+    ) {
       return Err(e);
     }
     let spares = AllocVec::new_in(alloc.clone());
     Ok(Self {
-      slots,
+      headers,
+      states,
       spares,
       alloc,
       init_slot,
@@ -295,23 +315,116 @@ impl<T> SlotPool<T> {
   #[allow(clippy::manual_let_else, clippy::question_mark)]
   #[cold]
   fn add_spare(&mut self, state: T) -> Option<u32> {
-    let index = match self.slots.len().checked_add(self.spares.len()) {
-      Some(v) => v,
-      None => return None,
-    };
+    let index = self.headers.len();
     if index >= u32::MAX as usize {
       return None;
     }
     let index_u32 = index as u32;
-    let boxed = match AllocBox::try_new_in(
-      Slot { generation: 0, next_free: u32::MAX, state, status: Status::Free },
-      self.alloc.clone(),
-    ) {
+    let boxed = match AllocBox::try_new_in(state, self.alloc.clone()) {
       Ok(b) => b,
       Err(_) => return None,
     };
+    self.headers.push(SlotHeader::FREE);
     self.spares.push(boxed);
     Some(index_u32)
+  }
+
+  #[inline]
+  pub(crate) fn assert_free(&self, slot_idx: u32) {
+    #[cfg(not(verus_keep_ghost))]
+    {
+      let hdr = self.headers.get(slot_idx as usize);
+      assert_eq!(
+        hdr.status,
+        Status::Free,
+        "slot pool: allocated slot {slot_idx}, which is not free"
+      );
+    }
+    #[cfg(verus_keep_ghost)]
+    let _ = slot_idx;
+  }
+
+  #[inline]
+  pub(crate) fn commit(&mut self, slot_idx: u32) -> SlabKey {
+    let is_free_head = self.free_head == slot_idx;
+    let idx = slot_idx as usize;
+    if idx >= self.headers.len() {
+      #[cfg(not(verus_keep_ghost))]
+      unreachable!("slot pool: no slot at index {slot_idx}");
+      #[cfg(verus_keep_ghost)]
+      return SlabKey { slot: slot_idx, generation: 0 };
+    }
+    let mut hdr = *self.headers.get(idx);
+    #[cfg(not(verus_keep_ghost))]
+    assert_eq!(
+      hdr.status,
+      Status::Free,
+      "slot pool: allocated slot {slot_idx}, which is not free"
+    );
+    let next_free = hdr.next_free;
+    let generation = hdr.generation;
+    if matches!(hdr.status, Status::Free) {
+      let next = transition_allocate(SlotMeta {
+        generation: hdr.generation,
+        status: Status::Free,
+      });
+      hdr.generation = next.generation;
+      hdr.status = next.status;
+      self.headers.set(idx, hdr);
+    }
+    if is_free_head {
+      self.free_head = next_free;
+    } else {
+      #[cfg(not(verus_keep_ghost))]
+      {
+        assert_eq!(
+          slot_idx, self.next_slot,
+          "slot pool: committed slot {slot_idx}, which peek_free did not offer"
+        );
+        assert_eq!(self.free_head, u32::MAX);
+        assert!(self.next_slot < self.capacity);
+      }
+      if self.next_slot < self.capacity {
+        self.next_slot += 1;
+      }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    assert_ne!(self.free_head, slot_idx, "slot pool: the free list loops");
+    SlabKey { slot: slot_idx, generation }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      decreases remaining,
+    )
+  )]
+  fn walk_free_list(&self, cur: u32, remaining: usize) -> bool {
+    if remaining == 0 {
+      return true;
+    }
+    if cur == u32::MAX {
+      return false;
+    }
+    let idx = cur as usize;
+    if idx >= self.headers.len() {
+      return false;
+    }
+    let next = self.headers.get(idx).next_free;
+    self.walk_free_list(next, remaining - 1)
+  }
+
+  #[inline]
+  pub(crate) fn has_free_slots(&self, count: usize) -> bool {
+    let bump_free = if self.next_slot <= self.capacity {
+      (self.capacity - self.next_slot) as usize
+    } else {
+      0
+    };
+    if bump_free >= count {
+      return true;
+    }
+    self.walk_free_list(self.free_head, count - bump_free)
   }
 }
 
@@ -328,7 +441,7 @@ impl<T> SlotPool<T> {
       init_slot,
     ) {
       Ok(pool) => pool,
-      Err(AllocError) => oom(Layout::new::<Slot<T>>()),
+      Err(AllocError) => oom(Layout::new::<T>()),
     }
   }
 
@@ -345,76 +458,20 @@ impl<T> SlotPool<T> {
     self.allocate_with(|_| {})
   }
 
-  /// `slot_idx` is free.
-  ///
-  /// # Panics
-  ///
-  /// It is not.
-  #[inline]
-  pub(crate) fn assert_free(&mut self, slot_idx: u32) {
-    assert_eq!(
-      self.at(slot_idx).status,
-      Status::Free,
-      "slot pool: allocated slot {slot_idx}, which is not free"
-    );
-  }
-
-  /// Marks a slot from [`peek_free`](Self::peek_free) occupied.
-  ///
-  /// # Panics
-  ///
-  /// `slot_idx` is not a free slot.
-  #[inline]
-  pub(crate) fn commit(&mut self, slot_idx: u32) -> SlabKey {
-    let is_free_head = self.free_head == slot_idx;
-    let slot = self.at(slot_idx);
-    assert_eq!(
-      slot.status,
-      Status::Free,
-      "slot pool: allocated slot {slot_idx}, which is not free"
-    );
-    let next_free = slot.next_free;
-    let generation = slot.generation;
-    let next = transition_allocate(SlotMeta {
-      generation: slot.generation,
-      status: slot.status,
-    });
-    slot.generation = next.generation;
-    slot.status = next.status;
-    if is_free_head {
-      self.free_head = next_free;
-    } else {
-      // `peek_free` offers a fresh slot only once the free list is empty.
-      assert_eq!(
-        slot_idx, self.next_slot,
-        "slot pool: committed slot {slot_idx}, which peek_free did not offer"
-      );
-      assert_eq!(self.free_head, u32::MAX);
-      assert!(self.next_slot < self.capacity);
-      self.next_slot += 1;
-    }
-    assert_ne!(self.free_head, slot_idx, "slot pool: the free list loops");
-    SlabKey { slot: slot_idx, generation }
-  }
-
-  /// The state of a slot that exists.
   #[inline]
   pub(crate) fn state_mut(&mut self, index: u32) -> &mut T {
-    &mut self.at(index).state
+    let Some(state) = self.state_mut_opt(index) else {
+      unreachable!("slot pool: no slot at index {index}");
+    };
+    state
   }
 
-  /// Allocates a slot after `init` has prepared its state.
-  ///
-  /// The slot is only marked occupied once `init` returns, so a panicking
-  /// `init` leaves the pool unchanged instead of holding an occupied slot
-  /// whose state was never initialized.
   #[inline]
   pub(crate) fn allocate_with(
     &mut self,
     init: impl FnOnce(&mut T),
   ) -> Option<(SlabKey, &mut T)> {
     let slot_idx = self.peek_free()?;
-    // Before `init`: on a corrupt free list it would overwrite a live slot.
     self.assert_free(slot_idx);
     init(self.state_mut(slot_idx));
     let key = self.commit(slot_idx);
@@ -428,26 +485,23 @@ impl<T> SlotPool<T> {
     let Some(idx) = self.add_spare(state) else {
       return Ok(None);
     };
-    self.at(idx).next_free = self.free_head;
+    let mut hdr = *self.headers.get(idx as usize);
+    hdr.next_free = self.free_head;
+    self.headers.set(idx as usize, hdr);
     self.free_head = idx;
     Ok(self.allocate())
   }
 
   #[inline]
   pub(crate) fn get_mut(&mut self, key: SlabKey) -> Option<&mut T> {
-    let slot = self.slot_mut(key.slot())?;
-    if slot.generation == key.generation() && slot.occupied() {
-      Some(&mut slot.state)
+    let hdr = self.header_ref(key.slot())?;
+    if hdr.generation == key.generation() && hdr.occupied() {
+      self.state_mut_opt(key.slot())
     } else {
       None
     }
   }
 
-  /// Removes the slot `key` names, handing its state to `on_remove`.
-  ///
-  /// `on_remove` runs before the slot is released, so it must not panic.
-  /// Move the value out and drop it after this returns: a destructor that
-  /// panicked here would leave the slot occupied around a dropped value.
   #[inline]
   pub(crate) fn remove_with<R>(
     &mut self,
@@ -464,9 +518,6 @@ impl<T> SlotPool<T> {
     self.remove_with(key, |_| ()).is_some()
   }
 
-  /// Like [`remove_with`](Self::remove_with), but the slot is not reused
-  /// until [`release`](Self::release)d: `key` stops resolving at once, while
-  /// the slot's state stays untouched by allocation in the meantime.
   #[inline]
   pub(crate) fn retire_with<R>(
     &mut self,
@@ -478,13 +529,6 @@ impl<T> SlotPool<T> {
       .map(|(removed, _)| removed)
   }
 
-  /// Removes the slot `key` names in a single lookup: when `should_retire`
-  /// returns `true`, the slot stays retired until [`release`](Self::release)d;
-  /// otherwise it is returned to the free list (or replaced if exhausted)
-  /// immediately.
-  ///
-  /// `on_remove` receives the slot state and the `should_retire` decision,
-  /// and must not panic.
   #[inline]
   pub(crate) fn remove_or_retire<R>(
     &mut self,
@@ -495,41 +539,45 @@ impl<T> SlotPool<T> {
     let slot_idx = key.slot();
     let init_slot = self.init_slot.0;
     let free_head = self.free_head;
-    let slot = self.slot_mut(slot_idx)?;
-    if slot.generation != key.generation() || !slot.occupied() {
+    let mut hdr = self.header_ref(slot_idx)?;
+    if hdr.generation != key.generation() || !hdr.occupied() {
       return None;
     }
-    let retire = should_retire(&slot.state);
-    let removed = on_remove(&mut slot.state, retire);
+    let state_ref = self.state_mut(slot_idx);
+    let retire = should_retire(state_ref);
+    let removed = on_remove(state_ref, retire);
     let (next, action) = transition_remove(
-      SlotMeta { generation: slot.generation, status: slot.status },
+      SlotMeta { generation: hdr.generation, status: hdr.status },
       retire,
     );
-    slot.generation = next.generation;
-    slot.status = next.status;
+    hdr.generation = next.generation;
+    hdr.status = next.status;
     match action {
       RemoveAction::Retired => {
+        self.headers.set(slot_idx as usize, hdr);
         self.retired += 1;
       }
       RemoveAction::PushFree => {
-        slot.next_free = free_head;
+        hdr.next_free = free_head;
+        self.headers.set(slot_idx as usize, hdr);
         self.free_head = slot_idx;
       }
       RemoveAction::ReplaceSpare => {
+        self.headers.set(slot_idx as usize, hdr);
         let replacement = match init_slot(&self.alloc) {
           Ok(state) => state,
-          Err(AllocError) => oom(Layout::new::<Slot<T>>()),
+          Err(AllocError) => oom(Layout::new::<T>()),
         };
-        let state =
-          core::mem::replace(&mut self.at(slot_idx).state, replacement);
+        let state = core::mem::replace(self.state_mut(slot_idx), replacement);
         if let Some(free) = self.add_spare(state) {
-          self.at(free).next_free = free_head;
+          let mut free_hdr = *self.headers.get(free as usize);
+          free_hdr.next_free = free_head;
+          self.headers.set(free as usize, free_hdr);
           self.free_head = free;
         }
       }
     }
     if retire {
-      // Each retired slot is one allocated so far.
       assert!(
         self.retired as usize <= self.next_slot as usize + self.spares.len()
       );
@@ -538,51 +586,50 @@ impl<T> SlotPool<T> {
     Some((removed, retire))
   }
 
-  /// Makes a slot retired by [`retire_with`](Self::retire_with) available
-  /// for allocation again, or, if it used its last generation, a new slot
-  /// in its place.
   #[inline]
   pub(crate) fn release(&mut self, slot_idx: u32) {
     let init_slot = self.init_slot.0;
     let alloc = self.alloc.clone();
-    let slot = self.at(slot_idx);
+    let mut hdr = *self.headers.get(slot_idx as usize);
     assert!(
-      matches!(slot.status, Status::Retired | Status::Exhausted),
+      matches!(hdr.status, Status::Retired | Status::Exhausted),
       "slot pool: released slot {slot_idx}, which is not retired (released \
        twice, or while in use)"
     );
     let (next, action) = transition_release(SlotMeta {
-      generation: slot.generation,
-      status: slot.status,
+      generation: hdr.generation,
+      status: hdr.status,
     });
-    slot.generation = next.generation;
-    slot.status = next.status;
+    hdr.generation = next.generation;
+    hdr.status = next.status;
+    self.headers.set(slot_idx as usize, hdr);
     let free = match action {
       ReleaseAction::PushFree => Some(slot_idx),
       ReleaseAction::ReplaceSpare => {
         let replacement = match init_slot(&alloc) {
           Ok(state) => state,
-          Err(AllocError) => oom(Layout::new::<Slot<T>>()),
+          Err(AllocError) => oom(Layout::new::<T>()),
         };
-        let state = core::mem::replace(&mut slot.state, replacement);
+        let state = core::mem::replace(self.state_mut(slot_idx), replacement);
         self.add_spare(state)
       }
     };
-    // Paired with the count `retire_with` keeps: the slot was retired.
     assert!(self.retired > 0, "slot pool: released more slots than retired");
     self.retired -= 1;
     if let Some(free) = free {
-      assert_eq!(self.at(free).status, Status::Free);
-      self.at(free).next_free = self.free_head;
+      let mut free_hdr = *self.headers.get(free as usize);
+      assert_eq!(free_hdr.status, Status::Free);
+      free_hdr.next_free = self.free_head;
+      self.headers.set(free as usize, free_hdr);
       self.free_head = free;
     }
   }
 
   #[inline]
-  fn slot_mut(&mut self, index: u32) -> Option<&mut Slot<T>> {
+  fn state_mut_opt(&mut self, index: u32) -> Option<&mut T> {
     let index = index as usize;
-    match index.checked_sub(self.slots.len()) {
-      None => Some(self.slots.get_mut(index)),
+    match index.checked_sub(self.states.len()) {
+      None => Some(self.states.get_mut(index)),
       Some(spare) => {
         if spare < self.spares.len() {
           Some(self.spares.get_mut(spare).get_mut())
@@ -593,84 +640,57 @@ impl<T> SlotPool<T> {
     }
   }
 
-  /// The slot at `index`, which must exist.
-  #[inline]
-  fn at_ref(&self, index: u32) -> &Slot<T> {
-    let Some(slot) = self.slot_ref(index) else {
-      unreachable!("slot pool: no slot at index {index}");
-    };
-    slot
-  }
-
-  /// The slot at `index`, which must exist.
-  #[inline]
-  fn at(&mut self, index: u32) -> &mut Slot<T> {
-    let Some(slot) = self.slot_mut(index) else {
-      unreachable!("slot pool: no slot at index {index}");
-    };
-    slot
-  }
-
-  /// The slots allocated so far, with their indices.
   #[cfg(test)]
-  fn used(&self) -> impl Iterator<Item = (u32, &Slot<T>)> {
-    // The slots go first in each `zip`, so no index past the last is made.
-    let slots =
-      self.slots.as_slice()[..self.next_slot as usize].iter().zip(0..);
-    let spares = self.spares.as_slice().iter().map(AllocBox::get);
-    let spares = spares.zip(self.slots.len() as u32..);
-    slots.chain(spares).map(|(slot, index)| (index, slot))
+  fn used(&self) -> impl Iterator<Item = (u32, SlotHeader)> + '_ {
+    let base = self.states.len() as u32;
+    let initial = self.headers.as_slice()[..self.next_slot as usize]
+      .iter()
+      .copied()
+      .enumerate()
+      .map(|(i, h)| (i as u32, h));
+    let spares = self.headers.as_slice()[self.states.len()..]
+      .iter()
+      .copied()
+      .enumerate()
+      .map(move |(i, h)| (base + i as u32, h));
+    initial.chain(spares)
   }
 
-  /// Whether `key` names an occupied slot.
   #[cfg(test)]
   pub(crate) fn contains(&self, key: SlabKey) -> bool {
-    self.used().any(|(index, slot)| {
+    self.used().any(|(index, hdr)| {
       index == key.slot()
-        && slot.occupied()
-        && slot.generation == key.generation()
+        && hdr.occupied()
+        && hdr.generation == key.generation()
     })
   }
 
-  /// Sets the generation of the slot at `index`.
   #[cfg(test)]
   pub(crate) fn set_generation(&mut self, index: u32, generation: u32) {
-    self.at(index).generation = generation;
-  }
-
-  /// Whether at least `count` slots are currently free.
-  #[inline]
-  pub(crate) fn has_free_slots(&self, count: usize) -> bool {
-    let mut remaining = count;
-    let bump_free = (self.capacity - self.next_slot) as usize;
-    if bump_free >= remaining {
-      return true;
-    }
-    remaining -= bump_free;
-    let mut cur = self.free_head;
-    while cur != u32::MAX && remaining > 0 {
-      remaining -= 1;
-      cur = self.at_ref(cur).next_free;
-    }
-    remaining == 0
+    let mut hdr = *self.headers.get(index as usize);
+    hdr.generation = generation;
+    self.headers.set(index as usize, hdr);
   }
 
   #[cfg(test)]
   #[inline]
   pub(crate) fn len(&self) -> usize {
-    self.used().filter(|(_, slot)| slot.occupied()).count()
+    self.used().filter(|(_, hdr)| hdr.occupied()).count()
   }
 
-  /// Calls `f` on the state of every occupied slot.
   pub(crate) fn for_each_occupied(&mut self, mut f: impl FnMut(&mut T)) {
     assert!(self.next_slot <= self.capacity);
-    let spares = self.spares.as_mut_slice().iter_mut().map(AllocBox::get_mut);
-    for slot in self.slots.as_mut_slice()[..self.next_slot as usize]
-      .iter_mut()
-      .chain(spares)
-    {
-      if slot.occupied() {
-        f(&mut slot.state);
+    let headers = self.headers.as_slice();
+    let states = self.states.as_mut_slice();
+    for i in 0..self.next_slot as usize {
+      if headers[i].occupied() {
+        f(&mut states[i]);
+      }
+    }
+    let base = self.states.len();
+    for (i, spare) in self.spares.as_mut_slice().iter_mut().enumerate() {
+      if headers[base + i].occupied() {
+        f(spare.get_mut());
       }
     }
   }
@@ -681,20 +701,26 @@ impl<T> SlotPool<T> {
     mut f: impl FnMut(SlabKey, &mut T),
   ) {
     assert!(self.next_slot <= self.capacity);
-    let base_len = self.slots.len() as u32;
-    let slots = self.slots.as_mut_slice()[..self.next_slot as usize]
-      .iter_mut()
-      .zip(0..self.next_slot);
-    let spares = (0..self.spares.len() as u32)
-      .zip(self.spares.as_mut_slice().iter_mut())
-      .map(|(i, spare)| (spare.get_mut(), base_len + i));
-    for (slot, index) in slots.chain(spares) {
-      let generation = match slot.status {
-        Status::Occupied | Status::Exhausted => slot.generation,
-        Status::Retired => slot.generation - 1,
+    let headers = self.headers.as_slice();
+    let states = self.states.as_mut_slice();
+    for i in 0..self.next_slot as usize {
+      let hdr = headers[i];
+      let generation = match hdr.status {
+        Status::Occupied | Status::Exhausted => hdr.generation,
+        Status::Retired => hdr.generation - 1,
         Status::Free | Status::Spent => continue,
       };
-      f(SlabKey { slot: index, generation }, &mut slot.state);
+      f(SlabKey { slot: i as u32, generation }, &mut states[i]);
+    }
+    let base = self.states.len();
+    for (i, spare) in self.spares.as_mut_slice().iter_mut().enumerate() {
+      let hdr = headers[base + i];
+      let generation = match hdr.status {
+        Status::Occupied | Status::Exhausted => hdr.generation,
+        Status::Retired => hdr.generation - 1,
+        Status::Free | Status::Spent => continue,
+      };
+      f(SlabKey { slot: (base + i) as u32, generation }, spare.get_mut());
     }
   }
 }
@@ -741,7 +767,7 @@ mod tests {
 
   #[test]
   fn a_free_slot_is_free() {
-    let mut pool: SlotPool<()> = SlotPool::with_capacity(1, |_| Ok(()));
+    let pool: SlotPool<()> = SlotPool::with_capacity(1, |_| Ok(()));
     pool.assert_free(0);
   }
 
@@ -1101,7 +1127,7 @@ mod kani_proofs {
     else {
       return;
     };
-    pool.slots[0].generation = u32::MAX;
+    pool.headers[0].generation = u32::MAX;
     let (k1, v1) = pool.allocate().unwrap();
     *v1 = 99;
     assert_eq!(k1.generation(), u32::MAX);
