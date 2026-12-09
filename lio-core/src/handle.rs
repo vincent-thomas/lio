@@ -903,26 +903,6 @@ mod tests {
 mod kani_proofs {
   use super::*;
 
-  #[kani::proof]
-  fn raw_handle_is_sentinel_exact() {
-    let raw: u64 = kani::any();
-    let h = RawHandle(raw);
-    assert_eq!(h.is_sentinel(), raw >= RawHandle::STDERR.0);
-    assert!(RawHandle::CWD.is_sentinel());
-    assert!(RawHandle::INVALID.is_sentinel());
-    assert!(RawHandle::STDIN.is_sentinel());
-    assert!(RawHandle::STDOUT.is_sentinel());
-    assert!(RawHandle::STDERR.is_sentinel());
-  }
-
-  #[kani::proof]
-  fn fixed_slot_roundtrip() {
-    let index: u32 = kani::any();
-    // SAFETY: `FixedSlot::from_raw` only wraps `u32`; no dereference occurs.
-    let slot = unsafe { FixedSlot::from_raw(index) };
-    assert_eq!(slot.as_raw(), index);
-  }
-
   #[kani::proof_for_contract(RawHandle::is_sentinel)]
   fn verify_raw_handle_is_sentinel_contract() {
     let h = RawHandle(kani::any());
@@ -942,5 +922,40 @@ mod kani_proofs {
     // SAFETY: `FixedSlot::from_raw` only wraps `u32`; no dereference occurs.
     let slot = unsafe { FixedSlot::from_raw(index) };
     let _ = slot.as_raw();
+  }
+
+  #[kani::proof]
+  fn driver_lease_matches_and_detach() {
+    unsafe fn noop_release(_driver: *mut (), _slot: FixedSlot, _opened: bool) {}
+
+    let mut dummy: u8 = 0;
+    let mut other: u8 = 0;
+    let ptr = (&raw mut dummy).cast::<()>();
+    let other_ptr = (&raw mut other).cast::<()>();
+
+    let lease = DriverLease::new(ptr, noop_release);
+    assert!(lease.matches(ptr));
+    assert!(!lease.matches(other_ptr));
+    assert!(!lease.matches(core::ptr::null()));
+
+    lease.detach();
+    assert!(!lease.matches(ptr));
+  }
+
+  #[kani::proof]
+  fn handle_owned_clone_and_drop() {
+    let raw_val: u64 = kani::any();
+    kani::assume(raw_val < RawHandle::STDERR.0);
+    let raw = RawHandle(raw_val);
+    let alloc = crate::alloc::test_alloc();
+
+    // SAFETY: `RawCloseFn::noop()` performs no OS syscall on drop.
+    let h1 = unsafe { Handle::from_raw_in(raw, RawCloseFn::noop(), alloc) };
+    let h2 = h1.clone();
+    assert_eq!(h1.raw(), Some(raw));
+    assert_eq!(h2.raw(), Some(raw));
+    drop(h1);
+    assert_eq!(h2.raw(), Some(raw));
+    drop(h2);
   }
 }

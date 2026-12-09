@@ -450,3 +450,17 @@ where
 {
   Io::new(ops::Spawn::new_lazy_env(path, argv, envp))
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  fn api_nop_and_sleep_constructors() {
+    let _ = nop();
+    let secs: u64 = kani::any();
+    let nanos: u32 = kani::any();
+    kani::assume(nanos < 1_000_000_000);
+    let _ = sleep(Duration::new(secs, nanos));
+  }
+}

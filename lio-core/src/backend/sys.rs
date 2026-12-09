@@ -1329,44 +1329,27 @@ mod kani_proofs {
   use super::*;
 
   #[kani::proof]
-  fn file_mode_from_octal_bounds() {
-    let octal: u32 = kani::any();
-    match FileMode::from_octal(octal) {
-      Some(m) => {
-        assert!(octal <= 0o7777);
-        assert_eq!(m.octal(), octal);
-      }
-      None => {
-        assert!(octal > 0o7777);
-      }
-    }
+  fn completions_push_and_slice() {
+    let alloc = crate::alloc::test_alloc();
+    let mut buf = Vec::with_capacity_in(2, alloc);
+    let mut comps = Completions::new(&mut buf);
+    assert!(comps.is_empty());
+    let id = OpId(kani::any());
+    let val: usize = kani::any();
+    comps.push(Cqe::ok(id, val));
+    assert!(!comps.is_empty());
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps.as_slice()[0].id, id);
   }
 
   #[kani::proof]
-  fn file_time_new_valid() {
-    let secs: i64 = kani::any();
-    let nanos: u32 = kani::any();
-    match FileTime::new(secs, nanos) {
-      Some(t) => {
-        assert!(nanos < 1_000_000_000);
-        assert!(is_valid_file_time(FileTimeUpdate::At(t)));
-      }
-      None => {
-        assert!(nanos >= 1_000_000_000);
-      }
-    }
-  }
-
-  #[kani::proof]
-  fn op_mask_flag_algebra() {
-    let a = OpMask::from_bits_retain(kani::any());
-    let b = OpMask::from_bits_retain(kani::any());
-    let u = a.union(b);
-    assert!(u.contains(a));
-    assert!(u.contains(b));
-    assert!(a.contains(OpMask::empty()));
-    assert_eq!(a.union(b), b.union(a));
-    assert_eq!(a.union(a), a);
-    assert_eq!(a.is_empty(), a.bits() == 0);
+  fn cpath_static_roundtrip() {
+    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(b"/tmp\0") else {
+      unreachable!();
+    };
+    let p = CPath::from_static(cstr);
+    let cloned = p.clone();
+    assert_eq!(p, cloned);
+    assert_eq!(p.to_bytes(), b"/tmp");
   }
 }

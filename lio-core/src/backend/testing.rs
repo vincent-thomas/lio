@@ -578,3 +578,17 @@ impl IoBackend for ScriptedBackend {
     }
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  #[kani::unwind(4)]
+  fn scripted_backend_init_and_now() {
+    let alloc = crate::alloc::test_alloc();
+    let mut backend = ScriptedBackend::new_in(alloc.clone());
+    assert!(backend.init(2, alloc).is_ok());
+    assert_eq!(backend.now(), Instant::ZERO);
+  }
+}

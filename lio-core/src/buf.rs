@@ -1465,4 +1465,23 @@ mod kani_proofs {
   fn verify_buf_slice_empty_contract() {
     let _ = BufSlice::empty();
   }
+
+  #[kani::proof]
+  #[kani::unwind(6)]
+  fn buf_slice_mut_from_slice_and_empty_sound() {
+    let mut arr: [u8; 4] = kani::any();
+    let start: usize = kani::any();
+    let end: usize = kani::any();
+    kani::assume(start <= end && end <= arr.len());
+
+    let mut bsm = BufSliceMut::from_slice(&mut arr[start..end]);
+    assert_eq!(bsm.len(), end - start);
+    assert_eq!(bsm.is_empty(), start == end);
+    assert_eq!(bsm.as_uninit_mut().len(), end - start);
+
+    let mut empty = BufSliceMut::empty();
+    assert_eq!(empty.len(), 0);
+    assert!(empty.is_empty());
+    assert_eq!(empty.as_uninit_mut().len(), 0);
+  }
 }

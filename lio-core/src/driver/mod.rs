@@ -1416,4 +1416,11 @@ mod kani_proofs {
     }
     assert_eq!(shared.active_polls.get(), 0);
   }
+
+  #[kani::proof]
+  fn lio_config_with_capacity_sets_capacity() {
+    let cap: usize = kani::any();
+    let cfg = LioConfig::with_capacity(cap);
+    assert_eq!(cfg.op_capacity, cap);
+  }
 }

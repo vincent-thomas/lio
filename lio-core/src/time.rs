@@ -400,3 +400,21 @@ mod unit_tests {
     assert_eq!(lio.now(), Instant::from_nanos(35_000_000));
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  fn instant_ord_add_sub_roundtrip() {
+    let a_ns: u64 = kani::any();
+    let d_ns: u64 = kani::any();
+    kani::assume(a_ns < 1_000_000_000 && d_ns < 1_000_000_000);
+
+    let a = Instant::from_nanos(a_ns);
+    let dur = Duration::from_nanos(d_ns);
+    let b = a + dur;
+    assert!(a <= b);
+    assert_eq!(b - a, dur);
+  }
+}
