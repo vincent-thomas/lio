@@ -56,6 +56,23 @@ proof fn lemma_mask_lt_256(x: u64)
   verus_keep_ghost,
   verus_spec(res =>
     requires
+      level < LEVELS,
+    ensures
+      res < LEVEL_SIZE,
+  )
+)]
+pub const fn slot_for_level(tick: u64, level: usize) -> usize {
+  let shift: u32 = LEVEL_BITS * (level as u32);
+  let shifted = tick >> shift;
+  #[cfg(verus_keep_ghost)]
+  proof! { lemma_mask_lt_256(shifted); }
+  (shifted & LEVEL_MASK) as usize
+}
+
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    requires
       deadline_ticks >= current_tick,
     ensures
       res.0 < LEVELS,
@@ -79,11 +96,7 @@ pub const fn place_slot(
   };
   #[cfg(kani)]
   let level: usize = if delta < LEVEL0_RANGE { 0 } else { 1 };
-  let shift: u32 = LEVEL_BITS * (level as u32);
-  let shifted = deadline_ticks >> shift;
-  #[cfg(verus_keep_ghost)]
-  proof! { lemma_mask_lt_256(shifted); }
-  let slot = (shifted & LEVEL_MASK) as usize;
+  let slot = slot_for_level(deadline_ticks, level);
   (level, slot)
 }
 
