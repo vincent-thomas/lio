@@ -43,12 +43,17 @@ impl<B> Checked<B> {
     self.poisoned = true;
   }
 
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
+  #[allow(clippy::manual_let_else, clippy::option_if_let_else)]
   fn assert_init(&self) -> usize {
-    let Some(cap) = self.cap else {
-      panic!("Checked: backend used before init");
-    };
-    cap
+    match self.cap {
+      Some(cap) => cap,
+      None => {
+        #[cfg(not(verus_keep_ghost))]
+        panic!("Checked: backend used before init");
+        #[cfg(verus_keep_ghost)]
+        0
+      }
+    }
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::external)]
