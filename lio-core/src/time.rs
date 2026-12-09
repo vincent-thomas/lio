@@ -47,6 +47,7 @@ impl Instant {
   }
 
   #[inline]
+  #[cfg_attr(kani, kani::ensures(|res: &Option<Duration>| res.is_some() == (self.0 >= earlier.0)))]
   pub const fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
     match self.0.checked_sub(earlier.0) {
       Some(ns) => Some(Duration::from_nanos(ns)),
@@ -55,11 +56,13 @@ impl Instant {
   }
 
   #[inline]
+  #[cfg_attr(kani, kani::ensures(|res: &Duration| (self.0 <= earlier.0) == res.is_zero()))]
   pub const fn saturating_duration_since(self, earlier: Self) -> Duration {
     Duration::from_nanos(self.0.saturating_sub(earlier.0))
   }
 
   #[inline]
+  #[cfg_attr(kani, kani::ensures(|res: &Option<Self>| match res { Some(out) => out.0 >= self.0, None => true }))]
   pub const fn checked_add(self, duration: Duration) -> Option<Self> {
     let add_ns = duration.as_nanos();
     if add_ns > u64::MAX as u128 {
@@ -72,6 +75,7 @@ impl Instant {
   }
 
   #[inline]
+  #[cfg_attr(kani, kani::ensures(|res: &Self| res.0 >= self.0))]
   pub const fn saturating_add(self, duration: Duration) -> Self {
     match self.checked_add(duration) {
       Some(ns) => ns,
@@ -422,5 +426,37 @@ mod kani_proofs {
     let instant = Instant::from_nanos(ns);
     let dur = Duration::new(secs, subsec);
     assert!(instant.saturating_add(dur) >= instant);
+  }
+
+  #[kani::proof_for_contract(Instant::checked_duration_since)]
+  fn verify_checked_duration_since_contract() {
+    let a = Instant::from_nanos(kani::any());
+    let b = Instant::from_nanos(kani::any());
+    let _ = a.checked_duration_since(b);
+  }
+
+  #[kani::proof_for_contract(Instant::saturating_duration_since)]
+  fn verify_saturating_duration_since_contract() {
+    let a = Instant::from_nanos(kani::any());
+    let b = Instant::from_nanos(kani::any());
+    let _ = a.saturating_duration_since(b);
+  }
+
+  #[kani::proof_for_contract(Instant::checked_add)]
+  fn verify_checked_add_contract() {
+    let instant = Instant::from_nanos(kani::any());
+    let secs: u64 = kani::any();
+    let subsec: u32 = kani::any();
+    kani::assume(subsec < 1_000_000_000);
+    let _ = instant.checked_add(Duration::new(secs, subsec));
+  }
+
+  #[kani::proof_for_contract(Instant::saturating_add)]
+  fn verify_saturating_add_contract() {
+    let instant = Instant::from_nanos(kani::any());
+    let secs: u64 = kani::any();
+    let subsec: u32 = kani::any();
+    kani::assume(subsec < 1_000_000_000);
+    let _ = instant.saturating_add(Duration::new(secs, subsec));
   }
 }
