@@ -118,6 +118,7 @@ impl FixedTable {
     verus_spec(
       ensures
         final(self).free_spec().len() == old(self).free_spec().len() + 1,
+        final(self).pending_closes_spec() == old(self).pending_closes_spec(),
     )
   )]
   #[inline]
@@ -131,6 +132,7 @@ impl FixedTable {
       ensures
         final(self).pending_closes_spec()
           == old(self).pending_closes_spec().push(slot),
+        final(self).free_spec() == old(self).free_spec(),
     )
   )]
   #[inline]
