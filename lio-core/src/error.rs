@@ -5,7 +5,6 @@
 //! static [`Reason`] tag.
 
 use core::fmt;
-use core::num::NonZeroI32;
 
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -152,13 +151,10 @@ impl ErrorKind {
   }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-#[repr(u8)]
-enum SourceTag {
-  None = 0,
-  Os = 1,
-  Reason = 2,
-}
+use crate::error_source::{
+  ErrorSource, SourceTag, raw_os_code, raw_reason_code, source_from_os,
+  source_from_reason, source_none,
+};
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub struct Error {
@@ -188,22 +184,20 @@ impl fmt::Debug for Error {
 impl Error {
   #[inline]
   pub const fn new(kind: ErrorKind) -> Self {
-    Self { kind, tag: SourceTag::None, reason: 0, os_code: 0 }
+    let s = source_none();
+    Self { kind, tag: s.tag, reason: s.reason, os_code: s.os_code }
   }
 
   #[inline]
   pub const fn with_reason(kind: ErrorKind, reason: Reason) -> Self {
-    Self { kind, tag: SourceTag::Reason, reason: reason as u8, os_code: 0 }
+    let s = source_from_reason(reason as u8);
+    Self { kind, tag: s.tag, reason: s.reason, os_code: s.os_code }
   }
 
   #[inline]
   pub const fn from_os(kind: ErrorKind, code: i32) -> Self {
-    match NonZeroI32::new(code) {
-      Some(nz) => {
-        Self { kind, tag: SourceTag::Os, reason: 0, os_code: nz.get() }
-      }
-      None => Self::new(kind),
-    }
+    let s = source_from_os(code);
+    Self { kind, tag: s.tag, reason: s.reason, os_code: s.os_code }
   }
 
   #[inline]
@@ -237,18 +231,20 @@ impl Error {
   }
 
   #[inline]
+  const fn source(self) -> ErrorSource {
+    ErrorSource { tag: self.tag, reason: self.reason, os_code: self.os_code }
+  }
+
+  #[inline]
   pub const fn raw_os_error(self) -> Option<i32> {
-    match self.tag {
-      SourceTag::Os => Some(self.os_code),
-      SourceTag::None | SourceTag::Reason => None,
-    }
+    raw_os_code(self.source())
   }
 
   #[inline]
   pub const fn reason(self) -> Option<Reason> {
-    match self.tag {
-      SourceTag::Reason => Reason::from_u8(self.reason),
-      SourceTag::None | SourceTag::Os => None,
+    match raw_reason_code(self.source()) {
+      Some(r) => Reason::from_u8(r),
+      None => None,
     }
   }
 
