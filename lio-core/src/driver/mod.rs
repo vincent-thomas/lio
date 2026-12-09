@@ -4,6 +4,7 @@
 //! registered buffer groups, and a monotonic timer wheel. Progress happens
 //! only inside [`Lio::try_run`], [`Lio::run`], or [`Lio::run_timeout`].
 
+mod fixed_table;
 mod op_flags;
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod ops;

@@ -293,62 +293,7 @@ impl Drop for OpPool {
   }
 }
 
-pub struct FixedTable {
-  base: u32,
-  count: u32,
-  free: Vec<u32, AllocHandle>,
-  pending_closes: Vec<FixedSlot, AllocHandle>,
-}
-
-impl FixedTable {
-  pub(crate) fn try_new_in(
-    base: u32,
-    count: u32,
-    alloc: AllocHandle,
-  ) -> core::result::Result<Self, AllocError> {
-    let end = base.checked_add(count).ok_or(AllocError)?;
-    let mut free =
-      crate::alloc::try_vec_with_capacity_in(count as usize, alloc.clone())?;
-    for idx in (base..end).rev() {
-      free.push(idx);
-    }
-    let pending_closes = Vec::new_in(alloc);
-    Ok(Self { base, count, free, pending_closes })
-  }
-
-  #[inline]
-  pub(crate) fn owns(&self, slot: FixedSlot) -> bool {
-    let raw = slot.as_raw();
-    raw.checked_sub(self.base).is_some_and(|offset| offset < self.count)
-  }
-
-  #[inline]
-  pub(crate) fn free_len(&self) -> usize {
-    self.free.len()
-  }
-
-  #[inline]
-  pub(crate) fn alloc(&mut self) -> Option<FixedSlot> {
-    let idx = self.free.pop()?;
-    // SAFETY: `idx < count` comes from this driver's fixed-slot table.
-    Some(unsafe { FixedSlot::from_raw(idx) })
-  }
-
-  #[inline]
-  pub(crate) fn release_unused(&mut self, slot: FixedSlot) {
-    self.free.push(slot.as_raw());
-  }
-
-  #[inline]
-  pub(crate) fn enqueue_close(&mut self, slot: FixedSlot) {
-    self.pending_closes.push(slot);
-  }
-
-  #[inline]
-  pub(crate) fn pop_pending_close(&mut self) -> Option<FixedSlot> {
-    self.pending_closes.pop()
-  }
-}
+pub use super::fixed_table::FixedTable;
 
 pub struct BufGroupTable {
   groups: Vec<(u16, AllocRc<BufPoolInner>), AllocHandle>,
