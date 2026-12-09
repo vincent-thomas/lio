@@ -295,7 +295,7 @@ jobs:
         id: verus
         if: github.event_name == 'pull_request'
         run: |
-          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-backends lio-dns scripts/verify-verus.sh .github/workflows/ci.yaml | grep -q .; then
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-backends lio-dns lio-tls scripts/verify-verus.sh .github/workflows/ci.yaml | grep -q .; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
