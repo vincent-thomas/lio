@@ -80,6 +80,7 @@ use rustls::{
   ServerConnection, SideData,
 };
 
+mod handshake_state;
 pub mod ops;
 
 use ops::{ConnectHandshake, Handshake, Recv, Send, Shutdown};
@@ -428,19 +429,23 @@ where
     }
     loop {
       tri!(cx, ready!(cx, SessionFlush(self)));
-      if !self.stream.conn.is_handshaking() {
-        return Step::Done(Ok(()), cx);
-      }
-      // With nothing left to send, rustls stops reading only once the
-      // peer has closed the session.
-      if !self.stream.conn.wants_read() {
-        return Step::Done(
-          Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "peer closed the TLS session during the handshake",
-          )),
-          cx,
-        );
+      match handshake_state::decide_handshake_step(
+        self.stream.conn.is_handshaking(),
+        self.stream.conn.wants_read(),
+      ) {
+        handshake_state::HandshakeStep::Complete => {
+          return Step::Done(Ok(()), cx);
+        }
+        handshake_state::HandshakeStep::UnexpectedEof => {
+          return Step::Done(
+            Err(io::Error::new(
+              io::ErrorKind::UnexpectedEof,
+              "peer closed the TLS session during the handshake",
+            )),
+            cx,
+          );
+        }
+        handshake_state::HandshakeStep::ReadMore => {}
       }
       tri!(cx, ready!(cx, SessionFill(self)));
     }
