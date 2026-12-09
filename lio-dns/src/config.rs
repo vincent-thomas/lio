@@ -85,7 +85,12 @@ impl ResolverConfig {
   /// The fully qualified names to ask for, in order, when asked for
   /// `name`.
   pub(crate) fn candidates(&self, name: &Name) -> Vec<Name> {
-    if name.is_fqdn() {
+    let order = crate::search_order::decide_search_order(
+      name.is_fqdn(),
+      name.num_labels(),
+      self.ndots,
+    );
+    if order == crate::search_order::SearchOrder::FqdnOnly {
       return vec![name.clone()];
     }
     let mut as_is = name.clone();
@@ -94,12 +99,14 @@ impl ResolverConfig {
       .search
       .iter()
       .filter_map(|domain| name.clone().append_domain(domain).ok());
-    // The root label does not count as a dot.
-    let dots = name.num_labels().saturating_sub(1);
-    if dots >= self.ndots {
-      std::iter::once(as_is).chain(searched).collect()
-    } else {
-      searched.chain(std::iter::once(as_is)).collect()
+    match order {
+      crate::search_order::SearchOrder::FqdnOnly => unreachable!(),
+      crate::search_order::SearchOrder::AsIsFirst => {
+        std::iter::once(as_is).chain(searched).collect()
+      }
+      crate::search_order::SearchOrder::SearchFirst => {
+        searched.chain(std::iter::once(as_is)).collect()
+      }
     }
   }
 }
