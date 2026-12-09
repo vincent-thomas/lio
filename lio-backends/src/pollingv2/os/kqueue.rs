@@ -448,8 +448,7 @@ mod tests {
     // A descriptor that is no queue makes every call fail.
     let no_queue: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
     let queue = std::mem::replace(&mut poller.kq_fd, no_queue);
-    // SAFETY: `libc::kevent` is plain data, valid when zeroed.
-    let mut events: [libc::kevent; 8] = unsafe { std::mem::zeroed() };
+    let mut events = [make_kevent(0, 0, 0, 0, 0, ptr::null_mut()); 8];
     assert!(poller.wait(&mut events, Some(Duration::ZERO)).is_err());
     assert!(poller.submit_pending().is_err());
     assert_eq!(poller.pending.borrow().len(), 1, "still to be submitted");
@@ -488,8 +487,7 @@ mod tests {
     poller.delete(reader.as_raw_fd()).unwrap();
     assert!(poller.pending.borrow().is_empty());
     writer.write_all(b"x").unwrap();
-    // SAFETY: `libc::kevent` is plain data, valid when zeroed.
-    let mut events: [libc::kevent; 8] = unsafe { std::mem::zeroed() };
+    let mut events = [make_kevent(0, 0, 0, 0, 0, ptr::null_mut()); 8];
     let ready = poller.wait(&mut events, Some(Duration::ZERO)).unwrap();
     assert_eq!(ready, 0, "the kernel no longer watches it");
   }

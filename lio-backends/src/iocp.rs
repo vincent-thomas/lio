@@ -20,8 +20,7 @@ use windows_sys::Win32::Foundation::{
   CloseHandle, ERROR_BROKEN_PIPE, ERROR_DIRECTORY, ERROR_HANDLE_EOF,
   ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
   ERROR_NO_UNICODE_TRANSLATION, ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED,
-  FALSE, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, TRUE,
-  WAIT_TIMEOUT,
+  FALSE, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, TRUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Media::{
   TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod,
@@ -115,15 +114,13 @@ enum AsyncKind {
 impl Overlapped {
   fn new(id: OpId, socket: ws::SOCKET, kind: AsyncKind) -> Box<Self> {
     Box::new(Self {
-      // SAFETY: `OVERLAPPED` is plain old data; all-zero is initial state.
-      ov: unsafe { mem::zeroed() },
+      ov: zeroed_overlapped(),
       id,
       socket,
       kind,
       bufs: Vec::new(),
       flags: 0,
-      // SAFETY: `Storage` is plain old data.
-      addr: unsafe { mem::zeroed() },
+      addr: crate::sockaddr::zeroed_storage(),
       addr_len: mem::size_of::<Storage>() as i32,
       recv_flags: None,
       cancelled: false,
@@ -363,15 +360,30 @@ fn neg(code: u32) -> isize {
 }
 
 #[inline]
+fn zeroed_overlapped() -> OVERLAPPED {
+  // SAFETY: `OVERLAPPED` is plain old data; all-zero is initial state.
+  unsafe { mem::zeroed() }
+}
+
+#[inline]
+fn last_error_code() -> u32 {
+  io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
+}
+
+#[inline]
 fn last_error() -> isize {
-  // SAFETY: reads calling thread's Win32 error.
-  neg(unsafe { GetLastError() })
+  neg(last_error_code())
+}
+
+#[inline]
+fn wsa_last_error_code() -> i32 {
+  // SAFETY: reads calling thread's Winsock error.
+  unsafe { ws::WSAGetLastError() }
 }
 
 #[inline]
 fn last_wsa_error() -> isize {
-  // SAFETY: reads calling thread's Winsock error.
-  -(unsafe { ws::WSAGetLastError() } as isize)
+  -(wsa_last_error_code() as isize)
 }
 
 #[inline]
@@ -486,8 +498,7 @@ impl Iocp {
     if !port.is_null() {
       return Ok(());
     }
-    // SAFETY: reads calling thread's Win32 error.
-    match unsafe { GetLastError() } {
+    match last_error_code() {
       ERROR_INVALID_PARAMETER => Ok(()),
       code => Err(neg(code)),
     }
@@ -495,8 +506,7 @@ impl Iocp {
 
   fn track(&mut self, state: Box<Overlapped>, started: bool) -> Option<isize> {
     if !started {
-      // SAFETY: reads calling thread's Winsock error.
-      let code = unsafe { ws::WSAGetLastError() };
+      let code = wsa_last_error_code();
       if code != ws::WSA_IO_PENDING {
         return Some(-(code as isize));
       }
@@ -874,8 +884,7 @@ impl Iocp {
   }
 
   fn issue_recv(state: &mut Overlapped) -> i32 {
-    // SAFETY: `OVERLAPPED` is plain old data.
-    state.ov = unsafe { mem::zeroed() };
+    state.ov = zeroed_overlapped();
     state.flags = state.recv_flags.unwrap_or(0);
     state.addr_len = mem::size_of::<Storage>() as i32;
     let is_from = matches!(state.kind, AsyncKind::RecvFrom { .. });
@@ -1130,8 +1139,7 @@ impl Iocp {
       )
     };
     if ok == FALSE {
-      // SAFETY: reads calling thread's Winsock error.
-      let code = unsafe { ws::WSAGetLastError() };
+      let code = wsa_last_error_code();
       let truncated = code == ws::WSAEMSGSIZE
         && matches!(
           state.kind,
@@ -1218,8 +1226,7 @@ impl Iocp {
       )
     };
     if ok == FALSE {
-      // SAFETY: reads calling thread's Win32 error.
-      return match unsafe { GetLastError() } {
+      return match last_error_code() {
         WAIT_TIMEOUT => Ok(false),
         code => Err(io::Error::from_raw_os_error(code as i32)),
       };
@@ -1492,8 +1499,7 @@ fn submit_bind(fd: OpTarget, addr: NetAddr) -> isize {
 fn check_handle(handle: HANDLE) -> core::result::Result<(), isize> {
   // SAFETY: `GetFileType` accepts any handle value.
   if unsafe { GetFileType(handle) } == FILE_TYPE_UNKNOWN {
-    // SAFETY: reads calling thread's Win32 error.
-    let code = unsafe { GetLastError() };
+    let code = last_error_code();
     if code != NO_ERROR {
       return Err(neg(code));
     }
@@ -1537,8 +1543,7 @@ fn wsa_bufs(bufs: impl Iterator<Item = (*mut u8, usize)>) -> Vec<ws::WSABUF> {
 fn local_addr(
   socket: ws::SOCKET,
 ) -> core::result::Result<(Storage, SockLen), isize> {
-  // SAFETY: `Storage` is plain old data.
-  let mut storage: Storage = unsafe { mem::zeroed() };
+  let mut storage = crate::sockaddr::zeroed_storage();
   let mut len = mem::size_of::<Storage>() as i32;
   // SAFETY: `storage` and `len` are valid output storage.
   let rc = unsafe {
@@ -1550,8 +1555,7 @@ fn local_addr(
 fn peer_addr(
   socket: ws::SOCKET,
 ) -> core::result::Result<(Storage, SockLen), isize> {
-  // SAFETY: `Storage` is plain old data.
-  let mut storage: Storage = unsafe { mem::zeroed() };
+  let mut storage = crate::sockaddr::zeroed_storage();
   let mut len = mem::size_of::<Storage>() as i32;
   // SAFETY: `storage` and `len` are valid output storage.
   let rc = unsafe {
@@ -1714,8 +1718,7 @@ fn transfer_once(
   at: Option<u64>,
   write: bool,
 ) -> core::result::Result<u32, isize> {
-  // SAFETY: `OVERLAPPED` is plain old data.
-  let mut ov: OVERLAPPED = unsafe { mem::zeroed() };
+  let mut ov = zeroed_overlapped();
   let ov_ptr = match at {
     Some(at) => {
       ov.Anonymous.Anonymous.Offset = at as u32;
@@ -1736,16 +1739,14 @@ fn transfer_once(
   if ok != FALSE {
     return Ok(n);
   }
-  // SAFETY: reads calling thread's Win32 error.
-  match unsafe { GetLastError() } {
+  match last_error_code() {
     ERROR_IO_PENDING if !ov_ptr.is_null() => {
       // SAFETY: waits for `ov` started above.
       let ok = unsafe { GetOverlappedResult(handle, ov_ptr, &mut n, TRUE) };
       if ok != FALSE {
         Ok(n)
       } else {
-        // SAFETY: reads calling thread's Win32 error.
-        match unsafe { GetLastError() } {
+        match last_error_code() {
           ERROR_HANDLE_EOF | ERROR_BROKEN_PIPE if !write => Ok(0),
           code => Err(neg(code)),
         }
@@ -2124,18 +2125,10 @@ fn spawn(
   if let Some(vars) = env {
     command.env_clear();
     for var in vars {
-      let var_os = os_str(var)?;
-      let bytes = var_os.as_encoded_bytes();
-      let split = bytes.iter().position(|&b| b == b'=').unwrap_or(bytes.len());
-      // SAFETY: splitting at ASCII `'='` preserves valid OsStr encoding.
-      let (key, val) = unsafe {
-        (
-          OsStr::from_encoded_bytes_unchecked(&bytes[..split]),
-          OsStr::from_encoded_bytes_unchecked(
-            bytes.get(split + 1..).unwrap_or_default(),
-          ),
-        )
-      };
+      let var_str = var.to_str().map_err(|_| {
+        io::Error::from_raw_os_error(ERROR_NO_UNICODE_TRANSLATION as i32)
+      })?;
+      let (key, val) = var_str.split_once('=').unwrap_or((var_str, ""));
       command.env(key, val);
     }
   }

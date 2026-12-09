@@ -82,12 +82,15 @@ pub(crate) fn to_raw_handle(
   match raw {
     RawHandle::CWD => WINDOWS_CWD,
     RawHandle::INVALID => INVALID_HANDLE_VALUE,
-    // SAFETY: querying process standard handles has no preconditions.
-    RawHandle::STDIN => unsafe { GetStdHandle(STD_INPUT_HANDLE) },
-    // SAFETY: querying process standard handles has no preconditions.
-    RawHandle::STDOUT => unsafe { GetStdHandle(STD_OUTPUT_HANDLE) },
-    // SAFETY: querying process standard handles has no preconditions.
-    RawHandle::STDERR => unsafe { GetStdHandle(STD_ERROR_HANDLE) },
+    RawHandle::STDIN | RawHandle::STDOUT | RawHandle::STDERR => {
+      let id = match raw {
+        RawHandle::STDIN => STD_INPUT_HANDLE,
+        RawHandle::STDOUT => STD_OUTPUT_HANDLE,
+        _ => STD_ERROR_HANDLE,
+      };
+      // SAFETY: querying process standard handles has no preconditions.
+      unsafe { GetStdHandle(id) }
+    }
     RawHandle(v) => v as usize as windows_sys::Win32::Foundation::HANDLE,
   }
 }
