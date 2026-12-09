@@ -2096,3 +2096,18 @@ mod tests {
     assert!(r2.is_ok());
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use crate::sync_state::{dec_group_len, inc_group_len};
+
+  #[kani::proof]
+  fn sync_group_child_count_roundtrip() {
+    let initial: u32 = kani::any();
+    kani::assume(initial < u32::MAX);
+    let after_inc = inc_group_len(initial);
+    assert_eq!(after_inc, initial + 1);
+    let after_dec = dec_group_len(after_inc);
+    assert_eq!(after_dec, initial);
+  }
+}

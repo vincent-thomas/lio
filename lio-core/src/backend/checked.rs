@@ -198,3 +198,61 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     self.poisoned = false;
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+  use crate::backend::sys::CqeFlags;
+
+  #[kani::proof]
+  #[kani::unwind(6)]
+  fn checked_submission_and_completion_roundtrip() {
+    let cap: usize = kani::any();
+    kani::assume(cap >= 1 && cap <= 4);
+    let slot: u32 = kani::any();
+    kani::assume((slot as usize) < cap);
+    let more: bool = kani::any();
+
+    let alloc = crate::alloc::test_alloc();
+    let mut in_flight = Vec::with_capacity_in(cap, alloc);
+    in_flight.resize(cap, false);
+    let mut checked = Checked {
+      inner: (),
+      cap: Some(cap),
+      in_flight: Some(in_flight),
+      active_count: 0,
+      poisoned: false,
+    };
+
+    let id = OpId(slot);
+    checked.record_submission(id, cap);
+    assert_eq!(checked.active_count, 1);
+
+    if more {
+      let cqe = Cqe { id, result: Ok(1), flags: CqeFlags::MORE, aux: 0 };
+      checked.verify_completions(&[cqe], cap);
+      assert_eq!(checked.active_count, 1);
+    }
+
+    let terminal = Cqe::ok(id, 0);
+    checked.verify_completions(&[terminal], cap);
+    assert_eq!(checked.active_count, 0);
+  }
+
+  #[kani::proof]
+  #[kani::unwind(6)]
+  fn checked_poisoned_drop_allows_in_flight() {
+    let alloc = crate::alloc::test_alloc();
+    let mut in_flight = Vec::with_capacity_in(2, alloc);
+    in_flight.resize(2, false);
+    let mut checked = Checked {
+      inner: (),
+      cap: Some(2),
+      in_flight: Some(in_flight),
+      active_count: 0,
+      poisoned: false,
+    };
+    checked.record_submission(OpId(0), 2);
+    checked.poison();
+  }
+}

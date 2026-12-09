@@ -1125,3 +1125,20 @@ impl<S> Drop for NextFuture<'_, S> {
     }
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+  use crate::slab::SlabKey;
+
+  #[kani::proof]
+  fn task_cancel_with_empty_driver_returns_false() {
+    let raw: u64 = kani::any();
+    let task = Task {
+      key: SlabKey::from_u64(raw),
+      driver: WeakDriver::empty(),
+      _not_send: PhantomData,
+    };
+    assert!(!task.cancel());
+  }
+}

@@ -822,3 +822,27 @@ impl_chain_build_and_poll!(
   (6, L6, S6, O6),
   (7, L7, S7, O7)
 );
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+  use crate::error::{Error, ErrorKind};
+
+  #[kani::proof]
+  fn chain_outcome_and_mode_consistency() {
+    let ok: bool = kani::any();
+    let res: crate::Result<u32> =
+      if ok { Ok(kani::any()) } else { Err(Error::new(ErrorKind::Other)) };
+    assert_eq!(res.is_chain_ok(), ok);
+    let pair = (res, 0u8);
+    assert_eq!(pair.is_chain_ok(), ok);
+    let triple = (pair.0, 0u8, 1u8);
+    assert_eq!(triple.is_chain_ok(), ok);
+
+    let can_native: bool = kani::any();
+    let native_ok: bool = kani::any();
+    let mode = crate::chain_state::decide_chain_mode(can_native, native_ok);
+    assert!(mode != ChainMode::Undecided);
+    assert_eq!(mode == ChainMode::Native, can_native && native_ok);
+  }
+}

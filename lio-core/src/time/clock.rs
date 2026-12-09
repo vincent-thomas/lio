@@ -1,3 +1,6 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 use alloc_crate::vec::Vec;
 use core::alloc::AllocError;
 use core::time::Duration;
@@ -43,6 +46,7 @@ struct Wheel {
   occupied: [u64; LEVEL_SIZE / 64],
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Wheel {
   const fn new() -> Self {
     Self {
@@ -52,11 +56,13 @@ impl Wheel {
     }
   }
 
+  #[cfg_attr(verus_keep_ghost, verus_spec(requires slot < LEVEL_SIZE))]
   fn mark(&mut self, slot: usize) {
     let (word, bit) = super::wheel_math::slot_word_and_bit(slot);
     self.occupied[word] |= 1 << bit;
   }
 
+  #[cfg_attr(verus_keep_ghost, verus_spec(requires slot < LEVEL_SIZE))]
   fn unmark(&mut self, slot: usize) {
     let (word, bit) = super::wheel_math::slot_word_and_bit(slot);
     self.occupied[word] &= !(1 << bit);
@@ -64,12 +70,14 @@ impl Wheel {
 
   /// Whether slot `slot` is marked as holding timers. Only assertions ask:
   /// a slot is marked exactly while its list has timers.
+  #[cfg_attr(verus_keep_ghost, verus_spec(requires slot < LEVEL_SIZE))]
   fn is_marked(&self, slot: usize) -> bool {
     let (word, bit) = super::wheel_math::slot_word_and_bit(slot);
     self.occupied[word] & (1 << bit) != 0
   }
 
   /// The first slot holding timers at or after `start`, going round.
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   fn first_from(&self, start: usize) -> Option<usize> {
     let words = self.occupied.len();
     let (word, bit) = (start / 64, start % 64);
@@ -90,6 +98,7 @@ impl Wheel {
   }
 
   /// The slots holding timers.
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   fn occupied_slots(&self) -> impl Iterator<Item = usize> + '_ {
     self.occupied.iter().enumerate().flat_map(|(word, &bits)| {
       let mut left = bits;
@@ -146,7 +155,8 @@ impl TimerSlot {
 ///
 /// Scheduling, removing and firing a timer take constant time, and nothing
 /// allocates once the timer table has room for every timer id in use.
-#[derive(Debug)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Clock {
   levels: [Wheel; LEVELS],
   /// Current logical tick count.
@@ -159,6 +169,7 @@ pub struct Clock {
   pending_has_stale: bool,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Clock {
   #[cfg(test)]
   pub(crate) fn new() -> Self {
@@ -633,6 +644,7 @@ impl Clock {
 }
 
 /// Yields what `timers` does, panicking once it yields more than `max`.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(super) fn at_most(
   max: usize,
   timers: impl Iterator<Item = TimerId>,
@@ -644,10 +656,12 @@ pub(super) fn at_most(
   })
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 struct ExpiredIterator<'a> {
   clock: &'a mut Clock,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Iterator for ExpiredIterator<'_> {
   type Item = TimerId;
 
@@ -695,6 +709,9 @@ impl Iterator for ExpiredIterator<'_> {
 #[cfg(test)]
 mod tests {
   use alloc_crate::vec;
+  #[cfg(verus_keep_ghost)]
+  use vstd::prelude::*;
+
   use alloc_crate::vec::Vec;
   use std::time::Duration;
 

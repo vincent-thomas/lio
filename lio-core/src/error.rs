@@ -151,6 +151,9 @@ impl ErrorKind {
   }
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 use crate::error_source::{
   ErrorSource, SourceTag, raw_os_code, raw_reason_code, source_from_os,
   source_from_reason, source_none,
@@ -167,6 +170,7 @@ pub struct Error {
 const _: () = assert!(size_of::<Error>() == 8);
 
 #[allow(clippy::missing_fields_in_debug)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl fmt::Debug for Error {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let mut d = f.debug_struct("Error");
@@ -181,20 +185,72 @@ impl fmt::Debug for Error {
   }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+  impl Error {
+    pub closed spec fn kind_spec(self) -> ErrorKind {
+      self.kind
+    }
+
+    pub closed spec fn tag_spec(self) -> SourceTag {
+      self.tag
+    }
+
+    pub closed spec fn reason_code_spec(self) -> u8 {
+      self.reason
+    }
+
+    pub closed spec fn os_code_spec(self) -> i32 {
+      self.os_code
+    }
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Error {
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.kind_spec() == kind,
+        res.tag_spec() == SourceTag::None,
+        res.reason_code_spec() == 0,
+        res.os_code_spec() == 0,
+    )
+  )]
   pub const fn new(kind: ErrorKind) -> Self {
     let s = source_none();
     Self { kind, tag: s.tag, reason: s.reason, os_code: s.os_code }
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.kind_spec() == kind,
+        res.tag_spec() == SourceTag::Reason,
+        res.reason_code_spec() == reason as u8,
+        res.os_code_spec() == 0,
+    )
+  )]
   pub const fn with_reason(kind: ErrorKind, reason: Reason) -> Self {
     let s = source_from_reason(reason as u8);
     Self { kind, tag: s.tag, reason: s.reason, os_code: s.os_code }
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.kind_spec() == kind,
+        code == 0 ==> (res.tag_spec() == SourceTag::None && res.os_code_spec() == 0),
+        code != 0 ==> (res.tag_spec() == SourceTag::Os && res.os_code_spec() == code),
+        res.reason_code_spec() == 0,
+    )
+  )]
   pub const fn from_os(kind: ErrorKind, code: i32) -> Self {
     let s = source_from_os(code);
     Self { kind, tag: s.tag, reason: s.reason, os_code: s.os_code }
@@ -257,6 +313,7 @@ impl Error {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl From<ErrorKind> for Error {
   #[inline]
   fn from(kind: ErrorKind) -> Self {
@@ -264,6 +321,7 @@ impl From<ErrorKind> for Error {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl fmt::Display for Error {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self.tag {
@@ -281,6 +339,7 @@ impl fmt::Display for Error {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl core::error::Error for Error {}
 
 #[cfg(test)]

@@ -8,6 +8,9 @@
 //! A slot whose generation would wrap is retired for good and replaced by a
 //! fresh one, so stale keys never resolve and the capacity stays the same.
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 use crate::alloc::{AllocHandle, oom, try_vec_with_capacity_in};
 use crate::slab_state::{
   ReleaseAction, RemoveAction, SlotMeta, SlotStatus as Status, pack_key,
@@ -30,18 +33,65 @@ pub struct SlabKey {
   generation: u32,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+  impl SlabKey {
+    pub closed spec fn slot_spec(self) -> u32 {
+      self.slot
+    }
+
+    pub closed spec fn generation_spec(self) -> u32 {
+      self.generation
+    }
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl SlabKey {
   /// Pack into a u64 for storage in kernel `user_data` fields.
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        (res as u32) == self.slot_spec(),
+        ((res >> 32) as u32) == self.generation_spec(),
+        res == (((self.generation_spec() as u64) << 32) | (self.slot_spec() as u64)),
+    )
+  )]
   pub fn as_u64(self) -> u64 {
-    pack_key(self.slot, self.generation)
+    let res = pack_key(self.slot, self.generation);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      let s = self.slot;
+      let g = self.generation;
+      assert(
+        (((res as u32) == s) && (((res >> 32) as u32) == g))
+          ==> res == (((g as u64) << 32) | (s as u64))
+      ) by (bit_vector);
+    }
+    res
   }
 
   /// Unpack from a u64.
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.slot_spec() == (packed as u32),
+        res.generation_spec() == ((packed >> 32) as u32),
+    )
+  )]
   pub fn from_u64(packed: u64) -> Self {
     let (slot, generation) = unpack_key(packed);
     let key = Self { slot, generation };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      assert(
+        ((((packed >> 32) as u32 as u64) << 32) | ((packed as u32) as u64)) == packed
+      ) by (bit_vector);
+    }
     assert_eq!(key.as_u64(), packed, "a key unpacks to what was packed");
     key
   }
@@ -75,6 +125,7 @@ impl<T> Slot<T> {
 }
 
 /// Generic generational slot pool with stable per-slot state.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct SlotPool<T> {
   slots: Vec<Slot<T>, AllocHandle>,
   /// Slots replacing spent ones, at the indices after `slots`. Boxed: this
@@ -94,6 +145,7 @@ pub struct SlotPool<T> {
   retired: u32,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<T> SlotPool<T> {
   #[cfg(test)]
   pub(crate) fn with_capacity(
@@ -577,14 +629,6 @@ impl<T> SlotPool<T> {
 mod tests {
   use super::*;
   use alloc_crate::vec::Vec;
-
-  #[test]
-  fn test_key_packing() {
-    let key = SlabKey { slot: 0xDEAD, generation: 0xBEEF };
-    let packed = key.as_u64();
-    let unpacked = SlabKey::from_u64(packed);
-    assert_eq!(key, unpacked);
-  }
 
   #[test]
   #[should_panic(expected = "released slot 0, which is not retired")]

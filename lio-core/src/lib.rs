@@ -29,10 +29,13 @@ extern crate std;
 #[macro_use]
 mod macros;
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod alloc;
 pub mod api;
 pub mod backend;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod buf;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod chain;
 mod chain_state;
 mod driver;
@@ -42,6 +45,7 @@ mod handle;
 pub mod model;
 pub(crate) mod slab;
 mod slab_state;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod sync;
 mod sync_state;
 pub mod time;

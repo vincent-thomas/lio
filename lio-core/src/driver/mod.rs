@@ -5,7 +5,9 @@
 //! only inside [`Lio::try_run`], [`Lio::run`], or [`Lio::run_timeout`].
 
 mod op_flags;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod ops;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod tasks;
 
 use alloc_crate::boxed::Box;
@@ -41,6 +43,7 @@ use crate::time::{Instant, TimeManager};
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct Full<T>(pub T);
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<T> fmt::Debug for Full<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str("Full(..)")
@@ -88,12 +91,14 @@ impl LioConfig {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 struct DeferredReturns {
   fixed_closes: Vec<FixedSlot, AllocHandle>,
   fixed_unused: Vec<FixedSlot, AllocHandle>,
   buf_returns: Vec<(u16, u16, *mut u8, u32), AllocHandle>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl DeferredReturns {
   fn new_in(alloc: AllocHandle) -> Self {
     Self {
@@ -104,6 +109,7 @@ impl DeferredReturns {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct SharedDeferred {
   pub(crate) dirty: Cell<bool>,
   active_polls: Cell<u32>,
@@ -111,6 +117,7 @@ pub struct SharedDeferred {
   driver: RefCell<Option<WeakDriver>>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl SharedDeferred {
   fn new_in(alloc: AllocHandle) -> Self {
     Self {
@@ -138,8 +145,10 @@ impl SharedDeferred {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct PollScope(AllocRc<SharedDeferred>);
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl PollScope {
   #[inline]
   pub(crate) fn enter(driver: &AllocRc<RefCell<DriverInner>>) -> Self {
@@ -154,6 +163,7 @@ impl PollScope {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Drop for PollScope {
   #[inline]
   fn drop(&mut self) {
@@ -162,6 +172,7 @@ impl Drop for PollScope {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn flush_deferred_close_now(shared: &SharedDeferred) {
   let rc = shared.driver.borrow().as_ref().and_then(WeakDriver::upgrade);
   let Some(rc) = rc else {
@@ -174,6 +185,7 @@ fn flush_deferred_close_now(shared: &SharedDeferred) {
   let _ = drain_pending_wakers(&rc);
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 unsafe fn deferred_release_fixed(ptr: *mut (), slot: FixedSlot, opened: bool) {
   // SAFETY: `ptr` points to a live `SharedDeferred` until detached.
   let shared = unsafe { &*(ptr as *const SharedDeferred) };
@@ -191,6 +203,7 @@ unsafe fn deferred_release_fixed(ptr: *mut (), slot: FixedSlot, opened: bool) {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 unsafe fn deferred_replenish_buf(
   ptr: *mut (),
   group: u16,
@@ -204,6 +217,7 @@ unsafe fn deferred_replenish_buf(
   shared.queues.borrow_mut().buf_returns.push((group, buf_id, buf_ptr, len));
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct DriverInner {
   pub(crate) backend: core::mem::ManuallyDrop<Box<dyn IoBackend, AllocHandle>>,
   pub(crate) caps: Caps,
@@ -223,6 +237,7 @@ pub struct DriverInner {
   pub(crate) alloc: AllocHandle,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl DriverInner {
   #[inline]
   pub(crate) fn lease_id(&self) -> *const () {
@@ -779,6 +794,7 @@ impl DriverInner {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Drop for DriverInner {
   fn drop(&mut self) {
     self.lease.detach();
@@ -851,9 +867,18 @@ impl Drop for DriverInner {
   }
 }
 
-#[derive(Clone)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct WeakDriver(AllocWeak<RefCell<DriverInner>>);
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Clone for WeakDriver {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self(self.0.clone())
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl WeakDriver {
   #[inline]
   pub(crate) const fn empty() -> Self {
@@ -871,29 +896,40 @@ impl WeakDriver {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl fmt::Debug for WeakDriver {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str("WeakDriver")
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 /// Handle to a single-threaded `!Send` I/O driver.
 ///
 /// Cloning a `Lio` creates another handle to the same driver on the current
 /// thread. Dropping the last `Lio` cancels in-flight operations and drains
 /// kernel completions before releasing pinned operation memory.
-#[derive(Clone)]
 pub struct Lio {
   pub(crate) inner: AllocRc<RefCell<DriverInner>>,
   _not_send: PhantomData<*const ()>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Clone for Lio {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self { inner: self.inner.clone(), _not_send: PhantomData }
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl fmt::Debug for Lio {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str("Lio")
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Lio {
   #[cfg(test)]
   pub(crate) fn new_with_backend<B: IoBackend + 'static>(
@@ -1250,6 +1286,7 @@ impl Lio {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn drain_pending_wakers(rc: &AllocRc<RefCell<DriverInner>>) -> usize {
   let mut count = 0usize;
   loop {
@@ -1266,6 +1303,7 @@ pub fn drain_pending_wakers(rc: &AllocRc<RefCell<DriverInner>>) -> usize {
   count
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn retire_finished_managed_slot(
   driver: &AllocRc<RefCell<DriverInner>>,
   key: SlabKey,
@@ -1287,12 +1325,14 @@ pub fn retire_finished_managed_slot(
   cancelled
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct ManagedPollGuard<'a> {
   driver: &'a AllocRc<RefCell<DriverInner>>,
   key: SlabKey,
   armed: bool,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<'a> ManagedPollGuard<'a> {
   #[inline]
   pub(crate) fn new(
@@ -1308,6 +1348,7 @@ impl<'a> ManagedPollGuard<'a> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Drop for ManagedPollGuard<'_> {
   fn drop(&mut self) {
     if !self.armed {
@@ -1334,6 +1375,7 @@ impl Drop for ManagedPollGuard<'_> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn resolve_recv_buf(
   driver: &AllocRc<RefCell<DriverInner>>,
   group: u16,
@@ -1347,5 +1389,31 @@ pub(crate) mod test_budget {
   pub(crate) fn step(turns: &mut u32) {
     *turns += 1;
     assert!(*turns < 4096, "driver loop exceeded test turn budget");
+  }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  fn poll_scope_nested_depth_returns_to_zero() {
+    let alloc = crate::alloc::test_alloc();
+    let shared =
+      AllocRc::try_new_in(SharedDeferred::new_in(alloc.clone()), alloc)
+        .unwrap();
+    assert_eq!(shared.active_polls.get(), 0);
+    {
+      shared.active_polls.set(shared.active_polls.get() + 1);
+      let _outer = PollScope(shared.clone());
+      assert_eq!(shared.active_polls.get(), 1);
+      {
+        shared.active_polls.set(shared.active_polls.get() + 1);
+        let _inner = PollScope(shared.clone());
+        assert_eq!(shared.active_polls.get(), 2);
+      }
+      assert_eq!(shared.active_polls.get(), 1);
+    }
+    assert_eq!(shared.active_polls.get(), 0);
   }
 }
