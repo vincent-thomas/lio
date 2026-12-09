@@ -224,12 +224,11 @@ pub struct Caps {
 }
 
 impl Caps {
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub const NONE: Self = Self {
-    flags: CapFlags::empty(),
+    flags: CapFlags(0),
     max_chain_len: 0,
-    chain_ops: OpMask::empty(),
-    hard_only_chain_ops: OpMask::empty(),
+    chain_ops: OpMask(0),
+    hard_only_chain_ops: OpMask(0),
     fixed_base: 0,
     fixed_files: 0,
   };
@@ -427,7 +426,16 @@ impl From<&'static CStr> for CPath {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExAllocHandle(AllocHandle);
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExCPath(CPath);
+
 pub trait IntoPath: Sized {
   fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath>;
 
@@ -664,7 +672,31 @@ pub enum LinkKind {
 
 pub const UNIX_PATH_MAX: usize = 107;
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExSocketAddrV4(SocketAddrV4);
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExSocketAddrV6(SocketAddrV6);
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExSocketAddr(SocketAddr);
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExIpv4Addr(Ipv4Addr);
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExIpv6Addr(Ipv6Addr);
+
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq, Hash))]
 pub enum NetAddr {
   V4(SocketAddrV4),
@@ -672,11 +704,9 @@ pub enum NetAddr {
   Unix { path: [u8; 108], len: u8 },
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Copy for NetAddr {}
 
 #[allow(clippy::expl_impl_clone_on_copy)]
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Clone for NetAddr {
   #[inline]
   fn clone(&self) -> Self {
@@ -1307,7 +1337,11 @@ impl SysOp<'_> {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExSysOp<'a>(SysOp<'a>);
+
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Submission<'a> {
   pub id: OpId,
@@ -1316,7 +1350,6 @@ pub struct Submission<'a> {
   pub target_slot: Option<FixedSlot>,
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<'a> Submission<'a> {
   #[inline]
   pub const fn new(id: OpId, op: SysOp<'a>) -> Self {

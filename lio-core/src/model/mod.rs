@@ -38,13 +38,21 @@ pub struct Parked<'a>(
   PhantomData<*const ()>,
 );
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExParked<'a>(Parked<'a>);
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExCx<'a>(Cx<'a>);
+
 pub enum Step<'a, T> {
   Pending(Parked<'a>),
   Done(T, Cx<'a>),
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<'a, T> Step<'a, T> {
   #[inline]
   pub const fn is_pending(&self) -> bool {
@@ -57,6 +65,7 @@ impl<'a, T> Step<'a, T> {
   }
 
   #[inline]
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Step<'a, U> {
     match self {
       Self::Pending(p) => Step::Pending(p),
@@ -65,7 +74,6 @@ impl<'a, T> Step<'a, T> {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub enum Next<'a, T> {
   Pending(Parked<'a>),
   Item(T, Cx<'a>),
@@ -77,7 +85,6 @@ pub enum Transition<S, T> {
   Done(T),
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 /// State machine driven by a linear [`Cx`].
 ///
 /// Reusing `cx` across loop iterations without rebinding through [`crate::ready!`]
@@ -109,7 +116,6 @@ impl<M: OpModel + ?Sized> OpModel for &mut M {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait OpStream {
   type Item;
 
@@ -505,7 +511,6 @@ impl<S: 'static> Drop for Ticket<S> {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) enum MultiStep<'a, S> {
   Pending(Parked<'a>),
   More(Cqe, Cx<'a>),
@@ -762,7 +767,11 @@ pub trait Atomic: OpModel + sealed::Sealed {
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<A: OpModel + sealed::Sealed<Out = A::Item>> Atomic for A {}
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExTimedDriverState(TimedDriverState);
+
 pub struct Timed<A> {
   op: A,
   duration: Duration,
@@ -1045,14 +1054,12 @@ impl<S: 'static, Out> Leaf<S, Out> {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) enum SubmitStart<S> {
   Parked,
   Submitted { key: SlabKey, fixed_handle: Option<Handle> },
   EarlyErr(Error, S),
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 enum ImmediateStart<S> {
   Done(Cqe, S, Option<Handle>),
   Parked,
@@ -1294,7 +1301,6 @@ impl<S: 'static, Out> sealed::Sealed for Leaf<S, Out> {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 enum LinkedStart<S> {
   Parked,
   Ready { key: SlabKey, fixed_handle: Option<Handle>, tkey: SlabKey },

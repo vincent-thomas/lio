@@ -19,26 +19,35 @@ use crate::alloc::AllocHandle;
 pub use clock::{Clock, TimerId};
 use clock::{TICK_MS, ticks_duration};
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExLio(crate::Lio);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+  pub assume_specification [crate::Lio::pause_time] (_0: &crate::Lio);
+  pub assume_specification [crate::Lio::resume_time] (_0: &crate::Lio);
+  pub assume_specification [crate::Lio::advance_time] (_0: &crate::Lio, _1: Duration);
+}
+
 #[inline]
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn pause(lio: &crate::Lio) {
   lio.pause_time();
 }
 
 #[inline]
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn resume(lio: &crate::Lio) {
   lio.resume_time();
 }
 
 #[inline]
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn advance(lio: &crate::Lio, duration: Duration) {
   lio.advance_time(duration);
 }
-
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -160,11 +169,24 @@ impl Sub<Self> for Instant {
 #[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
 #[verifier::external_body]
+pub struct ExAllocError(AllocError);
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
 pub struct ExClock(Clock);
 
 #[cfg(verus_keep_ghost)]
 verus! {
+  pub assume_specification [Clock::with_capacity_in] (_0: usize, _1: AllocHandle) -> Result<Clock, AllocError>;
   pub assume_specification [Clock::advance_to] (_0: &mut Clock, _1: u64);
+  pub assume_specification [Clock::is_empty] (_0: &Clock) -> bool;
+  pub assume_specification [Clock::remove] (_0: &mut Clock, _1: TimerId) -> bool;
+  pub assume_specification [Clock::has_expired] (_0: &Clock) -> bool;
+  pub assume_specification [Clock::earliest_active_deadline] (_0: &Clock) -> Option<u64>;
+  pub assume_specification [Clock::current_tick] (_0: &Clock) -> u64;
+  pub assume_specification [Clock::schedule_at] (_0: &mut Clock, _1: TimerId, _2: u64);
+  pub assume_specification [Clock::contains] (_0: &Clock, _1: TimerId) -> bool;
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
@@ -176,7 +198,6 @@ pub(crate) struct TimeManager {
 }
 
 impl TimeManager {
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn with_capacity_in(
     capacity: usize,
     origin: Instant,
@@ -206,7 +227,6 @@ impl TimeManager {
     self.cached_now
   }
 
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn schedule(
     &mut self,
     id: TimerId,
@@ -215,33 +235,36 @@ impl TimeManager {
   ) {
     let now = self.sample(raw_now);
     let target_ns = now.saturating_add(duration).as_nanos();
-    let target_ticks = if duration.is_zero() {
-      self.clock.current_tick().saturating_add(1)
-    } else {
-      target_ns
-        .div_ceil(NANOS_PER_MS)
-        .max(self.clock.current_tick().saturating_add(1))
-    };
+    let target_ticks =
+      if duration.as_secs() == 0 && duration.subsec_nanos() == 0 {
+        self.clock.current_tick().saturating_add(1)
+      } else {
+        let ceil_ticks = match target_ns % NANOS_PER_MS {
+          0 => target_ns / NANOS_PER_MS,
+          _ => target_ns / NANOS_PER_MS + 1,
+        };
+        let min_ticks = self.clock.current_tick().saturating_add(1);
+        if ceil_ticks >= min_ticks { ceil_ticks } else { min_ticks }
+      };
     self.clock.schedule_at(id, target_ticks);
+    #[cfg(not(verus_keep_ghost))]
     assert!(self.clock.contains(id), "time: timer {id} was not scheduled");
   }
 
   #[inline]
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn is_empty(&self) -> bool {
     self.clock.is_empty()
   }
 
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn next_deadline(&mut self, raw_now: Instant) -> Option<Duration> {
     if self.clock.has_expired() {
-      return Some(Duration::ZERO);
+      return Some(Duration::from_millis(0));
     }
     let deadline_ticks = self.clock.earliest_active_deadline()?;
     self.sample(raw_now);
     let now_ticks = self.clock.current_tick();
     if deadline_ticks <= now_ticks {
-      Some(Duration::ZERO)
+      Some(Duration::from_millis(0))
     } else if self.is_paused() {
       None
     } else {
@@ -249,7 +272,6 @@ impl TimeManager {
     }
   }
 
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn wait_timeout(
     &mut self,
     raw_now: Instant,
@@ -259,8 +281,19 @@ impl TimeManager {
       return timeout;
     }
     match (timeout, self.next_deadline(raw_now)) {
-      (Some(user), Some(timer)) => Some(user.min(timer)),
-      (user, timer) => user.or(timer),
+      (Some(user), Some(timer)) => {
+        if user.as_secs() < timer.as_secs()
+          || (user.as_secs() == timer.as_secs()
+            && user.subsec_nanos() <= timer.subsec_nanos())
+        {
+          Some(user)
+        } else {
+          Some(timer)
+        }
+      }
+      (Some(user), None) => Some(user),
+      (None, Some(timer)) => Some(timer),
+      (None, None) => None,
     }
   }
 
@@ -276,7 +309,6 @@ impl TimeManager {
   }
 
   #[inline]
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn remove(&mut self, id: TimerId) -> bool {
     self.clock.remove(id)
   }
