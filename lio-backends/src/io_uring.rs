@@ -1521,12 +1521,10 @@ impl IoUring {
         "short linux_dirent64 record",
       ));
     }
-    // SAFETY: `rem.len() >= 19` guarantees bytes `0..8` and `16..18` are in bounds.
-    let ino = unsafe { ptr::read_unaligned(rem.as_ptr().cast::<u64>()) };
-    // SAFETY: as above.
-    let reclen =
-      unsafe { ptr::read_unaligned(rem.as_ptr().add(16).cast::<u16>()) }
-        as usize;
+    let ino = u64::from_ne_bytes([
+      rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7],
+    ]);
+    let reclen = usize::from(u16::from_ne_bytes([rem[16], rem[17]]));
     let dtype = rem[18];
     if reclen < LINUX_DIRENT64_NAME_OFFSET || reclen > rem.len() {
       return Err(io::Error::new(
