@@ -1,6 +1,7 @@
 //! Monotonic driver [`Instant`] and hierarchical timer wheel.
 
 mod clock;
+mod instant_math;
 
 use core::alloc::AllocError;
 use core::marker::PhantomData;
@@ -48,7 +49,7 @@ impl Instant {
 
   #[inline]
   pub const fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
-    match self.0.checked_sub(earlier.0) {
+    match instant_math::checked_duration_since_ns(self.0, earlier.0) {
       Some(ns) => Some(Duration::from_nanos(ns)),
       None => None,
     }
@@ -56,7 +57,9 @@ impl Instant {
 
   #[inline]
   pub const fn saturating_duration_since(self, earlier: Self) -> Duration {
-    Duration::from_nanos(self.0.saturating_sub(earlier.0))
+    Duration::from_nanos(instant_math::saturating_duration_since_ns(
+      self.0, earlier.0,
+    ))
   }
 
   #[inline]
@@ -65,7 +68,7 @@ impl Instant {
     if add_ns > u64::MAX as u128 {
       return None;
     }
-    match self.0.checked_add(add_ns as u64) {
+    match instant_math::checked_add_ns(self.0, add_ns as u64) {
       Some(ns) => Some(Self(ns)),
       None => None,
     }
@@ -73,10 +76,11 @@ impl Instant {
 
   #[inline]
   pub const fn saturating_add(self, duration: Duration) -> Self {
-    match self.checked_add(duration) {
-      Some(ns) => ns,
-      None => Self(u64::MAX),
+    let add_ns = duration.as_nanos();
+    if add_ns > u64::MAX as u128 {
+      return Self(u64::MAX);
     }
+    Self(instant_math::saturating_add_ns(self.0, add_ns as u64))
   }
 
   #[inline]

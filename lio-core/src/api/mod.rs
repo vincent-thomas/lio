@@ -6,6 +6,8 @@
 //! move into the operation and return on completion inside
 //! [`BufResult`](crate::BufResult).
 
+#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
+mod multi_state;
 pub mod ops;
 mod pid;
 

@@ -34,6 +34,8 @@ pub mod api;
 pub mod backend;
 pub mod buf;
 pub mod chain;
+#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
+mod chain_state;
 mod driver;
 mod error;
 mod handle;

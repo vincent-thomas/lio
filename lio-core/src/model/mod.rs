@@ -8,6 +8,10 @@
 //! or channels without coupling the model to a specific consumption mode.
 
 pub(crate) mod io;
+#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
+mod leaf_state;
+#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
+mod timed_state;
 
 pub(crate) use io::{Io, IoStream};
 pub use io::{IoFuture, Items, Unbound};
