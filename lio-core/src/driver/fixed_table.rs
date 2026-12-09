@@ -37,18 +37,40 @@ impl FixedTable {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl FixedTable {
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        base as int + rem as int <= u32::MAX as int,
+      ensures
+        final(free)@.len() == old(free)@.len() + rem as int,
+      decreases rem,
+    )
+  )]
+  fn push_range_rev(free: &mut AllocVec<u32>, base: u32, rem: u32) {
+    if rem == 0 {
+      return;
+    }
+    let next_rem = rem - 1;
+    free.push(base + next_rem);
+    Self::push_range_rev(free, base, next_rem);
+  }
+
+  #[allow(clippy::question_mark)]
   pub(crate) fn try_new_in(
     base: u32,
     count: u32,
     alloc: AllocHandle,
   ) -> core::result::Result<Self, AllocError> {
-    let end = base.checked_add(count).ok_or(AllocError)?;
-    let mut free =
-      AllocVec::try_with_capacity_in(count as usize, alloc.clone())?;
-    for idx in (base..end).rev() {
-      free.push(idx);
+    if base.checked_add(count).is_none() {
+      return Err(AllocError);
     }
+    let mut free =
+      match AllocVec::try_with_capacity_in(count as usize, alloc.clone()) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+      };
+    Self::push_range_rev(&mut free, base, count);
     let pending_closes = AllocVec::new_in(alloc);
     Ok(Self { base, count, free, pending_closes })
   }
@@ -71,12 +93,24 @@ impl FixedTable {
     self.free.len()
   }
 
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
+  #[allow(clippy::option_if_let_else, clippy::manual_map)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        old(self).free_spec().len() == 0
+          ==> ret.is_none() && final(self).free_spec() == old(self).free_spec(),
+        old(self).free_spec().len() > 0
+          ==> ret.is_some()
+            && final(self).free_spec() == old(self).free_spec().drop_last(),
+    )
+  )]
   #[inline]
   pub(crate) fn alloc(&mut self) -> Option<FixedSlot> {
-    let idx = self.free.pop()?;
-    // SAFETY: `idx < count` comes from this driver's fixed-slot table.
-    Some(unsafe { FixedSlot::from_raw(idx) })
+    match self.free.pop() {
+      Some(idx) => Some(FixedSlot::from_table_index(idx)),
+      None => None,
+    }
   }
 
   #[cfg_attr(

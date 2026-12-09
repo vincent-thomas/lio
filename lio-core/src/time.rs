@@ -168,7 +168,6 @@ impl Sub<Self> for Instant {
 
 #[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
-#[verifier::external_body]
 pub struct ExAllocError(AllocError);
 
 #[cfg(verus_keep_ghost)]

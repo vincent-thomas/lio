@@ -105,6 +105,11 @@ impl Eq for RawCloseFn {}
 pub struct FixedSlot(u32);
 
 impl FixedSlot {
+  #[inline]
+  pub(crate) const fn from_table_index(index: u32) -> Self {
+    Self(index)
+  }
+
   /// # Safety
   ///
   /// `index` must refer to a valid fixed-file slot managed by the owning
