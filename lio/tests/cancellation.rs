@@ -168,18 +168,15 @@ impl OpStream for Endless {
   }
 }
 
-/// Drops the stream it holds when woken.
-struct DropOnWake(RefCell<Option<Items<Endless>>>);
+thread_local! {
+  static DROP_ON_WAKE_STREAM: RefCell<Option<Items<Endless>>> = const { RefCell::new(None) };
+}
 
-// SAFETY: the test drives everything on one thread.
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl Send for DropOnWake {}
-// SAFETY: as above.
-unsafe impl Sync for DropOnWake {}
+struct DropOnWake;
 
 impl Wake for DropOnWake {
   fn wake(self: Arc<Self>) {
-    drop(self.0.borrow_mut().take());
+    DROP_ON_WAKE_STREAM.with(|slot| drop(slot.borrow_mut().take()));
   }
 }
 
@@ -188,21 +185,23 @@ fn stream_dropped_by_its_wake_up_is_not_resubmitted() {
   let backend = ScriptedBackend::new_in(lio::alloc::global());
   let lio = Lio::new_with_backend(Checked::new(backend.clone()), 1).unwrap();
 
-  let holder = Arc::new(DropOnWake(RefCell::new(None)));
-  let waker = Waker::from(holder.clone());
+  let waker = Waker::from(Arc::new(DropOnWake));
   let mut cx = Context::from_waker(&waker);
   let mut stream = IoStream::new(Endless::new()).with_lio(&lio).start();
   {
     let mut next = Box::pin(stream.next());
     assert!(next.as_mut().poll(&mut cx).is_pending());
   }
-  *holder.0.borrow_mut() = Some(stream);
+  DROP_ON_WAKE_STREAM.with(|slot| *slot.borrow_mut() = Some(stream));
   lio.try_run().unwrap();
   let id = backend.pushed()[0];
 
   backend.complete_ok(id, 0);
   lio.try_run().unwrap();
-  assert!(holder.0.borrow().is_none(), "the wake-up dropped the stream");
+  assert!(
+    DROP_ON_WAKE_STREAM.with(|slot| slot.borrow().is_none()),
+    "the wake-up dropped the stream"
+  );
   assert_eq!(backend.pushed(), vec![id], "no next step is pushed");
   assert!(!lio.is_full(), "its slot is free");
 }

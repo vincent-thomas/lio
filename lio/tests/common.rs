@@ -49,21 +49,15 @@ pub fn poll_until_local_recv<T>(lio: &mut Lio, receiver: &LocalRx<T>) -> T {
 }
 
 #[cfg(unix)]
-pub fn socket_resource(socket: impl std::os::fd::IntoRawFd) -> Handle {
-  use std::os::fd::{FromRawFd, OwnedFd};
-  // SAFETY: the socket hands its owned descriptor to `Handle` once.
-  Handle::from_owned_fd(unsafe { OwnedFd::from_raw_fd(socket.into_raw_fd()) })
+pub fn socket_resource(socket: impl Into<std::os::fd::OwnedFd>) -> Handle {
+  Handle::from_owned_fd(socket.into())
 }
 
 #[cfg(windows)]
 pub fn socket_resource(
-  socket: impl std::os::windows::io::IntoRawSocket,
+  socket: impl Into<std::os::windows::io::OwnedSocket>,
 ) -> Handle {
-  use std::os::windows::io::{FromRawHandle, OwnedHandle};
-  // SAFETY: the socket hands its owned handle to `Handle` once.
-  Handle::from_owned_handle(unsafe {
-    OwnedHandle::from_raw_handle(socket.into_raw_socket() as _)
-  })
+  Handle::from_owned_socket(socket.into())
 }
 
 pub fn file_resource(file: File) -> Handle {
