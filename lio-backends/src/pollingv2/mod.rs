@@ -293,6 +293,19 @@ const SPIN_MAX: Duration = Duration::from_micros(50);
 const EAGAIN_NEG: isize = -(libc::EAGAIN as isize);
 const EWOULDBLOCK_NEG: isize = -(libc::EWOULDBLOCK as isize);
 
+fn wait_nonblocking_eintr(
+  sys: &sys::OsPoller,
+  events: &mut Events,
+) -> io::Result<usize> {
+  loop {
+    match sys.wait(events.as_buf(), Some(Duration::ZERO)) {
+      Ok(n) => return Ok(n),
+      Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+      Err(err) => return Err(err),
+    }
+  }
+}
+
 fn look_then_sleep(
   sys: &sys::OsPoller,
   events: &mut Events,
@@ -300,7 +313,7 @@ fn look_then_sleep(
   timeout: Option<Duration>,
 ) -> io::Result<()> {
   if timeout == Some(Duration::ZERO) {
-    let count = sys.wait(events.as_buf(), timeout)?;
+    let count = wait_nonblocking_eintr(sys, events)?;
     // SAFETY: `sys.wait` initialized `count` entries.
     unsafe { events.set_len(count) };
     return Ok(());
@@ -310,15 +323,28 @@ fn look_then_sleep(
   let mut count = 0;
   if !look.is_zero() {
     loop {
-      count = sys.wait(events.as_buf(), Some(Duration::ZERO))?;
+      count = wait_nonblocking_eintr(sys, events)?;
       if count > 0 || started.elapsed() >= look {
         break;
       }
     }
   }
   if count == 0 {
-    let left = timeout.map(|t| t.saturating_sub(started.elapsed()));
-    count = sys.wait(events.as_buf(), left)?;
+    loop {
+      let left = timeout.map(|t| t.saturating_sub(started.elapsed()));
+      match sys.wait(events.as_buf(), left) {
+        Ok(n) => {
+          count = n;
+          break;
+        }
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+          if left == Some(Duration::ZERO) {
+            break;
+          }
+        }
+        Err(err) => return Err(err),
+      }
+    }
   }
   let took = started.elapsed();
   *spin = if count > 0 && took <= SPIN_MAX {
