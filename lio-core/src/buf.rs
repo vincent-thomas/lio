@@ -36,11 +36,13 @@ unsafe impl Sync for BufSlice<'_> {}
 
 impl<'a> BufSlice<'a> {
   #[inline]
+  #[cfg_attr(kani, kani::ensures(|res: &Self| res.len == bytes.len() && res.ptr == bytes.as_ptr()))]
   pub const fn new(bytes: &'a [u8]) -> Self {
     Self { ptr: bytes.as_ptr(), len: bytes.len(), _lt: PhantomData }
   }
 
   #[inline]
+  #[cfg_attr(kani, kani::ensures(|res: &Self| res.len == 0))]
   pub const fn empty() -> Self {
     Self { ptr: NonNull::<u8>::dangling().as_ptr(), len: 0, _lt: PhantomData }
   }
@@ -1448,5 +1450,19 @@ mod kani_proofs {
     assert_eq!(sm.start(), start);
     assert_eq!(sm.end(), end);
     assert_eq!(sm.as_uninit_mut().len(), end - start);
+  }
+
+  #[kani::proof_for_contract(BufSlice::new)]
+  fn verify_buf_slice_new_contract() {
+    let arr: [u8; 4] = kani::any();
+    let start: usize = kani::any();
+    let end: usize = kani::any();
+    kani::assume(start <= end && end <= arr.len());
+    let _ = BufSlice::new(&arr[start..end]);
+  }
+
+  #[kani::proof_for_contract(BufSlice::empty)]
+  fn verify_buf_slice_empty_contract() {
+    let _ = BufSlice::empty();
   }
 }
