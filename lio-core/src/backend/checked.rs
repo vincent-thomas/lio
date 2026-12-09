@@ -106,32 +106,91 @@ impl<B> Checked<B> {
     }
   }
 
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
+  #[allow(clippy::manual_let_else, clippy::option_if_let_else)]
   fn record_submission(&mut self, id: OpId, cap: usize) {
     let idx = id.0 as usize;
+    #[cfg(not(verus_keep_ghost))]
     assert!(idx < cap, "Checked: OpId {} >= capacity {}", id.0, cap);
-    let Some(table) = self.in_flight.as_mut() else {
-      panic!("Checked: backend used before init");
+    let mut table = match self.in_flight.take() {
+      Some(t) => t,
+      None => {
+        #[cfg(not(verus_keep_ghost))]
+        panic!("Checked: backend used before init");
+        #[cfg(verus_keep_ghost)]
+        return;
+      }
     };
-    assert!(!*table.get(idx), "Checked: duplicate in-flight OpId {}", id.0);
-    Self::mark_submitted(table, &mut self.active_count, idx);
+    if idx < cap
+      && idx < table.len()
+      && !*table.get(idx)
+      && self.active_count < usize::MAX
+    {
+      Self::mark_submitted(&mut table, &mut self.active_count, idx);
+    } else {
+      #[cfg(not(verus_keep_ghost))]
+      {
+        self.in_flight = Some(table);
+        panic!("Checked: duplicate or out-of-range in-flight OpId {}", id.0);
+      }
+    }
+    self.in_flight = Some(table);
   }
 
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
-  fn verify_completions(&mut self, slice: &[Cqe], cap: usize) {
-    for cqe in slice {
-      let idx = cqe.id.0 as usize;
-      assert!(idx < cap, "Checked: Cqe OpId {} >= capacity {}", cqe.id.0, cap);
-      let Some(table) = self.in_flight.as_mut() else {
-        panic!("Checked: backend used before init");
-      };
-      assert!(
-        *table.get(idx),
-        "Checked: backend completed unknown or retired OpId {}",
-        cqe.id.0
-      );
-      Self::mark_completed(table, &mut self.active_count, idx, cqe.has_more());
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        pos <= slice@.len(),
+      decreases slice@.len() - pos,
+    )
+  )]
+  fn verify_completions_from(
+    table: &mut AllocVec<bool>,
+    active_count: &mut usize,
+    slice: &[Cqe],
+    pos: usize,
+    cap: usize,
+  ) {
+    if pos >= slice.len() {
+      return;
     }
+    let cqe = slice[pos];
+    let idx = cqe.id.0 as usize;
+    #[cfg(not(verus_keep_ghost))]
+    assert!(idx < cap, "Checked: Cqe OpId {} >= capacity {}", cqe.id.0, cap);
+    let has_more = cqe.has_more();
+    if idx < cap
+      && idx < table.len()
+      && *table.get(idx)
+      && (has_more || *active_count > 0)
+    {
+      Self::mark_completed(table, active_count, idx, has_more);
+    } else {
+      #[cfg(not(verus_keep_ghost))]
+      panic!("Checked: backend completed unknown or retired OpId {}", cqe.id.0);
+    }
+    Self::verify_completions_from(table, active_count, slice, pos + 1, cap);
+  }
+
+  #[allow(clippy::manual_let_else, clippy::option_if_let_else)]
+  fn verify_completions(&mut self, slice: &[Cqe], cap: usize) {
+    let mut table = match self.in_flight.take() {
+      Some(t) => t,
+      None => {
+        #[cfg(not(verus_keep_ghost))]
+        panic!("Checked: backend used before init");
+        #[cfg(verus_keep_ghost)]
+        return;
+      }
+    };
+    Self::verify_completions_from(
+      &mut table,
+      &mut self.active_count,
+      slice,
+      0,
+      cap,
+    );
+    self.in_flight = Some(table);
   }
 }
 
