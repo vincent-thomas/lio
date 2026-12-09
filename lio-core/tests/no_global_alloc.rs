@@ -95,8 +95,6 @@ unsafe impl<const N: usize> Allocator for Arena<N> {
 static STATIC_ARENA: StaticAlloc<Arena<{ 1024 * 1024 }>> =
   StaticAlloc::new(Arena::new());
 
-const unsafe fn noop_close(_raw: RawHandle) {}
-
 fn recv_bounded<T>(lio: &Lio, rx: &lio_core::LocalReceiver<T>) -> T {
   for _ in 0..16 {
     if let Some(val) = rx.try_recv() {
@@ -133,8 +131,7 @@ fn exercise_foundation_and_sync(alloc: AllocHandle) {
   assert_eq!(IoBuf::total_len(&sub), 1);
   let _buf = sub.into_inner();
 
-  // SAFETY: `noop_close` is safe for synthetic test handles.
-  let close = unsafe { RawCloseFn::new(noop_close) };
+  let close = RawCloseFn::noop();
   // SAFETY: `RawHandle(11)` is synthetic and paired with `close`.
   let h = unsafe { Handle::from_raw_in(RawHandle(11), close, alloc.clone()) };
   assert_eq!(h.target(), OpTarget::Os(RawHandle(11)));

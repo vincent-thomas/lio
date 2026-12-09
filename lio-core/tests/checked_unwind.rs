@@ -4,14 +4,12 @@ use std::alloc::System;
 use lio_core::alloc::{AllocHandle, StaticAlloc};
 use lio_core::backend::testing::ScriptedBackend;
 use lio_core::backend::{
-  Caps, Checked, Completions, Cqe, IoBackend, OpId, RawCloseFn, RawHandle,
-  Submission, SysOp,
+  Caps, Checked, Completions, Cqe, IoBackend, OpId, RawCloseFn, Submission,
+  SysOp,
 };
 use lio_core::time::Instant;
 
 static ALLOC: StaticAlloc<System> = StaticAlloc::new(System);
-
-const unsafe fn noop_close(_raw: RawHandle) {}
 
 struct RogueWaitBackend;
 
@@ -25,8 +23,7 @@ impl IoBackend for RogueWaitBackend {
   }
 
   fn raw_close(&self) -> RawCloseFn {
-    // SAFETY: synthetic close hook for test backend.
-    unsafe { RawCloseFn::new(noop_close) }
+    RawCloseFn::noop()
   }
 
   fn capabilities(&self) -> Caps {
