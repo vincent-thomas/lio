@@ -127,6 +127,14 @@ impl<T> Slot<T> {
 #[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(T))]
 struct SlotInitFn<T>(fn(&AllocHandle) -> Result<T, AllocError>);
 
+impl<T> SlotInitFn<T> {
+  #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+  #[inline]
+  fn call(&self, alloc: &AllocHandle) -> Result<T, AllocError> {
+    (self.0)(alloc)
+  }
+}
+
 /// Generic generational slot pool with stable per-slot state.
 #[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(T))]
 pub struct SlotPool<T> {
@@ -217,6 +225,94 @@ impl<T> SlotPool<T> {
   pub(crate) fn retired(&self) -> usize {
     self.retired as usize
   }
+
+  #[inline]
+  pub(crate) fn total_slots(&self) -> u32 {
+    let total = self.slots.len().saturating_add(self.spares.len());
+    if total > u32::MAX as usize { u32::MAX } else { total as u32 }
+  }
+
+  #[allow(clippy::question_mark)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      decreases rem,
+    )
+  )]
+  fn push_initial_slots(
+    slots: &mut AllocVec<Slot<T>>,
+    alloc: &AllocHandle,
+    init_slot: &SlotInitFn<T>,
+    rem: u32,
+  ) -> Result<(), AllocError> {
+    if rem == 0 {
+      return Ok(());
+    }
+    let state = match init_slot.call(alloc) {
+      Ok(s) => s,
+      Err(e) => return Err(e),
+    };
+    slots.push(Slot {
+      generation: 0,
+      next_free: u32::MAX,
+      state,
+      status: Status::Free,
+    });
+    Self::push_initial_slots(slots, alloc, init_slot, rem - 1)
+  }
+
+  #[allow(clippy::question_mark)]
+  fn try_with_capacity_init(
+    capacity: usize,
+    alloc: AllocHandle,
+    init_slot: SlotInitFn<T>,
+  ) -> Result<Self, AllocError> {
+    let cap_u32 =
+      if capacity > u32::MAX as usize { u32::MAX } else { capacity as u32 };
+    let mut slots =
+      match AllocVec::try_with_capacity_in(cap_u32 as usize, alloc.clone()) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+      };
+    if let Err(e) =
+      Self::push_initial_slots(&mut slots, &alloc, &init_slot, cap_u32)
+    {
+      return Err(e);
+    }
+    let spares = AllocVec::new_in(alloc.clone());
+    Ok(Self {
+      slots,
+      spares,
+      alloc,
+      init_slot,
+      free_head: u32::MAX,
+      next_slot: 0,
+      capacity: cap_u32,
+      retired: 0,
+    })
+  }
+
+  #[allow(clippy::manual_let_else, clippy::question_mark)]
+  #[cold]
+  fn add_spare(&mut self, state: T) -> Option<u32> {
+    let index = match self.slots.len().checked_add(self.spares.len()) {
+      Some(v) => v,
+      None => return None,
+    };
+    if index >= u32::MAX as usize {
+      return None;
+    }
+    let index_u32 = index as u32;
+    let boxed = match AllocBox::try_new_in(
+      Slot { generation: 0, next_free: u32::MAX, state, status: Status::Free },
+      self.alloc.clone(),
+    ) {
+      Ok(b) => b,
+      Err(_) => return None,
+    };
+    self.spares.push(boxed);
+    Some(index_u32)
+  }
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -241,28 +337,7 @@ impl<T> SlotPool<T> {
     alloc: AllocHandle,
     init_slot: fn(&AllocHandle) -> Result<T, AllocError>,
   ) -> Result<Self, AllocError> {
-    let capacity = capacity.min(u32::MAX as usize) as u32;
-    let mut slots =
-      AllocVec::try_with_capacity_in(capacity as usize, alloc.clone())?;
-    for _ in 0..capacity {
-      slots.push(Slot {
-        generation: 0,
-        next_free: u32::MAX,
-        state: init_slot(&alloc)?,
-        status: Status::Free,
-      });
-    }
-    let spares = AllocVec::new_in(alloc.clone());
-    Ok(Self {
-      slots,
-      spares,
-      alloc,
-      init_slot: SlotInitFn(init_slot),
-      free_head: u32::MAX,
-      next_slot: 0,
-      capacity,
-      retired: 0,
-    })
+    Self::try_with_capacity_init(capacity, alloc, SlotInitFn(init_slot))
   }
 
   #[inline]
@@ -344,11 +419,6 @@ impl<T> SlotPool<T> {
     init(self.state_mut(slot_idx));
     let key = self.commit(slot_idx);
     Some((key, self.state_mut(slot_idx)))
-  }
-
-  #[inline]
-  pub(crate) fn total_slots(&self) -> u32 {
-    (self.slots.len() + self.spares.len()) as u32
   }
 
   pub(crate) fn grow_and_allocate(
@@ -506,27 +576,6 @@ impl<T> SlotPool<T> {
       self.at(free).next_free = self.free_head;
       self.free_head = free;
     }
-  }
-
-  /// Adds a free slot with `state` in place of a spent one, and returns its
-  /// index. `None` once the indices run out, which only a pool of some 2^32
-  /// slots can reach: each spare takes 2^32 uses of a slot.
-  #[cold]
-  fn add_spare(&mut self, state: T) -> Option<u32> {
-    let index = self.slots.len() + self.spares.len();
-    // `u32::MAX` ends the free list.
-    let index = u32::try_from(index).ok().filter(|&index| index != u32::MAX)?;
-    let Ok(boxed) = AllocBox::try_new_in(
-      Slot { generation: 0, next_free: u32::MAX, state, status: Status::Free },
-      self.alloc.clone(),
-    ) else {
-      return None;
-    };
-    self.spares.push(boxed);
-    // Past the slots: the index reaches the spare just added.
-    assert!(index as usize >= self.slots.len());
-    assert_eq!(self.at(index).status, Status::Free);
-    Some(index)
   }
 
   #[inline]
