@@ -29,6 +29,7 @@ impl RawHandle {
   pub const STDERR: Self = Self(u64::MAX - 4);
 
   #[inline]
+  #[cfg_attr(kani, kani::ensures(|res: &bool| *res == (self.0 >= Self::STDERR.0)))]
   pub const fn is_sentinel(self) -> bool {
     self.0 >= Self::STDERR.0
   }
@@ -92,11 +93,13 @@ impl FixedSlot {
   /// `index` must refer to a valid fixed-file slot managed by the owning
   /// driver.
   #[inline]
+  #[cfg_attr(kani, kani::ensures(|res: &Self| res.0 == index))]
   pub const unsafe fn from_raw(index: u32) -> Self {
     Self(index)
   }
 
   #[inline]
+  #[cfg_attr(kani, kani::ensures(|res: &u32| *res == self.0))]
   pub const fn as_raw(self) -> u32 {
     self.0
   }
@@ -843,5 +846,26 @@ mod kani_proofs {
     // SAFETY: `FixedSlot::from_raw` only wraps `u32`; no dereference occurs.
     let slot = unsafe { FixedSlot::from_raw(index) };
     assert_eq!(slot.as_raw(), index);
+  }
+
+  #[kani::proof_for_contract(RawHandle::is_sentinel)]
+  fn verify_raw_handle_is_sentinel_contract() {
+    let h = RawHandle(kani::any());
+    let _ = h.is_sentinel();
+  }
+
+  #[kani::proof_for_contract(FixedSlot::from_raw)]
+  fn verify_fixed_slot_from_raw_contract() {
+    let index: u32 = kani::any();
+    // SAFETY: `FixedSlot::from_raw` only wraps `u32`; no dereference occurs.
+    let _ = unsafe { FixedSlot::from_raw(index) };
+  }
+
+  #[kani::proof_for_contract(FixedSlot::as_raw)]
+  fn verify_fixed_slot_as_raw_contract() {
+    let index: u32 = kani::any();
+    // SAFETY: `FixedSlot::from_raw` only wraps `u32`; no dereference occurs.
+    let slot = unsafe { FixedSlot::from_raw(index) };
+    let _ = slot.as_raw();
   }
 }
