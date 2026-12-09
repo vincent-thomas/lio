@@ -1,6 +1,10 @@
 pub mod fd_map;
 pub mod interest;
 mod os;
+pub mod registration;
+
+pub use registration::Registration;
+use registration::{key_fd, registration_key};
 
 #[cfg(target_os = "linux")]
 use os::epoll as sys;
@@ -20,7 +24,7 @@ use os::kqueue as sys;
 #[cfg(test)]
 pub mod tests;
 
-use std::collections::{VecDeque, hash_map::Entry};
+use std::collections::hash_map::Entry;
 use std::io;
 use std::mem::{self, MaybeUninit};
 use std::os::fd::RawFd;
@@ -243,50 +247,6 @@ impl ParkedOp {
       _ => None,
     }
   }
-}
-
-pub struct Registration {
-  owner: RawHandle,
-  pub(crate) key: u64,
-  pub(crate) watched: Interest,
-  pub(crate) unreported: Interest,
-  speculate: Interest,
-  read_misses: u8,
-  read_skip: u8,
-  readers: VecDeque<OpId>,
-  writers: VecDeque<OpId>,
-}
-
-impl Registration {
-  fn new(owner: RawHandle, key: u64) -> Self {
-    Self {
-      owner,
-      key,
-      watched: Interest::NONE,
-      unreported: Interest::NONE,
-      speculate: Interest::NONE,
-      read_misses: 0,
-      read_skip: 0,
-      readers: VecDeque::new(),
-      writers: VecDeque::new(),
-    }
-  }
-
-  fn is_for(&self, raw: RawHandle) -> bool {
-    self.owner == raw || !(self.readers.is_empty() && self.writers.is_empty())
-  }
-
-  fn queue(&mut self, interest: Interest) -> &mut VecDeque<OpId> {
-    if interest.is_writable() { &mut self.writers } else { &mut self.readers }
-  }
-}
-
-fn registration_key(fd: RawFd, generation: u32) -> u64 {
-  u64::from(fd as u32) | (u64::from(generation) << 32)
-}
-
-fn key_fd(key: u64) -> Option<RawFd> {
-  RawFd::try_from(key as u32).ok()
 }
 
 const SPIN_MAX: Duration = Duration::from_micros(50);
@@ -892,20 +852,10 @@ impl Poller {
     may_speculate: bool,
   ) -> (bool, bool) {
     let fd = to_raw_fd(raw);
-    match self.registrations.get(&fd) {
-      Some(reg)
-        if reg.is_for(raw)
-          && reg.watched.contains(Interest::READ)
-          && !reg.unreported.contains(Interest::READ) =>
-      {
-        if may_speculate && reg.speculate.contains(Interest::READ) {
-          (false, reg.read_misses > 0)
-        } else {
-          (true, false)
-        }
-      }
-      _ => (false, false),
-    }
+    self
+      .registrations
+      .get(&fd)
+      .map_or((false, false), |reg| reg.should_park_read(raw, may_speculate))
   }
 
   fn record_not_ready(&mut self, raw: RawHandle, interest: Interest) {
@@ -913,12 +863,7 @@ impl Poller {
     if let Some(reg) = self.registrations.get_mut(&fd)
       && reg.is_for(raw)
     {
-      reg.unreported = reg.unreported.without(interest);
-      if interest.is_readable() && reg.speculate.contains(interest) {
-        reg.speculate = reg.speculate.without(interest);
-        reg.read_misses = (reg.read_misses + 1).min(6);
-        reg.read_skip = (1u8 << reg.read_misses) - 1;
-      }
+      reg.record_not_ready(interest);
     }
   }
 
@@ -927,7 +872,7 @@ impl Poller {
     if let Some(reg) = self.registrations.get_mut(&fd)
       && reg.is_for(raw)
     {
-      reg.read_misses = 0;
+      reg.reset_read_backoff();
     }
   }
 
@@ -976,10 +921,9 @@ impl Poller {
       }
     };
 
-    let unwatched = !registration.watched.contains(interest);
-    let unreported = registration.unreported.contains(interest);
+    let needs_watch = registration.needs_watch_update(interest);
     registration.queue(interest).push_back(id);
-    if !unwatched && !unreported {
+    if !needs_watch {
       return;
     }
     registration.unreported = registration.unreported.without(interest);
@@ -988,10 +932,7 @@ impl Poller {
     };
 
     registration.queue(interest).pop_back();
-    let empty = registration.watched.is_none()
-      && registration.readers.is_empty()
-      && registration.writers.is_empty();
-    if empty {
+    if registration.is_empty() {
       self.registrations.remove(&fd);
     }
     if let Some(mut parked_op) = self.take_parked(id) {
@@ -1642,11 +1583,7 @@ impl Poller {
         done,
       );
       if nonblocking && had_readers && registration.readers.is_empty() {
-        if registration.read_skip > 0 {
-          registration.read_skip -= 1;
-        } else {
-          registration.speculate |= Interest::READ;
-        }
+        registration.on_read_drained();
       }
     }
     if writers {
