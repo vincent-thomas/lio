@@ -44,7 +44,7 @@
 //! `resolv.conf` and `hosts`, not what `nsswitch.conf` or the platform's
 //! own resolver configuration (mDNS, per-domain resolvers) would add.
 //!
-//! [`OpModel`]: lio::model::OpModel
+//! [`OpModel`]: lio_core::model::OpModel
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
@@ -58,7 +58,7 @@ mod system;
 
 use std::{path::Path, sync::Arc};
 
-use lio::Io;
+use lio_core::Io;
 
 pub use config::{DNS_PORT, ResolverConfig};
 pub use error::Error;

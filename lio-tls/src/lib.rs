@@ -1,6 +1,6 @@
 //! TLS support for lio using rustls.
 //!
-//! Every TLS operation here is a lio [model](lio::model): the handshake,
+//! Every TLS operation here is a lio [model](lio_core::model): the handshake,
 //! [`send`](TlsStream::send) and [`recv`](TlsStream::recv) each return an
 //! [`Io`], so they run every way an lio operation does. They can be
 //! awaited, given a callback with [`when_done`](Io::when_done), sent to a
@@ -73,9 +73,9 @@ use std::net::SocketAddr;
 use std::ops::DerefMut;
 use std::sync::Arc;
 
-use lio::model::{Cx, OpModel, Step};
-use lio::net::TcpStream;
-use lio::{AsHandle, ErrorStdExt, Io, ready};
+use lio_core::model::{Cx, OpModel, Step};
+use lio_core::net::TcpStream;
+use lio_core::{AsHandle, ErrorKind, Io, ready};
 use rustls::{
   ClientConfig, ClientConnection, ConnectionCommon, ServerConfig,
   ServerConnection, SideData,
@@ -247,16 +247,67 @@ macro_rules! tri {
   };
 }
 
+pub(crate) fn into_io_error(err: lio_core::Error) -> io::Error {
+  err.raw_os_error().map_or_else(
+    || io::Error::from(to_io_error_kind(err.kind())),
+    io::Error::from_raw_os_error,
+  )
+}
+
+fn to_io_error_kind(kind: ErrorKind) -> io::ErrorKind {
+  match kind {
+    ErrorKind::NotFound => io::ErrorKind::NotFound,
+    ErrorKind::PermissionDenied => io::ErrorKind::PermissionDenied,
+    ErrorKind::ConnectionRefused => io::ErrorKind::ConnectionRefused,
+    ErrorKind::ConnectionReset => io::ErrorKind::ConnectionReset,
+    ErrorKind::HostUnreachable => io::ErrorKind::HostUnreachable,
+    ErrorKind::NetworkUnreachable => io::ErrorKind::NetworkUnreachable,
+    ErrorKind::ConnectionAborted => io::ErrorKind::ConnectionAborted,
+    ErrorKind::NotConnected => io::ErrorKind::NotConnected,
+    ErrorKind::AddrInUse => io::ErrorKind::AddrInUse,
+    ErrorKind::AddrNotAvailable => io::ErrorKind::AddrNotAvailable,
+    ErrorKind::NetworkDown => io::ErrorKind::NetworkDown,
+    ErrorKind::BrokenPipe => io::ErrorKind::BrokenPipe,
+    ErrorKind::AlreadyExists => io::ErrorKind::AlreadyExists,
+    ErrorKind::WouldBlock => io::ErrorKind::WouldBlock,
+    ErrorKind::NotADirectory => io::ErrorKind::NotADirectory,
+    ErrorKind::IsADirectory => io::ErrorKind::IsADirectory,
+    ErrorKind::DirectoryNotEmpty => io::ErrorKind::DirectoryNotEmpty,
+    ErrorKind::ReadOnlyFilesystem => io::ErrorKind::ReadOnlyFilesystem,
+    ErrorKind::StaleNetworkFileHandle => io::ErrorKind::StaleNetworkFileHandle,
+    ErrorKind::InvalidInput => io::ErrorKind::InvalidInput,
+    ErrorKind::InvalidData => io::ErrorKind::InvalidData,
+    ErrorKind::TimedOut => io::ErrorKind::TimedOut,
+    ErrorKind::WriteZero => io::ErrorKind::WriteZero,
+    ErrorKind::StorageFull => io::ErrorKind::StorageFull,
+    ErrorKind::NotSeekable => io::ErrorKind::NotSeekable,
+    ErrorKind::QuotaExceeded => io::ErrorKind::QuotaExceeded,
+    ErrorKind::FileTooLarge => io::ErrorKind::FileTooLarge,
+    ErrorKind::ResourceBusy => io::ErrorKind::ResourceBusy,
+    ErrorKind::ExecutableFileBusy => io::ErrorKind::ExecutableFileBusy,
+    ErrorKind::Deadlock => io::ErrorKind::Deadlock,
+    ErrorKind::CrossesDevices => io::ErrorKind::CrossesDevices,
+    ErrorKind::TooManyLinks => io::ErrorKind::TooManyLinks,
+    ErrorKind::InvalidFilename => io::ErrorKind::InvalidFilename,
+    ErrorKind::ArgumentListTooLong => io::ErrorKind::ArgumentListTooLong,
+    ErrorKind::Interrupted | ErrorKind::Cancelled => io::ErrorKind::Interrupted,
+    ErrorKind::Unsupported => io::ErrorKind::Unsupported,
+    ErrorKind::UnexpectedEof => io::ErrorKind::UnexpectedEof,
+    ErrorKind::OutOfMemory => io::ErrorKind::OutOfMemory,
+    ErrorKind::Other => io::ErrorKind::Other,
+  }
+}
+
 pub(crate) fn process_tls_bytes<C, D>(
   conn: &mut C,
-  result: lio::Result<usize>,
+  result: lio_core::Result<usize>,
   buf: &[u8],
 ) -> io::Result<()>
 where
   C: DerefMut<Target = ConnectionCommon<D>>,
   D: SideData,
 {
-  let n = result.map_err(ErrorStdExt::into_io_error)?;
+  let n = result.map_err(into_io_error)?;
   if n == 0 {
     return Err(io::Error::new(
       io::ErrorKind::UnexpectedEof,
@@ -275,8 +326,8 @@ where
 
 struct Session<C, T = TcpStream> {
   stream: TlsStream<C, T>,
-  sending: Option<Io<lio::api::ops::Send<Vec<u8>>>>,
-  receiving: Option<Io<lio::api::ops::Recv<Vec<u8>>>>,
+  sending: Option<Io<lio_core::api::ops::Send<Vec<u8>>>>,
+  receiving: Option<Io<lio_core::api::ops::Recv<Vec<u8>>>>,
   pending_err: Option<io::Error>,
 }
 
@@ -291,7 +342,7 @@ where
   }
 
   fn with_pending_send(stream: TlsStream<C, T>, chunk: Vec<u8>) -> Self {
-    let sending = Some(lio::api::send(&stream.transport, chunk, None));
+    let sending = Some(lio_core::api::send(&stream.transport, chunk, None));
     Self { stream, sending, receiving: None, pending_err: None }
   }
 
@@ -304,7 +355,7 @@ where
       if let Some(sending) = &mut self.sending {
         let (result, mut chunk) = ready!(cx, *sending);
         self.sending = None;
-        match tri!(cx, result.map_err(ErrorStdExt::into_io_error)) {
+        match tri!(cx, result.map_err(into_io_error)) {
           0 => {
             return Step::Done(
               Err(io::Error::new(
@@ -317,7 +368,7 @@ where
           n if n < chunk.len() => {
             chunk.drain(..n);
             self.sending =
-              Some(lio::api::send(&self.stream.transport, chunk, None));
+              Some(lio_core::api::send(&self.stream.transport, chunk, None));
             continue;
           }
           _ => {
@@ -333,7 +384,8 @@ where
       while self.stream.conn.wants_write() {
         tri!(cx, self.stream.conn.write_tls(&mut chunk));
       }
-      self.sending = Some(lio::api::send(&self.stream.transport, chunk, None));
+      self.sending =
+        Some(lio_core::api::send(&self.stream.transport, chunk, None));
     }
   }
 
@@ -353,7 +405,7 @@ where
       let mut buf = std::mem::take(&mut self.stream.recv_buf);
       buf.clear();
       buf.reserve(RECV_SIZE);
-      lio::api::recv(&self.stream.transport, buf, None)
+      lio_core::api::recv(&self.stream.transport, buf, None)
     });
     let (result, buf) = ready!(cx, *receiving);
     self.receiving = None;

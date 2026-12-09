@@ -282,6 +282,7 @@ name = "lio-dns"
 version = "0.1.0"
 dependencies = [
  "lio",
+ "lio-core",
  "resolv-conf",
 ]
 
@@ -294,6 +295,7 @@ name = "lio-tls"
 version = "0.1.0"
 dependencies = [
  "lio",
+ "lio-core",
  "rcgen",
  "rustls",
 ]

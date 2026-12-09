@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/vincent-thomas/lio"
 
 [dependencies]
-lio = { path = "../lio", default-features = false, features = ["std"] }
+lio-core = { path = "../lio-core" }
 resolv-conf = "0.7.6"
 
 [dev-dependencies]
