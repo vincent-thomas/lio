@@ -59,7 +59,7 @@ report_fail() {
 while IFS= read -r file; do
   [[ -n "${file}" ]] || continue
   case "${file}" in
-    .github/*|xtask/*|scripts/*|.cargo/mutants.toml|Cargo.toml|deny.toml|clippy.toml|rust-toolchain.toml|lio-test/*)
+    .github/*|xtask/*|scripts/*|.cargo/*|Cargo.toml|*/Cargo.toml|Cargo.lock|deny.toml|clippy.toml|rust-toolchain.toml|lio-test/*|build.rs|*/build.rs)
       report_fail "${file}" "protected oracle/CI path modified; requires human review"
       ;;
   esac
@@ -83,6 +83,10 @@ while IFS= read -r file; do
     report_fail "${file}" "assertion count decreased (-${removed_asserts}/+${added_asserts}); requires human review"
   fi
 
+  if printf '%s\n' "${diff_out}" | grep -qE '^\+[[:space:]]*#\[ignore\b'; then
+    report_fail "${file}" "test marked #[ignore]; requires human review"
+  fi
+
   # 3. `unsafe` additions/modifications outside test files.
   case "${file}" in
     */tests/*|*/examples/*|*_test.rs|*/tests.rs)
@@ -93,9 +97,81 @@ while IFS= read -r file; do
   unsafe_hits="$(printf '%s\n' "${diff_out}" \
     | grep -E '^[+-][^+-]' \
     | grep -vE '^[+-][[:space:]]*//' \
-    | grep -E '\bunsafe[[:space:]]*(\{|fn\b|impl\b|trait\b)' || true)"
+    | grep -E '(\bunsafe[[:space:]]*(\{|fn\b|impl\b|trait\b|extern\b)|#\[unsafe\()' || true)"
   if [[ -n "${unsafe_hits}" ]]; then
     report_fail "${file}" "unsafe code added or modified; requires human review"
+  elif [[ -f "${file}" ]]; then
+    hunks="$(printf '%s\n' "${diff_out}" \
+      | sed -nE 's/^@@ -[0-9]+(,[0-9]+)? \+([0-9]+)(,([0-9]+))? @@.*/\2:\4/p' \
+      | tr '\n' ' ')"
+    if awk -v hunks="${hunks}" '
+    BEGIN {
+      n = split(hunks, parts, " ")
+      for (i = 1; i <= n; i++) {
+        if (parts[i] == "") continue
+        split(parts[i], sc, ":")
+        start = sc[1] + 0
+        count = (sc[2] == "" ? 1 : sc[2] + 0)
+        if (count == 0) {
+          changed[start] = 1
+        } else {
+          for (ln = start; ln < start + count; ln++) changed[ln] = 1
+        }
+      }
+      in_unsafe = 0
+      pending = 0
+      depth = 0
+    }
+    {
+      line = $0
+      sub(/\/\/.*/, "", line)
+      opens = gsub(/\{/, "{", line)
+      closes = gsub(/\}/, "}", line)
+
+      line_unsafe = 0
+      if (in_unsafe) {
+        line_unsafe = 1
+        depth += opens - closes
+        if (depth <= 0) {
+          in_unsafe = 0
+          depth = 0
+        }
+      } else if (pending) {
+        line_unsafe = 1
+        if (opens > 0) {
+          in_unsafe = 1
+          pending = 0
+          depth = opens - closes
+          if (depth <= 0) {
+            in_unsafe = 0
+            depth = 0
+          }
+        } else if (line ~ /;/) {
+          pending = 0
+        }
+      } else if (line ~ /(^|[^[:alnum:]_])unsafe[[:space:]]*(\{|fn([^[:alnum:]_]|$)|impl([^[:alnum:]_]|$)|trait([^[:alnum:]_]|$)|extern([^[:alnum:]_]|$))|#\[unsafe\(/) {
+        line_unsafe = 1
+        if (opens > 0) {
+          in_unsafe = 1
+          depth = opens - closes
+          if (depth <= 0) {
+            in_unsafe = 0
+            depth = 0
+          }
+        } else if (line !~ /;/ && line !~ /#\[unsafe\(/) {
+          pending = 1
+        }
+      }
+
+      if (line_unsafe && (NR in changed)) {
+        found = 1
+        exit 0
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "${file}"; then
+      report_fail "${file}" "edit inside unsafe block/item; requires human review"
+    fi
   fi
 done <<< "${changed_files}"
 
