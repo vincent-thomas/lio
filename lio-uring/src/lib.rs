@@ -283,8 +283,8 @@ impl LioUring {
       features: 0,
       wq_fd: 0,
       resv: [0; 3],
-      sq_off: unsafe { core::mem::zeroed() },
-      cq_off: unsafe { core::mem::zeroed() },
+      sq_off: bindings::io_sqring_offsets::default(),
+      cq_off: bindings::io_cqring_offsets::default(),
     };
 
     let ret = unsafe {
@@ -689,16 +689,7 @@ impl LioUring {
   pub fn drain_ready(&mut self, mut f: impl FnMut(Completion)) -> usize {
     let cq = &self.ring.cq;
     let shift = u32::from(self.ring.flags & bindings::IORING_SETUP_CQE32 != 0);
-    // SAFETY: `khead` and `ktail` point into the ring's mapping, which lives
-    // as long as `self`, and are aligned `u32`s. The kernel writes the tail
-    // and reads the head; only this thread, which has `&mut self`, writes
-    // the head.
-    let (khead, ktail) = unsafe {
-      (
-        core::sync::atomic::AtomicU32::from_ptr(cq.khead),
-        core::sync::atomic::AtomicU32::from_ptr(cq.ktail),
-      )
-    };
+    let (khead, ktail) = self.cq_head_tail();
     // Acquire: the entries before the tail are written before it.
     let tail = ktail.load(core::sync::atomic::Ordering::Acquire);
     let mut head = khead.load(core::sync::atomic::Ordering::Relaxed);
@@ -777,16 +768,22 @@ impl LioUring {
 
   /// Get the number of available completions ready to be consumed.
   #[inline]
-  pub fn cq_ready(&self) -> usize {
+  fn cq_head_tail(
+    &self,
+  ) -> (&core::sync::atomic::AtomicU32, &core::sync::atomic::AtomicU32) {
     let cq = &self.ring.cq;
     // SAFETY: `khead` and `ktail` point into the ring's mapping, which lives
     // as long as `self`, and are aligned `u32`s.
-    let (khead, ktail) = unsafe {
+    unsafe {
       (
         core::sync::atomic::AtomicU32::from_ptr(cq.khead),
         core::sync::atomic::AtomicU32::from_ptr(cq.ktail),
       )
-    };
+    }
+  }
+
+  pub fn cq_ready(&self) -> usize {
+    let (khead, ktail) = self.cq_head_tail();
     let tail = ktail.load(core::sync::atomic::Ordering::Acquire);
     let head = khead.load(core::sync::atomic::Ordering::Relaxed);
     tail.wrapping_sub(head) as usize

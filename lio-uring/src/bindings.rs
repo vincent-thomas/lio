@@ -212,7 +212,7 @@ pub struct io_uring_cqe {
 const _: () = assert!(size_of::<io_uring_cqe>() == 16);
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct io_sqring_offsets {
   pub head: u32,
   pub tail: u32,
@@ -226,7 +226,7 @@ pub struct io_sqring_offsets {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct io_cqring_offsets {
   pub head: u32,
   pub tail: u32,
@@ -494,7 +494,7 @@ struct io_uring_file_index_range {
 }
 
 #[inline]
-unsafe fn neg_errno() -> c_int {
+fn neg_errno() -> c_int {
   -unsafe { *libc::__errno_location() }
 }
 
@@ -504,7 +504,7 @@ unsafe fn sys_io_uring_setup(
   p: *mut io_uring_params,
 ) -> c_int {
   let ret = unsafe { libc::syscall(libc::SYS_io_uring_setup, entries, p) };
-  if ret < 0 { unsafe { neg_errno() } } else { ret as c_int }
+  if ret < 0 { neg_errno() } else { ret as c_int }
 }
 
 #[inline]
@@ -527,7 +527,7 @@ unsafe fn sys_io_uring_enter(
       sz,
     )
   };
-  if ret < 0 { unsafe { neg_errno() } } else { ret as c_int }
+  if ret < 0 { neg_errno() } else { ret as c_int }
 }
 
 #[inline]
@@ -540,7 +540,7 @@ unsafe fn sys_io_uring_register(
   let ret = unsafe {
     libc::syscall(libc::SYS_io_uring_register, fd, opcode, arg, nr_args)
   };
-  if ret < 0 { unsafe { neg_errno() } } else { ret as c_int }
+  if ret < 0 { neg_errno() } else { ret as c_int }
 }
 
 pub unsafe fn io_uring_queue_init_params(
@@ -585,7 +585,7 @@ pub unsafe fn io_uring_queue_init_params(
     )
   };
   if sq_ptr == libc::MAP_FAILED {
-    let err = unsafe { neg_errno() };
+    let err = neg_errno();
     unsafe { libc::close(fd) };
     return err;
   }
@@ -604,7 +604,7 @@ pub unsafe fn io_uring_queue_init_params(
       )
     };
     if ptr == libc::MAP_FAILED {
-      let err = unsafe { neg_errno() };
+      let err = neg_errno();
       unsafe {
         libc::munmap(sq_ptr, sq_ring_sz);
         libc::close(fd);
@@ -626,7 +626,7 @@ pub unsafe fn io_uring_queue_init_params(
     )
   };
   if sqes_ptr == libc::MAP_FAILED {
-    let err = unsafe { neg_errno() };
+    let err = neg_errno();
     unsafe {
       if !single_mmap {
         libc::munmap(cq_ptr, cq_ring_sz);
