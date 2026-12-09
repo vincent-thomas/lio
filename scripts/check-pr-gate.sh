@@ -72,8 +72,8 @@ while IFS= read -r file; do
   diff_out="$(git diff --unified=0 "${range}" -- "${file}")"
   [[ -n "${diff_out}" ]] || continue
 
-  if printf '%s\n' "${diff_out}" | grep -qE '^\+[[:space:]]*#\[(ignore\b|cfg\(any\(\)\))'; then
-    report_fail "${file}" "test disabled with #[ignore] or #[cfg(any())]; requires human review"
+  if printf '%s\n' "${diff_out}" | grep -qE '^\+[[:space:]]*#\[(ignore\b|cfg\((any\(\)|false|not\(all\(\)\))\)|cfg_attr\([^]]*\bignore\b)'; then
+    report_fail "${file}" "test disabled with #[ignore] or never-true #[cfg(...)]; requires human review"
   fi
 
   is_test_file=0
@@ -91,6 +91,47 @@ while IFS= read -r file; do
         | sed -nE 's/^@@ -([0-9]+)(,([0-9]+))? \+[0-9]+(,[0-9]+)? @@.*/\1:\3/p' \
         | tr '\n' ' ')"
       if git show "${base}:${file}" | awk -v hunks="${old_hunks}" -v is_test_file="${is_test_file}" '
+      function strip_non_code(raw,    i, n, ch, nxt, out, in_str, in_chr) {
+        out = ""
+        in_str = 0
+        in_chr = 0
+        n = length(raw)
+        for (i = 1; i <= n; i++) {
+          ch = substr(raw, i, 1)
+          nxt = (i < n ? substr(raw, i + 1, 1) : "")
+          if (in_block_comment) {
+            if (ch == "*" && nxt == "/") {
+              in_block_comment = 0
+              i++
+            }
+            continue
+          }
+          if (in_str) {
+            if (ch == "\\") { i++; continue }
+            if (ch == "\"") in_str = 0
+            continue
+          }
+          if (in_chr) {
+            if (ch == "\\") { i++; continue }
+            if (ch == "\x27") in_chr = 0
+            continue
+          }
+          if (ch == "/" && nxt == "/") break
+          if (ch == "/" && nxt == "*") { in_block_comment = 1; i++; continue }
+          if (ch == "\"") { in_str = 1; continue }
+          if (ch == "\x27") {
+            if (nxt == "\\" && i + 3 <= n && substr(raw, i + 3, 1) == "\x27") { i += 3; continue }
+            if (i + 2 <= n && substr(raw, i + 2, 1) == "\x27") { i += 2; continue }
+          }
+          out = out ch
+        }
+        return out
+      }
+      function is_test_cfg(s) {
+        if (s !~ /^[[:space:]]*#\[cfg\(/) return 0
+        if (s ~ /not\([[:space:]]*(test|kani)[[:space:]]*\)/) return 0
+        return (s ~ /(^|[^[:alnum:]_])(test|kani)([^[:alnum:]_]|$)/)
+      }
       BEGIN {
         n = split(hunks, parts, " ")
         for (i = 1; i <= n; i++) {
@@ -104,12 +145,12 @@ while IFS= read -r file; do
             for (ln = start; ln < start + count; ln++) deleted[ln] = 1
           }
         }
+        in_block_comment = 0
         in_mod = 0; mod_pending = 0; mod_depth = 0
         in_item = 0; item_pending = 0; item_depth = 0
       }
       {
-        line = $0
-        sub(/\/\/.*/, "", line)
+        line = strip_non_code($0)
         opens = gsub(/\{/, "{", line)
         closes = gsub(/\}/, "}", line)
 
@@ -124,15 +165,15 @@ while IFS= read -r file; do
             if (opens > 0) {
               in_mod = 1; mod_pending = 0; mod_depth = opens - closes
               if (mod_depth <= 0) { in_mod = 0; mod_depth = 0 }
-            } else if (line ~ /;/) {
+            } else if (line ~ /;/ || line ~ /,[[:space:]]*$/) {
               mod_pending = 0
             }
-          } else if (line ~ /^[[:space:]]*#\[cfg\((test|kani)\)\]/) {
+          } else if (is_test_cfg(line)) {
             line_in_mod = 1
             if (opens > 0) {
               in_mod = 1; mod_depth = opens - closes
               if (mod_depth <= 0) { in_mod = 0; mod_depth = 0 }
-            } else {
+            } else if (line !~ /;/ && line !~ /,[[:space:]]*$/) {
               mod_pending = 1
             }
           }
@@ -152,12 +193,12 @@ while IFS= read -r file; do
           } else if (line ~ /;/) {
             item_pending = 0
           }
-        } else if (line ~ /^[[:space:]]*#\[(test|kani::proof)\]/) {
+        } else if (line ~ /^[[:space:]]*#\[(test|kani::proof|kani::proof_for_contract\()/) {
           line_in_item = 1
           if (opens > 0) {
             in_item = 1; item_depth = opens - closes
             if (item_depth <= 0) { in_item = 0; item_depth = 0; item_closed_here = 1 }
-          } else {
+          } else if (line !~ /;/) {
             item_pending = 1
           }
         }
