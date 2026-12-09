@@ -1,3 +1,4 @@
+use alloc_crate::boxed::Box;
 use alloc_crate::vec::Vec;
 use core::alloc::AllocError;
 use core::fmt;
@@ -6,8 +7,46 @@ use core::fmt;
 use vstd::prelude::*;
 
 use crate::alloc::{
-  AllocHandle, try_vec_resize_with, try_vec_with_capacity_in,
+  AllocHandle, try_box_in, try_vec_resize_with, try_vec_with_capacity_in,
 };
+
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(T))]
+pub struct AllocBox<T> {
+  inner: Box<T, AllocHandle>,
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl<T: fmt::Debug> fmt::Debug for AllocBox<T> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.inner.fmt(f)
+  }
+}
+
+#[allow(dead_code)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<T> AllocBox<T> {
+  #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+  #[inline]
+  pub(crate) fn try_new_in(
+    value: T,
+    alloc: AllocHandle,
+  ) -> Result<Self, AllocError> {
+    Ok(Self { inner: try_box_in(value, alloc)? })
+  }
+
+  #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+  #[inline]
+  pub(crate) fn get(&self) -> &T {
+    &self.inner
+  }
+
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
+  #[inline]
+  pub(crate) fn get_mut(&mut self) -> &mut T {
+    &mut self.inner
+  }
+}
 
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(T))]
@@ -133,6 +172,24 @@ impl<T> AllocVec<T> {
   #[inline]
   pub(crate) fn get(&self, index: usize) -> &T {
     &self.inner[index]
+  }
+
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
+  #[inline]
+  pub(crate) fn get_mut(&mut self, index: usize) -> &mut T {
+    &mut self.inner[index]
+  }
+
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
+  #[inline]
+  pub(crate) fn as_slice(&self) -> &[T] {
+    self.inner.as_slice()
+  }
+
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
+  #[inline]
+  pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+    self.inner.as_mut_slice()
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]

@@ -11,13 +11,12 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use crate::alloc::{AllocHandle, oom, try_vec_with_capacity_in};
+use crate::alloc::{AllocHandle, oom};
 use crate::slab_state::{
   ReleaseAction, RemoveAction, SlotMeta, SlotStatus as Status, pack_key,
   transition_allocate, transition_release, transition_remove, unpack_key,
 };
-use alloc_crate::boxed::Box;
-use alloc_crate::vec::Vec;
+use crate::verus_vec::{AllocBox, AllocVec};
 use core::alloc::{AllocError, Layout};
 
 // A key packs its slot and its generation into the 64 bits of a kernel's
@@ -124,17 +123,21 @@ impl<T> Slot<T> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(T))]
+struct SlotInitFn<T>(fn(&AllocHandle) -> Result<T, AllocError>);
+
 /// Generic generational slot pool with stable per-slot state.
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(T))]
 pub struct SlotPool<T> {
-  slots: Vec<Slot<T>, AllocHandle>,
+  slots: AllocVec<Slot<T>>,
   /// Slots replacing spent ones, at the indices after `slots`. Boxed: this
   /// grows, and a slot must not move while its state is in use.
-  spares: Vec<Box<Slot<T>, AllocHandle>, AllocHandle>,
+  spares: AllocVec<AllocBox<Slot<T>>>,
   /// Allocator backing slots and spares.
   alloc: AllocHandle,
   /// Makes the state of a slot.
-  init_slot: fn(&AllocHandle) -> Result<T, AllocError>,
+  init_slot: SlotInitFn<T>,
   /// Head of the intrusive free list, or `u32::MAX` when empty.
   free_head: u32,
   /// Next slot to bump-allocate
@@ -143,6 +146,49 @@ pub struct SlotPool<T> {
   capacity: u32,
   /// Number of retired slots
   retired: u32,
+}
+
+impl<T> SlotPool<T> {
+  #[inline]
+  fn slot_ref(&self, index: u32) -> Option<&Slot<T>> {
+    let index = index as usize;
+    let slots_len = self.slots.len();
+    if index < slots_len {
+      Some(self.slots.get(index))
+    } else {
+      let spare = index - slots_len;
+      if spare < self.spares.len() {
+        Some(self.spares.get(spare).get())
+      } else {
+        None
+      }
+    }
+  }
+
+  #[inline]
+  pub(crate) fn get(&self, key: SlabKey) -> Option<&T> {
+    let slot = self.slot_ref(key.slot())?;
+    if slot.occupied() && slot.generation == key.generation() {
+      Some(&slot.state)
+    } else {
+      None
+    }
+  }
+
+  #[inline]
+  pub(crate) fn active_key(&self, index: u32) -> Option<SlabKey> {
+    let slot = self.slot_ref(index)?;
+    if slot.occupied() {
+      Some(SlabKey { slot: index, generation: slot.generation })
+    } else {
+      None
+    }
+  }
+
+  #[inline]
+  pub(crate) fn max_capacity(&self) -> usize {
+    self.capacity as usize
+  }
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -168,7 +214,8 @@ impl<T> SlotPool<T> {
     init_slot: fn(&AllocHandle) -> Result<T, AllocError>,
   ) -> Result<Self, AllocError> {
     let capacity = capacity.min(u32::MAX as usize) as u32;
-    let mut slots = try_vec_with_capacity_in(capacity as usize, alloc.clone())?;
+    let mut slots =
+      AllocVec::try_with_capacity_in(capacity as usize, alloc.clone())?;
     for _ in 0..capacity {
       slots.push(Slot {
         generation: 0,
@@ -177,12 +224,12 @@ impl<T> SlotPool<T> {
         status: Status::Free,
       });
     }
-    let spares = Vec::new_in(alloc.clone());
+    let spares = AllocVec::new_in(alloc.clone());
     Ok(Self {
       slots,
       spares,
       alloc,
-      init_slot,
+      init_slot: SlotInitFn(init_slot),
       free_head: u32::MAX,
       next_slot: 0,
       capacity,
@@ -289,39 +336,14 @@ impl<T> SlotPool<T> {
   }
 
   #[inline]
-  pub(crate) fn get(&self, key: SlabKey) -> Option<&T> {
-    let slot = self.slot_ref(key.slot())?;
-    if slot.generation == key.generation() && slot.occupied() {
-      Some(&slot.state)
-    } else {
-      None
-    }
-  }
-
-  #[inline]
-  pub(crate) fn active_key(&self, index: u32) -> Option<SlabKey> {
-    let slot = self.slot_ref(index)?;
-    if slot.occupied() {
-      Some(SlabKey { slot: index, generation: slot.generation })
-    } else {
-      None
-    }
-  }
-
-  #[inline]
   pub(crate) fn total_slots(&self) -> u32 {
     (self.slots.len() + self.spares.len()) as u32
-  }
-
-  #[inline]
-  pub(crate) fn max_capacity(&self) -> usize {
-    self.capacity as usize
   }
 
   pub(crate) fn grow_and_allocate(
     &mut self,
   ) -> Result<Option<(SlabKey, &mut T)>, AllocError> {
-    let state = (self.init_slot)(&self.alloc)?;
+    let state = (self.init_slot.0)(&self.alloc)?;
     let Some(idx) = self.add_spare(state) else {
       return Ok(None);
     };
@@ -390,7 +412,7 @@ impl<T> SlotPool<T> {
     on_remove: impl FnOnce(&mut T, bool) -> R,
   ) -> Option<(R, bool)> {
     let slot_idx = key.slot();
-    let init_slot = self.init_slot;
+    let init_slot = self.init_slot.0;
     let free_head = self.free_head;
     let slot = self.slot_mut(slot_idx)?;
     if slot.generation != key.generation() || !slot.occupied() {
@@ -440,7 +462,7 @@ impl<T> SlotPool<T> {
   /// in its place.
   #[inline]
   pub(crate) fn release(&mut self, slot_idx: u32) {
-    let init_slot = self.init_slot;
+    let init_slot = self.init_slot.0;
     let alloc = self.alloc.clone();
     let slot = self.at(slot_idx);
     assert!(
@@ -483,10 +505,13 @@ impl<T> SlotPool<T> {
     let index = self.slots.len() + self.spares.len();
     // `u32::MAX` ends the free list.
     let index = u32::try_from(index).ok().filter(|&index| index != u32::MAX)?;
-    self.spares.push(Box::new_in(
+    let Ok(boxed) = AllocBox::try_new_in(
       Slot { generation: 0, next_free: u32::MAX, state, status: Status::Free },
       self.alloc.clone(),
-    ));
+    ) else {
+      return None;
+    };
+    self.spares.push(boxed);
     // Past the slots: the index reaches the spare just added.
     assert!(index as usize >= self.slots.len());
     assert_eq!(self.at(index).status, Status::Free);
@@ -497,18 +522,15 @@ impl<T> SlotPool<T> {
   fn slot_mut(&mut self, index: u32) -> Option<&mut Slot<T>> {
     let index = index as usize;
     match index.checked_sub(self.slots.len()) {
-      None => Some(&mut self.slots[index]),
-      Some(spare) => self.spares.get_mut(spare).map(|spare| &mut **spare),
+      None => Some(self.slots.get_mut(index)),
+      Some(spare) => {
+        if spare < self.spares.len() {
+          Some(self.spares.get_mut(spare).get_mut())
+        } else {
+          None
+        }
+      }
     }
-  }
-
-  #[inline]
-  fn slot_ref(&self, index: u32) -> Option<&Slot<T>> {
-    let index = index as usize;
-    index.checked_sub(self.slots.len()).map_or_else(
-      || Some(&self.slots[index]),
-      |spare| self.spares.get(spare).map(|spare| &**spare),
-    )
   }
 
   /// The slot at `index`, which must exist.
@@ -533,8 +555,9 @@ impl<T> SlotPool<T> {
   #[cfg(test)]
   fn used(&self) -> impl Iterator<Item = (u32, &Slot<T>)> {
     // The slots go first in each `zip`, so no index past the last is made.
-    let slots = self.slots[..self.next_slot as usize].iter().zip(0..);
-    let spares = self.spares.iter().map(|spare| &**spare);
+    let slots =
+      self.slots.as_slice()[..self.next_slot as usize].iter().zip(0..);
+    let spares = self.spares.as_slice().iter().map(AllocBox::get);
     let spares = spares.zip(self.slots.len() as u32..);
     slots.chain(spares).map(|(slot, index)| (index, slot))
   }
@@ -594,8 +617,11 @@ impl<T> SlotPool<T> {
   /// Calls `f` on the state of every occupied slot.
   pub(crate) fn for_each_occupied(&mut self, mut f: impl FnMut(&mut T)) {
     assert!(self.next_slot <= self.capacity);
-    let spares = self.spares.iter_mut().map(|spare| &mut **spare);
-    for slot in self.slots[..self.next_slot as usize].iter_mut().chain(spares) {
+    let spares = self.spares.as_mut_slice().iter_mut().map(AllocBox::get_mut);
+    for slot in self.slots.as_mut_slice()[..self.next_slot as usize]
+      .iter_mut()
+      .chain(spares)
+    {
       if slot.occupied() {
         f(&mut slot.state);
       }
@@ -609,11 +635,12 @@ impl<T> SlotPool<T> {
   ) {
     assert!(self.next_slot <= self.capacity);
     let base_len = self.slots.len() as u32;
-    let slots =
-      self.slots[..self.next_slot as usize].iter_mut().zip(0..self.next_slot);
+    let slots = self.slots.as_mut_slice()[..self.next_slot as usize]
+      .iter_mut()
+      .zip(0..self.next_slot);
     let spares = (0..self.spares.len() as u32)
-      .zip(self.spares.iter_mut())
-      .map(|(i, spare)| (&mut **spare, base_len + i));
+      .zip(self.spares.as_mut_slice().iter_mut())
+      .map(|(i, spare)| (spare.get_mut(), base_len + i));
     for (slot, index) in slots.chain(spares) {
       let generation = match slot.status {
         Status::Occupied | Status::Exhausted => slot.generation,
