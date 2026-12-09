@@ -1238,25 +1238,15 @@ mod tests {
 
   #[test]
   fn descriptor_types_are_in_wit_order() {
-    // SAFETY: plain cases read nothing but the case byte.
-    unsafe {
-      assert!(matches!(
-        DescriptorType::lift(&words(0)),
-        DescriptorType::BlockDevice
-      ));
-      assert!(matches!(
-        DescriptorType::lift(&words(2)),
-        DescriptorType::Directory
-      ));
-      assert!(matches!(
-        DescriptorType::lift(&words(5)),
-        DescriptorType::RegularFile
-      ));
-      assert!(matches!(
-        DescriptorType::lift(&words(7)),
-        DescriptorType::Other(None)
-      ));
-    }
+    let lift_type = |case| {
+      let mut slot = Slot::<DescriptorType, ErrorCode>::new();
+      slot.set(0, words(case));
+      slot.take().unwrap().unwrap()
+    };
+    assert!(matches!(lift_type(0), DescriptorType::BlockDevice));
+    assert!(matches!(lift_type(2), DescriptorType::Directory));
+    assert!(matches!(lift_type(5), DescriptorType::RegularFile));
+    assert!(matches!(lift_type(7), DescriptorType::Other(None)));
   }
 
   /// Writes an entry as the host would: an exact allocation for the name.
@@ -1309,8 +1299,9 @@ mod tests {
 
   #[test]
   fn flags_come_from_the_low_byte() {
-    // SAFETY: flags read nothing but the case byte.
-    let flags = unsafe { DescriptorFlags::lift(&words(0xff00 | 0b11)) };
+    let mut slot = Slot::<DescriptorFlags, ErrorCode>::new();
+    slot.set(0, words(0xff00 | 0b11));
+    let flags = slot.take().unwrap().unwrap();
     assert_eq!(flags, DescriptorFlags::READ | DescriptorFlags::WRITE);
   }
 

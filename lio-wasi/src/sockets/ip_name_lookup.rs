@@ -2,7 +2,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::alloc::Layout;
 
 pub use wasip3::sockets::ip_name_lookup::ErrorCode;
 pub use wasip3::sockets::types::IpAddress;
@@ -61,30 +60,27 @@ fn lift_address(raw: &[u8; ADDRESS_SIZE]) -> IpAddress {
   }
 }
 
+#[repr(C, align(2))]
+#[derive(Clone, Copy)]
+struct RawAddress([u8; ADDRESS_SIZE]);
+
+const _: () = {
+  assert!(core::mem::size_of::<RawAddress>() == ADDRESS_SIZE);
+  assert!(core::mem::align_of::<RawAddress>() == ADDRESS_ALIGN);
+};
+
 impl LiftOk for Vec<IpAddress> {
   unsafe fn lift(words: &Words) -> Self {
-    // A list is its pointer then its length.
-    let (ptr, len) = (words.a as *mut u8, words.b);
+    let (ptr, len) = (words.a as *mut RawAddress, words.b);
     if len == 0 {
       return Self::new();
     }
-    let addresses = (0..len)
-      .map(|index| {
-        // SAFETY: the host wrote `len` addresses of `ADDRESS_SIZE` bytes
-        // each at `ptr`, and a byte array has no alignment to respect.
-        lift_address(unsafe {
-          &*ptr.add(index * ADDRESS_SIZE).cast::<[u8; ADDRESS_SIZE]>()
-        })
-      })
-      .collect();
-    let Ok(layout) = Layout::from_size_align(len * ADDRESS_SIZE, ADDRESS_ALIGN)
-    else {
-      unreachable!("the host allocated a list with this layout")
+    // SAFETY: the host allocated `len` addresses with `(ADDRESS_SIZE, ADDRESS_ALIGN)`
+    // through this component's allocator and transferred ownership.
+    let raw = unsafe {
+      alloc::boxed::Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len))
     };
-    // SAFETY: the host allocated the list through this component's
-    // allocator with this layout and handed it over. It is freed once.
-    unsafe { alloc::alloc::dealloc(ptr, layout) };
-    addresses
+    raw.iter().map(|entry| lift_address(&entry.0)).collect()
   }
 }
 
@@ -144,28 +140,22 @@ mod tests {
 
   #[test]
   fn an_empty_list_reads_no_pointer() {
-    // SAFETY: a zero length means nothing was allocated.
-    let addresses = unsafe { Vec::<IpAddress>::lift(&Words::zeroed()) };
+    let mut slot = Slot::<Vec<IpAddress>, ErrorCode>::new();
+    slot.set(0, Words::zeroed());
+    let addresses = slot.take().unwrap().unwrap();
     assert!(addresses.is_empty());
   }
 
   #[test]
   fn a_list_is_lifted_and_freed() {
-    let layout = Layout::from_size_align(2 * ADDRESS_SIZE, ADDRESS_ALIGN);
-    let layout = layout.unwrap();
-    // SAFETY: the layout has a non-zero size, and the list is handed to
-    // `lift`, which frees it, as the host would hand one over.
-    let addresses = unsafe {
-      let ptr = alloc::alloc::alloc_zeroed(layout);
-      assert!(!ptr.is_null());
-      ptr.add(2).copy_from([10u8, 0, 0, 7].as_ptr(), 4);
-      ptr.add(ADDRESS_SIZE).write(1);
-      Vec::<IpAddress>::lift(&Words {
-        a: ptr as usize,
-        b: 2,
-        ..Words::zeroed()
-      })
-    };
+    let mut raw =
+      alloc::vec![RawAddress([0; ADDRESS_SIZE]); 2].into_boxed_slice();
+    raw[0].0[2..6].copy_from_slice(&[10, 0, 0, 7]);
+    raw[1].0[0] = 1;
+    let ptr = alloc::boxed::Box::into_raw(raw).cast::<RawAddress>();
+    let mut slot = Slot::<Vec<IpAddress>, ErrorCode>::new();
+    slot.set(0, Words { a: ptr as usize, b: 2, ..Words::zeroed() });
+    let addresses = slot.take().unwrap().unwrap();
     assert!(matches!(addresses[0], IpAddress::Ipv4((10, 0, 0, 7))));
     assert!(matches!(addresses[1], IpAddress::Ipv6((0, 0, 0, 0, 0, 0, 0, 0))));
   }
