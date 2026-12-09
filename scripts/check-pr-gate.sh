@@ -40,6 +40,7 @@ if [[ -z "${base}" ]]; then
 fi
 
 range="${base}...HEAD"
+merge_base="$(git merge-base "${base}" HEAD)"
 changed_files="$(git diff --name-only "${range}")"
 
 if [[ -z "${changed_files}" ]]; then
@@ -72,7 +73,7 @@ while IFS= read -r file; do
   diff_out="$(git diff --unified=0 "${range}" -- "${file}")"
   [[ -n "${diff_out}" ]] || continue
 
-  if printf '%s\n' "${diff_out}" | grep -qE '^\+[[:space:]]*#\[(ignore\b|cfg\((any\(\)|false|not\(all\(\)\))\)|cfg_attr\([^]]*\bignore\b)'; then
+  if grep -qE '^\+[[:space:]]*#\[(ignore\b|cfg\((any\(([[:space:]]*false[[:space:]]*)?\)|false|not\((all\(\)|test|kani)\))\)|cfg_attr\([^]]*\bignore\b)' <<< "${diff_out}"; then
     report_fail "${file}" "test disabled with #[ignore] or never-true #[cfg(...)]; requires human review"
   fi
 
@@ -83,14 +84,40 @@ while IFS= read -r file; do
       ;;
   esac
 
-  if git cat-file -e "${base}:${file}" 2>/dev/null; then
-    if (( is_test_file )) && printf '%s\n' "${diff_out}" | grep -qE '^-[^-]'; then
+  if git cat-file -e "${merge_base}:${file}" 2>/dev/null; then
+    if (( is_test_file )) && grep -qE '^-[^-]' <<< "${diff_out}"; then
       report_fail "${file}" "existing test file modified or deleted (tests are append-only); requires human review"
     else
-      old_hunks="$(printf '%s\n' "${diff_out}" \
-        | sed -nE 's/^@@ -([0-9]+)(,([0-9]+))? \+[0-9]+(,[0-9]+)? @@.*/\1:\3/p' \
-        | tr '\n' ' ')"
-      if git show "${base}:${file}" | awk -v hunks="${old_hunks}" -v is_test_file="${is_test_file}" '
+      old_hunks="$(awk '
+        /^@@ / {
+          if (cur_start != "") {
+            printf "%s:%s:%d ", cur_start, cur_count, last_added_is_attr
+          }
+          h = $0
+          sub(/^@@ -/, "", h)
+          sub(/ \+.*/, "", h)
+          n = split(h, sc, ",")
+          cur_start = sc[1]
+          cur_count = (n == 2 ? sc[2] : "1")
+          last_added_is_attr = 0
+          next
+        }
+        /^\+[^+]/ {
+          s = substr($0, 2)
+          sub(/\/\/.*/, "", s)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+          if (s != "") {
+            if (s ~ /^#\[/) last_added_is_attr = 1
+            else if (s ~ /[};]$/) last_added_is_attr = 0
+          }
+        }
+        END {
+          if (cur_start != "") {
+            printf "%s:%s:%d ", cur_start, cur_count, last_added_is_attr
+          }
+        }
+      ' <<< "${diff_out}")"
+      if git show "${merge_base}:${file}" | awk -v hunks="${old_hunks}" -v is_test_file="${is_test_file}" '
       function strip_non_code(raw,    i, n, ch, nxt, out, in_str, in_chr) {
         out = ""
         in_str = 0
@@ -132,6 +159,15 @@ while IFS= read -r file; do
         if (s ~ /not\([[:space:]]*(test|kani)[[:space:]]*\)/) return 0
         return (s ~ /(^|[^[:alnum:]_])(test|kani)([^[:alnum:]_]|$)/)
       }
+      function starts_item_header(s) {
+        return (s ~ /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(default[[:space:]]+|const[[:space:]]+|async[[:space:]]+|unsafe[[:space:]]+|extern([[:space:]]+"[^"]*")?[[:space:]]+)*(fn|mod|impl|trait|struct|enum)([^[:alnum:]_]|$)/)
+      }
+      function has_preceding_attr_insert(from_ln, to_ln,    ln) {
+        for (ln = from_ln; ln < to_ln; ln++) {
+          if (ln in attr_inserted) return 1
+        }
+        return 0
+      }
       BEGIN {
         n = split(hunks, parts, " ")
         for (i = 1; i <= n; i++) {
@@ -139,20 +175,45 @@ while IFS= read -r file; do
           split(parts[i], sc, ":")
           start = sc[1] + 0
           count = (sc[2] == "" ? 1 : sc[2] + 0)
+          attr_ins = (sc[3] == "1")
           if (count == 0) {
             inserted[start] = 1
+            if (attr_ins) attr_inserted[start] = 1
           } else {
             for (ln = start; ln < start + count; ln++) deleted[ln] = 1
           }
         }
         in_block_comment = 0
-        in_mod = 0; mod_pending = 0; mod_depth = 0
+        in_cfg_attr = 0; cfg_buf = ""; cfg_brackets = 0; cfg_start_ln = 0
+        in_mod = 0; mod_pending = 0; mod_pending_is_item = 0; mod_depth = 0
         in_item = 0; item_pending = 0; item_depth = 0
+        last_code_line = 0
+        found = 0
       }
       {
+        if (found) next
         line = strip_non_code($0)
         opens = gsub(/\{/, "{", line)
         closes = gsub(/\}/, "}", line)
+
+        completed_cfg = 0
+        if (in_cfg_attr) {
+          cfg_buf = cfg_buf " " line
+          cfg_brackets += gsub(/\[/, "[", line) - gsub(/\]/, "]", line)
+          if (cfg_brackets <= 0) {
+            in_cfg_attr = 0
+            completed_cfg = is_test_cfg(cfg_buf)
+          }
+        } else if (!is_test_file && !in_mod && !mod_pending && line ~ /^[[:space:]]*#\[cfg\(/) {
+          cfg_buf = line
+          cfg_brackets = gsub(/\[/, "[", line) - gsub(/\]/, "]", line)
+          cfg_start_ln = NR
+          if (cfg_brackets <= 0) {
+            completed_cfg = is_test_cfg(cfg_buf)
+          } else {
+            in_cfg_attr = 1
+          }
+        }
 
         line_in_mod = is_test_file
         if (!is_test_file) {
@@ -162,19 +223,24 @@ while IFS= read -r file; do
             if (mod_depth <= 0) { in_mod = 0; mod_depth = 0 }
           } else if (mod_pending) {
             line_in_mod = 1
+            if (starts_item_header(line)) mod_pending_is_item = 1
             if (opens > 0) {
-              in_mod = 1; mod_pending = 0; mod_depth = opens - closes
+              in_mod = 1; mod_pending = 0; mod_pending_is_item = 0; mod_depth = opens - closes
               if (mod_depth <= 0) { in_mod = 0; mod_depth = 0 }
-            } else if (line ~ /;/ || line ~ /,[[:space:]]*$/) {
-              mod_pending = 0
+            } else if (line ~ /;/ || (!mod_pending_is_item && line ~ /,[[:space:]]*$/)) {
+              mod_pending = 0; mod_pending_is_item = 0
             }
-          } else if (is_test_cfg(line)) {
+          } else if (completed_cfg) {
             line_in_mod = 1
+            if (has_preceding_attr_insert(last_code_line, cfg_start_ln)) found = 1
+            if (starts_item_header(line)) mod_pending_is_item = 1
             if (opens > 0) {
-              in_mod = 1; mod_depth = opens - closes
+              in_mod = 1; mod_pending_is_item = 0; mod_depth = opens - closes
               if (mod_depth <= 0) { in_mod = 0; mod_depth = 0 }
-            } else if (line !~ /;/ && line !~ /,[[:space:]]*$/) {
+            } else if (line !~ /;/ && (mod_pending_is_item || line !~ /,[[:space:]]*$/)) {
               mod_pending = 1
+            } else {
+              mod_pending_is_item = 0
             }
           }
         }
@@ -195,6 +261,7 @@ while IFS= read -r file; do
           }
         } else if (line ~ /^[[:space:]]*#\[(test|kani::proof|kani::proof_for_contract\()/) {
           line_in_item = 1
+          if (has_preceding_attr_insert(last_code_line, NR)) found = 1
           if (opens > 0) {
             in_item = 1; item_depth = opens - closes
             if (item_depth <= 0) { in_item = 0; item_depth = 0; item_closed_here = 1 }
@@ -204,10 +271,13 @@ while IFS= read -r file; do
         }
 
         if ((line_in_mod || line_in_item) && (NR in deleted)) {
-          found = 1; exit 0
+          found = 1
         }
         if (line_in_item && !item_closed_here && (NR in inserted)) {
-          found = 1; exit 0
+          found = 1
+        }
+        if (line ~ /[^[:space:]]/) {
+          last_code_line = NR
         }
       }
       END { exit(found ? 0 : 1) }
