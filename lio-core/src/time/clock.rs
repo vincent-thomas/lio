@@ -230,6 +230,18 @@ impl Clock {
   }
 
   #[inline]
+  pub(crate) const fn len(&self) -> usize {
+    self.timer_count
+  }
+
+  #[inline]
+  fn pending_is_undelivered(&self, id: TimerId, index: usize) -> bool {
+    index >= self.pending_index
+      && index < self.pending_fire.len()
+      && *self.pending_fire.get(index) == id
+  }
+
+  #[inline]
   pub fn has_expired(&self) -> bool {
     self.pending_index < self.pending_fire.len()
   }
@@ -466,11 +478,6 @@ impl Clock {
     true
   }
 
-  /// Number of timers tracked: scheduled, or fired and not removed yet.
-  pub(crate) fn len(&self) -> usize {
-    self.timer_count
-  }
-
   /// A tick no scheduled timer is due before, or `None` if none is
   /// scheduled. Advancing to it moves the timers due soonest to where their
   /// exact deadline is known.
@@ -643,13 +650,6 @@ impl Clock {
       let timer = self.timers.get(idx);
       timer.id == id && timer.entry.pending_index == index
     }
-  }
-
-  #[inline]
-  fn pending_is_undelivered(&self, id: TimerId, index: usize) -> bool {
-    index >= self.pending_index
-      && index < self.pending_fire.len()
-      && *self.pending_fire.get(index) == id
   }
 
   #[inline]
