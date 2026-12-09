@@ -1,5 +1,6 @@
 use core::net::SocketAddr;
 
+use crate::Io;
 use crate::api::{
   self, ShutdownHow, SockDomain, SockProto, SockType,
   ops::{
@@ -8,7 +9,6 @@ use crate::api::{
 };
 use crate::buf::{IoBuf, IoBufMut};
 use crate::handle::Handle;
-use crate::model::Io;
 use crate::net::ops::{SocketAccept, SocketNew};
 
 pub struct Socket(Handle);

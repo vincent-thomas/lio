@@ -74,8 +74,7 @@ use std::ops::DerefMut;
 use std::sync::Arc;
 
 use lio_core::model::{Cx, OpModel, Step};
-use lio_core::net::TcpStream;
-use lio_core::{AsHandle, ErrorKind, Io, ready};
+use lio_core::{AsHandle, ErrorKind, Handle, Io, ready};
 use rustls::{
   ClientConfig, ClientConnection, ConnectionCommon, ServerConfig,
   ServerConnection, SideData,
@@ -115,11 +114,11 @@ impl TlsConnector {
   ///
   /// A `domain` that is not a valid DNS name or IP address fails the
   /// operation with [`io::ErrorKind::InvalidInput`], without any I/O.
-  pub fn connect(
+  pub fn connect<T: AsHandle + 'static>(
     &self,
     domain: &str,
-    stream: TcpStream,
-  ) -> Io<Handshake<ClientConnection>> {
+    stream: T,
+  ) -> Io<Handshake<ClientConnection, T>> {
     let conn = self.build_client_connection(domain);
     Io::new(Handshake::new(conn.map(|conn| TlsStream::new(stream, conn))))
   }
@@ -147,7 +146,10 @@ impl TlsAcceptor {
   }
 
   /// Performs the server handshake over `stream`.
-  pub fn accept(&self, stream: TcpStream) -> Io<Handshake<ServerConnection>> {
+  pub fn accept<T: AsHandle + 'static>(
+    &self,
+    stream: T,
+  ) -> Io<Handshake<ServerConnection, T>> {
     let conn =
       ServerConnection::new(self.config.clone()).map_err(io::Error::other);
     Io::new(Handshake::new(conn.map(|conn| TlsStream::new(stream, conn))))
@@ -158,7 +160,7 @@ impl TlsAcceptor {
 ///
 /// `C` is the rustls connection: [`ClientConnection`] for a
 /// [`ClientTlsStream`], [`ServerConnection`] for a [`ServerTlsStream`].
-pub struct TlsStream<C, T = TcpStream> {
+pub struct TlsStream<C, T = Handle> {
   transport: T,
   conn: C,
   /// Kept between sends and receives so that they do not allocate. Empty
@@ -168,10 +170,10 @@ pub struct TlsStream<C, T = TcpStream> {
 }
 
 /// A TLS client stream.
-pub type ClientTlsStream<T = TcpStream> = TlsStream<ClientConnection, T>;
+pub type ClientTlsStream<T = Handle> = TlsStream<ClientConnection, T>;
 
 /// A TLS server stream.
-pub type ServerTlsStream<T = TcpStream> = TlsStream<ServerConnection, T>;
+pub type ServerTlsStream<T = Handle> = TlsStream<ServerConnection, T>;
 
 impl<C, T> TlsStream<C, T> {
   fn new(transport: T, conn: C) -> Self {
@@ -203,9 +205,8 @@ impl<C, T> TlsStream<C, T> {
   }
 }
 
-impl<C> TlsStream<C, TcpStream> {
-  /// Returns a reference to the underlying TCP socket.
-  pub const fn get_ref(&self) -> &TcpStream {
+impl<C, T> TlsStream<C, T> {
+  pub const fn get_ref(&self) -> &T {
     &self.transport
   }
 }
@@ -324,7 +325,7 @@ where
   Ok(())
 }
 
-struct Session<C, T = TcpStream> {
+struct Session<C, T = Handle> {
   stream: TlsStream<C, T>,
   sending: Option<Io<lio_core::api::ops::Send<Vec<u8>>>>,
   receiving: Option<Io<lio_core::api::ops::Recv<Vec<u8>>>>,

@@ -2,19 +2,15 @@
 
 use core::alloc::{AllocError, Allocator, GlobalAlloc, Layout};
 use core::cell::{Cell, UnsafeCell};
-use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use core::ptr::NonNull;
 use core::time::Duration;
 use lio_core::alloc::{AllocHandle, StaticAlloc};
-use lio_core::api::{self, CPath, FileMode, OpenFlags};
+use lio_core::api::{self, FileMode, OpenFlags};
 use lio_core::backend::testing::ScriptedBackend;
 use lio_core::backend::{Checked, OpTarget, RawCloseFn, RawHandle};
 use lio_core::buf::{IoBuf, IoBufMut, Slice};
 use lio_core::chain::chain;
-use lio_core::fs;
-use lio_core::io;
 use lio_core::model::{Cx, OpModel, Step, Transition};
-use lio_core::net::{TcpStream, UnixStream};
 use lio_core::sync::{Group, batch, join, select};
 use lio_core::time::{Clock, Instant};
 use lio_core::{
@@ -196,85 +192,7 @@ fn exercise_foundation_and_sync(alloc: AllocHandle) {
   assert_eq!(recv_bounded(&lio, &sync_rx), 17);
 }
 
-fn exercise_api_io_fs_net_chain_batch(alloc: AllocHandle) {
-  let scripted = ScriptedBackend::new_in(alloc.clone());
-  let lio =
-    Lio::new_with_allocator(Checked::new(scripted.clone()), 16, alloc.clone())
-      .unwrap();
-
-  let write_rx = fs::write_sync("cfg.txt", b"hi").with_lio(&lio).send_local();
-  scripted.complete_ok(scripted.in_flight()[0], 21);
-  lio.try_run().unwrap();
-  scripted.complete_ok(scripted.in_flight()[0], 2);
-  lio.try_run().unwrap();
-  scripted.complete_ok(scripted.in_flight()[0], 0);
-  recv_bounded(&lio, &write_rx).unwrap();
-
-  let str_rx = fs::read_to_string("cfg.txt").with_lio(&lio).send_local();
-  scripted.complete_ok(scripted.in_flight()[0], 22);
-  lio.try_run().unwrap();
-  scripted.complete_ok(scripted.in_flight()[0], 2);
-  lio.try_run().unwrap();
-  scripted.complete_ok(scripted.in_flight()[0], 0);
-  assert_eq!(
-    recv_bounded(&lio, &str_rx).unwrap_err().reason(),
-    Some(Reason::InvalidUtf8)
-  );
-
-  let bytes_rx = fs::read("cfg.bin").with_lio(&lio).send_local();
-  scripted.complete_ok(scripted.in_flight()[0], 25);
-  lio.try_run().unwrap();
-  scripted.complete_ok(scripted.in_flight()[0], 2);
-  lio.try_run().unwrap();
-  scripted.complete_ok(scripted.in_flight()[0], 0);
-  let bytes = recv_bounded(&lio, &bytes_rx).unwrap();
-  assert_eq!(bytes.as_slice(), &[0xA5, 0xA5]);
-
-  let s = fs::AllocString::from_str_in("ok", alloc.clone());
-  assert_eq!(s, "ok");
-
-  let link_rx =
-    fs::read_link(CPath::from_static(c"sym")).with_lio(&lio).send_local();
-  scripted.complete_ok(scripted.in_flight()[0], 6);
-  let target = recv_bounded(&lio, &link_rx).unwrap();
-  assert_eq!(target.as_bytes(), &[0xA5; 6]);
-
-  let rd_rx = fs::read_dir("dir").with_lio(&lio).send_local();
-  scripted.complete_ok(scripted.in_flight()[0], 23);
-  lio.try_run().unwrap();
-  scripted.complete_ok(scripted.in_flight()[0], 0);
-  let mut rd = recv_bounded(&lio, &rd_rx).unwrap();
-  assert!(rd.next().is_none());
-
-  let rm_rx = fs::remove_dir_all("dir").with_lio(&lio).send_local();
-  scripted.complete_ok(scripted.in_flight()[0], 24);
-  lio.try_run().unwrap();
-  scripted.complete_ok(scripted.in_flight()[0], 0);
-  lio.try_run().unwrap();
-  scripted.complete_ok(scripted.in_flight()[0], 0);
-  recv_bounded(&lio, &rm_rx).unwrap();
-
-  let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
-  let tcp_rx = TcpStream::connect(addr).with_lio(&lio).send_local();
-  scripted.complete_ok(scripted.in_flight()[0], 30);
-  lio.try_run().unwrap();
-  scripted.complete_ok(scripted.in_flight()[0], 0);
-  let stream = recv_bounded(&lio, &tcp_rx).unwrap();
-
-  let local_rx = stream.local_addr().with_lio(&lio).send_local();
-  scripted.complete_ok(scripted.in_flight()[0], 0);
-  assert_eq!(
-    recv_bounded(&lio, &local_rx).unwrap(),
-    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-  );
-
-  let unix_rx =
-    UnixStream::connect("/tmp/s.sock").unwrap().with_lio(&lio).send_local();
-  scripted.complete_ok(scripted.in_flight()[0], 31);
-  lio.try_run().unwrap();
-  scripted.complete_ok(scripted.in_flight()[0], 0);
-  let _ustream = recv_bounded(&lio, &unix_rx).unwrap();
-
+fn exercise_api_chain_batch(alloc: AllocHandle) {
   let mut ops = Vec::with_capacity_in(2, alloc.clone());
   ops.push(api::nop());
   ops.push(api::nop());
@@ -299,10 +217,6 @@ fn exercise_api_io_fs_net_chain_batch(alloc: AllocHandle) {
   o.unwrap();
   assert_eq!(r.unwrap(), 0);
   cl.unwrap();
-  let cp_rx = io::copy_n(&Handle::stdin(), &Handle::stdout(), 4)
-    .with_lio(&auto_lio)
-    .send_local();
-  assert_eq!(recv_bounded(&auto_lio, &cp_rx).unwrap(), 0);
 }
 
 #[test]
@@ -316,7 +230,7 @@ fn lio_core_runs_end_to_end_with_zero_global_allocations() {
 
   let alloc: AllocHandle = STATIC_ARENA.handle();
   exercise_foundation_and_sync(alloc.clone());
-  exercise_api_io_fs_net_chain_batch(alloc);
+  exercise_api_chain_batch(alloc);
 
   ARMED.with(|c| c.set(false));
 }

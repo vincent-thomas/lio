@@ -1,11 +1,11 @@
 use core::net::SocketAddr;
 
+use crate::Io;
 use crate::api::{
   ShutdownHow,
   ops::{Recv, RecvFrom, Send, SendTo, Shutdown, SockName},
 };
 use crate::buf::{IoBuf, IoBufMut};
-use crate::model::Io;
 use crate::net::ops::{UdpBindSocket, UdpConnectSocket};
 
 use super::socket::Socket;

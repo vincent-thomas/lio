@@ -20,9 +20,9 @@ use crate::api::{
 use crate::buf::{BufResult, IoBuf, IoBufMut, IoBytes, Slice};
 use crate::chain::{Chain, chain};
 use crate::error::{Error, ErrorKind, Reason, Result};
-use crate::handle::{AsDirHandle, DirHandle, Handle};
 use crate::io::SpareTail;
-use crate::model::{Cx, Io, OpModel, Step, Transition};
+use crate::model::{Cx, OpModel, Step, Transition};
+use crate::{AsDirHandle, DirHandle, Handle, Io};
 
 const DEFAULT_READ_DIR_SCRATCH_BYTES: usize = 4096;
 const DEFAULT_READ_DIR_ENTRIES_CAP: usize = 32;
@@ -1105,11 +1105,11 @@ pub mod ops {
             started = true;
           }
           None => {
-            let stat = ops::Stat::new(ops::TargetSpec::Path {
-              dir: Ok(self.dir.clone()),
-              path: Ok(entry.name.clone()),
-              follow_symlinks: false,
-            });
+            let stat = ops::Stat::from_path(
+              Ok(self.dir.clone()),
+              entry.name.clone(),
+              false,
+            );
             in_flight.push(Clearing::Stat { name: entry.name, stat });
             started = true;
           }
@@ -1388,11 +1388,11 @@ pub fn remove_dir_all<P: IntoPath>(path: P) -> Io<ops::RemoveDirAll<P>> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::AsHandle;
   use crate::Lio;
   use crate::backend::Checked;
   use crate::backend::sys::{CapFlags, Caps, OpMask};
   use crate::backend::testing::ScriptedBackend;
-  use crate::handle::AsHandle;
 
   #[test]
   fn open_options_validation_and_rejection_without_io() {
@@ -1413,18 +1413,18 @@ mod tests {
       Ok(OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE)
     );
 
-    let alloc = crate::alloc::test_alloc();
+    let alloc = crate::alloc::global();
     let backend = ScriptedBackend::new_in(alloc.clone());
     let lio =
       Lio::new_with_allocator(Checked::new(backend.clone()), 4, alloc).unwrap();
     let res = lio.block_on(o().truncate(true).open(c"file")).unwrap();
     assert_eq!(res.unwrap_err().kind(), ErrorKind::InvalidInput);
-    assert!(backend.pushed().is_empty());
+    assert_eq!(backend.pushed(), &[]);
   }
 
   #[test]
   fn write_file_short_writes_sync_zero_and_nul_path() {
-    let alloc = crate::alloc::test_alloc();
+    let alloc = crate::alloc::global();
     let backend = ScriptedBackend::new_in(alloc.clone());
     let lio =
       Lio::new_with_allocator(Checked::new(backend.clone()), 8, alloc).unwrap();
@@ -1467,7 +1467,7 @@ mod tests {
 
   #[test]
   fn open_options_and_fs_read_request_os_handles_on_fixed_file_backends() {
-    let alloc = crate::alloc::test_alloc();
+    let alloc = crate::alloc::global();
     let caps =
       Caps { flags: CapFlags::FIXED_FILES, fixed_files: 4, ..Caps::NONE };
     let backend = ScriptedBackend::new_in(alloc.clone()).with_caps(caps);

@@ -26,7 +26,7 @@ fn generate_c_bindings() {
   .expect("failed to read cbindgen.toml");
 
   let bindings = cbindgen::Builder::new()
-    .with_crate(&crate_dir)
+    .with_src(std::path::PathBuf::from(&crate_dir).join("src/ffi.rs"))
     .with_config(config)
     .generate()
     .expect("cbindgen failed");

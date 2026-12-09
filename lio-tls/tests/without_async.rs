@@ -57,9 +57,9 @@ fn a_client_runs_on_callbacks_alone() -> io::Result<()> {
 /// from a model of our own.
 enum PingPong<T> {
   Connecting(T, TlsConnector),
-  Handshaking(Io<Handshake<ClientConnection>>),
-  Sending(Io<Send<ClientConnection, Vec<u8>>>),
-  Receiving(Io<Recv<ClientConnection, Vec<u8>>>),
+  Handshaking(Io<Handshake<ClientConnection, TcpStream>>),
+  Sending(Io<Send<ClientConnection, Vec<u8>, TcpStream>>),
+  Receiving(Io<Recv<ClientConnection, Vec<u8>, TcpStream>>),
 }
 
 impl<T: OpModel<Item = lio::Result<TcpStream>>> OpModel for PingPong<T> {

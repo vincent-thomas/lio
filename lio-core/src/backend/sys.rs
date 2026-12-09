@@ -306,7 +306,7 @@ impl CPath {
     Ok(Self(CPathRepr::Owned(buf)))
   }
 
-  pub(crate) fn from_vec(mut buf: Vec<u8, AllocHandle>) -> Result<Self> {
+  pub fn from_vec(mut buf: Vec<u8, AllocHandle>) -> Result<Self> {
     if buf.contains(&0) {
       return Err(Error::with_reason(
         ErrorKind::InvalidInput,

@@ -16,7 +16,6 @@ use lio_core::alloc::AllocHandle;
 use lio_core::api::{self, SockDomain, SockProto, SockType, ops};
 use lio_core::chain::{Chain, chain};
 use lio_core::model::{Cx, OpModel, Step};
-use lio_core::net::TcpStream;
 use lio_core::{AsHandle, BufResult, Handle, Io};
 use rustls::{ClientConnection, ConnectionCommon, SideData};
 
@@ -24,7 +23,7 @@ use crate::{ClientTlsStream, RECV_SIZE, Session, TlsStream, into_io_error};
 
 /// The TLS handshake. Yields the stream, ready for application data.
 #[must_use = "an operation does nothing until it is run or polled"]
-pub struct Handshake<C, T = TcpStream> {
+pub struct Handshake<C, T = Handle> {
   state: Option<Result<Session<C, T>, io::Error>>,
 }
 
@@ -93,7 +92,7 @@ enum ConnectHandshakeState {
     conn: ClientConnection,
     chain: Box<ConnectOnlyOp>,
   },
-  Handshaking(Session<ClientConnection, TcpStream>),
+  Handshaking(Session<ClientConnection, Handle>),
 }
 
 #[must_use = "an operation does nothing until it is run or polled"]
@@ -160,11 +159,10 @@ fn finish_connect_exchange(
   sock: Handle,
   conn: ClientConnection,
   out: ConnectExchangeOut,
-) -> io::Result<Session<ClientConnection, TcpStream>> {
+) -> io::Result<Session<ClientConnection, Handle>> {
   let (sock_res, conn_res, (send_res, mut client_hello)) = out;
   sock_res.map_err(into_io_error)?;
   conn_res.map_err(into_io_error)?;
-  let tcp = TcpStream::from(sock);
   match send_res.map_err(into_io_error)? {
     0 => {
       Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write TLS bytes"))
@@ -172,7 +170,7 @@ fn finish_connect_exchange(
     n if n < client_hello.len() => {
       client_hello.drain(..n);
       let stream = TlsStream::from_parts(
-        tcp,
+        sock,
         conn,
         Vec::new(),
         Vec::with_capacity(RECV_SIZE),
@@ -182,7 +180,7 @@ fn finish_connect_exchange(
     _ => {
       client_hello.clear();
       let stream = TlsStream::from_parts(
-        tcp,
+        sock,
         conn,
         client_hello,
         Vec::with_capacity(RECV_SIZE),
@@ -196,11 +194,11 @@ fn finish_connect_only(
   sock: Handle,
   conn: ClientConnection,
   out: ConnectOnlyOut,
-) -> io::Result<Session<ClientConnection, TcpStream>> {
+) -> io::Result<Session<ClientConnection, Handle>> {
   let (sock_res, conn_res) = out;
   sock_res.map_err(into_io_error)?;
   conn_res.map_err(into_io_error)?;
-  Ok(Session::new(TlsStream::new(TcpStream::from(sock), conn)))
+  Ok(Session::new(TlsStream::new(sock, conn)))
 }
 
 impl OpModel for ConnectHandshake {
@@ -274,7 +272,7 @@ impl OpModel for ConnectHandshake {
 /// Sends a buffer of plaintext. Yields the number of bytes sent, the
 /// buffer and the stream.
 #[must_use = "an operation does nothing until it is run or polled"]
-pub struct Send<C, B, T = TcpStream> {
+pub struct Send<C, B, T = Handle> {
   running: Option<(Session<C, T>, B)>,
   written: usize,
 }
@@ -318,7 +316,7 @@ where
 /// Receives plaintext into a buffer. Yields the number of bytes received,
 /// the buffer and the stream.
 #[must_use = "an operation does nothing until it is run or polled"]
-pub struct Recv<C, B, T = TcpStream> {
+pub struct Recv<C, B, T = Handle> {
   running: Option<(Session<C, T>, B)>,
 }
 
@@ -359,7 +357,7 @@ where
 }
 
 #[must_use = "an operation does nothing until it is run or polled"]
-pub struct Shutdown<C, T = TcpStream> {
+pub struct Shutdown<C, T = Handle> {
   session: Option<Session<C, T>>,
 }
 
