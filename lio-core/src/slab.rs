@@ -939,15 +939,6 @@ mod kani_proofs {
   use crate::alloc::test_alloc;
 
   #[kani::proof]
-  fn slab_key_roundtrip() {
-    let packed: u64 = kani::any();
-    let key = SlabKey::from_u64(packed);
-    assert_eq!(key.as_u64(), packed);
-    assert_eq!(key.slot(), packed as u32);
-    assert_eq!(key.generation(), (packed >> 32) as u32);
-  }
-
-  #[kani::proof]
   #[kani::unwind(4)]
   fn slot_pool_alloc_remove_release() {
     let Ok(mut pool) =

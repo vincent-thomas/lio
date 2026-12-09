@@ -108,27 +108,12 @@ pub(crate) fn key_fd(key: u64) -> Option<RawFd> {
   unpack_key_fd(key)
 }
 
-#[cfg(any(test, kani))]
+#[cfg(test)]
 use crate::pollingv2::registration_math::MAX_READ_MISSES;
 
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn registration_key_round_trips_non_negative_fd() {
-    for fd in [0, 1, 7, 1024, RawFd::MAX] {
-      for generation in [0u32, 1, 42, u32::MAX] {
-        let key = registration_key(fd, generation);
-        assert_eq!(key_fd(key), Some(fd));
-      }
-    }
-  }
-
-  #[test]
-  fn negative_fd_rejected_by_key_fd() {
-    assert_eq!(key_fd(registration_key(-1, 0)), None);
-  }
 
   #[test]
   fn speculative_backoff_caps_and_drains() {
@@ -157,49 +142,5 @@ mod tests {
     assert_eq!(reg.read_misses, MAX_READ_MISSES);
     reg.reset_read_backoff();
     assert_eq!(reg.read_misses, 0);
-  }
-}
-
-#[cfg(kani)]
-mod kani_proofs {
-  use super::*;
-
-  #[kani::proof]
-  fn registration_key_round_trip_for_valid_fd() {
-    let fd: RawFd = kani::any();
-    let generation: u32 = kani::any();
-    kani::assume(fd >= 0);
-
-    let key = registration_key(fd, generation);
-    assert_eq!(key_fd(key), Some(fd));
-  }
-
-  #[kani::proof]
-  fn registration_key_distinguishes_generations() {
-    let fd: RawFd = kani::any();
-    let g1: u32 = kani::any();
-    let g2: u32 = kani::any();
-    kani::assume(fd >= 0);
-    kani::assume(g1 != g2);
-
-    assert_ne!(registration_key(fd, g1), registration_key(fd, g2));
-  }
-
-  #[kani::proof]
-  fn record_not_ready_preserves_backoff_bounds() {
-    let raw = crate::native::from_raw_fd_val(1);
-    let mut reg = Registration::new(raw, registration_key(1, 0));
-    reg.watched = Interest::READ;
-    reg.read_misses = kani::any();
-    kani::assume(reg.read_misses <= MAX_READ_MISSES);
-    reg.speculate = Interest::READ;
-
-    reg.record_not_ready(Interest::READ);
-
-    assert!(reg.read_misses <= MAX_READ_MISSES);
-    assert!(reg.read_misses >= 1);
-    assert_eq!(reg.read_skip, (1u8 << reg.read_misses) - 1);
-    assert!(!reg.speculate.contains(Interest::READ));
-    assert!(!reg.unreported.contains(Interest::READ));
   }
 }

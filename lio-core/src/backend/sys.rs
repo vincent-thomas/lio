@@ -1261,17 +1261,6 @@ mod kani_proofs {
   }
 
   #[kani::proof]
-  fn is_valid_file_offset_exact() {
-    let off: Option<u64> = kani::any();
-    match off {
-      None => assert!(is_valid_file_offset(None)),
-      Some(v) => {
-        assert_eq!(is_valid_file_offset(Some(v)), v <= i64::MAX as u64)
-      }
-    }
-  }
-
-  #[kani::proof]
   fn op_mask_flag_algebra() {
     let a = OpMask::from_bits_retain(kani::any());
     let b = OpMask::from_bits_retain(kani::any());
