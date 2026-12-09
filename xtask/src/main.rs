@@ -33,6 +33,7 @@ fn main() -> ExitCode {
     "gate-guard" => run_script("scripts/check-pr-gate.sh", &rest),
     "sanitizers" => run_sanitizers(),
     "semver" => run_semver(),
+    "verify" => run_verify(&rest),
     "-h" | "--help" | "help" => {
       print_usage();
       Ok(())
@@ -67,7 +68,8 @@ Commands:
   mutants    cargo-mutants (pass --diff for PR diff)
   gate-guard verify PR diff does not weaken tests/oracle or touch unsafe
   sanitizers run ASan/LSan and TSan on real-OS backends and FFI (Linux nightly)
-  semver     run cargo-semver-checks on public crates"
+  semver     run cargo-semver-checks on public crates
+  verify     run Verus and Kani formal verification (optional: -p <pkg>...)"
   );
 }
 
@@ -388,6 +390,59 @@ fn run_script(script: &str, args: &[String]) -> Result<(), String> {
   full_args.push(script);
   full_args.extend(args.iter().map(String::as_str));
   run("bash", &full_args, &[])
+}
+
+fn run_verify(args: &[String]) -> Result<(), String> {
+  let mut pkgs = Vec::new();
+  let mut run_verus = true;
+  let mut run_kani = true;
+  let mut iter = args.iter();
+  while let Some(arg) = iter.next() {
+    match arg.as_str() {
+      "-p" | "--package" => {
+        let Some(pkg) = iter.next() else {
+          return Err(format!("missing package name after {arg}"));
+        };
+        pkgs.push(pkg.clone());
+      }
+      s if s.starts_with("-p=") => pkgs.push(s[3..].to_owned()),
+      s if s.starts_with("--package=") => pkgs.push(s[10..].to_owned()),
+      "--verus-only" => run_kani = false,
+      "--kani-only" => run_verus = false,
+      other => return Err(format!("unknown argument for verify: {other}")),
+    }
+  }
+
+  if run_verus {
+    let verus_args: Vec<String> =
+      pkgs.iter().flat_map(|p| ["-p".to_owned(), p.clone()]).collect();
+    run_script("scripts/verify-verus.sh", &verus_args)?;
+  }
+
+  if run_kani {
+    let kani_pkgs: Vec<&str> = if pkgs.is_empty() {
+      vec!["lio-core", "lio-dns"]
+    } else {
+      pkgs.iter().map(String::as_str).collect()
+    };
+    for pkg in kani_pkgs {
+      run(
+        "cargo",
+        &[
+          "kani",
+          "-Z",
+          "function-contracts",
+          "-p",
+          pkg,
+          "-j",
+          "--output-format",
+          "terse",
+        ],
+        &[],
+      )?;
+    }
+  }
+  Ok(())
 }
 
 fn run(

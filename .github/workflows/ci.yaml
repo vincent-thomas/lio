@@ -275,9 +275,7 @@ jobs:
 
       - name: Verify lio-core and lio-dns
         if: github.event_name != 'pull_request' || steps.kani.outputs.changed == 'true'
-        run: |
-          cargo kani -Z function-contracts -p lio-core -j --output-format terse
-          cargo kani -p lio-dns -j --output-format terse
+        run: cargo xtask verify --kani-only
 
   verus:
     name: verus
@@ -323,7 +321,7 @@ jobs:
 
       - name: Verify with Verus
         if: github.event_name != 'pull_request' || steps.verus.outputs.changed == 'true'
-        run: VERUS=~/.verus/verus-x86-linux/verus ./scripts/verify-verus.sh
+        run: VERUS=~/.verus/verus-x86-linux/verus cargo xtask verify --verus-only
 
   ci-gate:
     name: ci-gate
