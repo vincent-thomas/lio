@@ -200,43 +200,24 @@ pub mod rr {
       packet: &[u8],
       offset: &mut usize,
     ) -> Result<Self, ProtoError> {
-      let mut labels = Vec::new();
+      let span = crate::proto_wire::scan_name_wire(packet, *offset)
+        .map_err(|err| ProtoError::new(err.message()))?;
+      let mut labels = Vec::with_capacity(span.label_count);
       let mut pos = *offset;
-      let mut jumped = false;
-      let mut jumps = 0u8;
-      let mut wire_len = 1usize;
 
       loop {
         let &len = packet
           .get(pos)
           .ok_or_else(|| ProtoError::new("truncated domain name"))?;
         if len == 0 {
-          if !jumped {
-            *offset = pos + 1;
-          }
           break;
         }
         if len & 0xC0 == 0xC0 {
           let &lo = packet
             .get(pos + 1)
             .ok_or_else(|| ProtoError::new("truncated compression pointer"))?;
-          let ptr = usize::from(u16::from_be_bytes([len & 0x3F, lo]));
-          if ptr >= packet.len() {
-            return Err(ProtoError::new("compression pointer out of bounds"));
-          }
-          jumps += 1;
-          if jumps > 64 {
-            return Err(ProtoError::new("compression pointer loop"));
-          }
-          if !jumped {
-            *offset = pos + 2;
-            jumped = true;
-          }
-          pos = ptr;
+          pos = usize::from(u16::from_be_bytes([len & 0x3F, lo]));
           continue;
-        }
-        if len & 0xC0 != 0 {
-          return Err(ProtoError::new("invalid label header"));
         }
         let end = pos + 1 + usize::from(len);
         let bytes = packet
@@ -244,14 +225,11 @@ pub mod rr {
           .ok_or_else(|| ProtoError::new("truncated label"))?;
         let label = std::str::from_utf8(bytes)
           .map_err(|_| ProtoError::new("non-UTF-8 label"))?;
-        wire_len += 1 + usize::from(len);
-        if wire_len > 255 {
-          return Err(ProtoError::new("domain name exceeds 255 bytes"));
-        }
         labels.push(label.to_ascii_lowercase());
         pos = end;
       }
 
+      *offset = span.next_offset;
       Ok(Self { labels, fqdn: true })
     }
   }

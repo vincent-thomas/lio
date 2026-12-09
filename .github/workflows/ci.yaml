@@ -279,6 +279,52 @@ jobs:
           cargo kani -Z function-contracts -p lio-core -j --output-format terse
           cargo kani -p lio-dns -j --output-format terse
 
+  verus:
+    name: verus
+    runs-on: ubuntu-latest
+    env:
+      VERUS_TAG: release/0.2026.12.06.d8ac11a
+      VERUS_ARCHIVE: verus-0.2026.12.06.d8ac11a-x86-linux.zip
+      VERUS_RUST_TOOLCHAIN: 1.100.1-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check if Verus-covered files changed
+        id: verus
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-backends lio-dns scripts/verify-verus.sh .github/workflows/ci.yaml | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Verus
+        id: verus-cache
+        if: github.event_name != 'pull_request' || steps.verus.outputs.changed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.verus
+          key: verus-${{ runner.os }}-${{ env.VERUS_TAG }}
+
+      - name: Install Verus
+        if: (github.event_name != 'pull_request' || steps.verus.outputs.changed == 'true') && steps.verus-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.verus
+          curl -sL "https://github.com/verus-lang/verus/releases/download/${VERUS_TAG}/${VERUS_ARCHIVE}" -o /tmp/verus.zip
+          unzip -q -o /tmp/verus.zip -d ~/.verus
+          rm -f /tmp/verus.zip
+
+      - name: Install Verus Rust toolchain
+        if: github.event_name != 'pull_request' || steps.verus.outputs.changed == 'true'
+        run: rustup toolchain install "${VERUS_RUST_TOOLCHAIN}" --profile minimal
+
+      - name: Verify with Verus
+        if: github.event_name != 'pull_request' || steps.verus.outputs.changed == 'true'
+        run: VERUS=~/.verus/verus-x86-linux/verus ./scripts/verify-verus.sh
+
   ci-gate:
     name: ci-gate
     if: always()
@@ -295,6 +341,7 @@ jobs:
       - sanitizers
       - semver
       - kani-core
+      - verus
     runs-on: ubuntu-latest
     steps:
       - name: Check all upstream jobs

@@ -2209,33 +2209,46 @@ fn step_accept_multi<'a>(
       });
       (MultiPoll::Yield(Next::Item(item, next_cx)), None)
     }
-    MultiStep::Done(cqe, _slot, next_cx) => match cqe.result {
-      Ok(val) => {
-        let fctx = next_cx.finish_ctx();
-        let h = if is_fixed {
-          fctx.adopt_allocated_fixed(val)
-        } else {
-          fctx.adopt_raw_handle(val)
-        };
-        let next_mode = if cancelled {
-          AcceptMultiMode::Ended
-        } else {
-          AcceptMultiMode::Idle
-        };
-        (MultiPoll::Yield(Next::Item(Ok(h), next_cx)), Some(next_mode))
-      }
-      Err(err) if err.kind() == ErrorKind::Cancelled => {
-        if cancelled {
+    MultiStep::Done(cqe, _slot, next_cx) => {
+      let is_ok = cqe.result.is_ok();
+      let is_cancelled_err =
+        matches!(cqe.result, Err(e) if e.kind() == ErrorKind::Cancelled);
+      match super::accept_multi_state::resolve_multi_done(
+        is_ok,
+        is_cancelled_err,
+        cancelled,
+      ) {
+        super::accept_multi_state::MultiDoneOutcome::YieldOkAndEnd
+        | super::accept_multi_state::MultiDoneOutcome::YieldOkAndRearm => {
+          let Ok(val) = cqe.result else { unreachable!() };
+          let fctx = next_cx.finish_ctx();
+          let h = if is_fixed {
+            fctx.adopt_allocated_fixed(val)
+          } else {
+            fctx.adopt_raw_handle(val)
+          };
+          let next_mode = if cancelled {
+            AcceptMultiMode::Ended
+          } else {
+            AcceptMultiMode::Idle
+          };
+          (MultiPoll::Yield(Next::Item(Ok(h), next_cx)), Some(next_mode))
+        }
+        super::accept_multi_state::MultiDoneOutcome::EndStream => {
           (MultiPoll::Yield(Next::End(next_cx)), Some(AcceptMultiMode::Ended))
-        } else {
+        }
+        super::accept_multi_state::MultiDoneOutcome::RearmSilently => {
           (MultiPoll::Rearm(next_cx), Some(AcceptMultiMode::Idle))
         }
+        super::accept_multi_state::MultiDoneOutcome::YieldErrAndEnd => {
+          let Err(err) = cqe.result else { unreachable!() };
+          (
+            MultiPoll::Yield(Next::Item(Err(err), next_cx)),
+            Some(AcceptMultiMode::Ended),
+          )
+        }
       }
-      Err(err) => (
-        MultiPoll::Yield(Next::Item(Err(err), next_cx)),
-        Some(AcceptMultiMode::Ended),
-      ),
-    },
+    }
   }
 }
 
@@ -2427,26 +2440,37 @@ impl OpStream for RecvMulti {
           let res = next_cx.finish_ctx().resolve_recv_buf(group, cqe);
           Next::Item(res, next_cx)
         }
-        MultiStep::Done(cqe, _, next_cx) => match cqe.result {
-          Ok(0) => {
-            let _ = next_cx.finish_ctx().resolve_recv_buf(group, cqe);
-            self.mode = RecvMultiMode::Ended;
-            Next::End(next_cx)
+        MultiStep::Done(cqe, _, next_cx) => {
+          let is_ok = cqe.result.is_ok();
+          let is_eof = matches!(cqe.result, Ok(0));
+          let is_cancelled_err =
+            matches!(cqe.result, Err(e) if e.kind() == ErrorKind::Cancelled);
+          match super::recv_multi_state::resolve_recv_done(
+            is_ok,
+            is_eof,
+            is_cancelled_err,
+          ) {
+            super::recv_multi_state::RecvDoneOutcome::EofEnd => {
+              let _ = next_cx.finish_ctx().resolve_recv_buf(group, cqe);
+              self.mode = RecvMultiMode::Ended;
+              Next::End(next_cx)
+            }
+            super::recv_multi_state::RecvDoneOutcome::YieldAndRearm => {
+              let res = next_cx.finish_ctx().resolve_recv_buf(group, cqe);
+              self.mode = RecvMultiMode::Idle;
+              Next::Item(res, next_cx)
+            }
+            super::recv_multi_state::RecvDoneOutcome::CancelledEnd => {
+              self.mode = RecvMultiMode::Ended;
+              Next::End(next_cx)
+            }
+            super::recv_multi_state::RecvDoneOutcome::YieldErrAndEnd => {
+              let Err(err) = cqe.result else { unreachable!() };
+              self.mode = RecvMultiMode::Ended;
+              Next::Item(Err(err), next_cx)
+            }
           }
-          Ok(_) => {
-            let res = next_cx.finish_ctx().resolve_recv_buf(group, cqe);
-            self.mode = RecvMultiMode::Idle;
-            Next::Item(res, next_cx)
-          }
-          Err(err) if err.kind() == ErrorKind::Cancelled => {
-            self.mode = RecvMultiMode::Ended;
-            Next::End(next_cx)
-          }
-          Err(err) => {
-            self.mode = RecvMultiMode::Ended;
-            Next::Item(Err(err), next_cx)
-          }
-        },
+        }
       },
     }
   }

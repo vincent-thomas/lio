@@ -54,6 +54,7 @@ mod exchange;
 mod hosts;
 mod lookup;
 pub mod proto;
+mod proto_wire;
 mod system;
 
 use std::{path::Path, sync::Arc};

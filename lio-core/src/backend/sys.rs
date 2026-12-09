@@ -83,10 +83,7 @@ pub const FILE_OFFSET_MAX: u64 = i64::MAX as u64;
 
 #[inline]
 pub const fn is_valid_file_offset(offset: Option<u64>) -> bool {
-  match offset {
-    Some(off) => off <= FILE_OFFSET_MAX,
-    None => true,
-  }
+  super::sys_valid::is_valid_file_offset_raw(offset)
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -761,7 +758,9 @@ pub enum FileTimeUpdate {
 pub const fn is_valid_file_time(update: FileTimeUpdate) -> bool {
   match update {
     FileTimeUpdate::Omit | FileTimeUpdate::Now => true,
-    FileTimeUpdate::At(time) => time.nanos < 1_000_000_000,
+    FileTimeUpdate::At(time) => {
+      super::sys_valid::is_valid_file_time_nanos(time.nanos)
+    }
   }
 }
 

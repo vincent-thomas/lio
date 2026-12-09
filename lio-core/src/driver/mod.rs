@@ -4,6 +4,7 @@
 //! registered buffer groups, and a monotonic timer wheel. Progress happens
 //! only inside [`Lio::try_run`], [`Lio::run`], or [`Lio::run_timeout`].
 
+mod op_flags;
 pub mod ops;
 pub mod tasks;
 
@@ -581,12 +582,12 @@ impl DriverInner {
           ..
         } => {
           *abandoned = true;
-          if *in_backend {
-            if !*cancelled {
-              *cancelled = true;
-              cancel_id = Some(OpId(key.slot()));
-            }
-          } else {
+          let decision = op_flags::decide_abandon(*in_backend, *cancelled);
+          *cancelled = decision.new_cancelled;
+          if decision.send_cancel {
+            cancel_id = Some(OpId(key.slot()));
+          }
+          if decision.release_now {
             if let Some(done_cqe) = cqe.take() {
               let clean = cleanup.clone();
               cleanup_raced_cqe(
@@ -696,11 +697,18 @@ impl DriverInner {
     if let Some(slot) = self.ops.slots.get_mut(key) {
       match &mut slot.kind {
         OpKind::Single { in_backend, cancelled, cqe, .. } => {
-          if !*cancelled && cqe.is_none() {
-            *cancelled = true;
-            if *in_backend {
+          match op_flags::decide_single_cancel(
+            *in_backend,
+            *cancelled,
+            cqe.is_some(),
+          ) {
+            op_flags::CancelDecision::NoOp => {}
+            op_flags::CancelDecision::SendBackendCancel => {
+              *cancelled = true;
               cancel_id = Some(OpId(key.slot()));
-            } else {
+            }
+            op_flags::CancelDecision::ImmediateCancel => {
+              *cancelled = true;
               immediate_cancel = true;
             }
           }
