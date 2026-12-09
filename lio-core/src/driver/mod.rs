@@ -37,6 +37,7 @@ use crate::handle::{DriverLease, FixedSlot, RawCloseFn};
 use crate::model::{Cx, Io, OpModel};
 use crate::slab::SlabKey;
 use crate::time::{Instant, TimeManager};
+use crate::verus_vec::AllocVec;
 
 /// Returned by non-panicking `try_*` submission APIs when [`Lio`] has no free
 /// task slots and [`LioConfig::growable_tasks`] is `false`, handing the caller's
@@ -92,20 +93,18 @@ impl LioConfig {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 struct DeferredReturns {
-  fixed_closes: Vec<FixedSlot, AllocHandle>,
-  fixed_unused: Vec<FixedSlot, AllocHandle>,
-  buf_returns: Vec<(u16, u16, *mut u8, u32), AllocHandle>,
+  fixed_closes: AllocVec<FixedSlot>,
+  fixed_unused: AllocVec<FixedSlot>,
+  buf_returns: AllocVec<(u16, u16, *mut u8, u32)>,
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl DeferredReturns {
   fn new_in(alloc: AllocHandle) -> Self {
     Self {
-      fixed_closes: Vec::new_in(alloc.clone()),
-      fixed_unused: Vec::new_in(alloc.clone()),
-      buf_returns: Vec::new_in(alloc),
+      fixed_closes: AllocVec::new_in(alloc.clone()),
+      fixed_unused: AllocVec::new_in(alloc.clone()),
+      buf_returns: AllocVec::new_in(alloc),
     }
   }
 }
@@ -261,7 +260,7 @@ impl DriverInner {
       }
       if !d.buf_returns.is_empty() {
         if let Some(rings) = self.backend.buf_rings() {
-          for &(group, buf_id, ptr, len) in &d.buf_returns {
+          for &(group, buf_id, ptr, len) in d.buf_returns.as_slice() {
             // SAFETY: `ptr` and `len` came from the registered `BufPoolInner`.
             unsafe { rings.replenish_buf(group, buf_id, ptr, len) };
           }
