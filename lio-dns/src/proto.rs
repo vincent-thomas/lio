@@ -990,3 +990,120 @@ static NEXT_ID: AtomicU16 = AtomicU16::new(1);
 fn next_id() -> u16 {
   NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
+
+#[cfg(test)]
+mod proptests {
+  use super::op::{Message, MessageType, Query, ResponseCode};
+  use super::rr::{Name, RData, RecordType, rdata};
+  use proptest::prelude::*;
+  use std::net::Ipv4Addr;
+
+  fn encode_wire_name(labels: &[String], out: &mut Vec<u8>) {
+    for label in labels {
+      out.push(label.len() as u8);
+      out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+  }
+
+  fn build_oracle_a_response(
+    id: u16,
+    labels: &[String],
+    ip: Ipv4Addr,
+    ttl: u32,
+    use_pointer: bool,
+  ) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&id.to_be_bytes());
+    // QR=1, RD=1, RA=1, RCODE=0
+    pkt.extend_from_slice(&0x8180_u16.to_be_bytes());
+    // QDCOUNT=1, ANCOUNT=1, NSCOUNT=0, ARCOUNT=0
+    pkt.extend_from_slice(&1_u16.to_be_bytes());
+    pkt.extend_from_slice(&1_u16.to_be_bytes());
+    pkt.extend_from_slice(&0_u16.to_be_bytes());
+    pkt.extend_from_slice(&0_u16.to_be_bytes());
+    // Question at offset 12
+    encode_wire_name(labels, &mut pkt);
+    pkt.extend_from_slice(&1_u16.to_be_bytes()); // TYPE A
+    pkt.extend_from_slice(&1_u16.to_be_bytes()); // CLASS IN
+    // Answer
+    if use_pointer {
+      pkt.extend_from_slice(&0xC00C_u16.to_be_bytes()); // pointer to offset 12
+    } else {
+      encode_wire_name(labels, &mut pkt);
+    }
+    pkt.extend_from_slice(&1_u16.to_be_bytes()); // TYPE A
+    pkt.extend_from_slice(&1_u16.to_be_bytes()); // CLASS IN
+    pkt.extend_from_slice(&ttl.to_be_bytes());
+    pkt.extend_from_slice(&4_u16.to_be_bytes());
+    pkt.extend_from_slice(&ip.octets());
+    pkt
+  }
+
+  proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn arbitrary_bytes_never_panic_and_valid_messages_roundtrip(
+      bytes in prop::collection::vec(any::<u8>(), 0..=256)
+    ) {
+      if let Ok(msg) = Message::from_vec(&bytes)
+        && let Ok(encoded) = msg.to_vec()
+      {
+        let reparsed =
+          Message::from_vec(&encoded).expect("re-encoded message must parse");
+        prop_assert_eq!(reparsed.metadata.id, msg.metadata.id);
+        prop_assert_eq!(
+          reparsed.metadata.response_code,
+          msg.metadata.response_code
+        );
+        prop_assert_eq!(reparsed.queries.len(), msg.queries.len());
+        prop_assert_eq!(reparsed.answers.len(), msg.answers.len());
+      }
+    }
+
+    #[test]
+    fn differential_oracle_a_response(
+      id in any::<u16>(),
+      labels in prop::collection::vec("[a-z0-9]{1,12}", 1..=4),
+      octets in any::<[u8; 4]>(),
+      ttl in any::<u32>(),
+      use_pointer in any::<bool>(),
+    ) {
+      let ip = Ipv4Addr::from(octets);
+      let pkt = build_oracle_a_response(id, &labels, ip, ttl, use_pointer);
+      let msg = Message::from_vec(&pkt).expect("valid RFC 1035 A response");
+      prop_assert_eq!(msg.metadata.id, id);
+      prop_assert_eq!(msg.metadata.message_type, MessageType::Response);
+      prop_assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
+      prop_assert_eq!(msg.queries.len(), 1);
+      prop_assert_eq!(msg.answers.len(), 1);
+      prop_assert_eq!(msg.answers[0].record_type(), RecordType::A);
+      prop_assert_eq!(&msg.answers[0].data, &RData::A(rdata::A(ip)));
+
+      // Any strict prefix of a valid packet must fail to parse.
+      for cut in 0..pkt.len() {
+        prop_assert!(Message::from_vec(&pkt[..cut]).is_err());
+      }
+    }
+
+    #[test]
+    fn query_encode_decode_roundtrip(
+      id in any::<u16>(),
+      labels in prop::collection::vec("[a-z0-9]{1,12}", 1..=4),
+      is_aaaa in any::<bool>(),
+    ) {
+      let fqdn = format!("{}.", labels.join("."));
+      let name = Name::from_ascii(&fqdn).expect("valid ascii name");
+      let rtype = if is_aaaa { RecordType::AAAA } else { RecordType::A };
+      let mut msg = Message::query();
+      msg.metadata.id = id;
+      msg.add_query(Query::query(name, rtype));
+      let wire = msg.to_vec().expect("encode query");
+      let parsed = Message::from_vec(&wire).expect("decode query");
+      prop_assert_eq!(parsed.metadata.id, id);
+      prop_assert_eq!(parsed.queries.len(), 1);
+      prop_assert_eq!(parsed.queries[0].query_type(), rtype);
+    }
+  }
+}

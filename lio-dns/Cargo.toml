@@ -12,6 +12,7 @@ resolv-conf = "0.7.6"
 
 [dev-dependencies]
 lio = { path = "../lio" }
+proptest = { version = "1.4", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
