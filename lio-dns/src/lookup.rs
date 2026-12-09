@@ -6,7 +6,7 @@ use crate::proto::{
   op::{Message, Query, ResponseCode},
   rr::{Name, RData, RecordType},
 };
-use lio::{
+use lio_core::{
   Io,
   model::{Cx, OpModel, Step},
   sync::{Join, join},
@@ -127,7 +127,7 @@ impl Search {
 
   fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Result<Message, Error>> {
     loop {
-      let more = match lio::ready!(cx, self.current) {
+      let more = match lio_core::ready!(cx, self.current) {
         Ok(message) => match message.metadata.response_code {
           ResponseCode::NoError
             if message
@@ -222,7 +222,7 @@ impl OpModel for LookupIp {
         Step::Done(result, cx)
       }
       LookupIpState::Asking(join) => {
-        let (v4, v6) = lio::ready!(cx, **join);
+        let (v4, v6) = lio_core::ready!(cx, **join);
         Step::Done(combine(v4, v6), cx)
       }
     }

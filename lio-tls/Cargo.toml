@@ -9,7 +9,7 @@ aws-lc-rs = ["rustls/aws-lc-rs"]
 ring = ["rustls/ring"]
 
 [dependencies]
-lio = { path = "../lio", default-features = false, features = ["std"] }
+lio-core = { path = "../lio-core" }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12"] }
 
 [dev-dependencies]

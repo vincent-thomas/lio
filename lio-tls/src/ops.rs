@@ -1,4 +1,4 @@
-//! The TLS operations, as lio [models](lio::model).
+//! The TLS operations, as lio [models](lio_core::model).
 //!
 //! You get these from [`TlsConnector::connect`](crate::TlsConnector::connect),
 //! [`TlsAcceptor::accept`](crate::TlsAcceptor::accept),
@@ -12,15 +12,15 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::DerefMut;
 
-use lio::alloc::AllocHandle;
-use lio::api::{self, SockDomain, SockProto, SockType, ops};
-use lio::chain::{Chain, chain};
-use lio::model::{Cx, OpModel, Step};
-use lio::net::TcpStream;
-use lio::{AsHandle, BufResult, ErrorStdExt, Handle, Io};
+use lio_core::alloc::AllocHandle;
+use lio_core::api::{self, SockDomain, SockProto, SockType, ops};
+use lio_core::chain::{Chain, chain};
+use lio_core::model::{Cx, OpModel, Step};
+use lio_core::net::TcpStream;
+use lio_core::{AsHandle, BufResult, Handle, Io};
 use rustls::{ClientConnection, ConnectionCommon, SideData};
 
-use crate::{ClientTlsStream, RECV_SIZE, Session, TlsStream};
+use crate::{ClientTlsStream, RECV_SIZE, Session, TlsStream, into_io_error};
 
 /// The TLS handshake. Yields the stream, ready for application data.
 #[must_use = "an operation does nothing until it is run or polled"]
@@ -71,11 +71,11 @@ type ConnectExchangeOp =
   Io<Chain<(Io<ops::Socket>, Io<ops::Connect>, Io<ops::Send<Vec<u8>>>)>>;
 
 type ConnectExchangeOut =
-  (lio::Result<Handle>, lio::Result<()>, BufResult<usize, Vec<u8>>);
+  (lio_core::Result<Handle>, lio_core::Result<()>, BufResult<usize, Vec<u8>>);
 
 type ConnectOnlyOp = Io<Chain<(Io<ops::Socket>, Io<ops::Connect>)>>;
 
-type ConnectOnlyOut = (lio::Result<Handle>, lio::Result<()>);
+type ConnectOnlyOut = (lio_core::Result<Handle>, lio_core::Result<()>);
 
 #[allow(clippy::large_enum_variant)]
 enum ConnectHandshakeState {
@@ -162,10 +162,10 @@ fn finish_connect_exchange(
   out: ConnectExchangeOut,
 ) -> io::Result<Session<ClientConnection, TcpStream>> {
   let (sock_res, conn_res, (send_res, mut client_hello)) = out;
-  sock_res.map_err(ErrorStdExt::into_io_error)?;
-  conn_res.map_err(ErrorStdExt::into_io_error)?;
+  sock_res.map_err(into_io_error)?;
+  conn_res.map_err(into_io_error)?;
   let tcp = TcpStream::from(sock);
-  match send_res.map_err(ErrorStdExt::into_io_error)? {
+  match send_res.map_err(into_io_error)? {
     0 => {
       Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write TLS bytes"))
     }
@@ -198,8 +198,8 @@ fn finish_connect_only(
   out: ConnectOnlyOut,
 ) -> io::Result<Session<ClientConnection, TcpStream>> {
   let (sock_res, conn_res) = out;
-  sock_res.map_err(ErrorStdExt::into_io_error)?;
-  conn_res.map_err(ErrorStdExt::into_io_error)?;
+  sock_res.map_err(into_io_error)?;
+  conn_res.map_err(into_io_error)?;
   Ok(Session::new(TlsStream::new(TcpStream::from(sock), conn)))
 }
 

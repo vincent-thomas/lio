@@ -4,8 +4,8 @@
 use std::{io, mem, net::SocketAddr, time::Duration};
 
 use crate::proto::op::{Edns, Message, MessageType, Query, ResponseCode};
-use lio::{
-  BufResult, ErrorKind, ErrorStdExt, Handle, Io,
+use lio_core::{
+  BufResult, ErrorKind, Handle, Io,
   api::{self, SockDomain, SockProto, SockType, ops},
   chain::{Chain, chain},
   model::{Cx, OpModel, Parked, Step, Timed},
@@ -13,7 +13,7 @@ use lio::{
   time::Instant,
 };
 
-use crate::Error;
+use crate::{Error, error::into_io_error};
 
 const UDP_PAYLOAD: u16 = 1232;
 const UDP_RECV: usize = 4096;
@@ -29,8 +29,8 @@ type ExchangeChainOp = Io<
 >;
 
 type ExchangeChainOut = (
-  lio::Result<Handle>,
-  lio::Result<()>,
+  lio_core::Result<Handle>,
+  lio_core::Result<()>,
   BufResult<usize, Vec<u8>>,
   BufResult<usize, Vec<u8>>,
 );
@@ -229,7 +229,7 @@ impl Exchange {
         if let Err(err) =
           sock_res.map(|_| ()).and(conn_res).and_then(|()| send_res.map(|_| ()))
         {
-          return Advance::Done(Err(Error::Io(err.into_io_error())), next_cx);
+          return Advance::Done(Err(Error::Io(into_io_error(err))), next_cx);
         }
         match recv_res {
           Ok(len) => {
@@ -291,7 +291,7 @@ impl Exchange {
   ) -> Advance<'a> {
     let (sock_res, conn_res, (send_res, mut rest), (recv_res, buf)) = out;
     if let Err(err) = sock_res.map(|_| ()).and(conn_res) {
-      return Advance::Done(Err(Error::Io(err.into_io_error())), cx);
+      return Advance::Done(Err(Error::Io(into_io_error(err))), cx);
     }
     match send_res {
       Ok(0) => {
@@ -305,7 +305,7 @@ impl Exchange {
       Ok(_) => {
         self.handle_tcp_recv(socket, recv_res, buf, Vec::new(), timer, cx)
       }
-      Err(err) => Advance::Done(Err(Error::Io(err.into_io_error())), cx),
+      Err(err) => Advance::Done(Err(Error::Io(into_io_error(err))), cx),
     }
   }
 
@@ -356,7 +356,7 @@ impl Exchange {
   fn handle_tcp_recv<'a>(
     &self,
     socket: Handle,
-    result: lio::Result<usize>,
+    result: lio_core::Result<usize>,
     mut buf: Vec<u8>,
     mut got: Vec<u8>,
     timer: Option<Io<ops::Sleep>>,
@@ -371,7 +371,7 @@ impl Exchange {
       }
       Ok(len) => len,
       Err(err) => {
-        return Advance::Done(Err(Error::Io(err.into_io_error())), cx);
+        return Advance::Done(Err(Error::Io(into_io_error(err))), cx);
       }
     };
     let chunk = buf.get(..len).unwrap_or(&buf);
@@ -453,7 +453,7 @@ impl OpModel for Exchange {
 
 fn handle_tcp_send(
   socket: Handle,
-  send_res: lio::Result<usize>,
+  send_res: lio_core::Result<usize>,
   mut rest: Vec<u8>,
   timer: Option<Io<ops::Sleep>>,
   cx: Cx<'_>,
@@ -469,22 +469,22 @@ fn handle_tcp_send(
       let recv = Some(api::recv(&socket, Vec::with_capacity(TCP_RECV), None));
       Advance::Next(State::TcpRecv { socket, recv, got: Vec::new(), timer }, cx)
     }
-    Err(err) => Advance::Done(Err(Error::Io(err.into_io_error())), cx),
+    Err(err) => Advance::Done(Err(Error::Io(into_io_error(err))), cx),
   }
 }
 
-fn map_timer_result(res: lio::Result<()>) -> Error {
+fn map_timer_result(res: lio_core::Result<()>) -> Error {
   match res {
     Ok(()) => Error::Timeout,
-    Err(err) => Error::Io(err.into_io_error()),
+    Err(err) => Error::Io(into_io_error(err)),
   }
 }
 
-fn map_recv_error(err: lio::Error) -> Error {
+fn map_recv_error(err: lio_core::Error) -> Error {
   if err.kind() == ErrorKind::TimedOut {
     Error::Timeout
   } else {
-    Error::Io(err.into_io_error())
+    Error::Io(into_io_error(err))
   }
 }
 
