@@ -23,6 +23,8 @@ examine_globs = [
   "lio/src/handle.rs",
   "lio/src/io_ext.rs",
   "lio/src/path.rs",
+  "lio-dns/src/proto.rs",
+  "lio-tls/src/ops.rs",
 ]
 exclude_re = [
   # Kani proof harnesses are #[cfg(kani)] and not compiled under cargo test.

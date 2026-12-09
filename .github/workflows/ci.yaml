@@ -146,3 +146,102 @@ jobs:
           name: mutants-out
           path: mutants.out
           if-no-files-found: ignore
+
+  gate-guard:
+    name: gate-guard
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: gate-guard
+        run: bash scripts/check-pr-gate.sh
+
+  miri:
+    name: miri
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check if Miri-covered crates changed
+        id: miri
+        run: |
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio lio-dns scripts/test-miri.sh Cargo.toml Cargo.lock | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install nightly + miri
+        if: steps.miri.outputs.changed == 'true'
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.miri.outputs.changed == 'true'
+        with:
+          key: miri-pr
+
+      - name: miri
+        if: steps.miri.outputs.changed == 'true'
+        env:
+          PROPTEST_CASES: "8"
+          LIO_LIFECYCLE_DEPTH: "2"
+        run: cargo xtask miri
+
+  sanitizers:
+    name: sanitizers
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check if OS/FFI crates changed
+        id: san
+        run: |
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-backends lio-uring lio Cargo.toml Cargo.lock | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install nightly + rust-src
+        if: steps.san.outputs.changed == 'true'
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.san.outputs.changed == 'true'
+        with:
+          key: sanitizers-pr
+
+      - name: sanitizers
+        if: steps.san.outputs.changed == 'true'
+        run: cargo xtask sanitizers
+
+  semver:
+    name: semver
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: semver
+
+      - name: semver
+        run: cargo xtask semver

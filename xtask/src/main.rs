@@ -30,6 +30,9 @@ fn main() -> ExitCode {
     }
     "mutants" => ensure_cargo_tool("mutants", "cargo-mutants")
       .and_then(|()| run_script("scripts/mutants.sh", &rest)),
+    "gate-guard" => run_script("scripts/check-pr-gate.sh", &rest),
+    "sanitizers" => run_sanitizers(),
+    "semver" => run_semver(),
     "-h" | "--help" | "help" => {
       print_usage();
       Ok(())
@@ -61,7 +64,10 @@ Commands:
   test       full core and workspace test suites
   ci         local CI loop (static + core + os)
   miri       core bookkeeping tests under Miri
-  mutants    cargo-mutants (pass --diff for PR diff)"
+  mutants    cargo-mutants (pass --diff for PR diff)
+  gate-guard verify PR diff does not weaken tests/oracle or touch unsafe
+  sanitizers run ASan/LSan and TSan on real-OS backends and FFI (Linux nightly)
+  semver     run cargo-semver-checks on public crates"
   );
 }
 
@@ -232,6 +238,90 @@ fn run_test() -> Result<(), String> {
       "--all-features",
     ],
     &env,
+  )
+}
+
+fn run_sanitizers() -> Result<(), String> {
+  if !cfg!(target_os = "linux") {
+    return Err("sanitizers xtask is only supported on Linux".to_owned());
+  }
+  let target = if cfg!(target_arch = "aarch64") {
+    "aarch64-unknown-linux-gnu"
+  } else {
+    "x86_64-unknown-linux-gnu"
+  };
+  let asan_env =
+    [("RUSTFLAGS", "-Zsanitizer=address"), ("ASAN_OPTIONS", "detect_leaks=1")];
+  run(
+    "cargo",
+    &[
+      "+nightly",
+      "test",
+      "-Zbuild-std",
+      "--target",
+      target,
+      "-p",
+      "lio-backends",
+      "-p",
+      "lio-uring",
+      "--all-targets",
+    ],
+    &asan_env,
+  )?;
+  run(
+    "cargo",
+    &[
+      "+nightly",
+      "test",
+      "-Zbuild-std",
+      "--target",
+      target,
+      "-p",
+      "lio",
+      "--features",
+      "unstable_ffi",
+      "--lib",
+      "ffi::",
+    ],
+    &asan_env,
+  )?;
+  let tsan_env = [("RUSTFLAGS", "-Zsanitizer=thread")];
+  run(
+    "cargo",
+    &[
+      "+nightly",
+      "test",
+      "-Zbuild-std",
+      "--target",
+      target,
+      "-p",
+      "lio",
+      "--test",
+      "callbacks",
+    ],
+    &tsan_env,
+  )
+}
+
+fn run_semver() -> Result<(), String> {
+  ensure_cargo_tool("semver-checks", "cargo-semver-checks")?;
+  let base = env::var("GITHUB_BASE_REF")
+    .map_or_else(|_| "origin/main".to_owned(), |r| format!("origin/{r}"));
+  run(
+    "cargo",
+    &[
+      "semver-checks",
+      "check-release",
+      "--baseline-rev",
+      &base,
+      "-p",
+      "lio-core",
+      "-p",
+      "lio-backends",
+      "-p",
+      "lio",
+    ],
+    &[],
   )
 }
 

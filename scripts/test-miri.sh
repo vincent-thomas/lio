@@ -55,6 +55,7 @@ selected=()
 core_lib_list="$(list_tests lio-core --lib)"
 lio_lib_list="$(list_tests lio --lib)"
 lio_int_list="$(list_tests lio --test cancellation --test capacity --test model)"
+dns_lib_list="$(list_tests lio-dns --lib)"
 while IFS= read -r name; do
   [[ -n "$name" ]] || continue
   selected+=("lio-core:${name}")
@@ -69,6 +70,12 @@ while IFS= read -r name; do
   [[ -n "$name" ]] || continue
   selected+=("lio:${name}")
 done <<< "$lio_int_list"
+while IFS= read -r name; do
+  [[ -n "$name" ]] || continue
+  if [[ "$name" =~ ^(proto|hosts|config|error):: ]]; then
+    selected+=("lio-dns:${name}")
+  fi
+done <<< "$dns_lib_list"
 
 # A selector that matches nothing used to fail the nextest run. Exiting 0
 # here would turn a broken filter into a green Miri job.
@@ -105,10 +112,12 @@ fi
 
 core_selected=()
 lio_selected=()
+dns_selected=()
 for entry in "${selected[@]}"; do
   case "${entry}" in
     lio-core:*) core_selected+=("${entry#lio-core:}") ;;
     lio:*) lio_selected+=("${entry#lio:}") ;;
+    lio-dns:*) dns_selected+=("${entry#lio-dns:}") ;;
   esac
 done
 
@@ -120,4 +129,7 @@ if ((${#core_selected[@]} > 0)); then
 fi
 if ((${#lio_selected[@]} > 0)); then
   cargo +"${miri_tc}" miri test -p lio --lib --test cancellation --test capacity --test model -- --exact "${lio_selected[@]}"
+fi
+if ((${#dns_selected[@]} > 0)); then
+  cargo +"${miri_tc}" miri test -p lio-dns --lib -- --exact "${dns_selected[@]}"
 fi
