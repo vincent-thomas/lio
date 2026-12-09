@@ -160,3 +160,46 @@ pub fn scan_name_wire(
 ) -> Result<WireNameSpan, WireNameError> {
   scan_name_step(packet, offset, offset, offset, false, 0, 1, 0)
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireHeader {
+  pub id: u16,
+  pub flags: u16,
+  pub qd: u16,
+  pub an: u16,
+  pub ns: u16,
+  pub ar: u16,
+}
+
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    ensures
+      res.is_some() == (packet.len() >= 12),
+      match res {
+        Some(h) => {
+          h.id == ((packet[0] as u16) << 8) | (packet[1] as u16)
+            && h.flags == ((packet[2] as u16) << 8) | (packet[3] as u16)
+            && h.qd == ((packet[4] as u16) << 8) | (packet[5] as u16)
+            && h.an == ((packet[6] as u16) << 8) | (packet[7] as u16)
+            && h.ns == ((packet[8] as u16) << 8) | (packet[9] as u16)
+            && h.ar == ((packet[10] as u16) << 8) | (packet[11] as u16)
+        }
+        None => packet.len() < 12,
+      }
+  )
+)]
+pub const fn decode_header(packet: &[u8]) -> Option<WireHeader> {
+  if packet.len() < 12 {
+    return None;
+  }
+  Some(WireHeader {
+    id: ((packet[0] as u16) << 8) | (packet[1] as u16),
+    flags: ((packet[2] as u16) << 8) | (packet[3] as u16),
+    qd: ((packet[4] as u16) << 8) | (packet[5] as u16),
+    an: ((packet[6] as u16) << 8) | (packet[7] as u16),
+    ns: ((packet[8] as u16) << 8) | (packet[9] as u16),
+    ar: ((packet[10] as u16) << 8) | (packet[11] as u16),
+  })
+}

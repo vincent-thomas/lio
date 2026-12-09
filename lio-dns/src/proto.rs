@@ -766,15 +766,14 @@ pub mod op {
     }
 
     pub fn from_vec(packet: &[u8]) -> Result<Self, ProtoError> {
-      if packet.len() < 12 {
-        return Err(ProtoError::new("DNS message shorter than 12 bytes"));
-      }
-      let id = u16::from_be_bytes([packet[0], packet[1]]);
-      let flags = u16::from_be_bytes([packet[2], packet[3]]);
-      let qd = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
-      let an = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
-      let ns = usize::from(u16::from_be_bytes([packet[8], packet[9]]));
-      let ar = usize::from(u16::from_be_bytes([packet[10], packet[11]]));
+      let header = crate::proto_wire::decode_header(packet)
+        .ok_or_else(|| ProtoError::new("DNS message shorter than 12 bytes"))?;
+      let id = header.id;
+      let flags = header.flags;
+      let qd = usize::from(header.qd);
+      let an = usize::from(header.an);
+      let ns = usize::from(header.ns);
+      let ar = usize::from(header.ar);
 
       let mut pos = 12;
       let mut queries = Vec::with_capacity(qd.min(16));
