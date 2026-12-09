@@ -189,6 +189,34 @@ impl<T> SlotPool<T> {
   pub(crate) fn max_capacity(&self) -> usize {
     self.capacity as usize
   }
+
+  #[inline]
+  pub(crate) fn peek_free(&self) -> Option<u32> {
+    if self.free_head != u32::MAX {
+      #[cfg(not(verus_keep_ghost))]
+      assert!(
+        (self.free_head as usize) < self.slots.len() + self.spares.len(),
+        "slot pool: the free list names slot {}, which does not exist",
+        self.free_head
+      );
+      Some(self.free_head)
+    } else if self.next_slot < self.capacity {
+      Some(self.next_slot)
+    } else {
+      None
+    }
+  }
+
+  #[inline]
+  pub(crate) fn has_free_slot(&self) -> bool {
+    self.peek_free().is_some()
+  }
+
+  #[cfg(test)]
+  #[inline]
+  pub(crate) fn retired(&self) -> usize {
+    self.retired as usize
+  }
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -254,23 +282,6 @@ impl<T> SlotPool<T> {
       Status::Free,
       "slot pool: allocated slot {slot_idx}, which is not free"
     );
-  }
-
-  /// The next free slot, without taking it.
-  #[inline]
-  pub(crate) fn peek_free(&self) -> Option<u32> {
-    if self.free_head != u32::MAX {
-      assert!(
-        (self.free_head as usize) < self.slots.len() + self.spares.len(),
-        "slot pool: the free list names slot {}, which does not exist",
-        self.free_head
-      );
-      Some(self.free_head)
-    } else if self.next_slot < self.capacity {
-      Some(self.next_slot)
-    } else {
-      None
-    }
   }
 
   /// Marks a slot from [`peek_free`](Self::peek_free) occupied.
@@ -576,19 +587,6 @@ impl<T> SlotPool<T> {
   #[cfg(test)]
   pub(crate) fn set_generation(&mut self, index: u32, generation: u32) {
     self.at(index).generation = generation;
-  }
-
-  /// Number of slots retired and not released yet.
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn retired(&self) -> usize {
-    self.retired as usize
-  }
-
-  /// Whether `allocate` would succeed.
-  #[inline]
-  pub(crate) fn has_free_slot(&self) -> bool {
-    self.peek_free().is_some()
   }
 
   /// Whether at least `count` slots are currently free.
