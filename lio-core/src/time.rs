@@ -417,4 +417,29 @@ mod kani_proofs {
     assert!(a <= b);
     assert_eq!(b - a, dur);
   }
+
+  #[kani::proof]
+  #[kani::unwind(4)]
+  fn time_manager_schedule_pause_resume_and_remove() {
+    let Ok(mut tm) = TimeManager::with_capacity_in(
+      2,
+      Instant::ZERO,
+      crate::alloc::test_alloc(),
+    ) else {
+      return;
+    };
+    tm.schedule(0, Instant::ZERO, Duration::from_millis(2));
+    assert!(!tm.is_empty());
+
+    tm.pause(Instant::ZERO);
+    assert!(tm.is_paused());
+    assert_eq!(tm.next_deadline(Instant::from_nanos(10_000_000)), None);
+
+    assert!(tm.remove(0));
+    assert!(!tm.remove(0));
+    assert!(tm.is_empty());
+
+    tm.resume(Instant::ZERO);
+    assert!(!tm.is_paused());
+  }
 }

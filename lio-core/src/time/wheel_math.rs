@@ -1,19 +1,45 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(not(kani))]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const LEVEL_BITS: u32 = 8;
+#[cfg(kani)]
+pub const LEVEL_BITS: u32 = 2;
+
+#[cfg(not(kani))]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const LEVEL_SIZE: usize = 256;
+#[cfg(kani)]
+pub const LEVEL_SIZE: usize = 4;
+
+#[cfg(not(kani))]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const LEVEL_MASK: u64 = 255;
+#[cfg(kani)]
+pub const LEVEL_MASK: u64 = 3;
+
+#[cfg(not(kani))]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const LEVELS: usize = 4;
+#[cfg(kani)]
+pub const LEVELS: usize = 2;
 
+#[cfg(not(kani))]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const LEVEL_WORDS: usize = LEVEL_SIZE / 64;
+#[cfg(kani)]
+pub const LEVEL_WORDS: usize = 1;
+
+#[cfg(not(kani))]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const LEVEL0_RANGE: u64 = 256;
+#[cfg(kani)]
+pub const LEVEL0_RANGE: u64 = 4;
+#[cfg(not(kani))]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const LEVEL1_RANGE: u64 = 65_536;
+#[cfg(not(kani))]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const LEVEL2_RANGE: u64 = 16_777_216;
 
@@ -41,6 +67,7 @@ pub const fn place_slot(
   deadline_ticks: u64,
 ) -> (usize, usize) {
   let delta = deadline_ticks - current_tick;
+  #[cfg(not(kani))]
   let level: usize = if delta < LEVEL0_RANGE {
     0
   } else if delta < LEVEL1_RANGE {
@@ -50,6 +77,8 @@ pub const fn place_slot(
   } else {
     3
   };
+  #[cfg(kani)]
+  let level: usize = if delta < LEVEL0_RANGE { 0 } else { 1 };
   let shift: u32 = LEVEL_BITS * (level as u32);
   let shifted = deadline_ticks >> shift;
   #[cfg(verus_keep_ghost)]

@@ -27,7 +27,9 @@ const EMPTY_TIMER: usize = usize::MAX - 1;
 /// No timer: an empty slot of the wheel.
 const NIL: u32 = u32::MAX;
 
-use super::wheel_math::{LEVEL_BITS, LEVEL_MASK, LEVEL_SIZE, LEVELS};
+use super::wheel_math::{
+  LEVEL_BITS, LEVEL_MASK, LEVEL_SIZE, LEVEL_WORDS, LEVELS,
+};
 
 /// One level of the timing wheel.
 ///
@@ -43,7 +45,7 @@ struct Wheel {
   /// that leaves does not change it, so it can be earlier than any left.
   earliest: [u64; LEVEL_SIZE],
   /// Bit `s` is set while slot `s` holds timers.
-  occupied: [u64; LEVEL_SIZE / 64],
+  occupied: [u64; LEVEL_WORDS],
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -52,7 +54,7 @@ impl Wheel {
     Self {
       heads: [NIL; LEVEL_SIZE],
       earliest: [0; LEVEL_SIZE],
-      occupied: [0; LEVEL_SIZE / 64],
+      occupied: [0; LEVEL_WORDS],
     }
   }
 
@@ -1546,5 +1548,20 @@ mod kani_proofs {
     kani::assume(ticks < 10_000);
     let dur = ticks_duration(ticks);
     assert_eq!(dur, Duration::from_millis(ticks * TICK_MS));
+  }
+
+  #[kani::proof]
+  #[kani::unwind(4)]
+  fn clock_schedule_and_remove() {
+    let Ok(mut clock) = Clock::with_capacity_in(2, crate::alloc::test_alloc())
+    else {
+      return;
+    };
+    clock.schedule_at(0, 2);
+    assert!(clock.contains(0));
+    assert!(!clock.is_empty());
+    assert!(clock.remove(0));
+    assert!(!clock.remove(0));
+    assert!(clock.is_empty());
   }
 }
