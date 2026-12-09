@@ -124,20 +124,6 @@ impl Wheel {
     }
     self.first_from_step(word, 1)
   }
-
-  /// The slots holding timers.
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
-  fn occupied_slots(&self) -> impl Iterator<Item = usize> + '_ {
-    self.occupied.iter().enumerate().flat_map(|(word, &bits)| {
-      let mut left = bits;
-      // One step for each bit set, counted first, so the walk ends.
-      (0..bits.count_ones()).map(move |_| {
-        let bit = left.trailing_zeros() as usize;
-        left &= left - 1;
-        word * 64 + bit
-      })
-    })
-  }
 }
 
 /// Timer metadata for O(1) lookup.
@@ -296,6 +282,94 @@ impl Clock {
       return None;
     }
     self.pop_expired_from(self.pending_index)
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      requires
+        deadline_ticks >= self.current_tick,
+      ensures
+        res.0 < LEVELS,
+        res.1 < LEVEL_SIZE,
+    )
+  )]
+  #[inline]
+  fn place(&self, deadline_ticks: u64) -> (usize, usize) {
+    #[cfg(not(verus_keep_ghost))]
+    assert!(
+      deadline_ticks >= self.current_tick,
+      "clock: placing a deadline {deadline_ticks} before tick {}",
+      self.current_tick
+    );
+    super::wheel_math::place_slot(self.current_tick, deadline_ticks)
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        slot <= LEVEL_SIZE,
+      decreases LEVEL_SIZE - slot,
+    )
+  )]
+  fn earliest_in_top_from(
+    &self,
+    slot: usize,
+    earliest: Option<u64>,
+  ) -> Option<u64> {
+    if slot >= LEVEL_SIZE {
+      return earliest;
+    }
+    let top = &self.levels[LEVELS - 1];
+    let next = if top.is_marked(slot) {
+      let tick = top.earliest[slot];
+      match earliest {
+        Some(known) if known <= tick => Some(known),
+        _ => Some(tick),
+      }
+    } else {
+      earliest
+    };
+    self.earliest_in_top_from(slot + 1, next)
+  }
+
+  #[allow(clippy::option_if_let_else)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        level <= LEVELS - 1,
+      decreases LEVELS - 1 - level,
+    )
+  )]
+  fn earliest_in_lower_from(
+    &self,
+    level: usize,
+    earliest: Option<u64>,
+  ) -> Option<u64> {
+    if level >= LEVELS - 1 {
+      return earliest;
+    }
+    let start =
+      (super::wheel_math::slot_for_level(self.current_tick, level) + 1)
+        % LEVEL_SIZE;
+    let next = match self.levels[level].first_from(start) {
+      Some(slot) => {
+        let tick = self.levels[level].earliest[slot];
+        match earliest {
+          Some(known) if known <= tick => Some(known),
+          _ => Some(tick),
+        }
+      }
+      None => earliest,
+    };
+    self.earliest_in_lower_from(level + 1, next)
+  }
+
+  pub(crate) fn earliest_active_deadline(&self) -> Option<u64> {
+    let lower = self.earliest_in_lower_from(0, None);
+    self.earliest_in_top_from(0, lower)
   }
 
   #[inline]
@@ -533,44 +607,6 @@ impl Clock {
     assert!(self.timer_count > 0, "clock: removed timer {id}, none counted");
     self.timer_count -= 1;
     true
-  }
-
-  /// A tick no scheduled timer is due before, or `None` if none is
-  /// scheduled. Advancing to it moves the timers due soonest to where their
-  /// exact deadline is known.
-  ///
-  /// It is the earliest deadline, unless the timer that had it was removed
-  /// or rescheduled while another timer shared its wheel slot: then it is
-  /// that removed deadline, once.
-  pub(crate) fn earliest_active_deadline(&self) -> Option<u64> {
-    let mut earliest = None::<u64>;
-    let mut consider = |tick: u64| {
-      earliest = Some(earliest.map_or(tick, |known| known.min(tick)));
-    };
-    // Up to level 2, slots ahead hold later deadlines than the slots
-    // before them, so the first one holds the earliest of its level.
-    for level in 0..LEVELS - 1 {
-      if let Some((slot, _)) = self.next_slot(level) {
-        consider(self.levels[level].earliest[slot]);
-      }
-    }
-    // Level 3 also holds timers more than one turn of it away, in any slot.
-    let top = &self.levels[LEVELS - 1];
-    for slot in top.occupied_slots() {
-      consider(top.earliest[slot]);
-    }
-    earliest
-  }
-
-  /// The wheel slot for a timer due at `deadline_ticks`.
-  #[inline]
-  fn place(&self, deadline_ticks: u64) -> (usize, usize) {
-    assert!(
-      deadline_ticks >= self.current_tick,
-      "clock: placing a deadline {deadline_ticks} before tick {}",
-      self.current_tick
-    );
-    super::wheel_math::place_slot(self.current_tick, deadline_ticks)
   }
 
   /// Puts timer `index`, due at `deadline_ticks`, last in its wheel slot.
