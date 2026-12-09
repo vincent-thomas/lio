@@ -8,6 +8,7 @@
 //! or channels without coupling the model to a specific consumption mode.
 
 pub(crate) mod io;
+mod timed_state;
 
 pub(crate) use io::{Io, IoStream};
 pub use io::{IoFuture, Items, Unbound};
@@ -1342,12 +1343,11 @@ impl<S: 'static, Out> Leaf<S, Out> {
     let Step::Done((mut ocqe, s), _) = ticket.poll(cx.reborrow()) else {
       return None;
     };
-    if !*explicit_cancel
-      && matches!(ocqe.result, Err(e) if e.kind() == ErrorKind::Cancelled)
-      && !matches!(tcqe.result, Err(e) if e.kind() == ErrorKind::Cancelled)
-    {
-      ocqe.result = Err(Error::timed_out());
-    }
+    apply_timeout_result(
+      &mut ocqe,
+      *explicit_cancel,
+      !matches!(tcqe.result, Err(e) if e.kind() == ErrorKind::Cancelled),
+    );
     let fctx = cx.finish_ctx();
     Some((self.finish)(ocqe, s, fixed_handle.take(), &fctx))
   }
@@ -1417,14 +1417,26 @@ impl<S: 'static, Out> Leaf<S, Out> {
     };
     let (mut ocqe, s) = crate::ready!(cx, TicketPoller(ticket));
     *timer = None;
-    if *expired
-      && !*explicit_cancel
-      && matches!(ocqe.result, Err(e) if e.kind() == ErrorKind::Cancelled)
-    {
-      ocqe.result = Err(Error::timed_out());
-    }
+    apply_timeout_result(&mut ocqe, *explicit_cancel, *expired);
     let fctx = cx.finish_ctx();
     Step::Done((self.finish)(ocqe, s, fixed_handle.take(), &fctx), cx)
+  }
+}
+
+fn apply_timeout_result(
+  ocqe: &mut Cqe,
+  explicit_cancel: bool,
+  timer_expired: bool,
+) {
+  let primary_cancelled =
+    matches!(ocqe.result, Err(e) if e.kind() == ErrorKind::Cancelled);
+  if timed_state::resolve_cancelled_primary(
+    primary_cancelled,
+    explicit_cancel,
+    timer_expired,
+  ) == timed_state::TimedResolution::TimedOut
+  {
+    ocqe.result = Err(Error::timed_out());
   }
 }
 

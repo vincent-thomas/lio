@@ -653,12 +653,7 @@ impl_chain_arity!(
   L7
 );
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum ChainMode {
-  Undecided,
-  Native,
-  Sequential { aborted: bool },
-}
+use crate::chain_state::{ChainMode, decide_chain_mode};
 
 pub struct Chain<Steps: ChainSteps> {
   mode: ChainMode,
@@ -736,17 +731,15 @@ macro_rules! impl_chain_build_and_poll {
                 native_ok = false;
               }
             )+
-            if native_ok {
-              *mode = ChainMode::Native;
-            } else {
+            if !native_ok {
               $(
                 self.$idx.rollback_native(&mut d);
               )+
               d.turn_batch.truncate(batch_start);
-              *mode = ChainMode::Sequential { aborted: false };
             }
+            *mode = decide_chain_mode(true, native_ok);
           } else {
-            *mode = ChainMode::Sequential { aborted: false };
+            *mode = decide_chain_mode(false, false);
           }
         }
         match mode {

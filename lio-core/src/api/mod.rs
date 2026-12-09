@@ -6,8 +6,10 @@
 //! move into the operation and return on completion inside
 //! [`BufResult`](crate::BufResult).
 
+mod accept_multi_state;
 pub mod ops;
 mod pid;
+mod recv_multi_state;
 
 use alloc_crate::vec::Vec;
 use core::alloc::Allocator;

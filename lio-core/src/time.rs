@@ -1,6 +1,13 @@
 //! Monotonic driver [`Instant`] and hierarchical timer wheel.
 
 mod clock;
+mod instant_math;
+mod time_state;
+mod wheel_math;
+
+use time_state::{
+  TimeState, advance_state, pause_state, resume_state, sample_ns,
+};
 
 use core::alloc::AllocError;
 use core::marker::PhantomData;
@@ -49,7 +56,7 @@ impl Instant {
   #[inline]
   #[cfg_attr(kani, kani::ensures(|res: &Option<Duration>| res.is_some() == (self.0 >= earlier.0)))]
   pub const fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
-    match self.0.checked_sub(earlier.0) {
+    match instant_math::checked_duration_since_ns(self.0, earlier.0) {
       Some(ns) => Some(Duration::from_nanos(ns)),
       None => None,
     }
@@ -58,7 +65,9 @@ impl Instant {
   #[inline]
   #[cfg_attr(kani, kani::ensures(|res: &Duration| (self.0 <= earlier.0) == res.is_zero()))]
   pub const fn saturating_duration_since(self, earlier: Self) -> Duration {
-    Duration::from_nanos(self.0.saturating_sub(earlier.0))
+    Duration::from_nanos(instant_math::saturating_duration_since_ns(
+      self.0, earlier.0,
+    ))
   }
 
   #[inline]
@@ -68,7 +77,7 @@ impl Instant {
     if add_ns > u64::MAX as u128 {
       return None;
     }
-    match self.0.checked_add(add_ns as u64) {
+    match instant_math::checked_add_ns(self.0, add_ns as u64) {
       Some(ns) => Some(Self(ns)),
       None => None,
     }
@@ -77,10 +86,11 @@ impl Instant {
   #[inline]
   #[cfg_attr(kani, kani::ensures(|res: &Self| res.0 >= self.0))]
   pub const fn saturating_add(self, duration: Duration) -> Self {
-    match self.checked_add(duration) {
-      Some(ns) => ns,
-      None => Self(u64::MAX),
+    let add_ns = duration.as_nanos();
+    if add_ns > u64::MAX as u128 {
+      return Self(u64::MAX);
     }
+    Self(instant_math::saturating_add_ns(self.0, add_ns as u64))
   }
 
   #[inline]
@@ -121,12 +131,6 @@ pub(crate) struct TimeManager {
   _not_send: PhantomData<*const ()>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum TimeState {
-  Running { base_raw_ns: u64, base_logical_ns: u64 },
-  Paused { logical_ns: u64 },
-}
-
 impl TimeManager {
   pub(crate) fn with_capacity_in(
     capacity: usize,
@@ -152,11 +156,7 @@ impl TimeManager {
   #[inline]
   pub(crate) fn sample(&mut self, raw_now: Instant) -> Instant {
     const { assert!(TICK_MS == 1) };
-    let logical_ns = match self.state {
-      TimeState::Running { base_raw_ns, base_logical_ns } => base_logical_ns
-        .saturating_add(raw_now.as_nanos().saturating_sub(base_raw_ns)),
-      TimeState::Paused { logical_ns } => logical_ns,
-    };
+    let logical_ns = sample_ns(self.state, raw_now.as_nanos());
     self.cached_now = Instant::from_nanos(logical_ns);
     self.clock.advance_to(logical_ns / NANOS_PER_MS);
     self.cached_now
@@ -232,17 +232,12 @@ impl TimeManager {
   }
 
   pub(crate) fn pause(&mut self, raw_now: Instant) {
-    let now = self.sample(raw_now);
-    self.state = TimeState::Paused { logical_ns: now.as_nanos() };
+    let _ = self.sample(raw_now);
+    self.state = pause_state(self.state, raw_now.as_nanos());
   }
 
   pub(crate) fn resume(&mut self, raw_now: Instant) {
-    if let TimeState::Paused { logical_ns } = self.state {
-      self.state = TimeState::Running {
-        base_raw_ns: raw_now.as_nanos(),
-        base_logical_ns: logical_ns,
-      };
-    }
+    self.state = resume_state(self.state, raw_now.as_nanos());
   }
 
   #[inline]
@@ -251,14 +246,8 @@ impl TimeManager {
   }
 
   pub(crate) fn advance(&mut self, raw_now: Instant, duration: Duration) {
-    let next = self.sample(raw_now).saturating_add(duration);
-    match &mut self.state {
-      TimeState::Paused { logical_ns } => *logical_ns = next.as_nanos(),
-      TimeState::Running { base_raw_ns, base_logical_ns } => {
-        *base_raw_ns = raw_now.as_nanos();
-        *base_logical_ns = next.as_nanos();
-      }
-    }
+    let add_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+    self.state = advance_state(self.state, raw_now.as_nanos(), add_ns);
     self.sample(raw_now);
   }
 }
@@ -272,33 +261,11 @@ mod unit_tests {
     let t10 = Instant::from_nanos(10);
     let t25 = Instant::from_nanos(25);
     assert_eq!(t10.as_nanos(), 10);
-    assert_eq!(t25.checked_duration_since(t10), Some(Duration::from_nanos(15)));
-    assert_eq!(t10.checked_duration_since(t10), Some(Duration::ZERO));
-    assert_eq!(t10.checked_duration_since(t25), None);
-    assert_eq!(t10.saturating_duration_since(t25), Duration::ZERO);
     assert_eq!(t25 - t10, Duration::from_nanos(15));
     assert_eq!(t25.remaining(t10), Duration::from_nanos(15));
     assert_eq!(t10.remaining(t25), Duration::ZERO);
-
-    assert_eq!(
-      t10.checked_add(Duration::from_nanos(5)),
-      Some(Instant::from_nanos(15))
-    );
-    assert_eq!(
-      Instant::from_nanos(u64::MAX).checked_add(Duration::from_nanos(1)),
-      None
-    );
-    assert_eq!(
-      Instant::ZERO.checked_add(Duration::from_nanos(u64::MAX)),
-      Some(Instant::from_nanos(u64::MAX))
-    );
-    assert_eq!(t10.checked_add(Duration::new(1 << 35, 0)), None);
-    assert_eq!(t10.checked_add(Duration::MAX), None);
     assert_eq!(t10 + Duration::from_nanos(5), Instant::from_nanos(15));
-    assert_eq!(
-      t10.saturating_add(Duration::new(1 << 35, 0)),
-      Instant::from_nanos(u64::MAX)
-    );
+    assert_eq!(t10.checked_add(Duration::MAX), None);
     assert_eq!(
       t10.saturating_add(Duration::MAX),
       Instant::from_nanos(u64::MAX)
@@ -401,62 +368,5 @@ mod unit_tests {
     resume(&lio);
     lio.run_timeout(Duration::from_millis(10)).unwrap();
     assert_eq!(lio.now(), Instant::from_nanos(35_000_000));
-  }
-}
-
-#[cfg(kani)]
-mod kani_proofs {
-  use super::*;
-
-  #[kani::proof]
-  fn instant_checked_duration_since_defined() {
-    let a: u64 = kani::any();
-    let b: u64 = kani::any();
-    let ia = Instant::from_nanos(a);
-    let ib = Instant::from_nanos(b);
-    assert_eq!(ia.checked_duration_since(ib).is_some(), a >= b);
-  }
-
-  #[kani::proof]
-  fn instant_saturating_add_monotonic() {
-    let ns: u64 = kani::any();
-    let secs: u64 = kani::any();
-    let subsec: u32 = kani::any();
-    kani::assume(subsec < 1_000_000_000);
-    let instant = Instant::from_nanos(ns);
-    let dur = Duration::new(secs, subsec);
-    assert!(instant.saturating_add(dur) >= instant);
-  }
-
-  #[kani::proof_for_contract(Instant::checked_duration_since)]
-  fn verify_checked_duration_since_contract() {
-    let a = Instant::from_nanos(kani::any());
-    let b = Instant::from_nanos(kani::any());
-    let _ = a.checked_duration_since(b);
-  }
-
-  #[kani::proof_for_contract(Instant::saturating_duration_since)]
-  fn verify_saturating_duration_since_contract() {
-    let a = Instant::from_nanos(kani::any());
-    let b = Instant::from_nanos(kani::any());
-    let _ = a.saturating_duration_since(b);
-  }
-
-  #[kani::proof_for_contract(Instant::checked_add)]
-  fn verify_checked_add_contract() {
-    let instant = Instant::from_nanos(kani::any());
-    let secs: u64 = kani::any();
-    let subsec: u32 = kani::any();
-    kani::assume(subsec < 1_000_000_000);
-    let _ = instant.checked_add(Duration::new(secs, subsec));
-  }
-
-  #[kani::proof_for_contract(Instant::saturating_add)]
-  fn verify_saturating_add_contract() {
-    let instant = Instant::from_nanos(kani::any());
-    let secs: u64 = kani::any();
-    let subsec: u32 = kani::any();
-    kani::assume(subsec < 1_000_000_000);
-    let _ = instant.saturating_add(Duration::new(secs, subsec));
   }
 }

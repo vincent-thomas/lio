@@ -9,6 +9,10 @@
 //! fresh one, so stale keys never resolve and the capacity stays the same.
 
 use crate::alloc::{AllocHandle, oom, try_vec_with_capacity_in};
+use crate::slab_state::{
+  ReleaseAction, RemoveAction, SlotMeta, SlotStatus as Status, pack_key,
+  transition_allocate, transition_release, transition_remove, unpack_key,
+};
 use alloc_crate::boxed::Box;
 use alloc_crate::vec::Vec;
 use core::alloc::{AllocError, Layout};
@@ -30,13 +34,14 @@ impl SlabKey {
   /// Pack into a u64 for storage in kernel `user_data` fields.
   #[inline]
   pub fn as_u64(self) -> u64 {
-    (u64::from(self.generation) << 32) | u64::from(self.slot)
+    pack_key(self.slot, self.generation)
   }
 
   /// Unpack from a u64.
   #[inline]
   pub fn from_u64(packed: u64) -> Self {
-    let key = Self { slot: packed as u32, generation: (packed >> 32) as u32 };
+    let (slot, generation) = unpack_key(packed);
+    let key = Self { slot, generation };
     assert_eq!(key.as_u64(), packed, "a key unpacks to what was packed");
     key
   }
@@ -52,21 +57,6 @@ impl SlabKey {
   pub fn generation(self) -> u32 {
     self.generation
   }
-}
-
-/// Where a slot is in its life cycle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Status {
-  /// Never allocated, or on the free list.
-  Free,
-  /// Allocated: its key resolves.
-  Occupied,
-  /// Removed, but not reusable until released.
-  Retired,
-  /// Removed with its last generation: released, it is replaced instead.
-  Exhausted,
-  /// Exhausted and released: never allocated again.
-  Spent,
 }
 
 /// Slot storage with generation tracking.
@@ -200,7 +190,12 @@ impl<T> SlotPool<T> {
     );
     let next_free = slot.next_free;
     let generation = slot.generation;
-    slot.status = Status::Occupied;
+    let next = transition_allocate(SlotMeta {
+      generation: slot.generation,
+      status: slot.status,
+    });
+    slot.generation = next.generation;
+    slot.status = next.status;
     if is_free_head {
       self.free_head = next_free;
     } else {
@@ -351,33 +346,31 @@ impl<T> SlotPool<T> {
     }
     let retire = should_retire(&slot.state);
     let removed = on_remove(&mut slot.state, retire);
-    if retire {
-      // A wrapped generation would let a key from 2^32 reuses ago resolve to
-      // whatever occupies the slot next, so a slot is used up instead.
-      match slot.generation.checked_add(1) {
-        Some(generation) => {
-          slot.generation = generation;
-          slot.status = Status::Retired;
-        }
-        None => slot.status = Status::Exhausted,
+    let (next, action) = transition_remove(
+      SlotMeta { generation: slot.generation, status: slot.status },
+      retire,
+    );
+    slot.generation = next.generation;
+    slot.status = next.status;
+    match action {
+      RemoveAction::Retired => {
+        self.retired += 1;
       }
-      self.retired += 1;
-    } else if let Some(generation) = slot.generation.checked_add(1) {
-      slot.generation = generation;
-      slot.status = Status::Free;
-      slot.next_free = free_head;
-      self.free_head = slot_idx;
-    } else {
-      slot.status = Status::Spent;
-      // The new slot takes over the state, such as arenas already grown.
-      let replacement = match init_slot(&self.alloc) {
-        Ok(state) => state,
-        Err(AllocError) => oom(Layout::new::<Slot<T>>()),
-      };
-      let state = core::mem::replace(&mut self.at(slot_idx).state, replacement);
-      if let Some(free) = self.add_spare(state) {
-        self.at(free).next_free = free_head;
-        self.free_head = free;
+      RemoveAction::PushFree => {
+        slot.next_free = free_head;
+        self.free_head = slot_idx;
+      }
+      RemoveAction::ReplaceSpare => {
+        let replacement = match init_slot(&self.alloc) {
+          Ok(state) => state,
+          Err(AllocError) => oom(Layout::new::<Slot<T>>()),
+        };
+        let state =
+          core::mem::replace(&mut self.at(slot_idx).state, replacement);
+        if let Some(free) = self.add_spare(state) {
+          self.at(free).next_free = free_head;
+          self.free_head = free;
+        }
       }
     }
     if retire {
@@ -398,14 +391,20 @@ impl<T> SlotPool<T> {
     let init_slot = self.init_slot;
     let alloc = self.alloc.clone();
     let slot = self.at(slot_idx);
-    let free = match slot.status {
-      Status::Retired => {
-        slot.status = Status::Free;
-        Some(slot_idx)
-      }
-      Status::Exhausted => {
-        slot.status = Status::Spent;
-        // The new slot takes over the state, such as arenas already grown.
+    assert!(
+      matches!(slot.status, Status::Retired | Status::Exhausted),
+      "slot pool: released slot {slot_idx}, which is not retired (released \
+       twice, or while in use)"
+    );
+    let (next, action) = transition_release(SlotMeta {
+      generation: slot.generation,
+      status: slot.status,
+    });
+    slot.generation = next.generation;
+    slot.status = next.status;
+    let free = match action {
+      ReleaseAction::PushFree => Some(slot_idx),
+      ReleaseAction::ReplaceSpare => {
         let replacement = match init_slot(&alloc) {
           Ok(state) => state,
           Err(AllocError) => oom(Layout::new::<Slot<T>>()),
@@ -413,10 +412,6 @@ impl<T> SlotPool<T> {
         let state = core::mem::replace(&mut slot.state, replacement);
         self.add_spare(state)
       }
-      _ => panic!(
-        "slot pool: released slot {slot_idx}, which is not retired (released \
-         twice, or while in use)"
-      ),
     };
     // Paired with the count `retire_with` keeps: the slot was retired.
     assert!(self.retired > 0, "slot pool: released more slots than retired");

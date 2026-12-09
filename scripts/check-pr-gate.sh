@@ -380,6 +380,10 @@ while IFS= read -r file; do
   ' "${file}"; then
       report_fail "${file}" "edit inside unsafe block/item; requires human review"
     fi
+    if grep -qE '(verus_keep_ghost|verus_spec|verus_verify|verus!)' "${file}" 2>/dev/null \
+      || printf '%s\n' "${diff_out}" | grep -qE '^[+-][^+-].*(verus_keep_ghost|verus_spec|verus_verify|verus!)'; then
+      report_fail "${file}" "Verus-verified module or proof modified; requires human review"
+    fi
   fi
 done <<< "${changed_files}"
 
