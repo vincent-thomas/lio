@@ -241,6 +241,63 @@ impl Clock {
       && *self.pending_fire.get(index) == id
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        index < self.pending_fire@.len(),
+    )
+  )]
+  fn pending_is_live(&self, index: usize) -> bool {
+    let id = *self.pending_fire.get(index);
+    let idx = (id as u32) as usize;
+    if idx < self.timers.len() {
+      let timer = self.timers.get(idx);
+      timer.id == id && timer.entry.pending_index == index
+    } else {
+      false
+    }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        index <= old(self).pending_fire@.len(),
+      decreases old(self).pending_fire@.len() - index,
+    )
+  )]
+  fn pop_expired_from(&mut self, index: usize) -> Option<TimerId> {
+    if index >= self.pending_fire.len() {
+      self.pending_fire.clear();
+      self.pending_index = 0;
+      self.pending_has_stale = false;
+      return None;
+    }
+    let id = *self.pending_fire.get(index);
+    self.pending_index = index + 1;
+    let live = self.pending_is_live(index);
+    #[cfg(not(verus_keep_ghost))]
+    if !live {
+      assert!(
+        self.pending_has_stale,
+        "clock: delivering stale timer {id}, which is not marked stale"
+      );
+    }
+    if live { Some(id) } else { self.pop_expired_from(index + 1) }
+  }
+
+  #[inline]
+  fn pop_expired(&mut self) -> Option<TimerId> {
+    if self.pending_index > self.pending_fire.len() {
+      self.pending_fire.clear();
+      self.pending_index = 0;
+      self.pending_has_stale = false;
+      return None;
+    }
+    self.pop_expired_from(self.pending_index)
+  }
+
   #[inline]
   pub fn has_expired(&self) -> bool {
     self.pending_index < self.pending_fire.len()
@@ -640,41 +697,6 @@ impl Clock {
       at = next;
     }
     assert_eq!(at, NIL, "clock: a wheel slot lists more timers than exist");
-  }
-
-  /// Whether fired entry `index` is still its timer's current delivery.
-  fn pending_is_live(&self, index: usize) -> bool {
-    let id = self.pending_fire[index];
-    let idx = id as u32 as usize;
-    idx < self.timers.len() && {
-      let timer = self.timers.get(idx);
-      timer.id == id && timer.entry.pending_index == index
-    }
-  }
-
-  #[inline]
-  fn pop_expired(&mut self) -> Option<TimerId> {
-    // A range, so the search ends whatever becomes of the cursor.
-    for index in self.pending_index..self.pending_fire.len() {
-      let id = self.pending_fire[index];
-      self.pending_index = index + 1;
-      let live = self.pending_is_live(index);
-      // Without the flag no entry is stale: check that it was right.
-      if !live {
-        assert!(
-          self.pending_has_stale,
-          "clock: delivering stale timer {id}, which is not marked stale"
-        );
-      }
-      if live {
-        return Some(id);
-      }
-    }
-
-    self.pending_fire.clear();
-    self.pending_index = 0;
-    self.pending_has_stale = false;
-    None
   }
 }
 
