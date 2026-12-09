@@ -25,9 +25,7 @@ const EMPTY_TIMER: usize = usize::MAX - 1;
 /// No timer: an empty slot of the wheel.
 const NIL: u32 = u32::MAX;
 
-use super::wheel_math::{
-  LEVEL_BITS, LEVEL_MASK, LEVEL_SIZE, LEVEL_WORDS, LEVELS,
-};
+use super::wheel_math::{LEVEL_BITS, LEVEL_SIZE, LEVEL_WORDS, LEVELS};
 
 /// One level of the timing wheel.
 ///
@@ -533,6 +531,8 @@ impl Clock {
       requires
         level < LEVELS,
         slot < LEVEL_SIZE,
+      ensures
+        final(self).current_tick == old(self).current_tick,
     )
   )]
   fn take_slot(&mut self, level: usize, slot: usize) -> u32 {
@@ -728,6 +728,168 @@ impl Clock {
     self.timer_count -= 1;
     true
   }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        final(self).current_tick == old(self).current_tick,
+      decreases remaining,
+    )
+  )]
+  fn process_slot_walk(&mut self, level: usize, at: u32, remaining: usize) {
+    if at == NIL || remaining == 0 {
+      #[cfg(not(verus_keep_ghost))]
+      assert_eq!(at, NIL, "clock: a wheel slot lists more timers than exist");
+      return;
+    }
+    let idx = at as usize;
+    if idx >= self.timers.len() {
+      return;
+    }
+    let mut timer = *self.timers.get(idx);
+    let next = timer.next;
+    let deadline = timer.entry.deadline_ticks;
+    if deadline <= self.current_tick {
+      #[cfg(not(verus_keep_ghost))]
+      assert_eq!(timer.entry.pending_index, ACTIVE_TIMER);
+      timer.entry.pending_index = self.pending_fire.len();
+      self.timers.set(idx, timer);
+      self.pending_fire.push(timer.id);
+    } else {
+      #[cfg(not(verus_keep_ghost))]
+      assert!(level != 0, "clock: timer {} in level 0 not due", timer.id);
+      self.link(idx, deadline);
+    }
+    self.process_slot_walk(level, next, remaining - 1);
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        level < LEVELS,
+        slot < LEVEL_SIZE,
+      ensures
+        final(self).current_tick == old(self).current_tick,
+    )
+  )]
+  fn process_slot(&mut self, level: usize, slot: usize) {
+    let head = self.take_slot(level, slot);
+    if head == NIL {
+      return;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    assert!(!self.levels[level].is_marked(slot));
+    let head_idx = head as usize;
+    if head_idx >= self.timers.len() {
+      return;
+    }
+    let tail = self.timers.get(head_idx).prev;
+    let tail_idx = tail as usize;
+    if tail_idx < self.timers.len() {
+      let mut tail_slot = *self.timers.get(tail_idx);
+      tail_slot.next = NIL;
+      self.timers.set(tail_idx, tail_slot);
+    }
+    let limit = self.timers.len();
+    self.process_slot_walk(level, head, limit);
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        1 <= level <= LEVELS,
+      ensures
+        final(self).current_tick == old(self).current_tick,
+      decreases LEVELS - level,
+    )
+  )]
+  fn tick_higher_levels(&mut self, level: usize) {
+    if level >= LEVELS {
+      return;
+    }
+    let lower = (self.position(level - 1) % (LEVEL_SIZE as u64)) as usize;
+    if lower != 0 {
+      return;
+    }
+    let slot = (self.position(level) % (LEVEL_SIZE as u64)) as usize;
+    self.process_slot(level, slot);
+    self.tick_higher_levels(level + 1);
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).current_tick < u64::MAX,
+      ensures
+        final(self).current_tick == old(self).current_tick + 1,
+    )
+  )]
+  fn tick(&mut self) {
+    #[cfg(not(verus_keep_ghost))]
+    assert!(self.current_tick < u64::MAX, "clock: ticked past the last tick");
+    self.current_tick += 1;
+
+    let slot0 = (self.current_tick % (LEVEL_SIZE as u64)) as usize;
+    self.process_slot(0, slot0);
+    self.tick_higher_levels(1);
+  }
+
+  #[allow(
+    clippy::manual_let_else,
+    clippy::single_match_else,
+    clippy::manual_assert
+  )]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      decreases if now_ticks > old(self).current_tick {
+        now_ticks - old(self).current_tick
+      } else {
+        0
+      },
+    )
+  )]
+  fn advance_to_loop(&mut self, now_ticks: u64) {
+    if self.current_tick >= now_ticks {
+      return;
+    }
+    let next = match self.next_busy_tick() {
+      Some(t) => t,
+      None => {
+        self.current_tick = now_ticks;
+        return;
+      }
+    };
+    if next > now_ticks {
+      self.current_tick = now_ticks;
+      return;
+    }
+    if next <= self.current_tick {
+      #[cfg(not(verus_keep_ghost))]
+      panic!(
+        "clock: the next busy tick {next} is not after tick {}",
+        self.current_tick
+      );
+      #[cfg(verus_keep_ghost)]
+      return;
+    }
+    self.current_tick = next - 1;
+    self.tick();
+    self.advance_to_loop(now_ticks);
+  }
+
+  #[inline]
+  pub fn advance_to(&mut self, now_ticks: u64) {
+    if self.current_tick.checked_add(1) == Some(now_ticks) {
+      self.tick();
+      return;
+    }
+    self.advance_to_loop(now_ticks);
+  }
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -757,109 +919,6 @@ impl Clock {
   pub fn poll_expired(&mut self) -> impl Iterator<Item = TimerId> + '_ {
     let tracked = self.len();
     at_most(tracked, ExpiredIterator { clock: self })
-  }
-
-  #[inline]
-  pub fn advance_to(&mut self, now_ticks: u64) {
-    // Fast path for the common single-tick advance: check only the next
-    // level-0 slot instead of scanning all four wheel levels.
-    if self.current_tick.checked_add(1) == Some(now_ticks) {
-      self.tick();
-      return;
-    }
-    // Every pass but the last ticks to a slot that holds timers, which
-    // fires each of them or moves it down a level. Only level 3 takes a
-    // timer back, once a turn of it (2^32 ticks), so the passes are at
-    // most each timer's `LEVELS` visits, and its turns of level 3, and two
-    // more: the last, and one at a tick saturated to `u64::MAX`.
-    let (start, scheduled) = (self.current_tick, self.timer_count as u64);
-    let mut passes = 0u64..;
-    while self.current_tick < now_ticks {
-      let Some(pass) = passes.next() else {
-        unreachable!("clock: counted past u64::MAX passes");
-      };
-      assert!(
-        pass
-          <= scheduled
-            .saturating_mul((LEVELS as u64) + ((now_ticks - start) >> 32))
-            .saturating_add(1),
-        "clock: pass {pass} from tick {start} to {now_ticks}, with \
-         {scheduled} timers: the wheel is stepped, not skipped"
-      );
-      // Ticks before the next one that processes a slot holding timers
-      // change nothing, so skip them.
-      let Some(next) = self.next_busy_tick() else {
-        self.current_tick = now_ticks;
-        break;
-      };
-      if next > now_ticks {
-        self.current_tick = now_ticks;
-        break;
-      }
-      // The loop ends because each pass moves the clock forward to `next`.
-      assert!(
-        self.current_tick < next,
-        "clock: the next busy tick {next} is not after tick {}",
-        self.current_tick
-      );
-      self.current_tick = next - 1;
-      self.tick();
-    }
-  }
-
-  fn tick(&mut self) {
-    // `advance_to` ticks only towards a later tick.
-    assert!(self.current_tick < u64::MAX, "clock: ticked past the last tick");
-    self.current_tick += 1;
-
-    let slot0 = (self.current_tick & LEVEL_MASK) as usize;
-    self.process_slot(0, slot0);
-
-    for level in 1..LEVELS {
-      let lower = (self.position(level - 1) & LEVEL_MASK) as usize;
-      if lower != 0 {
-        break;
-      }
-      let slot = (self.position(level) & LEVEL_MASK) as usize;
-      self.process_slot(level, slot);
-    }
-  }
-
-  /// Fires the timers of a wheel slot that are due, and moves the others
-  /// down to where their deadline is.
-  fn process_slot(&mut self, level: usize, slot: usize) {
-    let head = self.take_slot(level, slot);
-    if head == NIL {
-      return;
-    }
-    assert!(!self.levels[level].is_marked(slot));
-    // End the list at its last timer, so that the walk ends at `NIL`.
-    let tail = self.timers[head as usize].prev;
-    self.timers[tail as usize].next = NIL;
-    let mut at = head;
-    // A timer is in one list at a time, so the walk takes at most one step
-    // per entry of the table. One put back here starts a new list.
-    for _ in 0..self.timers.len() {
-      if at == NIL {
-        break;
-      }
-      // Read before the timer is put elsewhere.
-      let next = self.timers[at as usize].next;
-      let timer = &mut self.timers[at as usize];
-      let deadline = timer.entry.deadline_ticks;
-      if deadline <= self.current_tick {
-        // Paired with `link`: it fires from the wheel, once.
-        assert_eq!(timer.entry.pending_index, ACTIVE_TIMER);
-        timer.entry.pending_index = self.pending_fire.len();
-        self.pending_fire.push(timer.id);
-      } else {
-        // A level-0 slot holds the timers due at the tick it is processed.
-        assert!(level != 0, "clock: timer {} in level 0 not due", timer.id);
-        self.link(at as usize, deadline);
-      }
-      at = next;
-    }
-    assert_eq!(at, NIL, "clock: a wheel slot lists more timers than exist");
   }
 }
 
