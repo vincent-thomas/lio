@@ -39,6 +39,7 @@ mod error;
 mod handle;
 pub mod model;
 pub(crate) mod slab;
+mod slab_state;
 pub mod sync;
 pub mod time;
 

@@ -1,6 +1,11 @@
 //! Monotonic driver [`Instant`] and hierarchical timer wheel.
 
 mod clock;
+mod time_state;
+
+use time_state::{
+  TimeState, advance_state, pause_state, resume_state, sample_ns,
+};
 
 use core::alloc::AllocError;
 use core::marker::PhantomData;
@@ -117,12 +122,6 @@ pub(crate) struct TimeManager {
   _not_send: PhantomData<*const ()>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum TimeState {
-  Running { base_raw_ns: u64, base_logical_ns: u64 },
-  Paused { logical_ns: u64 },
-}
-
 impl TimeManager {
   pub(crate) fn with_capacity_in(
     capacity: usize,
@@ -148,11 +147,7 @@ impl TimeManager {
   #[inline]
   pub(crate) fn sample(&mut self, raw_now: Instant) -> Instant {
     const { assert!(TICK_MS == 1) };
-    let logical_ns = match self.state {
-      TimeState::Running { base_raw_ns, base_logical_ns } => base_logical_ns
-        .saturating_add(raw_now.as_nanos().saturating_sub(base_raw_ns)),
-      TimeState::Paused { logical_ns } => logical_ns,
-    };
+    let logical_ns = sample_ns(self.state, raw_now.as_nanos());
     self.cached_now = Instant::from_nanos(logical_ns);
     self.clock.advance_to(logical_ns / NANOS_PER_MS);
     self.cached_now
@@ -228,17 +223,12 @@ impl TimeManager {
   }
 
   pub(crate) fn pause(&mut self, raw_now: Instant) {
-    let now = self.sample(raw_now);
-    self.state = TimeState::Paused { logical_ns: now.as_nanos() };
+    let _ = self.sample(raw_now);
+    self.state = pause_state(self.state, raw_now.as_nanos());
   }
 
   pub(crate) fn resume(&mut self, raw_now: Instant) {
-    if let TimeState::Paused { logical_ns } = self.state {
-      self.state = TimeState::Running {
-        base_raw_ns: raw_now.as_nanos(),
-        base_logical_ns: logical_ns,
-      };
-    }
+    self.state = resume_state(self.state, raw_now.as_nanos());
   }
 
   #[inline]
@@ -247,14 +237,8 @@ impl TimeManager {
   }
 
   pub(crate) fn advance(&mut self, raw_now: Instant, duration: Duration) {
-    let next = self.sample(raw_now).saturating_add(duration);
-    match &mut self.state {
-      TimeState::Paused { logical_ns } => *logical_ns = next.as_nanos(),
-      TimeState::Running { base_raw_ns, base_logical_ns } => {
-        *base_raw_ns = raw_now.as_nanos();
-        *base_logical_ns = next.as_nanos();
-      }
-    }
+    let add_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+    self.state = advance_state(self.state, raw_now.as_nanos(), add_ns);
     self.sample(raw_now);
   }
 }
