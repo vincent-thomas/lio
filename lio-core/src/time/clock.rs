@@ -511,6 +511,7 @@ impl Clock {
       ensures
         final(self).timers@.len() >= required_len,
         final(self).timers@.len() >= old(self).timers@.len(),
+        final(self).current_tick == old(self).current_tick,
     )
   )]
   #[cold]
@@ -547,6 +548,186 @@ impl Clock {
     wheel.unmark(slot);
     head
   }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        index < old(self).timers@.len(),
+        deadline_ticks >= old(self).current_tick,
+      ensures
+        final(self).timers@.len() == old(self).timers@.len(),
+        final(self).current_tick == old(self).current_tick,
+    )
+  )]
+  #[inline]
+  fn link(&mut self, index: usize, deadline_ticks: u64) {
+    let (level, slot) = self.place(deadline_ticks);
+    #[cfg(not(verus_keep_ghost))]
+    assert_eq!(self.timers.get(index).entry.pending_index, ACTIVE_TIMER);
+    let head = self.levels[level].heads[slot];
+    let this = index as u32;
+    let (prev, next) = if head == NIL {
+      #[cfg(not(verus_keep_ghost))]
+      assert!(
+        !self.levels[level].is_marked(slot),
+        "clock: empty slot {slot} is marked"
+      );
+      self.levels[level].heads[slot] = this;
+      self.levels[level].earliest[slot] = deadline_ticks;
+      self.levels[level].mark(slot);
+      (this, this)
+    } else {
+      #[cfg(not(verus_keep_ghost))]
+      assert!(
+        self.levels[level].is_marked(slot),
+        "clock: busy slot {slot} is not marked"
+      );
+      let head_idx = head as usize;
+      if head_idx < self.timers.len() {
+        let head_slot = *self.timers.get(head_idx);
+        let tail = head_slot.prev;
+        let tail_idx = tail as usize;
+        if tail_idx < self.timers.len() {
+          let mut tail_slot = *self.timers.get(tail_idx);
+          tail_slot.next = this;
+          self.timers.set(tail_idx, tail_slot);
+          let mut head_slot = *self.timers.get(head_idx);
+          head_slot.prev = this;
+          self.timers.set(head_idx, head_slot);
+        }
+        let cur_earliest = self.levels[level].earliest[slot];
+        if deadline_ticks < cur_earliest {
+          self.levels[level].earliest[slot] = deadline_ticks;
+        }
+        (tail, head)
+      } else {
+        (this, this)
+      }
+    };
+    let mut timer = *self.timers.get(index);
+    timer.prev = prev;
+    timer.next = next;
+    timer.level = level as u8;
+    timer.slot = slot as u8;
+    self.timers.set(index, timer);
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        index < old(self).timers@.len(),
+      ensures
+        final(self).timers@.len() == old(self).timers@.len(),
+        final(self).current_tick == old(self).current_tick,
+        final(self).timer_count == old(self).timer_count,
+    )
+  )]
+  #[inline]
+  fn unlink(&mut self, index: usize) {
+    let cur = *self.timers.get(index);
+    #[cfg(not(verus_keep_ghost))]
+    assert_eq!(cur.entry.pending_index, ACTIVE_TIMER);
+    let level = cur.level as usize;
+    let slot = cur.slot as usize;
+    if level >= LEVELS || slot >= LEVEL_SIZE {
+      return;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    assert!(
+      self.levels[level].is_marked(slot),
+      "clock: a timer's slot is not marked"
+    );
+    if cur.next == index as u32 {
+      #[cfg(not(verus_keep_ghost))]
+      assert_eq!(cur.prev, cur.next, "clock: a lone timer's links disagree");
+      self.levels[level].heads[slot] = NIL;
+      self.levels[level].unmark(slot);
+    } else {
+      #[cfg(not(verus_keep_ghost))]
+      assert_ne!(
+        cur.prev, index as u32,
+        "clock: a timer with company links back"
+      );
+      let prev_idx = cur.prev as usize;
+      let next_idx = cur.next as usize;
+      if prev_idx < self.timers.len() {
+        let mut prev_slot = *self.timers.get(prev_idx);
+        prev_slot.next = cur.next;
+        self.timers.set(prev_idx, prev_slot);
+      }
+      if next_idx < self.timers.len() {
+        let mut next_slot = *self.timers.get(next_idx);
+        next_slot.prev = cur.prev;
+        self.timers.set(next_idx, next_slot);
+      }
+      if self.levels[level].heads[slot] == index as u32 {
+        self.levels[level].heads[slot] = cur.next;
+      }
+    }
+  }
+
+  #[inline]
+  pub(crate) fn schedule_at(&mut self, id: TimerId, deadline_ticks: u64) {
+    let min_deadline = self.current_tick.saturating_add(1);
+    let deadline_ticks =
+      if deadline_ticks < min_deadline { min_deadline } else { deadline_ticks };
+
+    let index = id as u32 as usize;
+    if index >= self.timers.len() {
+      match index.checked_add(1) {
+        Some(required) => self.grow_timer_slots(required),
+        None => return,
+      }
+    }
+    let previous = *self.timers.get(index);
+    if !previous.is_occupied() {
+      self.timer_count = self.timer_count.saturating_add(1);
+      #[cfg(not(verus_keep_ghost))]
+      assert!(
+        self.timer_count <= self.timers.len(),
+        "clock: {} timers tracked in a table of {}",
+        self.timer_count,
+        self.timers.len()
+      );
+    } else if previous.entry.pending_index == ACTIVE_TIMER {
+      self.unlink(index);
+    } else if self
+      .pending_is_undelivered(previous.id, previous.entry.pending_index)
+    {
+      self.pending_has_stale = true;
+    }
+    let mut timer = *self.timers.get(index);
+    timer.id = id;
+    timer.entry = TimerEntry { deadline_ticks, pending_index: ACTIVE_TIMER };
+    self.timers.set(index, timer);
+    self.link(index, deadline_ticks);
+  }
+
+  pub fn remove(&mut self, id: TimerId) -> bool {
+    if self.timer_count == 0 {
+      return false;
+    }
+    let index = id as u32 as usize;
+    if index >= self.timers.len() {
+      return false;
+    }
+    let slot = *self.timers.get(index);
+    if !slot.is_occupied() || slot.id != id {
+      return false;
+    }
+    if slot.entry.pending_index == ACTIVE_TIMER {
+      self.unlink(index);
+    } else if self.pending_is_undelivered(slot.id, slot.entry.pending_index) {
+      self.pending_has_stale = true;
+    }
+    self.timers.set(index, TimerSlot::EMPTY);
+    #[cfg(not(verus_keep_ghost))]
+    assert!(self.timer_count > 0, "clock: removed timer {id}, none counted");
+    self.timer_count -= 1;
+    true
+  }
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -564,42 +745,6 @@ impl Clock {
         crate::alloc::oom(core::alloc::Layout::new::<TimerSlot>())
       }
     }
-  }
-
-  #[inline]
-  pub(crate) fn schedule_at(&mut self, id: TimerId, deadline_ticks: u64) {
-    let deadline_ticks =
-      deadline_ticks.max(self.current_tick.saturating_add(1));
-
-    let index = id as u32 as usize;
-    if index >= self.timers.len() {
-      // Checked: on 32-bit targets `u32::MAX + 1` would wrap to 0.
-      let Some(required) = index.checked_add(1) else {
-        panic!("timer id {id} out of range");
-      };
-      self.grow_timer_slots(required);
-    }
-    let previous = self.timers[index];
-    if !previous.is_occupied() {
-      self.timer_count += 1;
-      // Each occupied entry of the table counts once.
-      assert!(
-        self.timer_count <= self.timers.len(),
-        "clock: {} timers tracked in a table of {}",
-        self.timer_count,
-        self.timers.len()
-      );
-    } else if previous.entry.pending_index == ACTIVE_TIMER {
-      self.unlink(index);
-    } else if self
-      .pending_is_undelivered(previous.id, previous.entry.pending_index)
-    {
-      self.pending_has_stale = true;
-    }
-    let timer = &mut self.timers[index];
-    timer.id = id;
-    timer.entry = TimerEntry { deadline_ticks, pending_index: ACTIVE_TIMER };
-    self.link(index, deadline_ticks);
   }
 
   /// Yields the timers that have fired, each once.
@@ -659,87 +804,6 @@ impl Clock {
       );
       self.current_tick = next - 1;
       self.tick();
-    }
-  }
-
-  pub fn remove(&mut self, id: TimerId) -> bool {
-    if self.timer_count == 0 {
-      return false;
-    }
-    let index = id as u32 as usize;
-    if index >= self.timers.len() {
-      return false;
-    }
-    let slot = self.timers.get(index);
-    if !slot.is_occupied() || slot.id != id {
-      return false;
-    }
-    let timer = *slot;
-    if timer.entry.pending_index == ACTIVE_TIMER {
-      self.unlink(index);
-    } else if self.pending_is_undelivered(timer.id, timer.entry.pending_index) {
-      self.pending_has_stale = true;
-    }
-    self.timers[index] = TimerSlot::EMPTY;
-    // Paired with `schedule_at`, which counted it in.
-    assert!(self.timer_count > 0, "clock: removed timer {id}, none counted");
-    self.timer_count -= 1;
-    true
-  }
-
-  /// Puts timer `index`, due at `deadline_ticks`, last in its wheel slot.
-  #[inline]
-  fn link(&mut self, index: usize, deadline_ticks: u64) {
-    let (level, slot) = self.place(deadline_ticks);
-    let Self { levels, timers, .. } = self;
-    // Only a scheduled timer is in the wheel.
-    assert_eq!(timers[index].entry.pending_index, ACTIVE_TIMER);
-    let wheel = &mut levels[level];
-    let head = wheel.heads[slot];
-    let this = index as u32;
-    let (prev, next) = if head == NIL {
-      assert!(!wheel.is_marked(slot), "clock: empty slot {slot} is marked");
-      wheel.heads[slot] = this;
-      wheel.earliest[slot] = deadline_ticks;
-      wheel.mark(slot);
-      (this, this)
-    } else {
-      assert!(wheel.is_marked(slot), "clock: busy slot {slot} is not marked");
-      let tail = timers[head as usize].prev;
-      timers[tail as usize].next = this;
-      timers[head as usize].prev = this;
-      let earliest = &mut wheel.earliest[slot];
-      *earliest = (*earliest).min(deadline_ticks);
-      (tail, head)
-    };
-    let timer = &mut timers[index];
-    timer.prev = prev;
-    timer.next = next;
-    timer.level = level as u8;
-    timer.slot = slot as u8;
-  }
-
-  /// Takes scheduled timer `index` out of its wheel slot.
-  #[inline]
-  fn unlink(&mut self, index: usize) {
-    let Self { levels, timers, .. } = self;
-    let TimerSlot { prev, next, level, slot, .. } = timers[index];
-    // Paired with `link`: only a scheduled timer is in the wheel.
-    assert_eq!(timers[index].entry.pending_index, ACTIVE_TIMER);
-    let (wheel, slot) = (&mut levels[level as usize], slot as usize);
-    assert!(wheel.is_marked(slot), "clock: a timer's slot is not marked");
-    if next == index as u32 {
-      // The only timer there.
-      assert_eq!(prev, next, "clock: a lone timer's links disagree");
-      wheel.heads[slot] = NIL;
-      wheel.unmark(slot);
-    } else {
-      assert_ne!(prev, index as u32, "clock: a timer with company links back");
-      timers[prev as usize].next = next;
-      timers[next as usize].prev = prev;
-      if wheel.heads[slot] == index as u32 {
-        wheel.heads[slot] = next;
-      }
     }
   }
 

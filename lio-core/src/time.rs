@@ -173,8 +173,6 @@ pub struct ExAllocError(AllocError);
 #[cfg(verus_keep_ghost)]
 verus! {
   pub assume_specification [Clock::advance_to] (_0: &mut Clock, _1: u64);
-  pub assume_specification [Clock::remove] (_0: &mut Clock, _1: TimerId) -> bool;
-  pub assume_specification [Clock::schedule_at] (_0: &mut Clock, _1: TimerId, _2: u64);
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
