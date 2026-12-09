@@ -7,16 +7,18 @@ if ! command -v "$VERUS" >/dev/null 2>&1; then
   exit 1
 fi
 
-"$VERUS" --crate-type=lib lio-dns/src/proto_wire.rs
-"$VERUS" --crate-type=lib lio-backends/src/pollingv2/interest.rs
-"$VERUS" --crate-type=lib lio-backends/src/pollingv2/registration_math.rs
-"$VERUS" --crate-type=lib lio-core/src/slab_state.rs
-"$VERUS" --crate-type=lib lio-core/src/time/wheel_math.rs
-"$VERUS" --crate-type=lib lio-core/src/time/time_state.rs
-"$VERUS" --crate-type=lib lio-core/src/time/instant_math.rs
-"$VERUS" --crate-type=lib lio-core/src/model/timed_state.rs
-"$VERUS" --crate-type=lib lio-core/src/backend/sys_valid.rs
-"$VERUS" --crate-type=lib lio-core/src/api/accept_multi_state.rs
-"$VERUS" --crate-type=lib lio-core/src/api/recv_multi_state.rs
-"$VERUS" --crate-type=lib lio-core/src/chain_state.rs
-"$VERUS" --crate-type=lib lio-core/src/driver/op_flags.rs
+files=()
+while IFS= read -r file; do
+  [[ -n "$file" ]] || continue
+  files+=("$file")
+done < <(git grep -l 'verus_keep_ghost' -- '*.rs' | sort)
+
+if ((${#files[@]} == 0)); then
+  echo "No Verus-annotated Rust files found" >&2
+  exit 1
+fi
+
+for file in "${files[@]}"; do
+  echo "verus: $file"
+  "$VERUS" --crate-type=lib "$file"
+done
