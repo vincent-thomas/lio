@@ -61,6 +61,32 @@ impl<T: fmt::Debug> fmt::Debug for AllocVec<T> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl<T> core::ops::Index<usize> for AllocVec<T> {
+  type Output = T;
+
+  #[inline]
+  fn index(&self, index: usize) -> &Self::Output {
+    &self.inner[index]
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl<T> core::ops::IndexMut<usize> for AllocVec<T> {
+  #[inline]
+  fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+    &mut self.inner[index]
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl<T: Clone> AllocVec<T> {
+  #[inline]
+  pub(crate) fn resize(&mut self, new_len: usize, value: T) {
+    self.inner.resize(new_len, value);
+  }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 impl<T> View for AllocVec<T> {

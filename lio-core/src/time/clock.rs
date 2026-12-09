@@ -1,13 +1,11 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use alloc_crate::vec::Vec;
 use core::alloc::AllocError;
 use core::time::Duration;
 
-use crate::alloc::{
-  AllocHandle, try_vec_resize_with, try_vec_with_capacity_in,
-};
+use crate::alloc::AllocHandle;
+use crate::verus_vec::AllocVec;
 
 /// Unique identifier for a timer (matches operation ID).
 pub type TimerId = u64;
@@ -185,18 +183,44 @@ impl TimerSlot {
 ///
 /// Scheduling, removing and firing a timer take constant time, and nothing
 /// allocates once the timer table has room for every timer id in use.
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Clock {
   levels: [Wheel; LEVELS],
   /// Current logical tick count.
   current_tick: u64,
-  timers: Vec<TimerSlot, AllocHandle>,
+  timers: AllocVec<TimerSlot>,
   timer_count: usize,
   /// Fired timers, in firing order, until they are delivered.
-  pending_fire: Vec<TimerId, AllocHandle>,
+  pending_fire: AllocVec<TimerId>,
   pending_index: usize,
   pending_has_stale: bool,
+}
+
+impl Clock {
+  #[inline]
+  pub const fn current_tick(&self) -> u64 {
+    self.current_tick
+  }
+
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.timer_count == 0
+  }
+
+  #[inline]
+  pub fn has_expired(&self) -> bool {
+    self.pending_index < self.pending_fire.len()
+  }
+
+  #[inline]
+  pub fn contains(&self, id: TimerId) -> bool {
+    let index = (id as u32) as usize;
+    if index >= self.timers.len() {
+      return false;
+    }
+    let slot = self.timers.get(index);
+    slot.is_occupied() && slot.id == id
+  }
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -220,9 +244,9 @@ impl Clock {
     capacity: usize,
     alloc: AllocHandle,
   ) -> Result<Self, AllocError> {
-    let mut timers = try_vec_with_capacity_in(capacity, alloc.clone())?;
-    try_vec_resize_with(&mut timers, capacity, || Ok(TimerSlot::EMPTY))?;
-    let pending_fire = try_vec_with_capacity_in(capacity, alloc)?;
+    let mut timers = AllocVec::try_with_capacity_in(capacity, alloc.clone())?;
+    timers.try_resize_with(capacity, || TimerSlot::EMPTY)?;
+    let pending_fire = AllocVec::try_with_capacity_in(capacity, alloc)?;
     Ok(Self {
       levels: [const { Wheel::new() }; LEVELS],
       current_tick: 0,
@@ -413,27 +437,15 @@ impl Clock {
     self.advance_to(self.current_tick.saturating_add(ticks));
   }
 
-  /// Whether timer `id` is still tracked: scheduled, or fired and not
-  /// removed yet.
-  #[inline]
-  pub(crate) fn contains(&self, id: TimerId) -> bool {
-    if self.timer_count == 0 {
-      return false;
-    }
-    self
-      .timers
-      .get(id as u32 as usize)
-      .is_some_and(|slot| slot.is_occupied() && slot.id == id)
-  }
-
   pub fn remove(&mut self, id: TimerId) -> bool {
     if self.timer_count == 0 {
       return false;
     }
     let index = id as u32 as usize;
-    let Some(slot) = self.timers.get(index) else {
+    if index >= self.timers.len() {
       return false;
-    };
+    }
+    let slot = self.timers.get(index);
     if !slot.is_occupied() || slot.id != id {
       return false;
     }
@@ -450,23 +462,9 @@ impl Clock {
     true
   }
 
-  pub(crate) fn current_tick(&self) -> u64 {
-    self.current_tick
-  }
-
-  pub(crate) fn is_empty(&self) -> bool {
-    self.timer_count == 0
-  }
-
   /// Number of timers tracked: scheduled, or fired and not removed yet.
   pub(crate) fn len(&self) -> usize {
     self.timer_count
-  }
-
-  /// Returns whether timers have expired but not been handed out by
-  /// [`poll_expired`](Self::poll_expired) yet.
-  pub(crate) fn has_expired(&self) -> bool {
-    self.pending_index < self.pending_fire.len()
   }
 
   /// A tick no scheduled timer is due before, or `None` if none is
@@ -636,15 +634,18 @@ impl Clock {
   /// Whether fired entry `index` is still its timer's current delivery.
   fn pending_is_live(&self, index: usize) -> bool {
     let id = self.pending_fire[index];
-    self
-      .timers
-      .get(id as u32 as usize)
-      .is_some_and(|timer| timer.id == id && timer.entry.pending_index == index)
+    let idx = id as u32 as usize;
+    idx < self.timers.len() && {
+      let timer = self.timers.get(idx);
+      timer.id == id && timer.entry.pending_index == index
+    }
   }
 
   #[inline]
   fn pending_is_undelivered(&self, id: TimerId, index: usize) -> bool {
-    index >= self.pending_index && self.pending_fire.get(index) == Some(&id)
+    index >= self.pending_index
+      && index < self.pending_fire.len()
+      && *self.pending_fire.get(index) == id
   }
 
   #[inline]
@@ -1079,6 +1080,7 @@ mod tests {
     }
     let scheduled = clock
       .timers
+      .as_slice()
       .iter()
       .filter(|timer| timer.entry.pending_index == ACTIVE_TIMER)
       .count();
