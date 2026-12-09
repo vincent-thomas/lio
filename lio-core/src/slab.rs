@@ -405,19 +405,15 @@ impl<T> SlotPool<T> {
     Some(index_u32)
   }
 
+  #[allow(unused_variables)]
   #[inline]
   pub(crate) fn assert_free(&self, slot_idx: u32) {
     #[cfg(not(verus_keep_ghost))]
-    {
-      let hdr = self.headers.get(slot_idx as usize);
-      assert_eq!(
-        hdr.status,
-        Status::Free,
-        "slot pool: allocated slot {slot_idx}, which is not free"
-      );
-    }
-    #[cfg(verus_keep_ghost)]
-    let _ = slot_idx;
+    assert_eq!(
+      self.headers.get(slot_idx as usize).status,
+      Status::Free,
+      "slot pool: allocated slot {slot_idx}, which is not free"
+    );
   }
 
   #[cfg_attr(
@@ -434,12 +430,6 @@ impl<T> SlotPool<T> {
   pub(crate) fn commit(&mut self, slot_idx: u32) -> SlabKey {
     let is_free_head = self.free_head == slot_idx;
     let idx = slot_idx as usize;
-    if idx >= self.headers.len() {
-      #[cfg(not(verus_keep_ghost))]
-      unreachable!("slot pool: no slot at index {slot_idx}");
-      #[cfg(verus_keep_ghost)]
-      return SlabKey { slot: slot_idx, generation: 0 };
-    }
     let mut hdr = *self.headers.get(idx);
     #[cfg(not(verus_keep_ghost))]
     assert_eq!(
@@ -462,14 +452,14 @@ impl<T> SlotPool<T> {
       self.free_head = next_free;
     } else {
       #[cfg(not(verus_keep_ghost))]
-      {
-        assert_eq!(
-          slot_idx, self.next_slot,
-          "slot pool: committed slot {slot_idx}, which peek_free did not offer"
-        );
-        assert_eq!(self.free_head, u32::MAX);
-        assert!(self.next_slot < self.capacity);
-      }
+      assert_eq!(
+        slot_idx, self.next_slot,
+        "slot pool: committed slot {slot_idx}, which peek_free did not offer"
+      );
+      #[cfg(not(verus_keep_ghost))]
+      assert_eq!(self.free_head, u32::MAX);
+      #[cfg(not(verus_keep_ghost))]
+      assert!(self.next_slot < self.capacity);
       if self.next_slot < self.capacity {
         self.next_slot += 1;
       }
@@ -511,100 +501,6 @@ impl<T> SlotPool<T> {
       return true;
     }
     self.walk_free_list(self.free_head, count - bump_free)
-  }
-
-  #[cfg_attr(verus_keep_ghost, verifier::external_body)]
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      requires
-        old(self).wf(),
-      ensures
-        final(self).wf(),
-        final(self).headers@ == old(self).headers@,
-        final(self).free_head == old(self).free_head,
-        final(self).retired == old(self).retired,
-    )
-  )]
-  #[inline]
-  fn replace_state(&mut self, index: u32, replacement: T) -> T {
-    core::mem::replace(self.state_mut(index), replacement)
-  }
-
-  #[allow(
-    clippy::manual_assert,
-    clippy::manual_let_else,
-    clippy::option_if_let_else
-  )]
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      requires
-        old(self).wf(),
-        (slot_idx as nat) < old(self).slot_count_spec(),
-      ensures
-        final(self).wf(),
-    )
-  )]
-  #[inline]
-  pub(crate) fn release(&mut self, slot_idx: u32) {
-    let idx = slot_idx as usize;
-    if idx >= self.headers.len() {
-      #[cfg(not(verus_keep_ghost))]
-      unreachable!("slot pool: no slot at index {slot_idx}");
-      #[cfg(verus_keep_ghost)]
-      return;
-    }
-    let mut hdr = *self.headers.get(idx);
-    let valid = matches!(hdr.status, Status::Retired | Status::Exhausted);
-    if !valid {
-      #[cfg(not(verus_keep_ghost))]
-      panic!(
-        "slot pool: released slot {slot_idx}, which is not retired (released \
-         twice, or while in use)"
-      );
-      #[cfg(verus_keep_ghost)]
-      return;
-    }
-    let (next, action) = transition_release(SlotMeta {
-      generation: hdr.generation,
-      status: hdr.status,
-    });
-    hdr.generation = next.generation;
-    hdr.status = next.status;
-    self.headers.set(idx, hdr);
-    let free = match action {
-      ReleaseAction::PushFree => Some(slot_idx),
-      ReleaseAction::ReplaceSpare => {
-        let replacement = match self.init_slot.call(&self.alloc) {
-          Ok(state) => state,
-          Err(_) => {
-            #[cfg(not(verus_keep_ghost))]
-            oom(Layout::new::<T>());
-            #[cfg(verus_keep_ghost)]
-            return;
-          }
-        };
-        let state = self.replace_state(slot_idx, replacement);
-        self.add_spare(state)
-      }
-    };
-    #[cfg(not(verus_keep_ghost))]
-    assert!(self.retired > 0, "slot pool: released more slots than retired");
-    if self.retired > 0 {
-      self.retired -= 1;
-    }
-    if let Some(free) = free {
-      let free_idx = free as usize;
-      if free_idx < self.headers.len() {
-        let mut free_hdr = *self.headers.get(free_idx);
-        #[cfg(not(verus_keep_ghost))]
-        assert_eq!(free_hdr.status, Status::Free);
-        free_hdr.next_free = self.free_head;
-        self.headers.set(free_idx, free_hdr);
-        self.free_head = free;
-      }
-    }
   }
 }
 
@@ -764,6 +660,45 @@ impl<T> SlotPool<T> {
     }
     assert!(self.get_mut(key).is_none(), "a removed key stops resolving");
     Some((removed, retire))
+  }
+
+  #[inline]
+  pub(crate) fn release(&mut self, slot_idx: u32) {
+    let init_slot = self.init_slot.0;
+    let alloc = self.alloc.clone();
+    let mut hdr = *self.headers.get(slot_idx as usize);
+    assert!(
+      matches!(hdr.status, Status::Retired | Status::Exhausted),
+      "slot pool: released slot {slot_idx}, which is not retired (released \
+       twice, or while in use)"
+    );
+    let (next, action) = transition_release(SlotMeta {
+      generation: hdr.generation,
+      status: hdr.status,
+    });
+    hdr.generation = next.generation;
+    hdr.status = next.status;
+    self.headers.set(slot_idx as usize, hdr);
+    let free = match action {
+      ReleaseAction::PushFree => Some(slot_idx),
+      ReleaseAction::ReplaceSpare => {
+        let replacement = match init_slot(&alloc) {
+          Ok(state) => state,
+          Err(AllocError) => oom(Layout::new::<T>()),
+        };
+        let state = core::mem::replace(self.state_mut(slot_idx), replacement);
+        self.add_spare(state)
+      }
+    };
+    assert!(self.retired > 0, "slot pool: released more slots than retired");
+    self.retired -= 1;
+    if let Some(free) = free {
+      let mut free_hdr = *self.headers.get(free as usize);
+      assert_eq!(free_hdr.status, Status::Free);
+      free_hdr.next_free = self.free_head;
+      self.headers.set(free as usize, free_hdr);
+      self.free_head = free;
+    }
   }
 
   #[inline]

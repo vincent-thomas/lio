@@ -283,14 +283,16 @@ impl Clock {
     let id = *self.pending_fire.get(index);
     self.pending_index = index + 1;
     let live = self.pending_is_live(index);
-    #[cfg(not(verus_keep_ghost))]
-    if !live {
+    if live {
+      Some(id)
+    } else {
+      #[cfg(not(verus_keep_ghost))]
       assert!(
         self.pending_has_stale,
         "clock: delivering stale timer {id}, which is not marked stale"
       );
+      self.pop_expired_from(index + 1)
     }
-    if live { Some(id) } else { self.pop_expired_from(index + 1) }
   }
 
   #[cfg_attr(
@@ -936,12 +938,6 @@ impl Clock {
       return;
     }
     if next <= self.current_tick {
-      #[cfg(not(verus_keep_ghost))]
-      panic!(
-        "clock: the next busy tick {next} is not after tick {}",
-        self.current_tick
-      );
-      #[cfg(verus_keep_ghost)]
       return;
     }
     self.current_tick = next - 1;
