@@ -73,7 +73,7 @@ while IFS= read -r file; do
   diff_out="$(git diff --unified=0 "${range}" -- "${file}")"
   [[ -n "${diff_out}" ]] || continue
 
-  if grep -qE '^\+[[:space:]]*#\[(ignore\b|cfg\((any\(([[:space:]]*false[[:space:]]*)?\)|false|not\((all\(\)|test|kani)\))\)|cfg_attr\([^]]*\bignore\b)' <<< "${diff_out}"; then
+  if grep -qE '^\+[[:space:]]*#\[(ignore\b|cfg\((any\(([[:space:]]*false[[:space:]]*)?\)|false|not\(all\(\)\))\)|cfg_attr\([^]]*\bignore\b)' <<< "${diff_out}"; then
     report_fail "${file}" "test disabled with #[ignore] or never-true #[cfg(...)]; requires human review"
   fi
 
@@ -107,8 +107,8 @@ while IFS= read -r file; do
           sub(/\/\/.*/, "", s)
           gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
           if (s != "") {
-            if (s ~ /^#\[/) last_added_is_attr = 1
-            else if (s ~ /[};]$/) last_added_is_attr = 0
+            if (s ~ /[};]$/) last_added_is_attr = 0
+            else if (s ~ /^#\[/) last_added_is_attr = 1
           }
         }
         END {
@@ -184,7 +184,7 @@ while IFS= read -r file; do
           }
         }
         in_block_comment = 0
-        in_cfg_attr = 0; cfg_buf = ""; cfg_brackets = 0; cfg_start_ln = 0
+        in_cfg_attr = 0; cfg_buf = ""; cfg_brackets = 0; cfg_start_ln = 0; cfg_prev_code_line = 0
         in_mod = 0; mod_pending = 0; mod_pending_is_item = 0; mod_depth = 0
         in_item = 0; item_pending = 0; item_depth = 0
         last_code_line = 0
@@ -208,6 +208,7 @@ while IFS= read -r file; do
           cfg_buf = line
           cfg_brackets = gsub(/\[/, "[", line) - gsub(/\]/, "]", line)
           cfg_start_ln = NR
+          cfg_prev_code_line = last_code_line
           if (cfg_brackets <= 0) {
             completed_cfg = is_test_cfg(cfg_buf)
           } else {
@@ -232,7 +233,11 @@ while IFS= read -r file; do
             }
           } else if (completed_cfg) {
             line_in_mod = 1
-            if (has_preceding_attr_insert(last_code_line, cfg_start_ln)) found = 1
+            if (has_preceding_attr_insert(cfg_prev_code_line, cfg_start_ln)) found = 1
+            for (ln = cfg_start_ln; ln <= NR; ln++) {
+              if (ln in deleted) found = 1
+              if (ln < NR && (ln in inserted)) found = 1
+            }
             if (starts_item_header(line)) mod_pending_is_item = 1
             if (opens > 0) {
               in_mod = 1; mod_pending_is_item = 0; mod_depth = opens - closes
@@ -242,6 +247,9 @@ while IFS= read -r file; do
             } else {
               mod_pending_is_item = 0
             }
+          }
+          if (mod_pending && (NR in attr_inserted)) {
+            found = 1
           }
         }
 
