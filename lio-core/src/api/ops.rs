@@ -550,11 +550,7 @@ fn finish_close(
 impl_leaf_op!(Socket, SocketState, Result<Handle>, OpMask::SOCKET);
 
 impl Socket {
-  pub(crate) fn new(
-    domain: SockDomain,
-    ty: SockType,
-    proto: SockProto,
-  ) -> Self {
+  pub fn new(domain: SockDomain, ty: SockType, proto: SockProto) -> Self {
     Self(Leaf::new(
       SocketState { domain, ty, proto },
       build_socket,
@@ -644,7 +640,7 @@ impl_leaf_op!(
 );
 
 impl Accept {
-  pub(crate) fn new(listener: Handle) -> Self {
+  pub fn new(listener: Handle) -> Self {
     Self(Leaf::new(
       AcceptState { listener, peer: None },
       build_accept,
@@ -690,7 +686,7 @@ impl_leaf_op!(
 );
 
 impl AcceptUnix {
-  pub(crate) fn new(listener: Handle) -> Self {
+  pub fn new(listener: Handle) -> Self {
     Self(Leaf::new(
       AcceptState { listener, peer: None },
       build_accept,
@@ -744,7 +740,7 @@ impl Connect {
 impl_leaf_op!(Bind, AddrOpState, Result<()>, OpMask::BIND);
 
 impl Bind {
-  pub(crate) fn new(socket: Handle, addr: Result<NetAddr>) -> Self {
+  pub fn new(socket: Handle, addr: Result<NetAddr>) -> Self {
     Self(Leaf::new(
       AddrOpState { socket, addr },
       |s, bctx| {
@@ -760,7 +756,7 @@ impl Bind {
 impl_leaf_op!(Listen, ListenState, Result<()>, OpMask::LISTEN);
 
 impl Listen {
-  pub(crate) fn new(socket: Handle, backlog: i32) -> Self {
+  pub fn new(socket: Handle, backlog: i32) -> Self {
     Self(Leaf::new(
       ListenState { socket, backlog },
       |s, bctx| {
@@ -990,7 +986,7 @@ impl_leaf_op_generic!(
 );
 
 impl<B: IoBufMut + 'static> Read<B> {
-  pub(crate) fn new(file: Handle, buf: B, offset: Option<u64>) -> Self {
+  pub fn new(file: Handle, buf: B, offset: Option<u64>) -> Self {
     Self(Leaf::new(
       ReadState { file, buf, scratch: None, offset, flags: ReadFlags::empty() },
       build_read,
@@ -1045,7 +1041,7 @@ fn is_full_write<B: IoBuf>(out: &BufResult<usize, B>) -> bool {
 }
 
 impl<B: IoBuf + 'static> Write<B> {
-  pub(crate) fn new(file: Handle, buf: B, offset: Option<u64>) -> Self {
+  pub fn new(file: Handle, buf: B, offset: Option<u64>) -> Self {
     Self::with_flags(file, buf, offset, WriteFlags::empty())
   }
 
@@ -1084,7 +1080,7 @@ fn build_write<'a, B: IoBuf>(
 impl_leaf_op!(Fsync, FsyncState, Result<()>, OpMask::FSYNC);
 
 impl Fsync {
-  pub(crate) fn new(file: Handle, data_only: bool) -> Self {
+  pub fn new(file: Handle, data_only: bool) -> Self {
     Self(Leaf::new(
       FsyncState { file, data_only },
       |s, bctx| {
@@ -1268,7 +1264,7 @@ pub struct OpenAt<P = CPath>(
 );
 
 impl<P: IntoPath> OpenAt<P> {
-  pub(crate) fn new_lazy(
+  pub fn new_lazy(
     dir: Result<DirHandle>,
     path: P,
     flags: Result<OpenFlags>,
@@ -1298,7 +1294,7 @@ impl<P: IntoPath> OpenAt<P> {
 }
 
 impl OpenAt<CPath> {
-  pub(crate) fn new(
+  pub fn new(
     dir: Result<DirHandle>,
     path: Result<CPath>,
     flags: Result<OpenFlags>,
@@ -1505,7 +1501,7 @@ fn finish_stat(
 }
 
 impl<P: IntoPath> Stat<P> {
-  pub(crate) fn from_path(
+  pub fn from_path(
     dir: Result<DirHandle>,
     path: P,
     follow_symlinks: bool,
@@ -1524,18 +1520,8 @@ impl<P: IntoPath> Stat<P> {
 }
 
 impl Stat<CPath> {
-  pub(crate) fn from_fd(fd: Handle) -> Self {
+  pub fn from_fd(fd: Handle) -> Self {
     Self::from_init(TargetInit::Fd(fd))
-  }
-
-  pub(crate) fn new(target: TargetSpec) -> Self {
-    let init = match target {
-      TargetSpec::Fd(fd) => TargetInit::Fd(fd),
-      TargetSpec::Path { dir, path, follow_symlinks } => {
-        TargetInit::ResolvedPath { dir, path, follow_symlinks }
-      }
-    };
-    Self::from_init(init)
   }
 
   fn from_init(init: TargetInit<CPath>) -> Self {
@@ -1555,7 +1541,7 @@ impl Stat<CPath> {
 impl_leaf_op!(ReadDir, ReadDirState, Result<ReadDirBuf>, OpMask::READ_DIR);
 
 impl ReadDir {
-  pub(crate) fn new(dir: Handle, buf: ReadDirBuf) -> Self {
+  pub fn new(dir: Handle, buf: ReadDirBuf) -> Self {
     Self(Leaf::new(
       ReadDirState { dir, buf },
       |s, bctx| {
@@ -1604,11 +1590,7 @@ impl<B: IoBytesMut + 'static, P: IntoPath> ReadlinkAt<B, P> {
 }
 
 impl<B: IoBytesMut + 'static> ReadlinkAt<B, CPath> {
-  pub(crate) fn new(
-    dir: Result<DirHandle>,
-    path: Result<CPath>,
-    buf: B,
-  ) -> Self {
+  pub fn new(dir: Result<DirHandle>, path: Result<CPath>, buf: B) -> Self {
     Self(LazyLeaf::new(
       (dir, path, None, buf),
       |(dir, pre, _, buf), _| ReadlinkAtState { dir, path: pre, buf },
@@ -1794,7 +1776,7 @@ impl<P: IntoPath> UnlinkAt<P> {
 }
 
 impl UnlinkAt<CPath> {
-  pub(crate) fn new(
+  pub fn new(
     dir: Result<DirHandle>,
     path: Result<CPath>,
     kind: UnlinkKind,
@@ -2120,7 +2102,7 @@ pub struct AcceptMulti {
 }
 
 impl AcceptMulti {
-  pub(crate) fn new(listener: Handle) -> Self {
+  pub fn new(listener: Handle) -> Self {
     Self {
       listener,
       prefer_fixed: true,

@@ -1,6 +1,6 @@
 Zero-dependency, OS-independent `#![no_std]` asynchronous I/O engine and state-machine core.
 
-`lio-core` owns `lio`'s driver, slab, timer wheel, linear-`Cx` state-machine model, concurrency and batching combinators, [`IoBackend`](backend::IoBackend) contract, and high-level [`io`], [`fs`], and [`net`] abstractions without depending on an operating system, `std`, Cargo features, atomics, or `alloc::alloc::Global`.
+`lio-core` owns `lio`'s driver, slab, timer wheel, linear-`Cx` state-machine model, concurrency and batching combinators, [`IoBackend`](backend::IoBackend) contract, and syscall-shaped [`api`] operations without depending on an operating system, `std`, Cargo features, atomics, or `alloc::alloc::Global`.
 
 Every dynamic allocation inside `lio-core` routes explicitly through [`alloc::AllocHandle`] (for example via [`alloc::StaticAlloc`]). Root operations start unbound ([`Io<M>`]) and must be bound to an explicit [`Lio`] driver with [`.with_lio(&lio)`](Io::with_lio) before launching via [`.when_done`](Io::when_done), [`.send_local`](Io::send_local), [`.send_with`](Io::send_with), or `.await`.
 

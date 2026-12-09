@@ -713,8 +713,8 @@ fn lio_driver_and_ops_use_custom_allocator_and_free_everything() {
   use crate::backend::sys::{CapFlags, Caps, FileMode, OpMask, OpenFlags};
   use crate::backend::testing::ScriptedBackend;
   use crate::chain::chain;
-  use crate::handle::{DirHandle, Handle};
-  use crate::{Lio, LioConfig, io};
+  use crate::handle::DirHandle;
+  use crate::{Lio, LioConfig};
 
   let (alloc, stats) = TrackingAlloc::new();
   let caps = Caps {
@@ -746,12 +746,6 @@ fn lio_driver_and_ops_use_custom_allocator_and_free_everything() {
   assert_eq!(out_buf.len(), 4);
   close_res.unwrap();
   drop(out_buf);
-
-  let copied = lio
-    .block_on(io::copy_n(&Handle::stdin(), &Handle::stdout(), 8))
-    .unwrap()
-    .unwrap();
-  assert_eq!(copied, 8);
 
   drop(lio);
   assert_eq!(stats.borrow().live_bytes, 0);

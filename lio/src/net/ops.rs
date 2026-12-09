@@ -6,11 +6,11 @@ use core::net::SocketAddr;
 use crate::api::{self, NetAddr, SockDomain, SockProto, SockType, ops};
 use crate::chain::{Chain, chain};
 use crate::error::Result;
-use crate::handle::{FromHandle, Handle};
-use crate::model::{Cx, Io, Next, OpModel, OpStream, Step, Transition};
+use crate::model::{Cx, Next, OpModel, OpStream, Step, Transition};
 use crate::net::{
   Socket, TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream,
 };
+use crate::{FromHandle, Handle, Io};
 
 #[inline]
 fn ip_domain(addr: &SocketAddr) -> SockDomain {

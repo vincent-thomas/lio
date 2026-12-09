@@ -3,15 +3,16 @@
 use std::{io, path::Path};
 
 use lio_core::{
-  ErrorKind, Io,
+  DirHandle, ErrorKind, Handle, Io,
   alloc::AllocHandle,
-  api::{CPath, IntoPath, NetAddr},
-  fs::{self, ops::ReadToString},
+  api::{CPath, FileMode, IntoPath, NetAddr, OpenFlags, ops},
   model::{Cx, OpModel, Step},
   sync::{Join, join},
 };
 
 use crate::{Hosts, Resolver, ResolverConfig, error::into_io_error};
+
+const READ_CHUNK_BYTES: usize = 4096;
 
 struct OsPath(Vec<u8>);
 
@@ -31,7 +32,68 @@ impl IntoPath for OsPath {
   }
 }
 
-type FilesJoin = Io<Join<(Io<ReadToString<OsPath>>, Io<ReadToString<OsPath>>)>>;
+enum ReadFileState {
+  Opening(ops::OpenAt<OsPath>),
+  Reading { fd: Handle, acc: Vec<u8>, op: ops::Read<Vec<u8>> },
+}
+
+struct ReadFile {
+  state: ReadFileState,
+}
+
+impl ReadFile {
+  fn new(path: &Path) -> Io<Self> {
+    Io::new(Self {
+      state: ReadFileState::Opening(ops::OpenAt::new_lazy(
+        Ok(DirHandle::cwd()),
+        OsPath::new(path),
+        Ok(OpenFlags::READ),
+        FileMode::empty(),
+      )),
+    })
+  }
+}
+
+impl OpModel for ReadFile {
+  type Item = lio_core::Result<String>;
+
+  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
+    loop {
+      match &mut self.state {
+        ReadFileState::Opening(open) => {
+          let fd = lio_core::try_ready!(cx, *open);
+          let op = ops::Read::new(
+            fd.clone(),
+            Vec::with_capacity(READ_CHUNK_BYTES),
+            None,
+          );
+          self.state = ReadFileState::Reading { fd, acc: Vec::new(), op };
+        }
+        ReadFileState::Reading { fd, acc, op } => {
+          let (res, mut chunk) = lio_core::ready!(cx, *op);
+          match res {
+            Ok(0) => {
+              let bytes = std::mem::take(acc);
+              return Step::Done(
+                String::from_utf8(bytes)
+                  .map_err(|_| lio_core::Error::new(ErrorKind::InvalidData)),
+                cx,
+              );
+            }
+            Ok(_) => {
+              acc.extend_from_slice(&chunk);
+              chunk.clear();
+              *op = ops::Read::new(fd.clone(), chunk, None);
+            }
+            Err(err) => return Step::Done(Err(err), cx),
+          }
+        }
+      }
+    }
+  }
+}
+
+type FilesJoin = Io<Join<(Io<ReadFile>, Io<ReadFile>)>>;
 
 /// Reads a `resolv.conf(5)` and a `hosts(5)` file into a [`Resolver`],
 /// from [`Resolver::system`] or [`Resolver::load`].
@@ -41,12 +103,7 @@ pub struct LoadSystem {
 
 impl LoadSystem {
   pub(crate) fn new(resolv_conf: &Path, hosts: &Path) -> Self {
-    Self {
-      files: join((
-        fs::read_to_string(OsPath::new(resolv_conf)),
-        fs::read_to_string(OsPath::new(hosts)),
-      )),
-    }
+    Self { files: join((ReadFile::new(resolv_conf), ReadFile::new(hosts))) }
   }
 }
 

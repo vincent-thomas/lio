@@ -4,11 +4,10 @@ use crate::api::{
 };
 use crate::buf::{IoBuf, IoBufMut};
 use crate::error::Result;
-use crate::handle::AsHandle;
-use crate::model::Io;
 use crate::net::ops::{
   BindListener, StreamConnect, UnixAccept, UnixBindListener, UnixStreamConnect,
 };
+use crate::{AsHandle, Io};
 
 use super::socket::Socket;
 

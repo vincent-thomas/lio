@@ -12,8 +12,8 @@ use crate::alloc::AllocHandle;
 use crate::api::ops;
 use crate::buf::{BufResult, IoBytes, IoBytesMut, Slice, SliceMut};
 use crate::error::{Error, Result};
-use crate::handle::{AsHandle, Handle};
-use crate::model::{Cx, Io, OpModel, Step};
+use crate::model::{Cx, OpModel, Step};
+use crate::{AsHandle, Handle, Io};
 
 const DEFAULT_BUF_SIZE: usize = 64 * 1024;
 
@@ -213,10 +213,10 @@ impl OpModel for Copy {
 ///
 /// ```compile_fail
 /// use core::time::Duration;
-/// use lio_core::Handle;
+/// use lio::Handle;
 ///
 /// fn reject_write_all_timeout(buf: &'static [u8]) {
-///   let _ = lio_core::io::write_all(&Handle::stdout(), buf)
+///   let _ = lio::io::write_all(&Handle::stdout(), buf)
 ///     .timeout(Duration::from_millis(10));
 /// }
 /// ```
@@ -482,15 +482,15 @@ impl<A: Allocator + 'static> OpModel for ReadToEnd<A> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::Lio;
   use crate::backend::Checked;
   use crate::backend::sys::OpMask;
   use crate::backend::testing::{POISON, ScriptedBackend};
+  use crate::{Lio, LioOsExt};
   use alloc_crate::vec;
 
   #[test]
   fn write_all_read_exact_read_to_end_and_copy_handle_short_io_and_eof() {
-    let backend = ScriptedBackend::new();
+    let backend = ScriptedBackend::new_in(crate::alloc::global());
     let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8).unwrap();
     let fd = Handle::stdin();
 

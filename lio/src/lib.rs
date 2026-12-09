@@ -24,6 +24,9 @@
 extern crate alloc as alloc_crate;
 extern crate self as lio;
 
+#[macro_use]
+mod macros;
+
 pub mod alloc;
 pub mod backend;
 pub mod chain;
@@ -31,12 +34,15 @@ mod driver;
 mod error;
 #[cfg(all(unix, feature = "unstable_ffi"))]
 pub mod ffi;
+pub mod fs;
 mod handle;
 mod handle_os;
+pub mod io;
 mod io_ext;
+pub mod net;
 mod path;
 
-pub use lio_core::{api, buf, fs, io, model, net, sync, time};
+pub use lio_core::{api, buf, model, sync, time};
 
 pub use driver::LioOsExt;
 #[cfg(feature = "std")]

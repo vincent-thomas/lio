@@ -216,7 +216,7 @@ impl<'a> Cx<'a> {
   }
 
   #[inline]
-  pub(crate) fn reborrow(&mut self) -> Cx<'_> {
+  pub fn reborrow(&mut self) -> Cx<'_> {
     Cx {
       driver: self.driver,
       task_slot: self.task_slot,
@@ -229,7 +229,7 @@ impl<'a> Cx<'a> {
 
   #[inline]
   #[allow(clippy::unused_self)]
-  pub(crate) fn park(self) -> Parked<'a> {
+  pub fn park(self) -> Parked<'a> {
     Parked(PhantomData, PhantomData)
   }
 
@@ -270,7 +270,7 @@ impl<'a> Cx<'a> {
   }
 
   #[inline]
-  pub(crate) fn caps(&self) -> Caps {
+  pub fn caps(&self) -> Caps {
     self.driver.borrow().caps
   }
 

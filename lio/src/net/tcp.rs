@@ -5,11 +5,10 @@ use crate::api::{
   ops::{self, Recv, Shutdown, SockName},
 };
 use crate::buf::{IoBuf, IoBufMut};
-use crate::handle::AsHandle;
-use crate::model::{Io, IoStream};
 use crate::net::ops::{
   TcpAccept, TcpAcceptMulti, TcpBindListener, TcpStreamConnect,
 };
+use crate::{AsHandle, Io, IoStream};
 
 use super::socket::Socket;
 
