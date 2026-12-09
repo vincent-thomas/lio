@@ -56,6 +56,7 @@ core_lib_list="$(list_tests lio-core --lib)"
 lio_lib_list="$(list_tests lio --lib)"
 lio_int_list="$(list_tests lio --test cancellation --test capacity --test model)"
 dns_lib_list="$(list_tests lio-dns --lib)"
+backends_lib_list="$(list_tests lio-backends --lib)"
 while IFS= read -r name; do
   [[ -n "$name" ]] || continue
   selected+=("lio-core:${name}")
@@ -76,6 +77,12 @@ while IFS= read -r name; do
     selected+=("lio-dns:${name}")
   fi
 done <<< "$dns_lib_list"
+while IFS= read -r name; do
+  [[ -n "$name" ]] || continue
+  if [[ "$name" =~ ^(errno|pollingv2::fd_map):: ]]; then
+    selected+=("lio-backends:${name}")
+  fi
+done <<< "$backends_lib_list"
 
 # A selector that matches nothing used to fail the nextest run. Exiting 0
 # here would turn a broken filter into a green Miri job.
@@ -113,11 +120,13 @@ fi
 core_selected=()
 lio_selected=()
 dns_selected=()
+backends_selected=()
 for entry in "${selected[@]}"; do
   case "${entry}" in
     lio-core:*) core_selected+=("${entry#lio-core:}") ;;
     lio:*) lio_selected+=("${entry#lio:}") ;;
     lio-dns:*) dns_selected+=("${entry#lio-dns:}") ;;
+    lio-backends:*) backends_selected+=("${entry#lio-backends:}") ;;
   esac
 done
 
@@ -132,4 +141,7 @@ if ((${#lio_selected[@]} > 0)); then
 fi
 if ((${#dns_selected[@]} > 0)); then
   cargo +"${miri_tc}" miri test -p lio-dns --lib -- --exact "${dns_selected[@]}"
+fi
+if ((${#backends_selected[@]} > 0)); then
+  cargo +"${miri_tc}" miri test -p lio-backends --lib -- --exact "${backends_selected[@]}"
 fi
