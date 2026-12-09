@@ -68,7 +68,7 @@ jobs:
         if: github.event_name == 'pull_request'
         shell: bash
         run: |
-          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-backends lio-test lio-uring xtask Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml .github/workflows/ci.yaml | grep -q .; then
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio lio-core lio-backends lio-test lio-uring xtask Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml .github/workflows/ci.yaml | grep -q .; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -160,7 +160,7 @@ jobs:
       - name: Check if Miri-covered crates changed
         id: miri
         run: |
-          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio lio-dns scripts/test-miri.sh Cargo.toml Cargo.lock | grep -q .; then
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio lio-dns xtask scripts/test-miri.sh Cargo.toml Cargo.lock rust-toolchain.toml | grep -q .; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -195,7 +195,7 @@ jobs:
       - name: Check if OS/FFI crates changed
         id: san
         run: |
-          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-backends lio-uring lio Cargo.toml Cargo.lock | grep -q .; then
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-backends lio-uring lio xtask Cargo.toml Cargo.lock rust-toolchain.toml | grep -q .; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -248,7 +248,7 @@ jobs:
         id: kani
         if: github.event_name == 'pull_request'
         run: |
-          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-dns Cargo.toml .github/workflows/ci.yaml | grep -q .; then
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-dns Cargo.toml Cargo.lock rust-toolchain.toml .github/workflows/ci.yaml | grep -q .; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -309,19 +309,20 @@ jobs:
           echo "ci-gate: all CI jobs succeeded or were skipped."
 
       - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
         with:
           fetch-depth: 0
 
       - name: Enable automerge if gate-guard passes
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          if bash scripts/check-pr-gate.sh; then
+          if git show "origin/${GITHUB_BASE_REF}:scripts/check-pr-gate.sh" | bash; then
             echo "ci-gate: gate-guard passed; enabling automerge for PR #${PR_NUMBER}."
             gh pr merge --auto --squash "${PR_NUMBER}"
           else
-            echo "::notice::ci-gate: gate-guard flagged this PR for human review; automerge not enabled."
+            echo "::notice::ci-gate: gate-guard flagged this PR for human review; disabling automerge."
+            gh pr merge --disable-auto "${PR_NUMBER}" 2>/dev/null || true
           fi
