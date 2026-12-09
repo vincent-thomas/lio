@@ -614,7 +614,7 @@ impl<M: OpModel + 'static> Group<M> {
       *pnext = idx;
     }
     self.tail = idx;
-    self.len += 1;
+    self.len = crate::sync_state::inc_group_len(self.len);
     self.push_local_ready(&mut d, idx);
     Ok(key)
   }
@@ -639,7 +639,7 @@ impl<M: OpModel + 'static> Group<M> {
         return false;
       }
       self.unlink_child(&mut d, key.slot());
-      self.len -= 1;
+      self.len = crate::sync_state::dec_group_len(self.len);
       d.tasks.prepare_release(key)
     };
     if let Some((slot_idx, guard)) = detached {
