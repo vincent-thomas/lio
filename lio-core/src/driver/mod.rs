@@ -20,6 +20,9 @@ use core::marker::PhantomData;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 use crate::alloc::{
   AllocDeque, AllocHandle, AllocRc, AllocWeak, try_box_in,
   try_vec_with_capacity_in,
@@ -99,6 +102,7 @@ struct DeferredReturns {
   buf_returns: AllocVec<(u16, u16, *mut u8, u32)>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl DeferredReturns {
   fn new_in(alloc: AllocHandle) -> Self {
     Self {
@@ -106,6 +110,61 @@ impl DeferredReturns {
       fixed_unused: AllocVec::new_in(alloc.clone()),
       buf_returns: AllocVec::new_in(alloc),
     }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        final(self).fixed_unused@.len() == 0,
+        final(self).fixed_closes@ == old(self).fixed_closes@,
+        final(fixed).free_spec().len()
+          == old(fixed).free_spec().len() + old(self).fixed_unused@.len(),
+        final(fixed).pending_closes_spec() == old(fixed).pending_closes_spec(),
+      decreases old(self).fixed_unused@.len(),
+    )
+  )]
+  fn drain_unused_into(&mut self, fixed: &mut FixedTable) {
+    if let Some(slot) = self.fixed_unused.pop() {
+      fixed.release_unused(slot);
+      self.drain_unused_into(fixed);
+    }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        final(self).fixed_closes@.len() == 0,
+        final(self).fixed_unused@ == old(self).fixed_unused@,
+        final(fixed).pending_closes_spec().len()
+          == old(fixed).pending_closes_spec().len() + old(self).fixed_closes@.len(),
+        final(fixed).free_spec() == old(fixed).free_spec(),
+      decreases old(self).fixed_closes@.len(),
+    )
+  )]
+  fn drain_closes_into(&mut self, fixed: &mut FixedTable) {
+    if let Some(slot) = self.fixed_closes.pop() {
+      fixed.enqueue_close(slot);
+      self.drain_closes_into(fixed);
+    }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        final(self).fixed_unused@.len() == 0,
+        final(self).fixed_closes@.len() == 0,
+        final(fixed).free_spec().len()
+          == old(fixed).free_spec().len() + old(self).fixed_unused@.len(),
+        final(fixed).pending_closes_spec().len()
+          == old(fixed).pending_closes_spec().len() + old(self).fixed_closes@.len(),
+    )
+  )]
+  fn drain_fixed_into(&mut self, fixed: &mut FixedTable) {
+    self.drain_unused_into(fixed);
+    self.drain_closes_into(fixed);
   }
 }
 
@@ -252,12 +311,7 @@ impl DriverInner {
   pub(crate) fn drain_deferred(&mut self) {
     if self.deferred.dirty.replace(false) {
       let mut d = self.deferred.queues.borrow_mut();
-      while let Some(slot) = d.fixed_unused.pop() {
-        self.fixed.release_unused(slot);
-      }
-      while let Some(slot) = d.fixed_closes.pop() {
-        self.fixed.enqueue_close(slot);
-      }
+      d.drain_fixed_into(&mut self.fixed);
       if !d.buf_returns.is_empty() {
         if let Some(rings) = self.backend.buf_rings() {
           for &(group, buf_id, ptr, len) in d.buf_returns.as_slice() {
