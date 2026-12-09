@@ -180,7 +180,27 @@ pub struct Clock {
   pending_has_stale: bool,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
 impl Clock {
+  pub closed spec fn wf(&self) -> bool {
+    self.pending_index <= self.pending_fire@.len()
+  }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Clock {
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        match ret {
+          Ok(c) => c.wf(),
+          Err(_) => true,
+        },
+    )
+  )]
   pub fn with_capacity_in(
     capacity: usize,
     alloc: AllocHandle,
@@ -248,6 +268,8 @@ impl Clock {
     verus_spec(
       requires
         index <= old(self).pending_fire@.len(),
+      ensures
+        final(self).wf(),
       decreases old(self).pending_fire@.len() - index,
     )
   )]
@@ -271,6 +293,13 @@ impl Clock {
     if live { Some(id) } else { self.pop_expired_from(index + 1) }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        final(self).wf(),
+    )
+  )]
   #[inline]
   fn pop_expired(&mut self) -> Option<TimerId> {
     if self.pending_index > self.pending_fire.len() {
@@ -496,6 +525,13 @@ impl Clock {
     self.next_busy_tick_from(0, None)
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        old(self).wf() ==> final(self).wf(),
+    )
+  )]
   #[inline]
   pub fn schedule(&mut self, id: TimerId, duration: Duration) {
     let deadline_ticks =
@@ -510,6 +546,7 @@ impl Clock {
         final(self).timers@.len() >= required_len,
         final(self).timers@.len() >= old(self).timers@.len(),
         final(self).current_tick == old(self).current_tick,
+        old(self).wf() ==> final(self).wf(),
     )
   )]
   #[cold]
@@ -520,6 +557,13 @@ impl Clock {
     }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        old(self).wf() ==> final(self).wf(),
+    )
+  )]
   #[inline]
   pub fn advance_by(&mut self, ticks: u64) {
     self.advance_to(self.current_tick.saturating_add(ticks));
@@ -533,6 +577,7 @@ impl Clock {
         slot < LEVEL_SIZE,
       ensures
         final(self).current_tick == old(self).current_tick,
+        old(self).wf() ==> final(self).wf(),
     )
   )]
   fn take_slot(&mut self, level: usize, slot: usize) -> u32 {
@@ -558,6 +603,7 @@ impl Clock {
       ensures
         final(self).timers@.len() == old(self).timers@.len(),
         final(self).current_tick == old(self).current_tick,
+        old(self).wf() ==> final(self).wf(),
     )
   )]
   #[inline]
@@ -622,6 +668,7 @@ impl Clock {
         final(self).timers@.len() == old(self).timers@.len(),
         final(self).current_tick == old(self).current_tick,
         final(self).timer_count == old(self).timer_count,
+        old(self).wf() ==> final(self).wf(),
     )
   )]
   #[inline]
@@ -668,6 +715,13 @@ impl Clock {
     }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        old(self).wf() ==> final(self).wf(),
+    )
+  )]
   #[inline]
   pub(crate) fn schedule_at(&mut self, id: TimerId, deadline_ticks: u64) {
     let min_deadline = self.current_tick.saturating_add(1);
@@ -705,6 +759,13 @@ impl Clock {
     self.link(index, deadline_ticks);
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        old(self).wf() ==> final(self).wf(),
+    )
+  )]
   pub fn remove(&mut self, id: TimerId) -> bool {
     if self.timer_count == 0 {
       return false;
@@ -734,6 +795,7 @@ impl Clock {
     verus_spec(
       ensures
         final(self).current_tick == old(self).current_tick,
+        old(self).wf() ==> final(self).wf(),
       decreases remaining,
     )
   )]
@@ -772,6 +834,7 @@ impl Clock {
         slot < LEVEL_SIZE,
       ensures
         final(self).current_tick == old(self).current_tick,
+        old(self).wf() ==> final(self).wf(),
     )
   )]
   fn process_slot(&mut self, level: usize, slot: usize) {
@@ -803,6 +866,7 @@ impl Clock {
         1 <= level <= LEVELS,
       ensures
         final(self).current_tick == old(self).current_tick,
+        old(self).wf() ==> final(self).wf(),
       decreases LEVELS - level,
     )
   )]
@@ -826,6 +890,7 @@ impl Clock {
         old(self).current_tick < u64::MAX,
       ensures
         final(self).current_tick == old(self).current_tick + 1,
+        old(self).wf() ==> final(self).wf(),
     )
   )]
   fn tick(&mut self) {
@@ -846,6 +911,8 @@ impl Clock {
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
+      ensures
+        old(self).wf() ==> final(self).wf(),
       decreases if now_ticks > old(self).current_tick {
         now_ticks - old(self).current_tick
       } else {
@@ -882,6 +949,13 @@ impl Clock {
     self.advance_to_loop(now_ticks);
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        old(self).wf() ==> final(self).wf(),
+    )
+  )]
   #[inline]
   pub fn advance_to(&mut self, now_ticks: u64) {
     if self.current_tick.checked_add(1) == Some(now_ticks) {
