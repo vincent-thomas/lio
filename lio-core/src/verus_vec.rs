@@ -79,8 +79,16 @@ impl<T> core::ops::IndexMut<usize> for AllocVec<T> {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<T: Clone> AllocVec<T> {
+  #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        final(self)@.len() == new_len,
+    )
+  )]
   #[inline]
   pub(crate) fn resize(&mut self, new_len: usize, value: T) {
     self.inner.resize(new_len, value);

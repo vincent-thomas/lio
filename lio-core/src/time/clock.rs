@@ -497,6 +497,56 @@ impl Clock {
   fn next_busy_tick(&self) -> Option<u64> {
     self.next_busy_tick_from(0, None)
   }
+
+  #[inline]
+  pub fn schedule(&mut self, id: TimerId, duration: Duration) {
+    let deadline_ticks =
+      self.current_tick.saturating_add(Self::duration_to_ticks(duration));
+    self.schedule_at(id, deadline_ticks);
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        final(self).timers@.len() >= required_len,
+        final(self).timers@.len() >= old(self).timers@.len(),
+    )
+  )]
+  #[cold]
+  #[inline(never)]
+  fn grow_timer_slots(&mut self, required_len: usize) {
+    if required_len > self.timers.len() {
+      self.timers.resize(required_len, TimerSlot::EMPTY);
+    }
+  }
+
+  #[inline]
+  pub fn advance_by(&mut self, ticks: u64) {
+    self.advance_to(self.current_tick.saturating_add(ticks));
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        level < LEVELS,
+        slot < LEVEL_SIZE,
+    )
+  )]
+  fn take_slot(&mut self, level: usize, slot: usize) -> u32 {
+    let wheel = &mut self.levels[level];
+    let head = wheel.heads[slot];
+    wheel.heads[slot] = NIL;
+    #[cfg(not(verus_keep_ghost))]
+    assert_eq!(
+      wheel.is_marked(slot),
+      head != NIL,
+      "clock: level {level} slot {slot} is marked wrong"
+    );
+    wheel.unmark(slot);
+    head
+  }
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -514,15 +564,6 @@ impl Clock {
         crate::alloc::oom(core::alloc::Layout::new::<TimerSlot>())
       }
     }
-  }
-
-  #[inline]
-  pub fn schedule(&mut self, id: TimerId, duration: Duration) {
-    // Saturating: a timer too far out to say waits forever, and does not
-    // wrap around to fire at once.
-    let deadline_ticks =
-      self.current_tick.saturating_add(Self::duration_to_ticks(duration));
-    self.schedule_at(id, deadline_ticks);
   }
 
   #[inline]
@@ -559,15 +600,6 @@ impl Clock {
     timer.id = id;
     timer.entry = TimerEntry { deadline_ticks, pending_index: ACTIVE_TIMER };
     self.link(index, deadline_ticks);
-  }
-
-  #[cold]
-  #[inline(never)]
-  fn grow_timer_slots(&mut self, required_len: usize) {
-    // Never shrinks: wheel lists name timers by their index here.
-    if required_len > self.timers.len() {
-      self.timers.resize(required_len, TimerSlot::EMPTY);
-    }
   }
 
   /// Yields the timers that have fired, each once.
@@ -628,11 +660,6 @@ impl Clock {
       self.current_tick = next - 1;
       self.tick();
     }
-  }
-
-  #[inline]
-  pub fn advance_by(&mut self, ticks: u64) {
-    self.advance_to(self.current_tick.saturating_add(ticks));
   }
 
   pub fn remove(&mut self, id: TimerId) -> bool {
@@ -714,21 +741,6 @@ impl Clock {
         wheel.heads[slot] = next;
       }
     }
-  }
-
-  /// Empties a wheel slot, and returns the first timer that was in it.
-  /// The rest follow by `next`, back round to that one, and the last is
-  /// that one's `prev`.
-  fn take_slot(&mut self, level: usize, slot: usize) -> u32 {
-    let wheel = &mut self.levels[level];
-    let head = core::mem::replace(&mut wheel.heads[slot], NIL);
-    assert_eq!(
-      wheel.is_marked(slot),
-      head != NIL,
-      "clock: level {level} slot {slot} is marked wrong"
-    );
-    wheel.unmark(slot);
-    head
   }
 
   fn tick(&mut self) {
