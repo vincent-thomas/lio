@@ -4,8 +4,10 @@ use std::os::fd::RawFd;
 use crate::backend::sys::OpId;
 use crate::handle::RawHandle;
 use crate::pollingv2::interest::Interest;
-
-const MAX_READ_MISSES: u8 = 6;
+use crate::pollingv2::registration_math::{
+  BackoffState, pack_registration_key, record_read_miss, step_read_drained,
+  unpack_key_fd,
+};
 
 pub struct Registration {
   owner: RawHandle,
@@ -65,8 +67,12 @@ impl Registration {
     self.unreported = self.unreported.without(interest);
     if interest.is_readable() && self.speculate.contains(interest) {
       self.speculate = self.speculate.without(interest);
-      self.read_misses = (self.read_misses + 1).min(MAX_READ_MISSES);
-      self.read_skip = (1u8 << self.read_misses) - 1;
+      let next = record_read_miss(BackoffState {
+        misses: self.read_misses,
+        skip: self.read_skip,
+      });
+      self.read_misses = next.misses;
+      self.read_skip = next.skip;
     }
   }
 
@@ -75,9 +81,12 @@ impl Registration {
   }
 
   pub(crate) fn on_read_drained(&mut self) {
-    if self.read_skip > 0 {
-      self.read_skip -= 1;
-    } else {
+    let (next, enable_speculate) = step_read_drained(BackoffState {
+      misses: self.read_misses,
+      skip: self.read_skip,
+    });
+    self.read_skip = next.skip;
+    if enable_speculate {
       self.speculate |= Interest::READ;
     }
   }
@@ -92,12 +101,15 @@ impl Registration {
 }
 
 pub(crate) fn registration_key(fd: RawFd, generation: u32) -> u64 {
-  u64::from(fd as u32) | (u64::from(generation) << 32)
+  pack_registration_key(fd, generation)
 }
 
 pub(crate) fn key_fd(key: u64) -> Option<RawFd> {
-  RawFd::try_from(key as u32).ok()
+  unpack_key_fd(key)
 }
+
+#[cfg(any(test, kani))]
+use crate::pollingv2::registration_math::MAX_READ_MISSES;
 
 #[cfg(test)]
 mod tests {

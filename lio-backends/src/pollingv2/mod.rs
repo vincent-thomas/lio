@@ -2,6 +2,7 @@ pub mod fd_map;
 pub mod interest;
 mod os;
 pub mod registration;
+mod registration_math;
 
 pub use registration::Registration;
 use registration::{key_fd, registration_key};

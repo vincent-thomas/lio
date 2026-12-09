@@ -9,6 +9,7 @@ fi
 
 "$VERUS" --crate-type=lib lio-dns/src/proto_wire.rs
 "$VERUS" --crate-type=lib lio-backends/src/pollingv2/interest.rs
+"$VERUS" --crate-type=lib lio-backends/src/pollingv2/registration_math.rs
 "$VERUS" --crate-type=lib lio-core/src/slab_state.rs
 "$VERUS" --crate-type=lib lio-core/src/time/wheel_math.rs
 "$VERUS" --crate-type=lib lio-core/src/time/time_state.rs
