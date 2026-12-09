@@ -128,7 +128,11 @@ pub(crate) fn last_os_error() -> Error {
 
 #[inline]
 pub fn decode_raw_result(res: isize) -> crate::error::Result<usize> {
-  if res >= 0 { Ok(res as usize) } else { Err(from_os_code((-res) as i32)) }
+  assert!(
+    res >= -(i32::MAX as isize),
+    "decode_raw_result: out-of-range raw errno {res}"
+  );
+  crate::errno_decode::decode_raw_errno(res).map_err(from_os_code)
 }
 
 pub fn monotonic_now() -> Instant {
