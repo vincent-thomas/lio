@@ -49,6 +49,7 @@ mod slab_state;
 pub mod sync;
 mod sync_state;
 pub mod time;
+pub(crate) mod verus_vec;
 
 pub use buf::{BufResult, IoBuf, IoBufMut};
 pub use driver::{Full, Lio, LioConfig};

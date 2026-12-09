@@ -6,7 +6,6 @@
 //! [`cancel`](IoBackend::cancel), and guarantees that any memory borrowed by an
 //! uncompleted [`OpId`] stays pinned in place until its terminal [`Cqe`] arrives.
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 mod checked;
 pub(crate) mod sys;
 mod sys_valid;
