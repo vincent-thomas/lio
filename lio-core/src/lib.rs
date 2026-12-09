@@ -42,6 +42,7 @@ pub mod model;
 pub(crate) mod slab;
 mod slab_state;
 pub mod sync;
+mod sync_state;
 pub mod time;
 
 pub use buf::{BufResult, IoBuf, IoBufMut};
