@@ -937,3 +937,89 @@ mod tests {
     }
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+  use crate::alloc::test_alloc;
+
+  #[kani::proof]
+  fn slab_key_roundtrip() {
+    let packed: u64 = kani::any();
+    let key = SlabKey::from_u64(packed);
+    assert_eq!(key.as_u64(), packed);
+    assert_eq!(key.slot(), packed as u32);
+    assert_eq!(key.generation(), (packed >> 32) as u32);
+  }
+
+  #[kani::proof]
+  #[kani::unwind(4)]
+  fn slot_pool_alloc_remove_release() {
+    let Ok(mut pool) =
+      SlotPool::try_with_capacity_in(2, test_alloc(), |_| Ok(0u32))
+    else {
+      return;
+    };
+    let Some((k1, v1)) = pool.allocate() else { panic!("k1") };
+    *v1 = 11;
+    let Some((k2, v2)) = pool.allocate() else { panic!("k2") };
+    *v2 = 22;
+    assert!(pool.allocate().is_none());
+
+    let retire: bool = kani::any();
+    let Some((removed, was_retired)) =
+      pool.remove_or_retire(k1, |_| retire, |v, _| *v)
+    else {
+      panic!("remove_or_retire")
+    };
+    assert_eq!(removed, 11);
+    assert_eq!(was_retired, retire);
+    assert!(pool.get_mut(k1).is_none());
+    let Some(v2_ref) = pool.get_mut(k2) else { panic!("get_k2") };
+    assert_eq!(*v2_ref, 22);
+
+    if was_retired {
+      assert!(pool.allocate().is_none());
+      pool.release(k1.slot());
+    }
+
+    let Some((k3, _)) = pool.allocate() else { panic!("k3") };
+    assert_eq!(k3.slot(), k1.slot());
+    assert_eq!(k3.generation(), k1.generation() + 1);
+    assert!(pool.get_mut(k1).is_none());
+  }
+
+  #[kani::proof]
+  #[kani::unwind(4)]
+  fn slot_pool_generation_wraparound() {
+    let Ok(mut pool) =
+      SlotPool::try_with_capacity_in(1, test_alloc(), |_| Ok(0u32))
+    else {
+      return;
+    };
+    pool.slots[0].generation = u32::MAX;
+    let (k1, v1) = pool.allocate().unwrap();
+    *v1 = 99;
+    assert_eq!(k1.generation(), u32::MAX);
+
+    let retire: bool = kani::any();
+    let Some((removed, was_retired)) =
+      pool.remove_or_retire(k1, |_| retire, |v, _| *v)
+    else {
+      panic!("remove_or_retire")
+    };
+    assert_eq!(removed, 99);
+    assert_eq!(was_retired, retire);
+    assert!(pool.get_mut(k1).is_none());
+
+    if was_retired {
+      pool.release(k1.slot());
+    }
+
+    if let Some((k2, _)) = pool.allocate() {
+      assert_ne!(k2, k1);
+      assert_eq!(k2.generation(), 0);
+      assert!(pool.get_mut(k1).is_none());
+    }
+  }
+}

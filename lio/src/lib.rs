@@ -1,4 +1,5 @@
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
+#![cfg_attr(kani, feature(allocator_api))]
 #![cfg_attr(
   test,
   allow(

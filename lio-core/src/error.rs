@@ -398,3 +398,38 @@ mod tests {
     }
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  fn error_from_os_roundtrip() {
+    let code: i32 = kani::any();
+    let err = Error::from_os(ErrorKind::Other, code);
+    assert_eq!(err.kind(), ErrorKind::Other);
+    assert_eq!(err.reason(), None);
+    if code == 0 {
+      assert_eq!(err.raw_os_error(), None);
+    } else {
+      assert_eq!(err.raw_os_error(), Some(code));
+    }
+  }
+
+  #[kani::proof]
+  fn error_reason_from_u8_roundtrip() {
+    let raw: u8 = kani::any();
+    match Reason::from_u8(raw) {
+      Some(r) => {
+        assert!(raw >= 1);
+        assert!(raw <= 11);
+        let err = Error::with_reason(ErrorKind::InvalidInput, r);
+        assert_eq!(err.reason(), Some(r));
+        assert_eq!(err.raw_os_error(), None);
+      }
+      None => {
+        assert!(!(1..=11).contains(&raw));
+      }
+    }
+  }
+}

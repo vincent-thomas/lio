@@ -12,3 +12,14 @@ impl Pid {
     self.0
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  fn pid_roundtrip() {
+    let raw: i64 = kani::any();
+    assert_eq!(Pid::from_raw(raw).as_raw(), raw);
+  }
+}

@@ -1479,3 +1479,39 @@ mod tests {
     }
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  fn wheel_mark_unmark_isolated() {
+    let mut wheel = Wheel::new();
+    let slot: usize = kani::any();
+    let other: usize = kani::any();
+    kani::assume(slot < LEVEL_SIZE);
+    kani::assume(other < LEVEL_SIZE);
+
+    wheel.mark(slot);
+    assert!(wheel.is_marked(slot));
+    if other != slot {
+      assert!(!wheel.is_marked(other));
+    }
+
+    wheel.unmark(slot);
+    assert!(!wheel.is_marked(slot));
+  }
+
+  #[kani::proof]
+  #[kani::unwind(6)]
+  fn wheel_first_from_finds_single_marked() {
+    let mut wheel = Wheel::new();
+    let slot: usize = kani::any();
+    let start: usize = kani::any();
+    kani::assume(slot < LEVEL_SIZE);
+    kani::assume(start < LEVEL_SIZE);
+
+    wheel.mark(slot);
+    assert_eq!(wheel.first_from(start), Some(slot));
+  }
+}

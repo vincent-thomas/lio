@@ -81,7 +81,7 @@ forbidden_hits="$(perl -0777 -ne '
   my $i = 0;
   my $n = length($s);
   while ($i < $n) {
-    if (substr($s, $i) =~ /\A#\[\s*cfg\s*\(\s*test\s*\)\s*\]/) {
+    if (substr($s, $i) =~ /\A#\[\s*cfg\s*\(\s*(?:test|kani|any\s*\(\s*test\s*,\s*kani\s*\))\s*\)\s*\]/) {
       my $len = length($&);
       my $chunk = substr($s, $i, $len);
       $chunk =~ s/[^\n]/ /g;

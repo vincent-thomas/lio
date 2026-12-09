@@ -1405,3 +1405,50 @@ mod tests {
     assert_eq!(live.get(), 0);
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  #[kani::unwind(6)]
+  fn buf_slice_as_slice_sound() {
+    let arr: [u8; 4] = kani::any();
+    let start: usize = kani::any();
+    let end: usize = kani::any();
+    kani::assume(start <= end && end <= arr.len());
+
+    let sub = &arr[start..end];
+    let bs = BufSlice::new(sub);
+    assert_eq!(bs.len(), end - start);
+    assert_eq!(bs.is_empty(), start == end);
+    assert_eq!(bs.as_slice(), sub);
+  }
+
+  #[kani::proof]
+  fn buf_slice_empty_sound() {
+    let bs = BufSlice::empty();
+    assert_eq!(bs.len(), 0);
+    assert!(bs.is_empty());
+    assert_eq!(bs.as_slice(), &[]);
+  }
+
+  #[kani::proof]
+  #[kani::unwind(6)]
+  fn slice_and_slice_mut_bounds() {
+    let arr: [u8; 4] = kani::any();
+    let start: usize = kani::any();
+    let end: usize = kani::any();
+    kani::assume(start <= end && end <= arr.len());
+
+    let s = Slice::new(arr, start, end);
+    assert_eq!(s.start(), start);
+    assert_eq!(s.end(), end);
+    assert_eq!(s.as_slice(), &arr[start..end]);
+
+    let mut sm = SliceMut::new(arr, start, end);
+    assert_eq!(sm.start(), start);
+    assert_eq!(sm.end(), end);
+    assert_eq!(sm.as_uninit_mut().len(), end - start);
+  }
+}

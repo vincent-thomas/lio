@@ -909,6 +909,80 @@ pub mod op {
     *pos += 4;
     Ok(u32::from_be_bytes(bytes))
   }
+
+  #[cfg(kani)]
+  mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn record_type_u16_roundtrip() {
+      let v: u16 = kani::any();
+      let rt = RecordType::from_u16(v);
+      assert_eq!(rt.to_u16(), v);
+    }
+
+    #[kani::proof]
+    fn response_code_u16_roundtrip() {
+      let v: u16 = kani::any();
+      let rc = ResponseCode::from_u16(v);
+      if v <= 10 {
+        assert_eq!(rc.to_u16(), v);
+      }
+    }
+
+    #[kani::proof]
+    fn opcode_u8_roundtrip() {
+      let v: u8 = kani::any();
+      let op = OpCode::from_u8(v);
+      if v <= 2 {
+        assert_eq!(op.to_u8(), v);
+      }
+    }
+
+    #[kani::proof]
+    fn read_u16_and_u32_no_panic() {
+      let buf: [u8; 8] = kani::any();
+      let len: usize = kani::any();
+      let mut pos: usize = kani::any();
+      kani::assume(len <= buf.len());
+      kani::assume(pos <= len);
+      let slice = &buf[..len];
+
+      let start = pos;
+      match read_u16(slice, &mut pos) {
+        Ok(val) => {
+          assert!(len - start >= 2);
+          assert_eq!(pos, start + 2);
+          assert_eq!(val, u16::from_be_bytes([slice[start], slice[start + 1]]));
+        }
+        Err(_) => {
+          assert!(len - start < 2);
+        }
+      }
+
+      let mut pos32: usize = kani::any();
+      kani::assume(pos32 <= len);
+      let start32 = pos32;
+      match read_u32(slice, &mut pos32) {
+        Ok(val) => {
+          assert!(len - start32 >= 4);
+          assert_eq!(pos32, start32 + 4);
+          assert_eq!(
+            val,
+            u32::from_be_bytes([
+              slice[start32],
+              slice[start32 + 1],
+              slice[start32 + 2],
+              slice[start32 + 3],
+            ])
+          );
+        }
+        Err(_) => {
+          assert!(len - start32 < 4);
+        }
+      }
+    }
+  }
 }
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);

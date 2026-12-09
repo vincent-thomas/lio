@@ -718,3 +718,36 @@ impl<'a, T> Iterator for DequeIter<'a, T> {
     Some(unsafe { &*self.deque.ptr.as_ptr().add(idx) })
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+  use crate::alloc::test_alloc;
+
+  #[kani::proof]
+  fn try_box_in_zst_and_scalar() {
+    let alloc = test_alloc();
+    let zst = try_box_in((), alloc.clone());
+    assert!(zst.is_ok());
+
+    let val: u64 = kani::any();
+    if let Ok(boxed) = try_box_in(val, alloc) {
+      assert_eq!(*boxed, val);
+    }
+  }
+
+  #[kani::proof]
+  fn alloc_rc_clone_drop() {
+    let alloc = test_alloc();
+    let val: u64 = kani::any();
+    let Ok(rc1) = AllocRc::try_new_in(val, alloc) else {
+      return;
+    };
+    assert_eq!(*rc1, val);
+    let rc2 = rc1.clone();
+    assert_eq!(*rc2, val);
+    drop(rc1);
+    assert_eq!(*rc2, val);
+    drop(rc2);
+  }
+}
