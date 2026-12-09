@@ -1606,10 +1606,7 @@ opcode! {
         sqe.__bindgen_anon_6.cmd = cmd;
         if let Some(buf_index) = buf_index {
             sqe.__bindgen_anon_4.buf_index = buf_index;
-            // SAFETY: union field `uring_cmd_flags` is active for uring_cmd opcodes.
-            unsafe {
-                sqe.__bindgen_anon_3.uring_cmd_flags |= bindings::IORING_URING_CMD_FIXED;
-            }
+            sqe.__bindgen_anon_3.uring_cmd_flags = bindings::IORING_URING_CMD_FIXED;
         }
         Entry(sqe)
     }

@@ -151,22 +151,19 @@ fn panicking_callback_that_owns_an_in_flight_future_does_not_abort() {
   assert!(!lio.is_full(), "both operations were released");
 }
 
-/// A waker that schedules more work on the `Lio` when woken.
-struct SchedulingWaker {
-  lio: Lio,
-  done: Rc<Cell<bool>>,
+thread_local! {
+  static SCHEDULING_STATE: RefCell<Option<(Lio, Rc<Cell<bool>>)>> = const { RefCell::new(None) };
+  static POLLING_STATE: RefCell<Option<(NopFuture, Rc<Cell<bool>>)>> = const { RefCell::new(None) };
 }
 
-// SAFETY: the test drives everything on one thread.
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl Send for SchedulingWaker {}
-// SAFETY: as above.
-unsafe impl Sync for SchedulingWaker {}
+struct SchedulingWaker;
 
 impl Wake for SchedulingWaker {
   fn wake(self: Arc<Self>) {
-    let done = self.done.clone();
-    api::nop().with_lio(&self.lio).when_done(move |_| done.set(true));
+    let (lio, done) = SCHEDULING_STATE
+      .with(|state| state.borrow().clone())
+      .expect("scheduling state initialized");
+    api::nop().with_lio(&lio).when_done(move |_| done.set(true));
   }
 }
 
@@ -174,11 +171,10 @@ impl Wake for SchedulingWaker {
 fn waker_schedules_work_when_woken() {
   let lio = Lio::new(8).unwrap();
   let done = Rc::new(Cell::new(false));
+  SCHEDULING_STATE
+    .with(|state| *state.borrow_mut() = Some((lio.clone(), done.clone())));
 
-  let waker = Waker::from(Arc::new(SchedulingWaker {
-    lio: lio.clone(),
-    done: done.clone(),
-  }));
+  let waker = Waker::from(Arc::new(SchedulingWaker));
   let mut cx = Context::from_waker(&waker);
   // Something that waits: a nop is done as it is submitted.
   let mut future: Pin<Box<_>> =
@@ -187,33 +183,25 @@ fn waker_schedules_work_when_woken() {
 
   run_until(&lio, &done);
   assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(_)));
+  SCHEDULING_STATE.with(|state| *state.borrow_mut() = None);
 }
 
 type NopFuture = Pin<Box<dyn Future<Output = lio::Result<()>>>>;
 
-/// A waker that polls its future inline when woken, as an executor running
-/// tasks from `wake` would.
-struct PollingWaker {
-  future: RefCell<Option<NopFuture>>,
-  done: Rc<Cell<bool>>,
-}
-
-// SAFETY: the test drives everything on one thread.
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl Send for PollingWaker {}
-// SAFETY: as above.
-unsafe impl Sync for PollingWaker {}
+struct PollingWaker;
 
 impl Wake for PollingWaker {
   fn wake(self: Arc<Self>) {
     let mut cx = Context::from_waker(Waker::noop());
-    let mut future = self.future.borrow_mut();
-    if let Some(f) = future.as_mut()
-      && f.as_mut().poll(&mut cx).is_ready()
-    {
-      *future = None;
-      self.done.set(true);
-    }
+    POLLING_STATE.with(|state| {
+      let mut guard = state.borrow_mut();
+      if let Some((f, done)) = guard.as_mut()
+        && f.as_mut().poll(&mut cx).is_ready()
+      {
+        done.set(true);
+        *guard = None;
+      }
+    });
   }
 }
 
@@ -221,22 +209,25 @@ impl Wake for PollingWaker {
 fn waker_may_poll_its_future_inline() {
   let lio = Lio::new(8).unwrap();
   let done = Rc::new(Cell::new(false));
-  let polling = Arc::new(PollingWaker {
-    // Something that waits: a nop is done as it is submitted.
-    future: RefCell::new(Some(Box::pin(
-      api::sleep(Duration::from_millis(1)).with_lio(&lio).into_future(),
-    ))),
-    done: done.clone(),
+  POLLING_STATE.with(|state| {
+    *state.borrow_mut() = Some((
+      Box::pin(
+        api::sleep(Duration::from_millis(1)).with_lio(&lio).into_future(),
+      ),
+      done.clone(),
+    ));
   });
 
   // The first poll submits the op and stores this waker.
-  let waker = Waker::from(polling.clone());
+  let waker = Waker::from(Arc::new(PollingWaker));
   let mut cx = Context::from_waker(&waker);
-  let pending =
-    polling.future.borrow_mut().as_mut().unwrap().as_mut().poll(&mut cx);
+  let pending = POLLING_STATE.with(|state| {
+    state.borrow_mut().as_mut().unwrap().0.as_mut().poll(&mut cx)
+  });
   assert!(pending.is_pending());
 
   run_until(&lio, &done);
+  POLLING_STATE.with(|state| *state.borrow_mut() = None);
 }
 
 #[test]

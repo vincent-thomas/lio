@@ -4,7 +4,7 @@ use std::{
   future::Future,
   io,
   sync::Arc,
-  task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+  task::{Context, Poll, Waker},
   time::{Duration, Instant},
 };
 
@@ -58,26 +58,8 @@ pub fn client_config_without_trusting_server_cert() -> Arc<rustls::ClientConfig>
   )
 }
 
-fn noop_waker() -> Waker {
-  unsafe fn clone(_: *const ()) -> RawWaker {
-    raw_waker()
-  }
-  const unsafe fn wake(_: *const ()) {}
-  const unsafe fn wake_by_ref(_: *const ()) {}
-  const unsafe fn drop(_: *const ()) {}
-  fn raw_waker() -> RawWaker {
-    RawWaker::new(
-      std::ptr::null(),
-      &RawWakerVTable::new(clone, wake, wake_by_ref, drop),
-    )
-  }
-  // SAFETY: no-op vtable with null data pointer is safe to clone/wake/drop.
-  unsafe { Waker::from_raw(raw_waker()) }
-}
-
 pub fn block_on<T>(lio: &Lio, fut: impl Future<Output = T>) -> T {
-  let waker = noop_waker();
-  let mut cx = Context::from_waker(&waker);
+  let mut cx = Context::from_waker(Waker::noop());
   let mut fut = Box::pin(fut);
   let deadline = Instant::now() + Duration::from_secs(10);
 

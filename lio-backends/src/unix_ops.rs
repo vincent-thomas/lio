@@ -32,6 +32,20 @@ pub fn as_iovecs_mut(bufs: &[BufSliceMut<'_>]) -> *const libc::iovec {
 }
 
 #[inline]
+pub fn as_iovec_slice<'a>(bufs: &'a [BufSlice<'_>]) -> &'a [libc::iovec] {
+  // SAFETY: `BufSlice` has identical size and alignment to `libc::iovec`.
+  unsafe { std::slice::from_raw_parts(as_iovecs(bufs), bufs.len()) }
+}
+
+#[inline]
+pub fn as_iovec_slice_mut<'a>(
+  bufs: &'a [BufSliceMut<'_>],
+) -> &'a [libc::iovec] {
+  // SAFETY: `BufSliceMut` has identical size and alignment to `libc::iovec`.
+  unsafe { std::slice::from_raw_parts(as_iovecs_mut(bufs), bufs.len()) }
+}
+
+#[inline]
 pub fn resolve_fd(target: OpTarget) -> core::result::Result<RawFd, isize> {
   target_fd(target).map_err(|_| -(libc::ENOTSUP as isize))
 }

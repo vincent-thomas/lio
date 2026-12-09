@@ -740,12 +740,7 @@ pub fn test_add_closed_fd<P: ReadinessPoll>(poller: P) -> io::Result<()> {
   let (sock1, _sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
 
-  // SAFETY: `fd1` is still the live descriptor owned by `sock1`; this test
-  // intentionally closes it early to exercise closed-fd registration handling.
-  unsafe {
-    libc::close(fd1);
-  }
-  let _ = std::mem::ManuallyDrop::new(sock1); // Don't double-close
+  drop(sock1);
 
   // Try to add closed fd - should fail or handle gracefully
   let result = poller.add(fd1, 1, Interest::READ);
@@ -813,9 +808,8 @@ pub fn test_edge_key_values<P: ReadinessPoll>(poller: P) -> io::Result<()> {
 pub fn test_read_interest_filtering<P: ReadinessPoll>(
   poller: P,
 ) -> io::Result<()> {
-  let (sock1, sock2) = create_socket_pair()?;
+  let (sock1, mut sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  let fd2 = sock2.as_raw_fd();
 
   let mut events = zeroed_events(16);
 
@@ -830,11 +824,7 @@ pub fn test_read_interest_filtering<P: ReadinessPoll>(
 
   // Now write data to fd2 so fd1 becomes readable
   let data = b"test";
-  // SAFETY: `fd2` is a live socket and `data` points to a stable buffer for
-  // the duration of this synchronous write used to make `fd1` readable.
-  let _ = unsafe {
-    libc::write(fd2, data.as_ptr().cast::<libc::c_void>(), data.len())
-  };
+  let _ = std::io::Write::write(&mut sock2, data);
 
   // Now we should get a read event
   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
@@ -860,9 +850,8 @@ pub fn test_read_interest_filtering<P: ReadinessPoll>(
 pub fn test_fd_reuse_after_delete<P: ReadinessPoll>(
   poller: P,
 ) -> io::Result<()> {
-  let (sock1, sock2) = create_socket_pair()?;
+  let (sock1, mut sock2) = create_socket_pair()?;
   let fd1 = sock1.as_raw_fd();
-  let fd2 = sock2.as_raw_fd();
 
   let mut events = zeroed_events(16);
 
@@ -871,11 +860,7 @@ pub fn test_fd_reuse_after_delete<P: ReadinessPoll>(
 
   // Write data so fd1 becomes readable
   let data = b"test";
-  // SAFETY: `fd2` is a live socket and `data` points to a stable buffer for
-  // the duration of this synchronous write used to seed readability.
-  let _ = unsafe {
-    libc::write(fd2, data.as_ptr().cast::<libc::c_void>(), data.len())
-  };
+  let _ = std::io::Write::write(&mut sock2, data);
 
   // Verify we get the event
   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;
@@ -889,19 +874,14 @@ pub fn test_fd_reuse_after_delete<P: ReadinessPoll>(
   drop(sock2);
 
   // Create new sockets - might reuse the same fd numbers
-  let (sock3, sock4) = create_socket_pair()?;
+  let (sock3, mut sock4) = create_socket_pair()?;
   let fd3 = sock3.as_raw_fd();
-  let fd4 = sock4.as_raw_fd();
 
   // Register the new fd with a different key (2)
   poller.add(fd3, 2, Interest::READ)?;
 
   // Write data to the new socket
-  // SAFETY: `fd4` is a live socket and `data` points to a stable buffer for
-  // the duration of this synchronous write used to seed readability.
-  let _ = unsafe {
-    libc::write(fd4, data.as_ptr().cast::<libc::c_void>(), data.len())
-  };
+  let _ = std::io::Write::write(&mut sock4, data);
 
   // Wait for events
   let n = poller.wait(&mut events, Some(Duration::from_millis(100)))?;

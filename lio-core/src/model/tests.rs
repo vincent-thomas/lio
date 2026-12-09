@@ -757,9 +757,7 @@ impl crate::backend::IoBackend for ImmediateSubmitBackend {
     crate::time::Instant::from_nanos(0)
   }
   fn raw_close(&self) -> RawCloseFn {
-    unsafe fn noop(_: RawHandle) {}
-    // SAFETY: synthetic handles only.
-    unsafe { RawCloseFn::new(noop) }
+    RawCloseFn::noop()
   }
   fn capabilities(&self) -> Caps {
     self.caps
@@ -1473,9 +1471,7 @@ impl crate::backend::IoBackend for HybridBackend {
     crate::time::Instant::from_nanos(0)
   }
   fn raw_close(&self) -> RawCloseFn {
-    unsafe fn noop(_: RawHandle) {}
-    // SAFETY: synthetic handles only.
-    unsafe { RawCloseFn::new(noop) }
+    RawCloseFn::noop()
   }
   fn capabilities(&self) -> Caps {
     Caps::NONE

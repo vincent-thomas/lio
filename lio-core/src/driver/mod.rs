@@ -13,7 +13,7 @@ use core::alloc::{AllocError, Allocator};
 use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::marker::PhantomData;
-use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use crate::alloc::{
@@ -1226,16 +1226,7 @@ impl Lio {
     &self,
     fut: F,
   ) -> Result<F::Output> {
-    const VTABLE: RawWakerVTable = RawWakerVTable::new(
-      |p| RawWaker::new(p, &VTABLE),
-      |_| {},
-      |_| {},
-      |_| {},
-    );
-    // SAFETY: noop vtable ignores data pointer and is thread-local here.
-    let waker =
-      unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
     let mut fut = core::pin::pin!(fut.into_future());
     #[cfg(test)]
     let mut turns = 0u32;

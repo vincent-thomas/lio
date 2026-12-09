@@ -48,7 +48,7 @@ use crate::sockaddr::{
 };
 use crate::syscall::neg_errno;
 use crate::time::Instant;
-use crate::unix_ops::{self, as_iovecs, as_iovecs_mut};
+use crate::unix_ops;
 use crate::unix_stat::file_type_from_dirent_dtype;
 
 pub trait ReadinessPoll {
@@ -293,6 +293,19 @@ const SPIN_MAX: Duration = Duration::from_micros(50);
 const EAGAIN_NEG: isize = -(libc::EAGAIN as isize);
 const EWOULDBLOCK_NEG: isize = -(libc::EWOULDBLOCK as isize);
 
+fn wait_nonblocking_eintr(
+  sys: &sys::OsPoller,
+  events: &mut Events,
+) -> io::Result<usize> {
+  loop {
+    match sys.wait(events.as_buf(), Some(Duration::ZERO)) {
+      Ok(n) => return Ok(n),
+      Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+      Err(err) => return Err(err),
+    }
+  }
+}
+
 fn look_then_sleep(
   sys: &sys::OsPoller,
   events: &mut Events,
@@ -300,7 +313,7 @@ fn look_then_sleep(
   timeout: Option<Duration>,
 ) -> io::Result<()> {
   if timeout == Some(Duration::ZERO) {
-    let count = sys.wait(events.as_buf(), timeout)?;
+    let count = wait_nonblocking_eintr(sys, events)?;
     // SAFETY: `sys.wait` initialized `count` entries.
     unsafe { events.set_len(count) };
     return Ok(());
@@ -310,15 +323,28 @@ fn look_then_sleep(
   let mut count = 0;
   if !look.is_zero() {
     loop {
-      count = sys.wait(events.as_buf(), Some(Duration::ZERO))?;
+      count = wait_nonblocking_eintr(sys, events)?;
       if count > 0 || started.elapsed() >= look {
         break;
       }
     }
   }
   if count == 0 {
-    let left = timeout.map(|t| t.saturating_sub(started.elapsed()));
-    count = sys.wait(events.as_buf(), left)?;
+    loop {
+      let left = timeout.map(|t| t.saturating_sub(started.elapsed()));
+      match sys.wait(events.as_buf(), left) {
+        Ok(n) => {
+          count = n;
+          break;
+        }
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+          if left == Some(Duration::ZERO) {
+            break;
+          }
+        }
+        Err(err) => return Err(err),
+      }
+    }
   }
   let took = started.elapsed();
   *spin = if count > 0 && took <= SPIN_MAX {
@@ -427,7 +453,7 @@ impl Poller {
   }
 
   #[inline]
-  fn dirent_ino(entry: *const libc::dirent) -> u64 {
+  fn dirent_ino(entry: &libc::dirent) -> u64 {
     #[cfg(any(
       target_os = "linux",
       target_os = "macos",
@@ -435,9 +461,8 @@ impl Poller {
       target_os = "tvos",
       target_os = "watchos"
     ))]
-    // SAFETY: `entry` is a live `libc::dirent` pointer from `readdir`.
-    unsafe {
-      (*entry).d_ino
+    {
+      entry.d_ino
     }
     #[cfg(any(
       target_os = "freebsd",
@@ -445,9 +470,8 @@ impl Poller {
       target_os = "openbsd",
       target_os = "netbsd"
     ))]
-    // SAFETY: `entry` is a live `libc::dirent` pointer from `readdir`.
-    unsafe {
-      (*entry).d_fileno
+    {
+      entry.d_fileno
     }
   }
 
@@ -517,12 +541,14 @@ impl Poller {
     while written < out.len() {
       let tight = raw.len() - raw_written < mem::size_of::<libc::dirent>();
       let pos = if tight { Some(Self::read_dir_tell(dir)?) } else { None };
-      let Some(entry) = Self::read_dir_next(dir)? else {
+      let Some(entry_ptr) = Self::read_dir_next(dir)? else {
         return Ok(ReadDirResult { entries: written, raw_written, eof: true });
       };
-      // SAFETY: `readdir` returned a valid `dirent` with NUL-terminated `d_name`.
-      let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }
-        .to_bytes();
+      // SAFETY: `readdir` returned a valid `dirent` for this iteration.
+      let entry = unsafe { &*entry_ptr };
+      // SAFETY: `d_name` in a `dirent` returned by `readdir` is NUL-terminated.
+      let name =
+        unsafe { std::ffi::CStr::from_ptr(entry.d_name.as_ptr()) }.to_bytes();
       if name == b"." || name == b".." {
         continue;
       }
@@ -537,8 +563,7 @@ impl Poller {
       out[written] = DirEntryRef {
         name_offset: raw_written as u32,
         name_len: name.len() as u16,
-        // SAFETY: `entry` is valid for this iteration.
-        file_type: file_type_from_dirent_dtype(unsafe { (*entry).d_type }),
+        file_type: file_type_from_dirent_dtype(entry.d_type),
         ino: Some(Self::dirent_ino(entry)),
       };
       raw_written += name.len();
@@ -1177,9 +1202,7 @@ impl Poller {
     let immediate =
       offset.is_some() || Self::is_regular_or_blocking_fifo(fd, true);
     if immediate {
-      // SAFETY: `BufSliceMut` has identical layout to `libc::iovec`.
-      let iov =
-        unsafe { std::slice::from_raw_parts(as_iovecs_mut(bufs), bufs.len()) };
+      let iov = crate::unix_ops::as_iovec_slice_mut(bufs);
       let res = Self::do_read_iovecs(fd, iov, offset);
       self.immediate_ready = true;
       complete_raw(done, id, res, false);
@@ -1188,10 +1211,7 @@ impl Poller {
     if !self.check_read_event_due(raw, false).0 {
       let flags = syscall!(raw fcntl(fd, libc::F_GETFL));
       if flags >= 0 && (flags & libc::O_NONBLOCK as isize) != 0 {
-        // SAFETY: `BufSliceMut` has identical layout to `libc::iovec`.
-        let iov = unsafe {
-          std::slice::from_raw_parts(as_iovecs_mut(bufs), bufs.len())
-        };
+        let iov = crate::unix_ops::as_iovec_slice_mut(bufs);
         let res = Self::do_read_iovecs(fd, iov, None);
         if !would_block(res) {
           self.immediate_ready = true;
@@ -1230,9 +1250,7 @@ impl Poller {
     }
     let fd = to_raw_fd(raw);
     if offset.is_some() || Self::is_regular_or_blocking_fifo(fd, false) {
-      // SAFETY: `BufSlice` has identical layout to `libc::iovec`.
-      let iov =
-        unsafe { std::slice::from_raw_parts(as_iovecs(bufs), bufs.len()) };
+      let iov = crate::unix_ops::as_iovec_slice(bufs);
       let res = Self::do_write_iovecs(fd, iov, offset, flags);
       self.immediate_ready = true;
       complete_raw(done, id, res, false);
@@ -1240,9 +1258,7 @@ impl Poller {
     }
     let fl = syscall!(raw fcntl(fd, libc::F_GETFL));
     if fl >= 0 && (fl & libc::O_NONBLOCK as isize) != 0 {
-      // SAFETY: `BufSlice` has identical layout to `libc::iovec`.
-      let iov =
-        unsafe { std::slice::from_raw_parts(as_iovecs(bufs), bufs.len()) };
+      let iov = crate::unix_ops::as_iovec_slice(bufs);
       let res = Self::do_write_iovecs(fd, iov, None, flags);
       if !would_block(res) {
         self.immediate_ready = true;
@@ -1280,9 +1296,7 @@ impl Poller {
     };
     let (due, had_backoff) = self.check_read_event_due(raw, true);
     if !due {
-      // SAFETY: `BufSliceMut` has identical layout to `libc::iovec`.
-      let iov =
-        unsafe { std::slice::from_raw_parts(as_iovecs_mut(bufs), bufs.len()) };
+      let iov = crate::unix_ops::as_iovec_slice_mut(bufs);
       let res = Self::exec_recv_iovecs(
         to_raw_fd(raw),
         iov,
@@ -1335,9 +1349,7 @@ impl Poller {
       fl >= 0 && (fl & libc::O_NONBLOCK as isize) != 0
     };
     if can_attempt {
-      // SAFETY: `BufSlice` has identical layout to `libc::iovec`.
-      let iov =
-        unsafe { std::slice::from_raw_parts(as_iovecs(bufs), bufs.len()) };
+      let iov = crate::unix_ops::as_iovec_slice(bufs);
       let mut res =
         Self::exec_send_iovecs(fd, iov, to, flags, libc::MSG_DONTWAIT);
       if !would_block(res) {

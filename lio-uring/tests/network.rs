@@ -183,7 +183,12 @@ fn test_accept() {
   });
 
   // Accept
-  let mut client_addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+  let mut client_addr = libc::sockaddr_in {
+    sin_family: 0,
+    sin_port: 0,
+    sin_addr: libc::in_addr { s_addr: 0 },
+    sin_zero: [0; 8],
+  };
   let mut addr_len = std::mem::size_of::<libc::sockaddr_in>() as u32;
 
   let op = Accept::new(

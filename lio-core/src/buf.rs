@@ -985,9 +985,7 @@ impl BufPoolInner {
     }
     let layout = core::alloc::Layout::array::<u8>(total_len)
       .map_err(|_| core::alloc::AllocError)?;
-    let raw = alloc.allocate(layout)?.cast::<u8>();
-    // SAFETY: `raw` points to `total_len` freshly allocated writable bytes.
-    unsafe { core::ptr::write_bytes(raw.as_ptr(), 0, total_len) };
+    let raw = alloc.allocate_zeroed(layout)?.cast::<u8>();
     Ok(Self {
       ptr: raw,
       total_len,

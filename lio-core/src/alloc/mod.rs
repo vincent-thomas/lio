@@ -47,11 +47,6 @@ pub struct StaticAlloc<A> {
   alloc: A,
 }
 
-// SAFETY: `StaticAlloc` exposes only shared `&self` access to `vtable` and `alloc`.
-unsafe impl<A: Sync> Sync for StaticAlloc<A> {}
-// SAFETY: Moving `StaticAlloc<A>` across threads moves only `A` and a `'static` vtable reference.
-unsafe impl<A: Send> Send for StaticAlloc<A> {}
-
 unsafe fn static_allocate<A: Allocator>(
   ptr: *const (),
   layout: Layout,
@@ -106,9 +101,7 @@ impl<A: Allocator + Sync> StaticAlloc<A> {
 
   #[inline]
   pub const fn handle(&'static self) -> AllocHandle {
-    let ptr = (&raw const self.vtable).cast_mut();
-    // SAFETY: `&raw const self.vtable` derives from a valid `'static` reference.
-    AllocHandle(unsafe { NonNull::new_unchecked(ptr) })
+    AllocHandle(NonNull::from_ref(self).cast::<&'static AllocVTable>())
   }
 
   #[inline]
