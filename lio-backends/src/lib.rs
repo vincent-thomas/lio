@@ -1,5 +1,6 @@
 //! Platform [`IoBackend`](lio_core::backend::IoBackend) implementations (`IoUring`, `Poller`, `Iocp`, `Wasi`) for [`lio_core`].
 
+#![cfg_attr(kani, feature(allocator_api))]
 #![allow(clippy::redundant_pub_crate)]
 #![forbid(clippy::unwrap_used, clippy::expect_used)]
 #![deny(
