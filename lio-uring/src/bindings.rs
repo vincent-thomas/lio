@@ -1092,3 +1092,38 @@ pub unsafe fn io_uring_wait_cqe(
   }
   unsafe { __io_uring_get_cqe(ring, cqe_ptr, 0, 1, ptr::null_mut()) }
 }
+
+#[cfg(test)]
+mod layout_tests {
+  use super::{
+    io_cqring_offsets, io_sqring_offsets, io_uring_cqe, io_uring_params,
+    io_uring_sqe,
+  };
+  use std::mem::{align_of, offset_of, size_of};
+
+  #[test]
+  fn uapi_struct_sizes_and_offsets_match_linux_abi() {
+    assert_eq!(size_of::<io_uring_sqe>(), 64);
+    assert_eq!(align_of::<io_uring_sqe>(), 8);
+    assert_eq!(offset_of!(io_uring_sqe, opcode), 0);
+    assert_eq!(offset_of!(io_uring_sqe, flags), 1);
+    assert_eq!(offset_of!(io_uring_sqe, ioprio), 2);
+    assert_eq!(offset_of!(io_uring_sqe, fd), 4);
+    assert_eq!(offset_of!(io_uring_sqe, user_data), 32);
+
+    assert_eq!(size_of::<io_uring_cqe>(), 16);
+    assert_eq!(align_of::<io_uring_cqe>(), 8);
+    assert_eq!(offset_of!(io_uring_cqe, user_data), 0);
+    assert_eq!(offset_of!(io_uring_cqe, res), 8);
+    assert_eq!(offset_of!(io_uring_cqe, flags), 12);
+
+    assert_eq!(size_of::<io_sqring_offsets>(), 40);
+    assert_eq!(size_of::<io_cqring_offsets>(), 40);
+    assert_eq!(size_of::<io_uring_params>(), 120);
+    assert_eq!(offset_of!(io_uring_params, sq_entries), 0);
+    assert_eq!(offset_of!(io_uring_params, cq_entries), 4);
+    assert_eq!(offset_of!(io_uring_params, flags), 8);
+    assert_eq!(offset_of!(io_uring_params, sq_off), 40);
+    assert_eq!(offset_of!(io_uring_params, cq_off), 80);
+  }
+}

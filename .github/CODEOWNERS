@@ -1,0 +1,10 @@
+# Oracle, CI, and verification harnesses require human review.
+/.github/ @vincent-thomas
+/xtask/ @vincent-thomas
+/scripts/ @vincent-thomas
+/.cargo/mutants.toml @vincent-thomas
+/Cargo.toml @vincent-thomas
+/deny.toml @vincent-thomas
+/clippy.toml @vincent-thomas
+/rust-toolchain.toml @vincent-thomas
+/lio-test/ @vincent-thomas

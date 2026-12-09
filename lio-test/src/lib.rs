@@ -3269,6 +3269,69 @@ macro_rules! test_io_backend {
         assert!(bad_out.is_none());
         drop(client);
       }
+
+      #[test]
+      fn backend_drop_releases_allocated_memory() {
+        use std::{
+          alloc::{AllocError, Allocator, Layout, System},
+          ptr::NonNull,
+          sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+        struct CountingAlloc;
+
+        // SAFETY: Delegates all allocation/deallocation directly to `std::alloc::System`.
+        unsafe impl Allocator for CountingAlloc {
+          fn allocate(
+            &self,
+            layout: Layout,
+          ) -> Result<NonNull<[u8]>, AllocError> {
+            let ptr = System.allocate(layout)?;
+            LIVE_BYTES.fetch_add(layout.size(), Ordering::SeqCst);
+            Ok(ptr)
+          }
+
+          unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            LIVE_BYTES.fetch_sub(layout.size(), Ordering::SeqCst);
+            // SAFETY: Preconditions are forwarded from `Allocator::deallocate`.
+            unsafe { System.deallocate(ptr, layout) };
+          }
+        }
+
+        static COUNTING: StaticAlloc<CountingAlloc> =
+          StaticAlloc::new(CountingAlloc);
+
+        {
+          let mut backend = Checked::new($backend_ctor);
+          backend.init(64, COUNTING.handle()).unwrap();
+          let mut ready = Vec::new_in(COUNTING.handle());
+          let sub = Submission::new(OpId(1), SysOp::Nop);
+          backend
+            .submit(
+              std::slice::from_ref(&sub),
+              &mut Completions::new(&mut ready),
+            )
+            .unwrap();
+          if ready.is_empty() {
+            backend
+              .wait(
+                Some(Duration::from_secs(1)),
+                &mut Completions::new(&mut ready),
+              )
+              .unwrap();
+          }
+          assert_eq!(ready.len(), 1);
+          assert_eq!(ready[0].result, Ok(0));
+        }
+
+        assert_eq!(
+          LIVE_BYTES.load(Ordering::SeqCst),
+          0,
+          "backend leaked allocated bytes on drop"
+        );
+      }
     }
   };
 }
