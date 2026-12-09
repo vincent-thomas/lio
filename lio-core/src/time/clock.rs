@@ -24,14 +24,7 @@ const EMPTY_TIMER: usize = usize::MAX - 1;
 /// No timer: an empty slot of the wheel.
 const NIL: u32 = u32::MAX;
 
-/// Number of bits per wheel level (256 slots).
-const LEVEL_BITS: u32 = 8;
-/// Number of slots per wheel level (levels 0-3).
-const LEVEL_SIZE: usize = 1 << LEVEL_BITS;
-/// Bit mask for slot index.
-const LEVEL_MASK: u64 = (LEVEL_SIZE - 1) as u64;
-/// Levels of the wheel.
-const LEVELS: usize = 4;
+use super::wheel_math::{LEVEL_BITS, LEVEL_MASK, LEVEL_SIZE, LEVELS};
 
 /// One level of the timing wheel.
 ///
@@ -60,17 +53,20 @@ impl Wheel {
   }
 
   fn mark(&mut self, slot: usize) {
-    self.occupied[slot / 64] |= 1 << (slot % 64);
+    let (word, bit) = super::wheel_math::slot_word_and_bit(slot);
+    self.occupied[word] |= 1 << bit;
   }
 
   fn unmark(&mut self, slot: usize) {
-    self.occupied[slot / 64] &= !(1 << (slot % 64));
+    let (word, bit) = super::wheel_math::slot_word_and_bit(slot);
+    self.occupied[word] &= !(1 << bit);
   }
 
   /// Whether slot `slot` is marked as holding timers. Only assertions ask:
   /// a slot is marked exactly while its list has timers.
   fn is_marked(&self, slot: usize) -> bool {
-    self.occupied[slot / 64] & (1 << (slot % 64)) != 0
+    let (word, bit) = super::wheel_math::slot_word_and_bit(slot);
+    self.occupied[word] & (1 << bit) != 0
   }
 
   /// The first slot holding timers at or after `start`, going round.
@@ -164,10 +160,6 @@ pub struct Clock {
 }
 
 impl Clock {
-  const LEVEL0_RANGE: u64 = LEVEL_SIZE as u64;
-  const LEVEL1_RANGE: u64 = Self::LEVEL0_RANGE * LEVEL_SIZE as u64;
-  const LEVEL2_RANGE: u64 = Self::LEVEL1_RANGE * LEVEL_SIZE as u64;
-
   #[cfg(test)]
   pub(crate) fn new() -> Self {
     Self::with_capacity(64)
@@ -466,24 +458,12 @@ impl Clock {
   /// The wheel slot for a timer due at `deadline_ticks`.
   #[inline]
   fn place(&self, deadline_ticks: u64) -> (usize, usize) {
-    // Scheduled for a later tick, or moved down before it is due.
     assert!(
       deadline_ticks >= self.current_tick,
       "clock: placing a deadline {deadline_ticks} before tick {}",
       self.current_tick
     );
-    let delta = deadline_ticks.saturating_sub(self.current_tick);
-    let level = if delta < Self::LEVEL0_RANGE {
-      0
-    } else if delta < Self::LEVEL1_RANGE {
-      1
-    } else if delta < Self::LEVEL2_RANGE {
-      2
-    } else {
-      3
-    };
-    let slot = (deadline_ticks >> (LEVEL_BITS * level as u32)) & LEVEL_MASK;
-    (level, slot as usize)
+    super::wheel_math::place_slot(self.current_tick, deadline_ticks)
   }
 
   /// Puts timer `index`, due at `deadline_ticks`, last in its wheel slot.

@@ -1,6 +1,7 @@
 //! Monotonic driver [`Instant`] and hierarchical timer wheel.
 
 mod clock;
+mod wheel_math;
 
 use core::alloc::AllocError;
 use core::marker::PhantomData;
