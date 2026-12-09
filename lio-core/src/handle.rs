@@ -445,12 +445,6 @@ pub struct SendHandle {
   close: Option<RawCloseFn>,
 }
 
-// SAFETY: `SendHandle` uniquely owns an opaque `RawHandle` and function pointer
-// with no thread-local state.
-unsafe impl Send for SendHandle {}
-// SAFETY: `SendHandle` has no interior mutability.
-unsafe impl Sync for SendHandle {}
-
 impl Drop for SendHandle {
   fn drop(&mut self) {
     if let Some(close) = self.close {
@@ -517,8 +511,7 @@ pub struct DirHandle(Handle);
 impl DirHandle {
   #[inline]
   pub const fn cwd() -> Self {
-    // SAFETY: `RawHandle::CWD` is a sentinel never closed on drop.
-    Self(unsafe { Handle::borrow_raw(RawHandle::CWD) })
+    Self(Handle::cwd())
   }
 
   pub fn try_from_handle(handle: &Handle) -> Result<Self> {
