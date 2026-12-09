@@ -2,6 +2,9 @@
 
 use core::time::Duration;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 use crate::alloc::AllocHandle;
 use crate::backend::IoBackend;
 use crate::backend::sys::{BufRings, Caps, Completions, Cqe, OpId, Submission};
@@ -56,14 +59,62 @@ impl<B> Checked<B> {
     vec
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        idx < old(table)@.len(),
+        !old(table)@[idx as int],
+        *old(active_count) < usize::MAX,
+      ensures
+        final(table)@ == old(table)@.update(idx as int, true),
+        *final(active_count) == *old(active_count) + 1,
+    )
+  )]
+  fn mark_submitted(
+    table: &mut AllocVec<bool>,
+    active_count: &mut usize,
+    idx: usize,
+  ) {
+    table.set(idx, true);
+    *active_count += 1;
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        idx < old(table)@.len(),
+        old(table)@[idx as int],
+        !has_more ==> *old(active_count) > 0,
+      ensures
+        has_more ==> final(table)@ == old(table)@
+          && *final(active_count) == *old(active_count),
+        !has_more ==> final(table)@ == old(table)@.update(idx as int, false)
+          && *final(active_count) == *old(active_count) - 1,
+    )
+  )]
+  fn mark_completed(
+    table: &mut AllocVec<bool>,
+    active_count: &mut usize,
+    idx: usize,
+    has_more: bool,
+  ) {
+    if !has_more {
+      table.set(idx, false);
+      *active_count -= 1;
+    }
+  }
+
   #[cfg_attr(verus_keep_ghost, verifier::external)]
   fn record_submission(&mut self, id: OpId, cap: usize) {
     let idx = id.0 as usize;
     assert!(idx < cap, "Checked: OpId {} >= capacity {}", id.0, cap);
-    let table = self.in_flight_mut();
+    let Some(table) = self.in_flight.as_mut() else {
+      panic!("Checked: backend used before init");
+    };
     assert!(!*table.get(idx), "Checked: duplicate in-flight OpId {}", id.0);
-    table.set(idx, true);
-    self.active_count += 1;
+    Self::mark_submitted(table, &mut self.active_count, idx);
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -71,16 +122,15 @@ impl<B> Checked<B> {
     for cqe in slice {
       let idx = cqe.id.0 as usize;
       assert!(idx < cap, "Checked: Cqe OpId {} >= capacity {}", cqe.id.0, cap);
-      let table = self.in_flight_mut();
+      let Some(table) = self.in_flight.as_mut() else {
+        panic!("Checked: backend used before init");
+      };
       assert!(
         *table.get(idx),
         "Checked: backend completed unknown or retired OpId {}",
         cqe.id.0
       );
-      if !cqe.has_more() {
-        table.set(idx, false);
-        self.active_count -= 1;
-      }
+      Self::mark_completed(table, &mut self.active_count, idx, cqe.has_more());
     }
   }
 }

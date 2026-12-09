@@ -197,6 +197,28 @@ pub struct Clock {
 }
 
 impl Clock {
+  pub fn with_capacity_in(
+    capacity: usize,
+    alloc: AllocHandle,
+  ) -> Result<Self, AllocError> {
+    let mut timers = AllocVec::try_with_capacity_in(capacity, alloc.clone())?;
+    timers.try_resize_with(capacity, || TimerSlot::EMPTY)?;
+    let pending_fire = AllocVec::try_with_capacity_in(capacity, alloc)?;
+    #[cfg(not(kani))]
+    let levels = [Wheel::new(), Wheel::new(), Wheel::new(), Wheel::new()];
+    #[cfg(kani)]
+    let levels = [Wheel::new(), Wheel::new()];
+    Ok(Self {
+      levels,
+      current_tick: 0,
+      timers,
+      timer_count: 0,
+      pending_fire,
+      pending_index: 0,
+      pending_has_stale: false,
+    })
+  }
+
   #[inline]
   pub const fn current_tick(&self) -> u64 {
     self.current_tick
@@ -238,24 +260,6 @@ impl Clock {
         crate::alloc::oom(core::alloc::Layout::new::<TimerSlot>())
       }
     }
-  }
-
-  pub fn with_capacity_in(
-    capacity: usize,
-    alloc: AllocHandle,
-  ) -> Result<Self, AllocError> {
-    let mut timers = AllocVec::try_with_capacity_in(capacity, alloc.clone())?;
-    timers.try_resize_with(capacity, || TimerSlot::EMPTY)?;
-    let pending_fire = AllocVec::try_with_capacity_in(capacity, alloc)?;
-    Ok(Self {
-      levels: [const { Wheel::new() }; LEVELS],
-      current_tick: 0,
-      timers,
-      timer_count: 0,
-      pending_fire,
-      pending_index: 0,
-      pending_has_stale: false,
-    })
   }
 
   /// How many ticks `duration` is, rounded up: at least one.
