@@ -159,6 +159,28 @@ pub struct SlotPool<T> {
   retired: u32,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+impl<T> SlotPool<T> {
+  pub closed spec fn slot_count_spec(&self) -> nat {
+    self.headers@.len()
+  }
+
+  pub closed spec fn wf(&self) -> bool {
+    self.headers@.len() == self.states@.len() + self.spares@.len()
+      && self.capacity as usize == self.states@.len()
+      && self.next_slot <= self.capacity
+      && (self.free_head == u32::MAX
+        || (self.free_head as usize) < self.headers@.len())
+      && forall|i: int| #![auto] 0 <= i < self.headers@.len() ==> (
+        self.headers@[i].next_free == u32::MAX
+          || (self.headers@[i].next_free as usize) < self.headers@.len()
+      )
+  }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<T> SlotPool<T> {
   #[inline]
   fn header_ref(&self, index: u32) -> Option<SlotHeader> {
@@ -211,6 +233,18 @@ impl<T> SlotPool<T> {
     self.capacity as usize
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        self.wf(),
+      ensures
+        match ret {
+          Some(idx) => (idx as nat) < self.slot_count_spec(),
+          None => true,
+        },
+    )
+  )]
   #[inline]
   pub(crate) fn peek_free(&self) -> Option<u32> {
     if self.free_head != u32::MAX {
@@ -228,6 +262,13 @@ impl<T> SlotPool<T> {
     }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        self.wf(),
+    )
+  )]
   #[inline]
   pub(crate) fn has_free_slot(&self) -> bool {
     self.peek_free().is_some()
@@ -248,7 +289,19 @@ impl<T> SlotPool<T> {
   #[allow(clippy::question_mark)]
   #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
+    verus_spec(ret =>
+      requires
+        old(headers)@.len() == old(states)@.len(),
+        forall|i: int| #![auto] 0 <= i < old(headers)@.len() ==>
+          old(headers)@[i].next_free == u32::MAX,
+      ensures
+        match ret {
+          Ok(()) => final(headers)@.len() == old(headers)@.len() + rem as int
+            && final(states)@.len() == old(states)@.len() + rem as int
+            && forall|i: int| #![auto] 0 <= i < final(headers)@.len() ==>
+              final(headers)@[i].next_free == u32::MAX,
+          Err(_) => true,
+        },
       decreases rem,
     )
   )]
@@ -272,6 +325,16 @@ impl<T> SlotPool<T> {
   }
 
   #[allow(clippy::question_mark)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        match ret {
+          Ok(pool) => pool.wf(),
+          Err(_) => true,
+        },
+    )
+  )]
   fn try_with_capacity_init(
     capacity: usize,
     alloc: AllocHandle,
@@ -313,6 +376,19 @@ impl<T> SlotPool<T> {
   }
 
   #[allow(clippy::manual_let_else, clippy::question_mark)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        match ret {
+          Some(idx) => (idx as usize) < final(self).headers@.len(),
+          None => true,
+        },
+    )
+  )]
   #[cold]
   fn add_spare(&mut self, state: T) -> Option<u32> {
     let index = self.headers.len();
@@ -344,6 +420,16 @@ impl<T> SlotPool<T> {
     let _ = slot_idx;
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+        (slot_idx as nat) < old(self).slot_count_spec(),
+      ensures
+        final(self).wf(),
+    )
+  )]
   #[inline]
   pub(crate) fn commit(&mut self, slot_idx: u32) -> SlabKey {
     let is_free_head = self.free_head == slot_idx;
@@ -428,6 +514,18 @@ impl<T> SlotPool<T> {
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        final(self).headers@ == old(self).headers@,
+        final(self).free_head == old(self).free_head,
+        final(self).retired == old(self).retired,
+    )
+  )]
   #[inline]
   fn replace_state(&mut self, index: u32, replacement: T) -> T {
     core::mem::replace(self.state_mut(index), replacement)
@@ -437,6 +535,16 @@ impl<T> SlotPool<T> {
     clippy::manual_assert,
     clippy::manual_let_else,
     clippy::option_if_let_else
+  )]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+        (slot_idx as nat) < old(self).slot_count_spec(),
+      ensures
+        final(self).wf(),
+    )
   )]
   #[inline]
   pub(crate) fn release(&mut self, slot_idx: u32) {
