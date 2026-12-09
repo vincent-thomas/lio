@@ -446,6 +446,8 @@ impl<T> AllocDeque<T> {
 
   /// Maps a logical offset `offset < self.cap` to its physical slot index.
   #[inline]
+  #[cfg_attr(kani, kani::requires(self.cap.is_power_of_two()))]
+  #[cfg_attr(kani, kani::ensures(|res: &usize| *res < self.cap))]
   fn physical(&self, offset: usize) -> usize {
     if size_of::<T>() == 0 {
       return 0;
@@ -749,5 +751,17 @@ mod kani_proofs {
     drop(rc1);
     assert_eq!(*rc2, val);
     drop(rc2);
+  }
+
+  #[kani::proof_for_contract(AllocDeque::physical)]
+  fn verify_alloc_deque_physical_contract() {
+    let mut dq = AllocDeque::<u64>::new_in(test_alloc());
+    let shift: u32 = kani::any();
+    kani::assume(shift < 16);
+    dq.cap = 1usize << shift;
+    dq.head = kani::any();
+    let offset: usize = kani::any();
+    let _ = dq.physical(offset);
+    dq.cap = 0;
   }
 }
