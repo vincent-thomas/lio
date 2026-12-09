@@ -351,9 +351,9 @@ impl Clock {
     if level >= LEVELS - 1 {
       return earliest;
     }
-    let start =
-      (super::wheel_math::slot_for_level(self.current_tick, level) + 1)
-        % LEVEL_SIZE;
+    let start = (super::wheel_math::slot_for_level(self.current_tick, level)
+      + 1)
+      % LEVEL_SIZE;
     let next = match self.levels[level].first_from(start) {
       Some(slot) => {
         let tick = self.levels[level].earliest[slot];
@@ -386,6 +386,117 @@ impl Clock {
     let slot = self.timers.get(index);
     slot.is_occupied() && slot.id == id
   }
+
+  #[allow(clippy::cast_lossless)]
+  #[inline]
+  pub(crate) fn duration_to_ticks(duration: Duration) -> u64 {
+    let subsec_nanos = duration.subsec_nanos();
+    let subsec_ms =
+      if subsec_nanos == 0 { 0u32 } else { (subsec_nanos - 1) / 1_000_000 + 1 };
+    let ticks =
+      duration.as_secs().saturating_mul(1_000).saturating_add(subsec_ms as u64);
+    if ticks == 0 { 1 } else { ticks }
+  }
+
+  #[allow(clippy::option_if_let_else)]
+  pub fn next_deadline(&self) -> Option<Duration> {
+    match self.earliest_active_deadline() {
+      None => None,
+      Some(deadline_ticks) => {
+        if deadline_ticks <= self.current_tick {
+          Some(Duration::from_millis(0))
+        } else {
+          Some(ticks_duration(deadline_ticks - self.current_tick))
+        }
+      }
+    }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        level < LEVELS,
+    )
+  )]
+  fn position(&self, level: usize) -> u64 {
+    self.current_tick >> (LEVEL_BITS * level as u32)
+  }
+
+  #[allow(
+    clippy::manual_let_else,
+    clippy::question_mark,
+    clippy::option_if_let_else,
+    clippy::manual_unwrap_or
+  )]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        level < LEVELS,
+      ensures
+        match ret {
+          Some((slot, _)) => slot < LEVEL_SIZE,
+          None => true,
+        },
+    )
+  )]
+  fn next_slot(&self, level: usize) -> Option<(usize, u64)> {
+    let position = self.position(level);
+    let next_pos = position.wrapping_add(1);
+    let start = (next_pos % (LEVEL_SIZE as u64)) as usize;
+    let slot = match self.levels[level].first_from(start) {
+      Some(s) => s,
+      None => return None,
+    };
+    let ahead = (slot as u64).wrapping_sub(next_pos) % (LEVEL_SIZE as u64);
+    let shift = LEVEL_BITS * level as u32;
+    let at = match position.checked_add(ahead + 1) {
+      Some(slots) => match slots.checked_mul(1u64 << shift) {
+        Some(v) => v,
+        None => u64::MAX,
+      },
+      None => u64::MAX,
+    };
+    Some((slot, at))
+  }
+
+  #[allow(clippy::option_if_let_else)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        level <= LEVELS,
+      decreases LEVELS - level,
+    )
+  )]
+  fn next_busy_tick_from(
+    &self,
+    level: usize,
+    best: Option<u64>,
+  ) -> Option<u64> {
+    if level == LEVELS {
+      return best;
+    }
+    let next_best = match self.next_slot(level) {
+      Some((_, at)) => match best {
+        Some(b) => {
+          if at < b {
+            Some(at)
+          } else {
+            Some(b)
+          }
+        }
+        None => Some(at),
+      },
+      None => best,
+    };
+    self.next_busy_tick_from(level + 1, next_best)
+  }
+
+  fn next_busy_tick(&self) -> Option<u64> {
+    self.next_busy_tick_from(0, None)
+  }
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -403,18 +514,6 @@ impl Clock {
         crate::alloc::oom(core::alloc::Layout::new::<TimerSlot>())
       }
     }
-  }
-
-  /// How many ticks `duration` is, rounded up: at least one.
-  #[inline]
-  pub(crate) fn duration_to_ticks(duration: Duration) -> u64 {
-    const { assert!(TICK_MS == 1) };
-    let subsec_ms = duration.subsec_nanos().div_ceil(1_000_000);
-    duration
-      .as_secs()
-      .saturating_mul(1_000)
-      .saturating_add(u64::from(subsec_ms))
-      .max(1)
   }
 
   #[inline]
@@ -469,21 +568,6 @@ impl Clock {
     if required_len > self.timers.len() {
       self.timers.resize(required_len, TimerSlot::EMPTY);
     }
-  }
-
-  /// How long until the clock next needs advancing, or `None` if no timer
-  /// is scheduled. No timer is due before then. It is the time to the
-  /// earliest deadline, unless the timer that had it was removed while
-  /// another shared its wheel slot: then it is the time to that removed
-  /// deadline, once.
-  pub fn next_deadline(&self) -> Option<Duration> {
-    self.earliest_active_deadline().map(|deadline_ticks| {
-      if deadline_ticks <= self.current_tick {
-        Duration::ZERO
-      } else {
-        ticks_duration(deadline_ticks - self.current_tick)
-      }
-    })
   }
 
   /// Yields the timers that have fired, each once.
@@ -544,39 +628,6 @@ impl Clock {
       self.current_tick = next - 1;
       self.tick();
     }
-  }
-
-  /// Where the clock is in level `level`: the slot that level's tick
-  /// processed last.
-  fn position(&self, level: usize) -> u64 {
-    self.current_tick >> (LEVEL_BITS * level as u32)
-  }
-
-  /// The first slot after the clock's position in `level` that holds
-  /// timers, and the tick [`tick`](Self::tick) processes it at.
-  fn next_slot(&self, level: usize) -> Option<(usize, u64)> {
-    let position = self.position(level);
-    let start = ((position + 1) & LEVEL_MASK) as usize;
-    let slot = self.levels[level].first_from(start)?;
-    // 1 to 256 slots on: the clock's own slot comes round last.
-    let ahead = (slot as u64).wrapping_sub(position + 1) & LEVEL_MASK;
-    let at = position
-      .checked_add(ahead + 1)
-      .and_then(|slots| slots.checked_mul(1 << (LEVEL_BITS * level as u32)))
-      .unwrap_or(u64::MAX);
-    Some((slot, at))
-  }
-
-  /// The first tick after the current one whose [`tick`](Self::tick)
-  /// processes a slot that holds timers, or `None` if the wheel is empty.
-  ///
-  /// `tick` processes the level-0 slot every tick and a level-`k` slot only
-  /// when the tick is a multiple of `256^k`.
-  fn next_busy_tick(&self) -> Option<u64> {
-    (0..LEVELS)
-      .filter_map(|level| self.next_slot(level))
-      .map(|(_, at)| at)
-      .min()
   }
 
   #[inline]
