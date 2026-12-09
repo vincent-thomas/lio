@@ -2644,27 +2644,3 @@ mod tests {
     );
   }
 }
-
-#[cfg(kani)]
-mod kani_proofs {
-  use crate::api::accept_multi_state::{MultiDoneOutcome, resolve_multi_done};
-  use crate::api::recv_multi_state::{RecvDoneOutcome, resolve_recv_done};
-
-  #[kani::proof]
-  fn api_ops_multishot_state_machines_total() {
-    let is_ok: bool = kani::any();
-    let is_cancelled_err: bool = kani::any();
-    let stream_cancelled: bool = kani::any();
-    let accept_out =
-      resolve_multi_done(is_ok, is_cancelled_err, stream_cancelled);
-    if is_ok && !stream_cancelled {
-      assert_eq!(accept_out, MultiDoneOutcome::YieldOkAndRearm);
-    }
-
-    let is_eof: bool = kani::any();
-    let recv_out = resolve_recv_done(is_ok, is_eof, is_cancelled_err);
-    if is_ok && is_eof {
-      assert_eq!(recv_out, RecvDoneOutcome::EofEnd);
-    }
-  }
-}

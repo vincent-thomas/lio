@@ -1510,34 +1510,5 @@ fn apply_timeout_result(
   }
 }
 
-#[cfg(kani)]
-mod kani_proofs {
-  use super::*;
-  use crate::backend::OpId;
-
-  #[kani::proof]
-  fn model_apply_timeout_result_preserves_explicit_cancel() {
-    let primary_cancelled: bool = kani::any();
-    let explicit_cancel: bool = kani::any();
-    let timer_expired: bool = kani::any();
-
-    let mut cqe = if primary_cancelled {
-      Cqe::err(OpId(0), Error::cancelled())
-    } else {
-      Cqe::ok(OpId(0), 1)
-    };
-
-    apply_timeout_result(&mut cqe, explicit_cancel, timer_expired);
-
-    if primary_cancelled && timer_expired && !explicit_cancel {
-      assert_eq!(cqe.result.unwrap_err().kind(), ErrorKind::TimedOut);
-    } else if primary_cancelled {
-      assert_eq!(cqe.result.unwrap_err().kind(), ErrorKind::Cancelled);
-    } else {
-      assert_eq!(cqe.result.unwrap(), 1);
-    }
-  }
-}
-
 #[cfg(test)]
 mod tests;

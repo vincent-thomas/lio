@@ -76,25 +76,53 @@ impl Wheel {
     self.occupied[word] & (1 << bit) != 0
   }
 
-  /// The first slot holding timers at or after `start`, going round.
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
-  fn first_from(&self, start: usize) -> Option<usize> {
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        word < LEVEL_SIZE / 64,
+        1 <= step <= LEVEL_SIZE / 64 + 1,
+      ensures
+        match ret {
+          Some(slot) => slot < LEVEL_SIZE,
+          None => true,
+        },
+      decreases LEVEL_SIZE / 64 + 1 - step,
+    )
+  )]
+  fn first_from_step(&self, word: usize, step: usize) -> Option<usize> {
     let words = self.occupied.len();
-    let (word, bit) = (start / 64, start % 64);
+    if step > words {
+      return None;
+    }
+    let at = (word + step) % words;
+    let bits = self.occupied[at];
+    if bits != 0 {
+      return Some(at * 64 + bits.trailing_zeros() as usize);
+    }
+    self.first_from_step(word, step + 1)
+  }
+
+  /// The first slot holding timers at or after `start`, going round.
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        start < LEVEL_SIZE,
+      ensures
+        match ret {
+          Some(slot) => slot < LEVEL_SIZE,
+          None => true,
+        },
+    )
+  )]
+  fn first_from(&self, start: usize) -> Option<usize> {
+    let (word, bit) = super::wheel_math::slot_word_and_bit(start);
     let ahead = self.occupied[word] & (!0u64 << bit);
     if ahead != 0 {
       return Some(word * 64 + ahead.trailing_zeros() as usize);
     }
-    // Round the other words, and back to the start word last, where only
-    // the bits before `start` can be set now.
-    for step in 1..=words {
-      let at = (word + step) % words;
-      let bits = self.occupied[at];
-      if bits != 0 {
-        return Some(at * 64 + bits.trailing_zeros() as usize);
-      }
-    }
-    None
+    self.first_from_step(word, 1)
   }
 
   /// The slots holding timers.
@@ -1510,5 +1538,13 @@ mod kani_proofs {
 
     wheel.mark(slot);
     assert_eq!(wheel.first_from(start), Some(slot));
+  }
+
+  #[kani::proof]
+  fn ticks_duration_scales_by_tick_ms() {
+    let ticks: u64 = kani::any();
+    kani::assume(ticks < 10_000);
+    let dur = ticks_duration(ticks);
+    assert_eq!(dur, Duration::from_millis(ticks * TICK_MS));
   }
 }

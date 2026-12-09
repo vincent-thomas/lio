@@ -640,4 +640,55 @@ mod kani_proofs {
   fn verify_pinned_state_empty_contract() {
     let _ = PinnedState::empty();
   }
+
+  #[kani::proof]
+  fn pinned_state_heap_store_take() {
+    let mut state = PinnedState::empty();
+    let val: u8 = kani::any();
+    let big = [val; INLINE_BYTES + 8];
+    let alloc = test_alloc();
+
+    // SAFETY: `state` owns the heap-spilled allocation until `take`.
+    unsafe {
+      let ptr = state.store(big, None, &alloc);
+      assert_eq!((*ptr)[0], val);
+      assert_eq!((*ptr)[INLINE_BYTES + 7], val);
+      let taken = state.take::<[u8; INLINE_BYTES + 8]>(None, &alloc);
+      assert_eq!(taken[0], val);
+    }
+  }
+
+  #[kani::proof]
+  fn pinned_state_heap_drop_stored() {
+    use core::cell::Cell;
+
+    struct BigDrop {
+      _pad: [u8; INLINE_BYTES + 8],
+      drops: *const Cell<usize>,
+    }
+    impl Drop for BigDrop {
+      fn drop(&mut self) {
+        // SAFETY: `drops` outlives `state` in this harness.
+        unsafe {
+          let cell = &*self.drops;
+          cell.set(cell.get() + 1);
+        }
+      }
+    }
+
+    let drops = Cell::new(0usize);
+    let mut state = PinnedState::empty();
+    let alloc = test_alloc();
+
+    // SAFETY: `state` owns the heap-spilled allocation until `drop_stored`.
+    unsafe {
+      let _ = state.store(
+        BigDrop { _pad: [0; INLINE_BYTES + 8], drops: &drops },
+        None,
+        &alloc,
+      );
+      state.drop_stored(None, &alloc);
+    }
+    assert_eq!(drops.get(), 1);
+  }
 }

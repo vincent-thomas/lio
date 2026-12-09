@@ -764,4 +764,51 @@ mod kani_proofs {
     let _ = dq.physical(offset);
     dq.cap = 0;
   }
+
+  #[kani::proof]
+  #[kani::unwind(6)]
+  fn alloc_deque_push_pop_wrap_and_drop() {
+    let alloc = test_alloc();
+    let mut dq = AllocDeque::<u64>::new_in(alloc);
+    let a: u64 = kani::any();
+    let b: u64 = kani::any();
+    let c: u64 = kani::any();
+    let d: u64 = kani::any();
+    dq.push_back(a);
+    dq.push_back(b);
+    assert_eq!(dq.len, 2);
+    assert_eq!(dq.pop_front(), Some(a));
+    dq.push_back(c);
+    dq.push_back(d);
+    assert_eq!(dq.len, 3);
+    assert_eq!(dq.pop_front(), Some(b));
+    assert_eq!(dq.pop_front(), Some(c));
+    assert_eq!(dq.pop_front(), Some(d));
+    assert!(dq.is_empty());
+    assert_eq!(dq.pop_front(), None);
+  }
+
+  #[kani::proof]
+  #[kani::unwind(8)]
+  fn alloc_deque_drop_runs_element_destructors() {
+    use core::cell::Cell;
+
+    struct Track<'a>(&'a Cell<usize>);
+    impl Drop for Track<'_> {
+      fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+      }
+    }
+
+    let drops = Cell::new(0usize);
+    {
+      let mut dq = AllocDeque::new_in(test_alloc());
+      dq.push_back(Track(&drops));
+      dq.push_back(Track(&drops));
+      let _ = dq.pop_front();
+      assert_eq!(drops.get(), 1);
+      dq.push_back(Track(&drops));
+    }
+    assert_eq!(drops.get(), 3);
+  }
 }
