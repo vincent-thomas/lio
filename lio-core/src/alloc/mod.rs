@@ -303,7 +303,7 @@ impl fmt::Debug for AllocHandle {
   }
 }
 
-#[cfg(test)]
+#[cfg(any(test, kani))]
 pub(crate) fn test_alloc() -> AllocHandle {
   static TEST_GLOBAL: StaticAlloc<alloc_crate::alloc::Global> =
     StaticAlloc::new(alloc_crate::alloc::Global);

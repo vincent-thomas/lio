@@ -25,6 +25,8 @@ examine_globs = [
   "lio/src/path.rs",
 ]
 exclude_re = [
+  # Kani proof harnesses are #[cfg(kani)] and not compiled under cargo test.
+  "kani_proofs::",
   # TICK_MS is 1, so multiplying and dividing by it are the same.
   "replace \\* with / in ticks_duration",
   # The generation sits above bit 32 and the slot below, so `|` and `^`

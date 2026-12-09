@@ -1227,3 +1227,61 @@ impl<'a> Submission<'a> {
     Self { id, op, link: Link::None, target_slot: None }
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  fn file_mode_from_octal_bounds() {
+    let octal: u32 = kani::any();
+    match FileMode::from_octal(octal) {
+      Some(m) => {
+        assert!(octal <= 0o7777);
+        assert_eq!(m.octal(), octal);
+      }
+      None => {
+        assert!(octal > 0o7777);
+      }
+    }
+  }
+
+  #[kani::proof]
+  fn file_time_new_valid() {
+    let secs: i64 = kani::any();
+    let nanos: u32 = kani::any();
+    match FileTime::new(secs, nanos) {
+      Some(t) => {
+        assert!(nanos < 1_000_000_000);
+        assert!(is_valid_file_time(FileTimeUpdate::At(t)));
+      }
+      None => {
+        assert!(nanos >= 1_000_000_000);
+      }
+    }
+  }
+
+  #[kani::proof]
+  fn is_valid_file_offset_exact() {
+    let off: Option<u64> = kani::any();
+    match off {
+      None => assert!(is_valid_file_offset(None)),
+      Some(v) => {
+        assert_eq!(is_valid_file_offset(Some(v)), v <= i64::MAX as u64)
+      }
+    }
+  }
+
+  #[kani::proof]
+  fn op_mask_flag_algebra() {
+    let a = OpMask::from_bits_retain(kani::any());
+    let b = OpMask::from_bits_retain(kani::any());
+    let u = a.union(b);
+    assert!(u.contains(a));
+    assert!(u.contains(b));
+    assert!(a.contains(OpMask::empty()));
+    assert_eq!(a.union(b), b.union(a));
+    assert_eq!(a.union(a), a);
+    assert_eq!(a.is_empty(), a.bits() == 0);
+  }
+}

@@ -585,3 +585,53 @@ mod tests {
     assert!(!table.owns(unsafe { FixedSlot::from_raw(0) }));
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+  use crate::alloc::test_alloc;
+
+  #[kani::proof]
+  fn pinned_state_inline_store_take() {
+    let mut block = OpBlock { inline: [MaybeUninit::uninit(); INLINE_WORDS] };
+    let mut state = PinnedState::empty();
+    let val: u64 = kani::any();
+    let alloc = test_alloc();
+    let block_ptr = NonNull::from(&mut block);
+
+    // SAFETY: `block` is exclusively owned for the duration of `state`.
+    unsafe {
+      let ptr = state.store(val, Some(block_ptr), &alloc);
+      assert_eq!(*ptr, val);
+      let taken = state.take::<u64>(Some(block_ptr), &alloc);
+      assert_eq!(taken, val);
+    }
+  }
+
+  #[kani::proof]
+  fn pinned_state_zst_store_take() {
+    let mut state = PinnedState::empty();
+    let alloc = test_alloc();
+
+    // SAFETY: ZST uses dangling pointer without heap allocation.
+    unsafe {
+      let _ = state.store((), None, &alloc);
+      state.take::<()>(None, &alloc);
+    }
+  }
+
+  #[kani::proof]
+  fn pinned_state_inline_drop_stored() {
+    let mut block = OpBlock { inline: [MaybeUninit::uninit(); INLINE_WORDS] };
+    let mut state = PinnedState::empty();
+    let val: u64 = kani::any();
+    let alloc = test_alloc();
+    let block_ptr = NonNull::from(&mut block);
+
+    // SAFETY: `block` is exclusively owned for the duration of `state`.
+    unsafe {
+      let _ = state.store(val, Some(block_ptr), &alloc);
+      state.drop_stored(Some(block_ptr), &alloc);
+    }
+  }
+}

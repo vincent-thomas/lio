@@ -399,3 +399,28 @@ mod unit_tests {
     assert_eq!(lio.now(), Instant::from_nanos(35_000_000));
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  fn instant_checked_duration_since_defined() {
+    let a: u64 = kani::any();
+    let b: u64 = kani::any();
+    let ia = Instant::from_nanos(a);
+    let ib = Instant::from_nanos(b);
+    assert_eq!(ia.checked_duration_since(ib).is_some(), a >= b);
+  }
+
+  #[kani::proof]
+  fn instant_saturating_add_monotonic() {
+    let ns: u64 = kani::any();
+    let secs: u64 = kani::any();
+    let subsec: u32 = kani::any();
+    kani::assume(subsec < 1_000_000_000);
+    let instant = Instant::from_nanos(ns);
+    let dur = Duration::new(secs, subsec);
+    assert!(instant.saturating_add(dur) >= instant);
+  }
+}

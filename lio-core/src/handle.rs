@@ -827,3 +827,28 @@ mod tests {
     assert_eq!(state.get().2, 1);
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  fn raw_handle_is_sentinel_exact() {
+    let raw: u64 = kani::any();
+    let h = RawHandle(raw);
+    assert_eq!(h.is_sentinel(), raw >= RawHandle::STDERR.0);
+    assert!(RawHandle::CWD.is_sentinel());
+    assert!(RawHandle::INVALID.is_sentinel());
+    assert!(RawHandle::STDIN.is_sentinel());
+    assert!(RawHandle::STDOUT.is_sentinel());
+    assert!(RawHandle::STDERR.is_sentinel());
+  }
+
+  #[kani::proof]
+  fn fixed_slot_roundtrip() {
+    let index: u32 = kani::any();
+    // SAFETY: `FixedSlot::from_raw` only wraps `u32`; no dereference occurs.
+    let slot = unsafe { FixedSlot::from_raw(index) };
+    assert_eq!(slot.as_raw(), index);
+  }
+}
