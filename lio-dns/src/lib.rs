@@ -51,6 +51,7 @@
 mod config;
 mod error;
 mod exchange;
+mod exchange_state;
 mod hosts;
 mod lookup;
 pub mod proto;

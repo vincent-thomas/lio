@@ -162,17 +162,26 @@ impl Exchange {
     deadline: Instant,
     cx: Cx<'a>,
   ) -> Advance<'a> {
-    let Some(message) = buf
+    let message = buf
       .get(..len)
       .and_then(|datagram| Message::from_vec(datagram).ok())
-      .filter(|message| self.answers(message))
-    else {
-      return self.retry_udp(socket, buf, deadline, cx);
-    };
-    if !message.metadata.truncation {
-      return Advance::Done(Ok(message), cx);
+      .filter(|message| self.answers(message));
+    let truncated = message.as_ref().is_some_and(|m| m.metadata.truncation);
+    match crate::exchange_state::decide_udp_datagram(
+      message.is_some(),
+      truncated,
+    ) {
+      crate::exchange_state::UdpDatagramAction::RetryUdp => {
+        self.retry_udp(socket, buf, deadline, cx)
+      }
+      crate::exchange_state::UdpDatagramAction::Accept => {
+        let Some(message) = message else { unreachable!() };
+        Advance::Done(Ok(message), cx)
+      }
+      crate::exchange_state::UdpDatagramAction::FallbackTcp => {
+        self.start_tcp(cx)
+      }
     }
-    self.start_tcp(cx)
   }
 
   fn start_tcp<'a>(&self, cx: Cx<'a>) -> Advance<'a> {
