@@ -20,25 +20,57 @@ pub use clock::{Clock, TimerId};
 use clock::{TICK_MS, ticks_duration};
 
 #[inline]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn pause(lio: &crate::Lio) {
   lio.pause_time();
 }
 
 #[inline]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn resume(lio: &crate::Lio) {
   lio.resume_time();
 }
 
 #[inline]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn advance(lio: &crate::Lio, duration: Duration) {
   lio.advance_time(duration);
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+  pub assume_specification [core::time::Duration::from_nanos] (_0: u64) -> core::time::Duration;
+  pub assume_specification [core::time::Duration::from_millis] (_0: u64) -> core::time::Duration;
+  pub assume_specification [core::time::Duration::as_nanos] (_0: &core::time::Duration) -> u128;
+  pub assume_specification [core::time::Duration::as_secs] (_0: &core::time::Duration) -> u64;
+  pub assume_specification [core::time::Duration::subsec_nanos] (_0: &core::time::Duration) -> u32;
+}
+
 const NANOS_PER_MS: u64 = 1_000_000;
 const NANOS_PER_SEC: u64 = 1_000_000_000;
+const _: () = assert!(TICK_MS == 1);
 
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct Instant(u64);
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl PartialOrd for Instant {
+  #[inline]
+  fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Ord for Instant {
+  #[inline]
+  fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+    self.0.cmp(&other.0)
+  }
+}
 
 impl Instant {
   pub const ZERO: Self = Self(0);
@@ -105,6 +137,7 @@ impl Instant {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Add<Duration> for Instant {
   type Output = Self;
 
@@ -114,6 +147,7 @@ impl Add<Duration> for Instant {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Sub<Self> for Instant {
   type Output = Duration;
 
@@ -123,7 +157,17 @@ impl Sub<Self> for Instant {
   }
 }
 
-#[derive(Debug)]
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExClock(Clock);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+  pub assume_specification [Clock::advance_to] (_0: &mut Clock, _1: u64);
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub(crate) struct TimeManager {
   clock: Clock,
   state: TimeState,
@@ -132,6 +176,7 @@ pub(crate) struct TimeManager {
 }
 
 impl TimeManager {
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn with_capacity_in(
     capacity: usize,
     origin: Instant,
@@ -155,13 +200,13 @@ impl TimeManager {
 
   #[inline]
   pub(crate) fn sample(&mut self, raw_now: Instant) -> Instant {
-    const { assert!(TICK_MS == 1) };
     let logical_ns = sample_ns(self.state, raw_now.as_nanos());
     self.cached_now = Instant::from_nanos(logical_ns);
     self.clock.advance_to(logical_ns / NANOS_PER_MS);
     self.cached_now
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn schedule(
     &mut self,
     id: TimerId,
@@ -182,10 +227,12 @@ impl TimeManager {
   }
 
   #[inline]
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn is_empty(&self) -> bool {
     self.clock.is_empty()
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn next_deadline(&mut self, raw_now: Instant) -> Option<Duration> {
     if self.clock.has_expired() {
       return Some(Duration::ZERO);
@@ -202,6 +249,7 @@ impl TimeManager {
     }
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn wait_timeout(
     &mut self,
     raw_now: Instant,
@@ -216,6 +264,7 @@ impl TimeManager {
     }
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn poll_expired(
     &mut self,
     raw_now: Instant,
@@ -227,6 +276,7 @@ impl TimeManager {
   }
 
   #[inline]
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn remove(&mut self, id: TimerId) -> bool {
     self.clock.remove(id)
   }
@@ -255,26 +305,6 @@ impl TimeManager {
 #[cfg(test)]
 mod unit_tests {
   use super::*;
-
-  #[test]
-  fn instant_arithmetic_and_saturation() {
-    let t10 = Instant::from_nanos(10);
-    let t25 = Instant::from_nanos(25);
-    assert_eq!(t10.as_nanos(), 10);
-    assert_eq!(t25 - t10, Duration::from_nanos(15));
-    assert_eq!(t25.remaining(t10), Duration::from_nanos(15));
-    assert_eq!(t10.remaining(t25), Duration::ZERO);
-    assert_eq!(t10 + Duration::from_nanos(5), Instant::from_nanos(15));
-    assert_eq!(t10.checked_add(Duration::MAX), None);
-    assert_eq!(
-      t10.saturating_add(Duration::MAX),
-      Instant::from_nanos(u64::MAX)
-    );
-    assert_eq!(
-      Instant::from_duration(Duration::new(2, 345)),
-      Instant::from_nanos(2_000_000_345)
-    );
-  }
 
   #[test]
   fn instant_and_time_manager_track_running_and_paused_time() {

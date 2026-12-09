@@ -25,22 +25,42 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+verify_lio_core=false
 pathspecs=()
 if ((${#pkgs[@]} == 0)); then
+  verify_lio_core=true
   pathspecs+=('*.rs')
 else
   for pkg in "${pkgs[@]}"; do
-    pathspecs+=("${pkg}/*.rs")
+    if [[ "$pkg" == "lio-core" ]]; then
+      verify_lio_core=true
+    else
+      pathspecs+=("${pkg}/*.rs")
+    fi
   done
 fi
 
-files=()
-while IFS= read -r file; do
-  [[ -n "$file" ]] || continue
-  files+=("$file")
-done < <(git grep -l 'verus_keep_ghost' -- "${pathspecs[@]}" 2>/dev/null | sort)
+ran_any=false
+if [[ "$verify_lio_core" == true ]]; then
+  if git grep -nE '(^|[^:])\b(assume|admit)\s*\(' -- 'lio-core/src/*.rs' 'lio-core/src/**/*.rs'; then
+    echo "error: assume()/admit() forbidden in lio-core/src" >&2
+    exit 1
+  fi
+  echo "verus: lio-core/src/lib.rs"
+  "$VERUS" --crate-type=lib --edition=2024 --no-external-by-default lio-core/src/lib.rs
+  ran_any=true
+fi
 
-if ((${#files[@]} == 0)); then
+files=()
+if ((${#pathspecs[@]} > 0)); then
+  while IFS= read -r file; do
+    [[ -n "$file" ]] || continue
+    [[ "$file" == lio-core/* ]] && continue
+    files+=("$file")
+  done < <(git grep -l 'verus_keep_ghost' -- "${pathspecs[@]}" 2>/dev/null | sort)
+fi
+
+if ((${#files[@]} == 0)) && [[ "$ran_any" == false ]]; then
   if ((${#pkgs[@]} == 0)); then
     echo "No Verus-annotated Rust files found" >&2
     exit 1
@@ -49,7 +69,7 @@ if ((${#files[@]} == 0)); then
   exit 0
 fi
 
-for file in "${files[@]}"; do
+for file in "${files[@]+"${files[@]}"}"; do
   echo "verus: $file"
   "$VERUS" --crate-type=lib "$file"
 done

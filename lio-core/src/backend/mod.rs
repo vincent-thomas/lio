@@ -6,10 +6,12 @@
 //! [`cancel`](IoBackend::cancel), and guarantees that any memory borrowed by an
 //! uncompleted [`OpId`] stays pinned in place until its terminal [`Cqe`] arrives.
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 mod checked;
 pub(crate) mod sys;
 mod sys_valid;
 #[doc(hidden)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod testing;
 
 use alloc_crate::boxed::Box;
@@ -28,6 +30,7 @@ pub use sys::{
   is_valid_file_offset, is_valid_file_time,
 };
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait IoBackend {
   fn init(&mut self, cap: usize, alloc: AllocHandle) -> Result<()>;
 
@@ -58,6 +61,7 @@ pub trait IoBackend {
   fn cancel(&mut self, id: OpId, done: &mut Completions<'_>);
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<B: IoBackend + ?Sized> IoBackend for Box<B, AllocHandle> {
   #[inline]
   fn init(&mut self, cap: usize, alloc: AllocHandle) -> Result<()> {

@@ -35,11 +35,25 @@ impl RawHandle {
   }
 }
 
-#[derive(Copy, Clone)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct RawCloseFn(unsafe fn(RawHandle));
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Copy for RawCloseFn {}
+
+#[allow(clippy::expl_impl_clone_on_copy)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Clone for RawCloseFn {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 unsafe fn noop_raw_close(_raw: RawHandle) {}
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl RawCloseFn {
   #[inline]
   pub const fn noop() -> Self {
@@ -69,12 +83,14 @@ impl RawCloseFn {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl fmt::Debug for RawCloseFn {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str("RawCloseFn")
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl PartialEq for RawCloseFn {
   #[inline]
   fn eq(&self, other: &Self) -> bool {
@@ -82,6 +98,7 @@ impl PartialEq for RawCloseFn {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Eq for RawCloseFn {}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -114,11 +131,13 @@ pub enum OpTarget {
 pub type FixedReleaseFn =
   unsafe fn(driver_ptr: *mut (), slot: FixedSlot, opened: bool);
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct DriverLease {
   driver_ptr: Cell<*mut ()>,
   release_fixed: FixedReleaseFn,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl DriverLease {
   pub(crate) fn new(
     driver_ptr: *mut (),
@@ -139,11 +158,13 @@ impl DriverLease {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 struct OsInner {
   raw: RawHandle,
   close: Option<RawCloseFn>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Drop for OsInner {
   fn drop(&mut self) {
     if let Some(close) = self.close {
@@ -154,6 +175,7 @@ impl Drop for OsInner {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct FixedInner {
   slot: FixedSlot,
   opened: Cell<bool>,
@@ -162,6 +184,7 @@ pub struct FixedInner {
   lease: AllocRc<DriverLease>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Drop for FixedInner {
   fn drop(&mut self) {
     if self.handled.get() {
@@ -175,7 +198,7 @@ impl Drop for FixedInner {
   }
 }
 
-#[derive(Clone)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 enum HandleRepr {
   Static(RawHandle),
   Os(AllocRc<OsInner>),
@@ -183,12 +206,34 @@ enum HandleRepr {
   Deferred(AllocRc<RefCell<Option<Handle>>>),
 }
 
-#[derive(Clone)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Clone for HandleRepr {
+  #[inline]
+  fn clone(&self) -> Self {
+    match self {
+      Self::Static(r) => Self::Static(*r),
+      Self::Os(r) => Self::Os(r.clone()),
+      Self::Fixed(r) => Self::Fixed(r.clone()),
+      Self::Deferred(r) => Self::Deferred(r.clone()),
+    }
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct Handle {
   repr: HandleRepr,
   _not_send: PhantomData<*const ()>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Clone for Handle {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self { repr: self.repr.clone(), _not_send: PhantomData }
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Handle {
   #[inline]
   pub const fn cwd() -> Self {
@@ -426,6 +471,7 @@ impl Handle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl fmt::Debug for Handle {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match &self.repr {
@@ -443,11 +489,13 @@ impl fmt::Debug for Handle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct SendHandle {
   raw: RawHandle,
   close: Option<RawCloseFn>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Drop for SendHandle {
   fn drop(&mut self) {
     if let Some(close) = self.close {
@@ -457,6 +505,7 @@ impl Drop for SendHandle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl SendHandle {
   /// # Safety
   ///
@@ -502,15 +551,25 @@ impl SendHandle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl fmt::Debug for SendHandle {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_tuple("SendHandle").field(&self.raw).finish()
   }
 }
 
-#[derive(Clone)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct DirHandle(Handle);
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Clone for DirHandle {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self(self.0.clone())
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl DirHandle {
   #[inline]
   pub const fn cwd() -> Self {
@@ -543,16 +602,19 @@ impl DirHandle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl fmt::Debug for DirHandle {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_tuple("DirHandle").field(&self.raw()).finish()
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait AsHandle {
   fn as_handle(&self) -> &Handle;
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsHandle for Handle {
   #[inline]
   fn as_handle(&self) -> &Handle {
@@ -560,6 +622,7 @@ impl AsHandle for Handle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsHandle for &Handle {
   #[inline]
   fn as_handle(&self) -> &Handle {
@@ -567,6 +630,7 @@ impl AsHandle for &Handle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsHandle for DirHandle {
   #[inline]
   fn as_handle(&self) -> &Handle {
@@ -574,6 +638,7 @@ impl AsHandle for DirHandle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsHandle for &DirHandle {
   #[inline]
   fn as_handle(&self) -> &Handle {
@@ -581,10 +646,12 @@ impl AsHandle for &DirHandle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait IntoHandle {
   fn into_handle(self) -> Handle;
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl IntoHandle for Handle {
   #[inline]
   fn into_handle(self) -> Handle {
@@ -592,6 +659,7 @@ impl IntoHandle for Handle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl IntoHandle for DirHandle {
   #[inline]
   fn into_handle(self) -> Handle {
@@ -599,10 +667,12 @@ impl IntoHandle for DirHandle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait FromHandle {
   fn from_handle(handle: Handle) -> Self;
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl FromHandle for Handle {
   #[inline]
   fn from_handle(handle: Handle) -> Self {
@@ -610,10 +680,12 @@ impl FromHandle for Handle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait AsDirHandle {
   fn to_dir_handle(&self) -> Result<DirHandle>;
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsDirHandle for DirHandle {
   #[inline]
   fn to_dir_handle(&self) -> Result<DirHandle> {
@@ -621,6 +693,7 @@ impl AsDirHandle for DirHandle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsDirHandle for &DirHandle {
   #[inline]
   fn to_dir_handle(&self) -> Result<DirHandle> {
@@ -628,6 +701,7 @@ impl AsDirHandle for &DirHandle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsDirHandle for Handle {
   #[inline]
   fn to_dir_handle(&self) -> Result<DirHandle> {
@@ -635,6 +709,7 @@ impl AsDirHandle for Handle {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsDirHandle for &Handle {
   #[inline]
   fn to_dir_handle(&self) -> Result<DirHandle> {

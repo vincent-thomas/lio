@@ -7,6 +7,7 @@
 //! [`BufResult`](crate::BufResult).
 
 mod accept_multi_state;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod ops;
 mod pid;
 mod recv_multi_state;
@@ -46,9 +47,15 @@ impl UnixAddr {
 
   #[inline]
   pub fn as_bytes(&self) -> Option<&[u8]> {
-    (self.len > 0).then(|| &self.bytes[..usize::from(self.len)])
+    let len = usize::from(self.len);
+    if len > 0 && len <= self.bytes.len() {
+      Some(&self.bytes[..len])
+    } else {
+      None
+    }
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub fn from_net_addr(addr: Option<NetAddr>) -> Result<Self> {
     match addr {
       None => Ok(Self::unnamed()),
@@ -69,21 +76,25 @@ impl UnixAddr {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn nop() -> Io<ops::Nop> {
   Io::new(ops::Nop::new())
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub const fn sleep(duration: Duration) -> Io<ops::Sleep> {
   Io::new(ops::Sleep::new(duration))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub const fn interval(duration: Duration) -> IoStream<ops::Interval> {
   IoStream::new(ops::Interval::new(duration))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn socket(
   domain: SockDomain,
@@ -93,11 +104,13 @@ pub fn socket(
   Io::new(ops::Socket::new(domain, ty, proto))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn close(handle: impl IntoHandle) -> Io<ops::Close> {
   Io::new(ops::Close::new(handle.into_handle()))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn read<B: IoBufMut + 'static>(
   res: &impl AsHandle,
@@ -106,6 +119,7 @@ pub fn read<B: IoBufMut + 'static>(
   Io::new(ops::Read::new(res.as_handle().clone(), buf, None))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn read_at<B: IoBufMut + 'static>(
   res: &impl AsHandle,
@@ -115,6 +129,7 @@ pub fn read_at<B: IoBufMut + 'static>(
   Io::new(ops::Read::new(res.as_handle().clone(), buf, Some(offset)))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn write<B: IoBuf + 'static>(
   res: &impl AsHandle,
@@ -123,6 +138,7 @@ pub fn write<B: IoBuf + 'static>(
   Io::new(ops::Write::new(res.as_handle().clone(), buf, None))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn write_at<B: IoBuf + 'static>(
   res: &impl AsHandle,
@@ -132,21 +148,25 @@ pub fn write_at<B: IoBuf + 'static>(
   Io::new(ops::Write::new(res.as_handle().clone(), buf, Some(offset)))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn fsync(res: &impl AsHandle) -> Io<ops::Fsync> {
   Io::new(ops::Fsync::new(res.as_handle().clone(), false))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn fdatasync(res: &impl AsHandle) -> Io<ops::Fsync> {
   Io::new(ops::Fsync::new(res.as_handle().clone(), true))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn ftruncate(res: &impl AsHandle, len: u64) -> Io<ops::Ftruncate> {
   Io::new(ops::Ftruncate::new(res.as_handle().clone(), len))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn futimens(
   res: &impl AsHandle,
@@ -156,6 +176,7 @@ pub fn futimens(
   Io::new(ops::SetTimes::from_fd(res.as_handle().clone(), accessed, modified))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn utimensat<P: IntoPath>(
   dir: &impl AsDirHandle,
@@ -173,6 +194,7 @@ pub fn utimensat<P: IntoPath>(
   ))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn recv<B: IoBufMut + 'static>(
   res: &impl AsHandle,
@@ -186,6 +208,7 @@ pub fn recv<B: IoBufMut + 'static>(
   ))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn recvfrom<B: IoBufMut + 'static>(
   res: &impl AsHandle,
@@ -199,6 +222,7 @@ pub fn recvfrom<B: IoBufMut + 'static>(
   ))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn send<B: IoBuf + 'static>(
   res: &impl AsHandle,
@@ -212,6 +236,7 @@ pub fn send<B: IoBuf + 'static>(
   ))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn sendto<B: IoBuf + 'static>(
   res: &impl AsHandle,
@@ -227,21 +252,25 @@ pub fn sendto<B: IoBuf + 'static>(
   ))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn accept(res: &impl AsHandle) -> Io<ops::Accept> {
   Io::new(ops::Accept::new(res.as_handle().clone()))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn accept_unix(res: &impl AsHandle) -> Io<ops::AcceptUnix> {
   Io::new(ops::AcceptUnix::new(res.as_handle().clone()))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn accept_multi(res: &impl AsHandle) -> IoStream<ops::AcceptMulti> {
   IoStream::new(ops::AcceptMulti::new(res.as_handle().clone()))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn recv_multi(
   res: &impl AsHandle,
@@ -255,6 +284,7 @@ pub fn recv_multi(
   ))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn connect(
   res: &impl AsHandle,
@@ -263,31 +293,37 @@ pub fn connect(
   Io::new(ops::Connect::new(res.as_handle().clone(), Ok(addr.into())))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn bind(res: &impl AsHandle, addr: impl Into<NetAddr>) -> Io<ops::Bind> {
   Io::new(ops::Bind::new(res.as_handle().clone(), Ok(addr.into())))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn listen(res: &impl AsHandle, backlog: i32) -> Io<ops::Listen> {
   Io::new(ops::Listen::new(res.as_handle().clone(), backlog))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn shutdown(res: &impl AsHandle, how: ShutdownHow) -> Io<ops::Shutdown> {
   Io::new(ops::Shutdown::new(res.as_handle().clone(), how))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn local_addr(res: &impl AsHandle) -> Io<ops::SockName> {
   Io::new(ops::SockName::new(res.as_handle().clone(), false))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn peer_addr(res: &impl AsHandle) -> Io<ops::SockName> {
   Io::new(ops::SockName::new(res.as_handle().clone(), true))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn openat<P: IntoPath>(
   dir: &impl AsDirHandle,
@@ -298,6 +334,7 @@ pub fn openat<P: IntoPath>(
   Io::new(ops::OpenAt::new_lazy(dir.to_dir_handle(), path, Ok(flags), mode))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn statat<P: IntoPath>(
   dir: &impl AsDirHandle,
@@ -307,16 +344,19 @@ pub fn statat<P: IntoPath>(
   Io::new(ops::Stat::from_path(dir.to_dir_handle(), path, follow_symlinks))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn fstat(fd: &impl AsHandle) -> Io<ops::Stat> {
   Io::new(ops::Stat::from_fd(fd.as_handle().clone()))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn readdir(fd: &impl AsHandle, buf: ReadDirBuf) -> Io<ops::ReadDir> {
   Io::new(ops::ReadDir::new(fd.as_handle().clone(), buf))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn unlinkat<P: IntoPath>(
   dir: &impl AsDirHandle,
@@ -326,6 +366,7 @@ pub fn unlinkat<P: IntoPath>(
   Io::new(ops::UnlinkAt::new_lazy(dir.to_dir_handle(), path, kind))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn renameat<P1: IntoPath, P2: IntoPath>(
   old_dir: &impl AsDirHandle,
@@ -341,6 +382,7 @@ pub fn renameat<P1: IntoPath, P2: IntoPath>(
   ))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn mkdirat<P: IntoPath>(
   dir: &impl AsDirHandle,
@@ -350,6 +392,7 @@ pub fn mkdirat<P: IntoPath>(
   Io::new(ops::MkdirAt::new_lazy(dir.to_dir_handle(), path, mode))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn linkat<P1: IntoPath, P2: IntoPath>(
   source_dir: &impl AsDirHandle,
@@ -367,6 +410,7 @@ pub fn linkat<P1: IntoPath, P2: IntoPath>(
   ))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn readlinkat<B: IoBytesMut + 'static, P: IntoPath>(
   dir: &impl AsDirHandle,
@@ -376,11 +420,13 @@ pub fn readlinkat<B: IoBytesMut + 'static, P: IntoPath>(
   Io::new(ops::ReadlinkAt::new_lazy(dir.to_dir_handle(), path, buf))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn getcwd<B: IoBytesMut + 'static>(buf: B) -> Io<ops::GetCwd<B>> {
   Io::new(ops::GetCwd::new(buf))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn spawn<P, I>(path: P, argv: I, envp: Option<I>) -> Io<ops::Spawn<P, I>>
 where
@@ -390,6 +436,7 @@ where
   Io::new(ops::Spawn::new_lazy(path, argv, envp))
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[inline]
 pub fn spawn_in<P, I, A>(
   path: P,

@@ -7,6 +7,7 @@
 //! so callers can run it via `.await`, [`.when_done(cb)`](Io::when_done),
 //! or channels without coupling the model to a specific consumption mode.
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) mod io;
 mod timed_state;
 
@@ -31,16 +32,19 @@ use crate::model::sealed::Sealed;
 use crate::slab::SlabKey;
 use crate::time::Instant;
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct Parked<'a>(
   PhantomData<fn(&'a ()) -> &'a ()>,
   PhantomData<*const ()>,
 );
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub enum Step<'a, T> {
   Pending(Parked<'a>),
   Done(T, Cx<'a>),
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<'a, T> Step<'a, T> {
   #[inline]
   pub const fn is_pending(&self) -> bool {
@@ -61,6 +65,7 @@ impl<'a, T> Step<'a, T> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub enum Next<'a, T> {
   Pending(Parked<'a>),
   Item(T, Cx<'a>),
@@ -72,6 +77,7 @@ pub enum Transition<S, T> {
   Done(T),
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 /// State machine driven by a linear [`Cx`].
 ///
 /// Reusing `cx` across loop iterations without rebinding through [`crate::ready!`]
@@ -93,6 +99,7 @@ pub trait OpModel {
   fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item>;
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<M: OpModel + ?Sized> OpModel for &mut M {
   type Item = M::Item;
 
@@ -102,12 +109,14 @@ impl<M: OpModel + ?Sized> OpModel for &mut M {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait OpStream {
   type Item;
 
   fn poll_next<'a>(&mut self, cx: Cx<'a>) -> Next<'a, Self::Item>;
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<S: OpStream + ?Sized> OpStream for &mut S {
   type Item = S::Item;
 
@@ -117,13 +126,26 @@ impl<S: OpStream + ?Sized> OpStream for &mut S {
   }
 }
 
-#[derive(Clone)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct LocalWaker {
   driver: WeakDriver,
   task: SlabKey,
   _not_send: PhantomData<*const ()>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Clone for LocalWaker {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      driver: self.driver.clone(),
+      task: self.task,
+      _not_send: PhantomData,
+    }
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl LocalWaker {
   #[inline]
   pub fn wake(self) {
@@ -139,6 +161,7 @@ impl LocalWaker {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl fmt::Debug for LocalWaker {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("LocalWaker")
@@ -147,13 +170,26 @@ impl fmt::Debug for LocalWaker {
   }
 }
 
-#[derive(Copy, Clone)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) enum LazyTask {
   Bound,
   Managed(TaskPollFn),
   External,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Copy for LazyTask {}
+
+#[allow(clippy::expl_impl_clone_on_copy)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Clone for LazyTask {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 /// Move-only per-turn driver context proving single-waiter discipline.
 ///
 /// Only three methods are public (`alloc`, `now`, `waker`); child models receive
@@ -168,6 +204,7 @@ pub struct Cx<'a> {
   _not_send: PhantomData<*const ()>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<'a> Cx<'a> {
   #[inline]
   pub(crate) fn new_bound(
@@ -302,11 +339,13 @@ impl<'a> Cx<'a> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) struct BuildCtx<'a> {
   lease_id: *const (),
   alloc: &'a AllocHandle,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl BuildCtx<'_> {
   #[inline]
   pub(crate) fn check_target(&self, handle: &Handle) -> Result<OpTarget> {
@@ -319,11 +358,13 @@ impl BuildCtx<'_> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) struct FinishCtx<'a> {
   driver: &'a AllocRc<RefCell<DriverInner>>,
   alloc: &'a AllocHandle,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl FinishCtx<'_> {
   #[inline]
   pub(crate) fn alloc(&self) -> AllocHandle {
@@ -357,6 +398,7 @@ impl FinishCtx<'_> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) struct Ticket<S: 'static> {
   key: SlabKey,
   driver: WeakDriver,
@@ -364,6 +406,7 @@ pub(crate) struct Ticket<S: 'static> {
   _ty: PhantomData<S>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<S: 'static> Ticket<S> {
   #[inline]
   pub(crate) fn new(key: SlabKey, driver: WeakDriver) -> Self {
@@ -450,6 +493,7 @@ impl<S: 'static> Ticket<S> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<S: 'static> Drop for Ticket<S> {
   fn drop(&mut self) {
     if !self.harvested
@@ -461,12 +505,14 @@ impl<S: 'static> Drop for Ticket<S> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) enum MultiStep<'a, S> {
   Pending(Parked<'a>),
   More(Cqe, Cx<'a>),
   Done(Cqe, S, Cx<'a>),
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) struct MultiTicket<S: 'static> {
   key: SlabKey,
   driver: WeakDriver,
@@ -474,6 +520,7 @@ pub(crate) struct MultiTicket<S: 'static> {
   _ty: PhantomData<S>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<S: 'static> MultiTicket<S> {
   #[inline]
   pub(crate) fn new(key: SlabKey, driver: WeakDriver) -> Self {
@@ -542,6 +589,7 @@ impl<S: 'static> MultiTicket<S> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<S: 'static> Drop for MultiTicket<S> {
   fn drop(&mut self) {
     if !self.harvested
@@ -553,12 +601,14 @@ impl<S: 'static> Drop for MultiTicket<S> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) struct TimerTicket {
   key: SlabKey,
   driver: WeakDriver,
   harvested: bool,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl TimerTicket {
   pub(crate) fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Result<()>> {
     assert!(!self.harvested, "TimerTicket polled after completion");
@@ -604,6 +654,7 @@ impl TimerTicket {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Drop for TimerTicket {
   fn drop(&mut self) {
     if !self.harvested
@@ -615,6 +666,7 @@ impl Drop for TimerTicket {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) mod sealed {
   use super::{Cqe, Cx, Step, Ticket, TimerTicket};
   use core::time::Duration;
@@ -666,6 +718,7 @@ pub(crate) mod sealed {
 
 pub(crate) use sealed::{Leaf, TimedDriverState, TimedStateInner};
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 /// Sealed marker for single-syscall operations supporting atomic cancellation
 /// and `.timeout(duration)`.
 ///
@@ -706,14 +759,17 @@ pub trait Atomic: OpModel + sealed::Sealed {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<A: OpModel + sealed::Sealed<Out = A::Item>> Atomic for A {}
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct Timed<A> {
   op: A,
   duration: Duration,
   state: TimedDriverState,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<A: Atomic + sealed::Sealed<Out = A::Item>> OpModel for Timed<A> {
   type Item = A::Item;
 
@@ -723,6 +779,7 @@ impl<A: Atomic + sealed::Sealed<Out = A::Item>> OpModel for Timed<A> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<A: Atomic + sealed::Sealed<Out = A::Item>> sealed::Sealed for Timed<A> {
   type Out = A::Item;
 
@@ -768,11 +825,13 @@ pub(crate) enum HandleMode {
   CreateAutoFixed,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 enum LeafPhase<S: 'static> {
   Idle { state: Option<S>, cancel_requested: bool },
   InFlight { ticket: Ticket<S>, fixed_handle: Option<Handle> },
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 unsafe fn erased_leaf_build<S: 'static>(
   ptr: *mut u8,
   lease_id: *const (),
@@ -793,6 +852,7 @@ unsafe fn erased_leaf_build<S: 'static>(
   Ok(unsafe { core::mem::transmute::<SysOp<'_>, SysOp<'static>>(op) })
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn prepare_leaf_target(
   handle_mode: HandleMode,
   d: &mut DriverInner,
@@ -815,6 +875,7 @@ fn prepare_leaf_target(
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<S: 'static, Out> Leaf<S, Out> {
   pub(crate) fn new(
     state: S,
@@ -984,12 +1045,14 @@ impl<S: 'static, Out> Leaf<S, Out> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) enum SubmitStart<S> {
   Parked,
   Submitted { key: SlabKey, fixed_handle: Option<Handle> },
   EarlyErr(Error, S),
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 enum ImmediateStart<S> {
   Done(Cqe, S, Option<Handle>),
   Parked,
@@ -997,6 +1060,7 @@ enum ImmediateStart<S> {
   EarlyErr(Error, S),
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<S: 'static, Out> Leaf<S, Out> {
   fn try_submit_direct(
     &mut self,
@@ -1151,6 +1215,7 @@ impl<S: 'static, Out> Leaf<S, Out> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<S: 'static, Out> OpModel for Leaf<S, Out> {
   type Item = Out;
 
@@ -1191,8 +1256,10 @@ impl<S: 'static, Out> OpModel for Leaf<S, Out> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 struct TicketPoller<'t, S: 'static>(&'t mut Ticket<S>);
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<S: 'static> OpModel for TicketPoller<'_, S> {
   type Item = (Cqe, S);
 
@@ -1202,6 +1269,7 @@ impl<S: 'static> OpModel for TicketPoller<'_, S> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<S: 'static, Out> sealed::Sealed for Leaf<S, Out> {
   type Out = Out;
 
@@ -1226,12 +1294,14 @@ impl<S: 'static, Out> sealed::Sealed for Leaf<S, Out> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 enum LinkedStart<S> {
   Parked,
   Ready { key: SlabKey, fixed_handle: Option<Handle>, tkey: SlabKey },
   EarlyErr(Error, S),
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<S: 'static, Out> Leaf<S, Out> {
   fn start_linked_timeout(
     &mut self,
@@ -1437,6 +1507,35 @@ fn apply_timeout_result(
   ) == timed_state::TimedResolution::TimedOut
   {
     ocqe.result = Err(Error::timed_out());
+  }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+  use crate::backend::OpId;
+
+  #[kani::proof]
+  fn model_apply_timeout_result_preserves_explicit_cancel() {
+    let primary_cancelled: bool = kani::any();
+    let explicit_cancel: bool = kani::any();
+    let timer_expired: bool = kani::any();
+
+    let mut cqe = if primary_cancelled {
+      Cqe::err(OpId(0), Error::cancelled())
+    } else {
+      Cqe::ok(OpId(0), 1)
+    };
+
+    apply_timeout_result(&mut cqe, explicit_cancel, timer_expired);
+
+    if primary_cancelled && timer_expired && !explicit_cancel {
+      assert_eq!(cqe.result.unwrap_err().kind(), ErrorKind::TimedOut);
+    } else if primary_cancelled {
+      assert_eq!(cqe.result.unwrap_err().kind(), ErrorKind::Cancelled);
+    } else {
+      assert_eq!(cqe.result.unwrap(), 1);
+    }
   }
 }
 

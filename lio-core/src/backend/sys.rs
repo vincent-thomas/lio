@@ -61,6 +61,7 @@ macro_rules! portable_flags {
       }
     }
 
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
     impl core::ops::BitOr for $name {
       type Output = Self;
 
@@ -70,6 +71,7 @@ macro_rules! portable_flags {
       }
     }
 
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
     impl core::ops::BitOrAssign for $name {
       #[inline]
       fn bitor_assign(&mut self, rhs: Self) {
@@ -137,10 +139,12 @@ impl Cqe {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct Completions<'a> {
   buf: &'a mut Vec<Cqe, AllocHandle>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<'a> Completions<'a> {
   #[inline]
   pub fn new(buf: &'a mut Vec<Cqe, AllocHandle>) -> Self {
@@ -220,6 +224,7 @@ pub struct Caps {
 }
 
 impl Caps {
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub const NONE: Self = Self {
     flags: CapFlags::empty(),
     max_chain_len: 0,
@@ -230,6 +235,7 @@ impl Caps {
   };
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait BufRings {
   /// # Safety
   ///
@@ -259,15 +265,34 @@ pub trait BufRings {
   fn unregister_buf_ring(&mut self, group: u16) -> Result<()>;
 }
 
-#[derive(Clone)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 enum CPathRepr {
   Static(&'static CStr),
   Owned(Vec<u8, AllocHandle>),
 }
 
-#[derive(Clone)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Clone for CPathRepr {
+  fn clone(&self) -> Self {
+    match self {
+      Self::Static(s) => Self::Static(s),
+      Self::Owned(v) => Self::Owned(v.clone()),
+    }
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct CPath(CPathRepr);
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Clone for CPath {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self(self.0.clone())
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl PartialEq for CPath {
   #[inline]
   fn eq(&self, other: &Self) -> bool {
@@ -275,8 +300,10 @@ impl PartialEq for CPath {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Eq for CPath {}
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl core::hash::Hash for CPath {
   #[inline]
   fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
@@ -284,6 +311,7 @@ impl core::hash::Hash for CPath {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl CPath {
   #[inline]
   pub const fn from_static(cstr: &'static CStr) -> Self {
@@ -366,6 +394,7 @@ impl CPath {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl core::ops::Deref for CPath {
   type Target = CStr;
 
@@ -375,6 +404,7 @@ impl core::ops::Deref for CPath {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsRef<CStr> for CPath {
   #[inline]
   fn as_ref(&self) -> &CStr {
@@ -382,12 +412,14 @@ impl AsRef<CStr> for CPath {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl fmt::Debug for CPath {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     fmt::Debug::fmt(self.as_cstr(), f)
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl From<&'static CStr> for CPath {
   #[inline]
   fn from(value: &'static CStr) -> Self {
@@ -395,12 +427,14 @@ impl From<&'static CStr> for CPath {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait IntoPath: Sized {
   fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath>;
 
   fn into_unix_net_addr(self) -> Result<NetAddr>;
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl IntoPath for CPath {
   #[inline]
   fn into_cpath_in(self, _alloc: AllocHandle) -> Result<CPath> {
@@ -413,6 +447,7 @@ impl IntoPath for CPath {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl IntoPath for &CPath {
   #[inline]
   fn into_cpath_in(self, _alloc: AllocHandle) -> Result<CPath> {
@@ -425,6 +460,7 @@ impl IntoPath for &CPath {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl IntoPath for &CStr {
   #[inline]
   fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath> {
@@ -437,6 +473,7 @@ impl IntoPath for &CStr {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl IntoPath for &str {
   #[inline]
   fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath> {
@@ -449,6 +486,7 @@ impl IntoPath for &str {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl IntoPath for &[u8] {
   #[inline]
   fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath> {
@@ -461,6 +499,7 @@ impl IntoPath for &[u8] {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl IntoPath for &alloc_crate::string::String {
   #[inline]
   fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath> {
@@ -473,6 +512,7 @@ impl IntoPath for &alloc_crate::string::String {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl IntoPath for &alloc_crate::ffi::CString {
   #[inline]
   fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath> {
@@ -516,12 +556,13 @@ pub const fn is_supported_socket(
   ty: SockType,
   proto: SockProto,
 ) -> bool {
-  match (domain, ty, proto) {
-    (_, _, SockProto::DEFAULT) => true,
-    (SockDomain::UNIX, _, _) => false,
-    (_, SockType::STREAM, SockProto::TCP)
-    | (_, SockType::DGRAM, SockProto::UDP) => true,
-    _ => false,
+  if proto.0 == SockProto::DEFAULT.0 {
+    true
+  } else if domain.0 == SockDomain::UNIX.0 {
+    false
+  } else {
+    (ty.0 == SockType::STREAM.0 && proto.0 == SockProto::TCP.0)
+      || (ty.0 == SockType::DGRAM.0 && proto.0 == SockProto::UDP.0)
   }
 }
 
@@ -623,13 +664,27 @@ pub enum LinkKind {
 
 pub const UNIX_PATH_MAX: usize = 107;
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq, Hash))]
 pub enum NetAddr {
   V4(SocketAddrV4),
   V6(SocketAddrV6),
   Unix { path: [u8; 108], len: u8 },
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Copy for NetAddr {}
+
+#[allow(clippy::expl_impl_clone_on_copy)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Clone for NetAddr {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl NetAddr {
   pub fn unix_checked(bytes: &[u8]) -> Result<Self> {
     if bytes.contains(&0) {
@@ -686,6 +741,7 @@ impl NetAddr {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl From<SocketAddr> for NetAddr {
   #[inline]
   fn from(addr: SocketAddr) -> Self {
@@ -696,6 +752,7 @@ impl From<SocketAddr> for NetAddr {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl From<SocketAddrV4> for NetAddr {
   #[inline]
   fn from(addr: SocketAddrV4) -> Self {
@@ -703,6 +760,7 @@ impl From<SocketAddrV4> for NetAddr {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl From<SocketAddrV6> for NetAddr {
   #[inline]
   fn from(addr: SocketAddrV6) -> Self {
@@ -710,6 +768,7 @@ impl From<SocketAddrV6> for NetAddr {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl TryFrom<NetAddr> for SocketAddr {
   type Error = Error;
 
@@ -734,10 +793,26 @@ pub enum FileType {
   Socket,
 }
 
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct FileTime {
   pub secs: i64,
   pub nanos: u32,
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl PartialOrd for FileTime {
+  #[inline]
+  fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl Ord for FileTime {
+  #[inline]
+  fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+    (self.secs, self.nanos).cmp(&(other.secs, other.nanos))
+  }
 }
 
 impl FileTime {
@@ -840,11 +915,13 @@ pub struct ReadDirResult {
 }
 
 #[doc(hidden)]
-#[derive(Copy, Clone, Debug)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg_attr(not(verus_keep_ghost), derive(Copy, Clone, Debug))]
 pub struct OpaqueDrop {
   call: unsafe fn(*mut ()),
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl OpaqueDrop {
   /// # Safety
   ///
@@ -862,7 +939,8 @@ impl OpaqueDrop {
 
 pub type OpaqueDropFn = OpaqueDrop;
 
-#[derive(Debug)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct ReadDirBuf {
   pub raw: Vec<u8, AllocHandle>,
   pub entries: Vec<DirEntryRef, AllocHandle>,
@@ -872,12 +950,15 @@ pub struct ReadDirBuf {
 }
 
 #[allow(clippy::non_send_fields_in_send_ty)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 // SAFETY: `opaque` is an inert backend continuation token unless interpreted by
 // the backend that created it.
 unsafe impl Send for ReadDirBuf {}
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 // SAFETY: shared references do not mutate or dereference `opaque`.
 unsafe impl Sync for ReadDirBuf {}
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Drop for ReadDirBuf {
   fn drop(&mut self) {
     if !self.opaque.is_null()
@@ -889,6 +970,7 @@ impl Drop for ReadDirBuf {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl ReadDirBuf {
   pub fn with_capacity_in(
     scratch_bytes: usize,
@@ -950,6 +1032,7 @@ impl ReadDirBuf {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<'a> IntoIterator for &'a ReadDirBuf {
   type Item = DirEntryView<'a>;
   type IntoIter = ReadDirIter<'a>;
@@ -967,11 +1050,13 @@ pub struct DirEntryView<'a> {
   pub ino: Option<u64>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct ReadDirIter<'a> {
   raw: &'a [u8],
   iter: core::slice::Iter<'a, DirEntryRef>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<'a> Iterator for ReadDirIter<'a> {
   type Item = DirEntryView<'a>;
 
@@ -987,13 +1072,15 @@ impl<'a> Iterator for ReadDirIter<'a> {
   }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
 pub struct SpawnSpec {
   pub program: CPath,
   pub args: Vec<CPath, AllocHandle>,
   pub env: Option<Vec<CPath, AllocHandle>>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl SpawnSpec {
   #[inline]
   pub fn new_in(program: CPath, alloc: AllocHandle) -> Self {
@@ -1002,17 +1089,21 @@ impl SpawnSpec {
 }
 
 #[repr(transparent)]
-#[derive(Debug)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct OutMut<'a, T> {
   ptr: core::ptr::NonNull<T>,
   _lt: core::marker::PhantomData<&'a mut T>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 // SAFETY: `OutMut` represents unique mutable access to `T`, equivalent to `&'a mut T`.
 unsafe impl<T: Send> Send for OutMut<'_, T> {}
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 // SAFETY: `&OutMut` only hands out a raw pointer and performs no unsynchronized mutation.
 unsafe impl<T: Sync> Sync for OutMut<'_, T> {}
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<'a, T> OutMut<'a, T> {
   #[inline]
   pub fn new(slot: &'a mut T) -> Self {
@@ -1025,6 +1116,7 @@ impl<'a, T> OutMut<'a, T> {
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<'a, T> From<&'a mut T> for OutMut<'a, T> {
   #[inline]
   fn from(slot: &'a mut T) -> Self {
@@ -1032,14 +1124,16 @@ impl<'a, T> From<&'a mut T> for OutMut<'a, T> {
   }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg_attr(not(verus_keep_ghost), derive(Copy, Clone, Debug))]
 pub enum PathOrFd<'a> {
   Path { dir: RawHandle, path: &'a CStr, follow_symlinks: bool },
   Fd(OpTarget),
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[non_exhaustive]
-#[derive(Debug)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub enum SysOp<'a> {
   Nop,
   Read {
@@ -1176,6 +1270,7 @@ pub enum SysOp<'a> {
   },
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl SysOp<'_> {
   pub const fn mask(&self) -> OpMask {
     match self {
@@ -1212,7 +1307,8 @@ impl SysOp<'_> {
   }
 }
 
-#[derive(Debug)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Submission<'a> {
   pub id: OpId,
   pub op: SysOp<'a>,
@@ -1220,6 +1316,7 @@ pub struct Submission<'a> {
   pub target_slot: Option<FixedSlot>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<'a> Submission<'a> {
   #[inline]
   pub const fn new(id: OpId, op: SysOp<'a>) -> Self {

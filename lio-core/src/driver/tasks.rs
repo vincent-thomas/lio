@@ -397,3 +397,34 @@ impl Drop for TaskPool {
     }
   }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  fn task_storage_inline_and_heap_roundtrip() {
+    let alloc = crate::alloc::test_alloc();
+    let mut block =
+      TaskBlock { inline: [MaybeUninit::uninit(); TASK_INLINE_WORDS] };
+    let block_ptr = NonNull::from(&mut block);
+
+    let val: u64 = kani::any();
+    let mut storage = TaskStorage::empty();
+    let ptr = unsafe { storage.init(val, Some(block_ptr), &alloc) }.unwrap();
+    assert!(storage.heap.is_none());
+    assert_eq!(unsafe { *ptr }, val);
+    let detached = storage.detach_for_drop(Some(block_ptr), alloc.clone());
+    drop(detached);
+
+    let big_val: u8 = kani::any();
+    let mut big_storage = TaskStorage::empty();
+    let big = [big_val; TASK_INLINE_BYTES + 8];
+    let big_ptr =
+      unsafe { big_storage.init(big, Some(block_ptr), &alloc) }.unwrap();
+    assert!(big_storage.heap.is_some());
+    assert_eq!(unsafe { (*big_ptr)[0] }, big_val);
+    let detached_big = big_storage.detach_for_drop(Some(block_ptr), alloc);
+    drop(detached_big);
+  }
+}
