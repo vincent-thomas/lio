@@ -2,7 +2,8 @@
 # Verifies whether a PR diff is eligible for blind automerge or requires human
 # review. Fails (exit 1) if the diff:
 #   1. Touches protected oracle/CI/lint/test-harness paths.
-#   2. Reduces the count of #[test], #[kani::proof], or assert! macros in any Rust file.
+#   2. Modifies or deletes any existing test/proof code (append-only tests/proofs),
+#      or adds #[ignore] / #[cfg(any())].
 #   3. Adds or modifies `unsafe` blocks/fns/impls/traits in non-test Rust code.
 #
 # Usage:
@@ -65,26 +66,114 @@ while IFS= read -r file; do
   esac
 done <<< "${changed_files}"
 
-# 2. Test / proof / assertion count regression in any Rust file.
+# 2. Existing tests and proofs are append-only in any Rust file.
 while IFS= read -r file; do
   [[ "${file}" == *.rs ]] || continue
   diff_out="$(git diff --unified=0 "${range}" -- "${file}")"
   [[ -n "${diff_out}" ]] || continue
 
-  added_tests="$(printf '%s\n' "${diff_out}" | grep -cE '^\+[[:space:]]*#\[(test|kani::proof)\]' || true)"
-  removed_tests="$(printf '%s\n' "${diff_out}" | grep -cE '^-[[:space:]]*#\[(test|kani::proof)\]' || true)"
-  if (( removed_tests > added_tests )); then
-    report_fail "${file}" "test/proof count decreased (-${removed_tests}/+${added_tests}); requires human review"
+  if printf '%s\n' "${diff_out}" | grep -qE '^\+[[:space:]]*#\[(ignore\b|cfg\(any\(\)\))'; then
+    report_fail "${file}" "test disabled with #[ignore] or #[cfg(any())]; requires human review"
   fi
 
-  added_asserts="$(printf '%s\n' "${diff_out}" | grep -cE '^\+[^+].*\bassert(_eq|_ne)?!' || true)"
-  removed_asserts="$(printf '%s\n' "${diff_out}" | grep -cE '^-[^-].*\bassert(_eq|_ne)?!' || true)"
-  if (( removed_asserts > added_asserts )); then
-    report_fail "${file}" "assertion count decreased (-${removed_asserts}/+${added_asserts}); requires human review"
-  fi
+  is_test_file=0
+  case "${file}" in
+    */tests/*|*_test.rs|*/tests.rs)
+      is_test_file=1
+      ;;
+  esac
 
-  if printf '%s\n' "${diff_out}" | grep -qE '^\+[[:space:]]*#\[ignore\b'; then
-    report_fail "${file}" "test marked #[ignore]; requires human review"
+  if git cat-file -e "${base}:${file}" 2>/dev/null; then
+    if (( is_test_file )) && printf '%s\n' "${diff_out}" | grep -qE '^-[^-]'; then
+      report_fail "${file}" "existing test file modified or deleted (tests are append-only); requires human review"
+    else
+      old_hunks="$(printf '%s\n' "${diff_out}" \
+        | sed -nE 's/^@@ -([0-9]+)(,([0-9]+))? \+[0-9]+(,[0-9]+)? @@.*/\1:\3/p' \
+        | tr '\n' ' ')"
+      if git show "${base}:${file}" | awk -v hunks="${old_hunks}" -v is_test_file="${is_test_file}" '
+      BEGIN {
+        n = split(hunks, parts, " ")
+        for (i = 1; i <= n; i++) {
+          if (parts[i] == "") continue
+          split(parts[i], sc, ":")
+          start = sc[1] + 0
+          count = (sc[2] == "" ? 1 : sc[2] + 0)
+          if (count == 0) {
+            inserted[start] = 1
+          } else {
+            for (ln = start; ln < start + count; ln++) deleted[ln] = 1
+          }
+        }
+        in_mod = 0; mod_pending = 0; mod_depth = 0
+        in_item = 0; item_pending = 0; item_depth = 0
+      }
+      {
+        line = $0
+        sub(/\/\/.*/, "", line)
+        opens = gsub(/\{/, "{", line)
+        closes = gsub(/\}/, "}", line)
+
+        line_in_mod = is_test_file
+        if (!is_test_file) {
+          if (in_mod) {
+            line_in_mod = 1
+            mod_depth += opens - closes
+            if (mod_depth <= 0) { in_mod = 0; mod_depth = 0 }
+          } else if (mod_pending) {
+            line_in_mod = 1
+            if (opens > 0) {
+              in_mod = 1; mod_pending = 0; mod_depth = opens - closes
+              if (mod_depth <= 0) { in_mod = 0; mod_depth = 0 }
+            } else if (line ~ /;/) {
+              mod_pending = 0
+            }
+          } else if (line ~ /^[[:space:]]*#\[cfg\((test|kani)\)\]/) {
+            line_in_mod = 1
+            if (opens > 0) {
+              in_mod = 1; mod_depth = opens - closes
+              if (mod_depth <= 0) { in_mod = 0; mod_depth = 0 }
+            } else {
+              mod_pending = 1
+            }
+          }
+        }
+
+        line_in_item = 0
+        item_closed_here = 0
+        if (in_item) {
+          line_in_item = 1
+          item_depth += opens - closes
+          if (item_depth <= 0) { in_item = 0; item_depth = 0; item_closed_here = 1 }
+        } else if (item_pending) {
+          line_in_item = 1
+          if (opens > 0) {
+            in_item = 1; item_pending = 0; item_depth = opens - closes
+            if (item_depth <= 0) { in_item = 0; item_depth = 0; item_closed_here = 1 }
+          } else if (line ~ /;/) {
+            item_pending = 0
+          }
+        } else if (line ~ /^[[:space:]]*#\[(test|kani::proof)\]/) {
+          line_in_item = 1
+          if (opens > 0) {
+            in_item = 1; item_depth = opens - closes
+            if (item_depth <= 0) { in_item = 0; item_depth = 0; item_closed_here = 1 }
+          } else {
+            item_pending = 1
+          }
+        }
+
+        if ((line_in_mod || line_in_item) && (NR in deleted)) {
+          found = 1; exit 0
+        }
+        if (line_in_item && !item_closed_here && (NR in inserted)) {
+          found = 1; exit 0
+        }
+      }
+      END { exit(found ? 0 : 1) }
+    '; then
+        report_fail "${file}" "existing test/proof modified or deleted (tests are append-only); requires human review"
+      fi
+    fi
   fi
 
   # 3. `unsafe` additions/modifications outside test files.
