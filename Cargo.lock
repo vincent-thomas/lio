@@ -283,6 +283,7 @@ version = "0.1.0"
 dependencies = [
  "lio",
  "lio-core",
+ "proptest",
  "resolv-conf",
 ]
 
