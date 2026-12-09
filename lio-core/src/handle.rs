@@ -158,7 +158,11 @@ impl DriverLease {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExRawCloseFn(RawCloseFn);
+
 struct OsInner {
   raw: RawHandle,
   close: Option<RawCloseFn>,
@@ -489,7 +493,6 @@ impl fmt::Debug for Handle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct SendHandle {
   raw: RawHandle,
   close: Option<RawCloseFn>,
@@ -558,7 +561,6 @@ impl fmt::Debug for SendHandle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct DirHandle(Handle);
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -609,12 +611,15 @@ impl fmt::Debug for DirHandle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExHandle(Handle);
+
 pub trait AsHandle {
   fn as_handle(&self) -> &Handle;
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsHandle for Handle {
   #[inline]
   fn as_handle(&self) -> &Handle {
@@ -622,7 +627,6 @@ impl AsHandle for Handle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsHandle for &Handle {
   #[inline]
   fn as_handle(&self) -> &Handle {
@@ -630,7 +634,6 @@ impl AsHandle for &Handle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsHandle for DirHandle {
   #[inline]
   fn as_handle(&self) -> &Handle {
@@ -638,7 +641,6 @@ impl AsHandle for DirHandle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsHandle for &DirHandle {
   #[inline]
   fn as_handle(&self) -> &Handle {
@@ -646,12 +648,10 @@ impl AsHandle for &DirHandle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait IntoHandle {
   fn into_handle(self) -> Handle;
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl IntoHandle for Handle {
   #[inline]
   fn into_handle(self) -> Handle {
@@ -659,7 +659,6 @@ impl IntoHandle for Handle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl IntoHandle for DirHandle {
   #[inline]
   fn into_handle(self) -> Handle {
@@ -667,12 +666,10 @@ impl IntoHandle for DirHandle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait FromHandle {
   fn from_handle(handle: Handle) -> Self;
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl FromHandle for Handle {
   #[inline]
   fn from_handle(handle: Handle) -> Self {
@@ -680,7 +677,11 @@ impl FromHandle for Handle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(verus_keep_ghost)]
+vstd::prelude::verus! {
+  pub assume_specification [DirHandle::try_from_handle] (_0: &Handle) -> Result<DirHandle>;
+}
+
 pub trait AsDirHandle {
   fn to_dir_handle(&self) -> Result<DirHandle>;
 }
@@ -701,7 +702,6 @@ impl AsDirHandle for &DirHandle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsDirHandle for Handle {
   #[inline]
   fn to_dir_handle(&self) -> Result<DirHandle> {
@@ -709,7 +709,6 @@ impl AsDirHandle for Handle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl AsDirHandle for &Handle {
   #[inline]
   fn to_dir_handle(&self) -> Result<DirHandle> {
