@@ -147,18 +147,6 @@ jobs:
           path: mutants.out
           if-no-files-found: ignore
 
-  gate-guard:
-    name: gate-guard
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: gate-guard
-        run: bash scripts/check-pr-gate.sh
-
   miri:
     name: miri
     if: github.event_name == 'pull_request'
@@ -245,3 +233,95 @@ jobs:
 
       - name: semver
         run: cargo xtask semver
+
+  kani-core:
+    name: kani-core
+    runs-on: ubuntu-latest
+    env:
+      KANI_VERSION: 0.68.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check if Kani-covered crates changed
+        id: kani
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-dns Cargo.toml .github/workflows/ci.yaml | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Kani
+        id: kani-cache
+        if: github.event_name != 'pull_request' || steps.kani.outputs.changed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}
+
+      - name: Install Kani
+        if: (github.event_name != 'pull_request' || steps.kani.outputs.changed == 'true') && steps.kani-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked "kani-verifier@${KANI_VERSION}"
+
+      - name: Setup Kani
+        if: github.event_name != 'pull_request' || steps.kani.outputs.changed == 'true'
+        run: cargo kani setup
+
+      - name: Verify lio-core and lio-dns
+        if: github.event_name != 'pull_request' || steps.kani.outputs.changed == 'true'
+        run: |
+          cargo kani -p lio-core -j --output-format terse
+          cargo kani -p lio-dns -j --output-format terse
+
+  ci-gate:
+    name: ci-gate
+    if: always()
+    permissions:
+      contents: write
+      pull-requests: write
+    needs:
+      - core
+      - os
+      - workspace
+      - wasi
+      - mutants
+      - miri
+      - sanitizers
+      - semver
+      - kani-core
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all upstream jobs
+        env:
+          HAS_FAILURE: ${{ contains(needs.*.result, 'failure') }}
+          HAS_CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}
+        run: |
+          if [[ "${HAS_FAILURE}" == "true" || "${HAS_CANCELLED}" == "true" ]]; then
+            echo "ci-gate: one or more required CI jobs failed or were cancelled." >&2
+            exit 1
+          fi
+          echo "ci-gate: all CI jobs succeeded or were skipped."
+
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+
+      - name: Enable automerge if gate-guard passes
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if bash scripts/check-pr-gate.sh; then
+            echo "ci-gate: gate-guard passed; enabling automerge for PR #${PR_NUMBER}."
+            gh pr merge --auto --squash "${PR_NUMBER}"
+          else
+            echo "::notice::ci-gate: gate-guard flagged this PR for human review; automerge not enabled."
+          fi
