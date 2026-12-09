@@ -53,6 +53,7 @@ pub(crate) mod backend {
 }
 
 pub(crate) mod errno;
+mod errno_decode;
 pub(crate) mod native;
 
 #[cfg(unix)]
