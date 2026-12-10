@@ -710,9 +710,7 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     self.verify_completions(added, cap);
     if res.is_err() {
       for sub in batch {
-        if !added.iter().any(|c| c.id == sub.id) {
-          self.rollback_submission(sub.id);
-        }
+        self.rollback_submission(sub.id);
       }
     }
     self.poisoned = false;
