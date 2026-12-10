@@ -5,10 +5,20 @@ use vstd::prelude::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecvDoneOutcome {
   EofEnd,
+  YieldAndEnd,
   YieldAndRearm,
   Rearm,
   CancelledEnd,
   YieldErrAndEnd,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl RecvDoneOutcome {
+  pub open spec fn rearms_spec(self) -> bool {
+    matches!(self, RecvDoneOutcome::YieldAndRearm | RecvDoneOutcome::Rearm)
+  }
+}
 }
 
 #[allow(clippy::fn_params_excessive_bools)]
@@ -16,8 +26,10 @@ pub enum RecvDoneOutcome {
   verus_keep_ghost,
   verus_spec(res =>
     ensures
+      cancelled ==> !res.rearms_spec(),
       is_ok && is_eof ==> res == RecvDoneOutcome::EofEnd,
-      is_ok && !is_eof ==> res == RecvDoneOutcome::YieldAndRearm,
+      is_ok && !is_eof && cancelled ==> res == RecvDoneOutcome::YieldAndEnd,
+      is_ok && !is_eof && !cancelled ==> res == RecvDoneOutcome::YieldAndRearm,
       !is_ok && is_cancelled_err && cancelled ==> res == RecvDoneOutcome::CancelledEnd,
       !is_ok && is_cancelled_err && !cancelled ==> res == RecvDoneOutcome::Rearm,
       !is_ok && !is_cancelled_err ==> res == RecvDoneOutcome::YieldErrAndEnd,
@@ -32,6 +44,8 @@ pub const fn resolve_recv_done(
   if is_ok {
     if is_eof {
       RecvDoneOutcome::EofEnd
+    } else if cancelled {
+      RecvDoneOutcome::YieldAndEnd
     } else {
       RecvDoneOutcome::YieldAndRearm
     }

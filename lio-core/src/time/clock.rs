@@ -185,6 +185,13 @@ fn snapshot_timers(clock: &Clock) -> (r: Ghost<Seq<TimerSlot>>)
   Ghost(clock.timers@)
 }
 
+fn snapshot_clock(clock: &Clock) -> (r: Ghost<Clock>)
+  ensures
+    r@ == *clock,
+{
+  Ghost(*clock)
+}
+
 fn ghost_u64(x: u64) -> (r: Ghost<u64>)
   ensures
     r@ == x,
@@ -1039,6 +1046,49 @@ spec fn timer_placed_for_tick(timer: TimerSlot, tick: u64) -> bool {
         > super::wheel_math::pos_for_level_spec(tick, timer.level as int))
 }
 
+spec fn slot_earliest_for_tick(earliest: u64, level: int, slot: int, tick: u64) -> bool {
+  slot as usize == super::wheel_math::slot_for_level_spec(earliest, level)
+    && earliest >= tick
+    && (tick < u64::MAX ==>
+      super::wheel_math::pos_for_level_spec(earliest, level)
+        > super::wheel_math::pos_for_level_spec(tick, level))
+}
+
+#[verifier::opaque]
+spec fn all_slots_earliest_wf(
+  levels: [Wheel; LEVELS],
+  current_tick: u64,
+  placed_tick: u64,
+  processed_levels: int,
+) -> bool {
+  forall|l: int, s: int|
+    0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+      && #[trigger] levels[l].heads[s] != NIL ==>
+        slot_earliest_for_tick(
+          levels[l].earliest[s],
+          l,
+          s,
+          if l < processed_levels { current_tick } else { placed_tick },
+        )
+}
+
+#[verifier::opaque]
+spec fn pending_no_stale_wf(
+  pending_has_stale: bool,
+  pending_index: usize,
+  pending_fire: Seq<TimerId>,
+  timers: Seq<TimerSlot>,
+) -> bool {
+  !pending_has_stale ==> (forall|k: int|
+    pending_index as int <= k < pending_fire.len() ==> ({
+      let id = #[trigger] pending_fire[k];
+      let idx = (id as u32) as int;
+      idx < timers.len()
+        && timers[idx].id == id
+        && timers[idx].entry.pending_index as int == k
+    }))
+}
+
 #[verifier::opaque]
 spec fn all_timers_within_turn(timers: Seq<TimerSlot>, tick: u64, unlinked: Set<u32>) -> bool {
   forall|i: int|
@@ -1047,7 +1097,8 @@ spec fn all_timers_within_turn(timers: Seq<TimerSlot>, tick: u64, unlinked: Set<
       && !unlinked.contains(i as u32)
       && (timers[i].level as int) < LEVELS - 1
     ==> super::wheel_math::pos_for_level_spec(timers[i].entry.deadline_ticks, timers[i].level as int) as int
-      <= super::wheel_math::pos_for_level_spec(tick, timers[i].level as int) as int + LEVEL_SIZE as int
+      <= super::wheel_math::pos_for_level_spec(tick, timers[i].level as int) as int
+        + (if timers[i].level == 0 { (LEVEL_SIZE - 1) as int } else { LEVEL_SIZE as int })
 }
 
 impl Clock {
@@ -1121,6 +1172,8 @@ impl Clock {
       && (forall|l: int, s: int|
         0 <= l < LEVELS && 0 <= s < LEVEL_SIZE ==>
           #[trigger] slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s, unlinked))
+      && all_slots_earliest_wf(self.levels, self.current_tick, placed_tick, processed_levels)
+      && pending_no_stale_wf(self.pending_has_stale, self.pending_index, self.pending_fire@, self.timers@)
       && (forall|i: int| #![auto]
         0 <= i < self.timers@.len() ==> (
           (self.timers@[i].prev as int) < self.timers@.len()
@@ -1171,6 +1224,13 @@ impl Clock {
   pub closed spec fn wf(&self) -> bool {
     self.wf_except(Set::empty())
   }
+
+  pub proof fn lemma_active_in_dom(&self)
+    requires
+      self.wf(),
+    ensures
+      forall|id: TimerId| #[trigger] self.is_active_spec(id) ==> self@.dom().contains(id),
+  {}
 }
 
 impl View for Clock {
@@ -1280,6 +1340,12 @@ impl Clock {
         assert(slot_list_get(clock.slot_lists@, l, s) == Seq::<u32>::empty());
         lemma_slot_list_wf_empty(clock.levels, clock.timers@, clock.slot_lists@, l, s, Set::empty());
       };
+      assert(all_slots_earliest_wf(clock.levels, clock.current_tick, clock.current_tick, LEVELS as int)) by {
+        reveal(all_slots_earliest_wf);
+      };
+      assert(pending_no_stale_wf(clock.pending_has_stale, clock.pending_index, clock.pending_fire@, clock.timers@)) by {
+        reveal(pending_no_stale_wf);
+      };
     }
     Ok(clock)
   }
@@ -1310,11 +1376,29 @@ impl Clock {
     self.timer_count == 0
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        self.wf(),
+      ensures
+        ret as nat == self@.dom().len(),
+    )
+  )]
   #[inline]
   pub(crate) const fn len(&self) -> usize {
     self.timer_count
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == (index >= self.pending_index
+          && index < self.pending_fire@.len()
+          && self.pending_fire@[index as int] == id),
+    )
+  )]
   #[inline]
   fn pending_is_undelivered(&self, id: TimerId, index: usize) -> bool {
     index >= self.pending_index
@@ -1351,11 +1435,16 @@ impl Clock {
         final(self).wf(),
         final(self)@ == old(self)@,
         final(self).current_tick == old(self).current_tick,
+        forall|other: TimerId| #[trigger] final(self).is_active_spec(other)
+          == old(self).is_active_spec(other),
         match ret {
           Some(id) => old(self)@.dom().contains(id)
             && old(self)@[id] <= old(self).current_tick_spec()
             && old(self).is_undelivered_spec(id)
             && !final(self).is_undelivered_spec(id)
+            && (forall|other: TimerId| other != id
+              ==> #[trigger] final(self).is_undelivered_spec(other)
+                == old(self).is_undelivered_spec(other))
             && final(self).pending_index_spec() > old(self).pending_index_spec()
             && final(self).pending_len_spec() == old(self).pending_len_spec(),
           None => !final(self).has_expired_spec()
@@ -1364,6 +1453,7 @@ impl Clock {
         },
     )
   )]
+  #[allow(clippy::too_many_lines)]
   #[inline]
   fn pop_expired(&mut self) -> Option<TimerId> {
     let mut index = self.pending_index;
@@ -1387,16 +1477,41 @@ impl Clock {
     )]
     while index < len {
       let id = *self.pending_fire.at(index);
-      self.pending_index = index + 1;
       let live = self.pending_is_live(index);
-      #[cfg(not(verus_keep_ghost))]
       if !live {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          reveal(pending_no_stale_wf);
+          assert(self.pending_fire@[index as int] == id);
+        }
         assert!(
           self.pending_has_stale,
           "clock: delivering stale timer {id}, which is not marked stale"
         );
       }
+      self.pending_index = index + 1;
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        reveal(pending_no_stale_wf);
+      }
       if live {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          assert forall|other: TimerId| other != id implies
+            #[trigger] self.is_undelivered_spec(other) == old(self).is_undelivered_spec(other)
+          by {
+            if old(self).is_undelivered_spec(other) {
+              let k = old(self).timers@[(other as u32) as int].entry.pending_index as int;
+              assert(old(self).pending_is_live_spec(k));
+              assert(k >= index as int);
+              assert(k != index as int) by {
+                if k == index as int {
+                  assert(old(self).pending_fire@[k] == id);
+                }
+              };
+            }
+          };
+        }
         return Some(id);
       }
       index += 1;
@@ -1413,6 +1528,10 @@ impl Clock {
     self.pending_fire.clear();
     self.pending_index = 0;
     self.pending_has_stale = false;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      reveal(pending_no_stale_wf);
+    }
     None
   }
 
@@ -1432,7 +1551,8 @@ impl Clock {
         res.0 < LEVELS - 1
           ==> super::wheel_math::pos_for_level_spec(deadline_ticks, res.0 as int) as int
             <= super::wheel_math::pos_for_level_spec(self.current_tick, res.0 as int) as int
-              + LEVEL_SIZE as int,
+              + (if res.0 == 0 { (LEVEL_SIZE - 1) as int } else { LEVEL_SIZE as int }),
+        res.0 == 0 ==> deadline_ticks - self.current_tick < LEVEL_SIZE as u64,
     )
   )]
   #[inline]
@@ -1454,8 +1574,12 @@ impl Clock {
         self.wf(),
       ensures
         ret.is_some() <==> (exists|id: TimerId| #[trigger] self.is_active_spec(id)),
-        ret matches Some(d) ==> (forall|id: TimerId| #[trigger] self.is_active_spec(id)
-          ==> d <= self@[id]),
+        ret matches Some(d) ==> (
+          d >= self.current_tick_spec()
+            && (self.current_tick_spec() < u64::MAX ==> d > self.current_tick_spec())
+            && (forall|id: TimerId| #[trigger] self.is_active_spec(id)
+              ==> d <= self@[id])
+        ),
     )
   )]
   pub(crate) fn earliest_active_deadline(&self) -> Option<u64> {
@@ -1470,11 +1594,15 @@ impl Clock {
           earliest.is_some() <==> (exists|l: int, s: usize|
             0 <= l < level as int && s < LEVEL_SIZE
               && #[trigger] self.levels[l].is_marked_spec(s)),
-          earliest matches Some(e) ==> (forall|i: int|
-            0 <= i < self.timers@.len()
-              && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
-              && (self.timers@[i].level as int) < level as int
-            ==> e <= self.timers@[i].entry.deadline_ticks),
+          earliest matches Some(e) ==> (
+            e >= self.current_tick
+              && (self.current_tick < u64::MAX ==> e > self.current_tick)
+              && (forall|i: int|
+                0 <= i < self.timers@.len()
+                  && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+                  && (self.timers@[i].level as int) < level as int
+                ==> e <= self.timers@[i].entry.deadline_ticks)
+          ),
         decreases LEVELS - 1 - level,
       )
     )]
@@ -1487,6 +1615,18 @@ impl Clock {
       let found = self.levels[level].first_from(start);
       if let Some(slot) = found {
         let tick = self.levels[level].earliest[slot];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          reveal(all_slots_earliest_wf);
+          assert(self.levels[level as int].heads[slot as int] != NIL);
+          if self.current_tick < u64::MAX {
+            super::wheel_math::lemma_pos_gt_implies_deadline_gt(
+              tick,
+              self.current_tick,
+              level as int,
+            );
+          }
+        }
         earliest = match earliest {
           Some(known) if known <= tick => Some(known),
           _ => Some(tick),
@@ -1613,12 +1753,16 @@ impl Clock {
             ((0 <= l < LEVELS - 1 && s < LEVEL_SIZE)
               || (l == LEVELS - 1 && s < word * 64))
               && #[trigger] self.levels[l].is_marked_spec(s)),
-          earliest matches Some(e) ==> (forall|i: int|
-            0 <= i < self.timers@.len()
-              && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
-              && ((self.timers@[i].level as int) < LEVELS - 1
-                || (self.timers@[i].slot as int) < (word * 64) as int)
-            ==> e <= self.timers@[i].entry.deadline_ticks),
+          earliest matches Some(e) ==> (
+            e >= self.current_tick
+              && (self.current_tick < u64::MAX ==> e > self.current_tick)
+              && (forall|i: int|
+                0 <= i < self.timers@.len()
+                  && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+                  && ((self.timers@[i].level as int) < LEVELS - 1
+                    || (self.timers@[i].slot as int) < (word * 64) as int)
+                ==> e <= self.timers@[i].entry.deadline_ticks)
+          ),
         decreases LEVEL_WORDS - word,
       )
     )]
@@ -1643,12 +1787,14 @@ impl Clock {
                   && !super::wheel_math::bit_is_set(bits, b))
             ),
             earliest matches Some(e) ==> (
-              (forall|i: int|
-                0 <= i < self.timers@.len()
-                  && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
-                  && ((self.timers@[i].level as int) < LEVELS - 1
-                    || (self.timers@[i].slot as int) < (word * 64) as int)
-                ==> e <= self.timers@[i].entry.deadline_ticks)
+              e >= self.current_tick
+                && (self.current_tick < u64::MAX ==> e > self.current_tick)
+                && (forall|i: int|
+                  0 <= i < self.timers@.len()
+                    && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+                    && ((self.timers@[i].level as int) < LEVELS - 1
+                      || (self.timers@[i].slot as int) < (word * 64) as int)
+                  ==> e <= self.timers@[i].entry.deadline_ticks)
                 && (forall|b: usize| b < 64
                   && #[trigger] super::wheel_math::bit_is_set(top.occupied[word as int], b)
                   && !super::wheel_math::bit_is_set(bits, b)
@@ -1663,6 +1809,19 @@ impl Clock {
         let bit = super::wheel_math::lowest_bit_index(bits);
         let slot = word * 64 + bit;
         let tick = top.earliest[slot];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          reveal(all_slots_earliest_wf);
+          assert(self.levels[LEVELS - 1].is_marked_spec(slot));
+          assert(self.levels[LEVELS - 1].heads[slot as int] != NIL);
+          if self.current_tick < u64::MAX {
+            super::wheel_math::lemma_pos_gt_implies_deadline_gt(
+              tick,
+              self.current_tick,
+              (LEVELS - 1) as int,
+            );
+          }
+        }
         earliest = match earliest {
           Some(known) if known <= tick => Some(known),
           _ => Some(tick),
@@ -1818,6 +1977,13 @@ impl Clock {
     verus_spec(ret =>
       ensures
         ret >= 1,
+        super::dur_total_nanos(duration) == 0 ==> ret == 1,
+        super::dur_total_nanos(duration) > 0
+          && super::dur_total_nanos(duration) <= (u64::MAX as nat) * 1_000_000nat ==> (
+          (ret as nat) * 1_000_000nat >= super::dur_total_nanos(duration)
+            && ((ret - 1) as nat) * 1_000_000nat < super::dur_total_nanos(duration)
+        ),
+        super::dur_total_nanos(duration) > (u64::MAX as nat) * 1_000_000nat ==> ret == u64::MAX,
     )
   )]
   #[inline]
@@ -1838,12 +2004,15 @@ impl Clock {
         self.wf(),
       ensures
         ret.is_some() <==> (exists|id: TimerId| #[trigger] self.is_active_spec(id)),
-        ret matches Some(dur) ==> (forall|id: TimerId| #[trigger] self.is_active_spec(id)
-          ==> super::dur_total_nanos(dur) <= (if self@[id] > self.current_tick_spec() {
-            (self@[id] - self.current_tick_spec()) as nat
-          } else {
-            0nat
-          }) * 1_000_000nat),
+        ret matches Some(dur) ==> (
+          (self.current_tick_spec() < u64::MAX ==> super::dur_total_nanos(dur) > 0)
+            && (forall|id: TimerId| #[trigger] self.is_active_spec(id)
+              ==> super::dur_total_nanos(dur) <= (if self@[id] > self.current_tick_spec() {
+                (self@[id] - self.current_tick_spec()) as nat
+              } else {
+                0nat
+              }) * 1_000_000nat)
+        ),
     )
   )]
   pub fn next_deadline(&self) -> Option<Duration> {
@@ -2105,6 +2274,7 @@ impl Clock {
     best
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(30))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
@@ -2119,6 +2289,10 @@ impl Clock {
             && final(self)@[id] >= old(self).current_tick_spec()
             && (old(self).current_tick_spec() < u64::MAX
               ==> final(self)@[id] > old(self).current_tick_spec())
+            && ((old(self).current_tick_spec() as nat) * 1_000_000nat + super::dur_total_nanos(duration)
+              <= (u64::MAX as nat) * 1_000_000nat
+              ==> (final(self)@[id] as nat) * 1_000_000nat
+                >= (old(self).current_tick_spec() as nat) * 1_000_000nat + super::dur_total_nanos(duration))
             && (forall|other: TimerId| #[trigger] final(self)@.dom().contains(other) && other != id
               ==> (other as u32) != (id as u32)
                 && old(self)@.dom().contains(other)
@@ -2130,6 +2304,13 @@ impl Clock {
               ==> final(self).is_undelivered_spec(other))
             && (forall|other: TimerId| #[trigger] final(self).is_undelivered_spec(other)
               ==> (other as u32) != (id as u32) && old(self).is_undelivered_spec(other))
+        ),
+        (id as u32) >= u32::MAX - 1 ==> (
+          final(self)@ == old(self)@
+            && (forall|other: TimerId| #[trigger] final(self).is_undelivered_spec(other)
+              == old(self).is_undelivered_spec(other))
+            && (forall|other: TimerId| #[trigger] final(self).is_active_spec(other)
+              == old(self).is_active_spec(other))
         ),
     )
   )]
@@ -2200,6 +2381,9 @@ impl Clock {
         assert(all_timers_within_turn(self.timers@, self.current_tick, Set::empty())) by {
           reveal(all_timers_within_turn);
         };
+        assert(pending_no_stale_wf(self.pending_has_stale, self.pending_index, self.pending_fire@, self.timers@)) by {
+          reveal(pending_no_stale_wf);
+        };
       }
     }
     Ok(())
@@ -2213,6 +2397,21 @@ impl Clock {
       ensures
         final(self).wf(),
         final(self)@ == old(self)@,
+        final(self).current_tick_spec() == old(self).current_tick_spec().saturating_add(ticks),
+        forall|id: TimerId| #[trigger] old(self).is_undelivered_spec(id)
+          ==> final(self).is_undelivered_spec(id),
+        forall|id: TimerId| #[trigger] final(self).is_undelivered_spec(id)
+          ==> old(self).is_undelivered_spec(id) || old(self).is_active_spec(id),
+        forall|id: TimerId| #[trigger] final(self).is_active_spec(id)
+          ==> old(self).is_active_spec(id),
+        forall|id: TimerId| #[trigger] old(self).is_active_spec(id)
+          && !final(self).is_active_spec(id)
+          ==> final(self).is_undelivered_spec(id),
+        forall|id: TimerId| #[trigger] old(self).is_active_spec(id)
+          && ((final(self).current_tick_spec() < u64::MAX
+            && old(self)@[id] <= final(self).current_tick_spec())
+            || old(self)@[id] < final(self).current_tick_spec())
+          ==> final(self).is_undelivered_spec(id),
     )
   )]
   #[inline]
@@ -2221,7 +2420,7 @@ impl Clock {
   }
 
   #[allow(clippy::too_many_lines)]
-  #[cfg_attr(verus_keep_ghost, verifier::rlimit(70))]
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(110))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
@@ -2364,6 +2563,34 @@ impl Clock {
       assert(all_timers_within_turn(self.timers@, self.current_tick, old_set)) by {
         reveal(all_timers_within_turn);
       };
+      assert(all_slots_earliest_wf(self.levels, self.current_tick, placed_tick@, (level + 1) as int)) by {
+        reveal(all_slots_earliest_wf);
+        assert forall|l: int, s: int|
+          0 <= l < LEVELS && 0 <= s < LEVEL_SIZE && #[trigger] self.levels[l].heads[s] != NIL
+          implies slot_earliest_for_tick(
+            self.levels[l].earliest[s],
+            l,
+            s,
+            if l < (level + 1) as int { self.current_tick } else { placed_tick@ },
+          )
+        by {
+          assert(old(self).levels[l].heads[s] != NIL);
+          if l == level as int && placed_tick@ < u64::MAX && self.current_tick == (placed_tick@ + 1) as u64 {
+            assert(s != slot as int);
+            super::wheel_math::lemma_tick_pos_step(placed_tick@, level as int);
+            let e = self.levels[l].earliest[s];
+            let pd = super::wheel_math::pos_for_level_spec(e, level as int);
+            let pt = super::wheel_math::pos_for_level_spec(self.current_tick, level as int);
+            assert(pd != pt) by {
+              if pd == pt {
+                assert(super::wheel_math::slot_for_level_spec(e, level as int) == slot);
+              }
+            };
+            assert(pd > pt);
+            super::wheel_math::lemma_pos_gt_implies_deadline_gt(e, self.current_tick, level as int);
+          }
+        };
+      };
     }
     head
   }
@@ -2404,6 +2631,7 @@ impl Clock {
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::rlimit(40))]
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(30))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
@@ -2595,6 +2823,20 @@ impl Clock {
       assert(all_timers_within_turn(self.timers@, self.current_tick, next_unlinked)) by {
         reveal(all_timers_within_turn);
       };
+      assert(all_slots_earliest_wf(self.levels, self.current_tick, placed_tick@, processed_levels@)) by {
+        reveal(all_slots_earliest_wf);
+        if placed_tick@ < self.current_tick {
+          super::wheel_math::lemma_pos_mono(placed_tick@, self.current_tick, level as int);
+        }
+      };
+      assert(pending_no_stale_wf(self.pending_has_stale, self.pending_index, self.pending_fire@, self.timers@)) by {
+        reveal(pending_no_stale_wf);
+        reveal(slot_list_wf);
+        if head != NIL {
+          assert(slot_elem(old_list, 0) == head);
+          assert(slot_elem(old_list, old_list.len() - 1) == prev);
+        }
+      };
       assert forall|i: int| #![auto] 0 <= i < old(self).timers@.len()
         && old(self).timers@[i].entry.pending_index != ACTIVE_TIMER
         implies self.timers@[i] == old(self).timers@[i] by {
@@ -2740,6 +2982,9 @@ impl Clock {
         assert(all_timers_within_turn(self.timers@, self.current_tick, u_one)) by {
           reveal(all_timers_within_turn);
         };
+        assert(all_slots_earliest_wf(self.levels, self.current_tick, self.current_tick, LEVELS as int)) by {
+          reveal(all_slots_earliest_wf);
+        };
       }
     } else {
       #[cfg(not(verus_keep_ghost))]
@@ -2839,6 +3084,9 @@ impl Clock {
         assert(all_timers_within_turn(self.timers@, self.current_tick, u_one)) by {
           reveal(all_timers_within_turn);
         };
+        assert(all_slots_earliest_wf(self.levels, self.current_tick, self.current_tick, LEVELS as int)) by {
+          reveal(all_slots_earliest_wf);
+        };
         assert forall|i: int| #![auto] 0 <= i < old(self).timers@.len()
           && old(self).timers@[i].entry.pending_index != ACTIVE_TIMER
           implies self.timers@[i] == old(self).timers@[i] by {
@@ -2849,10 +3097,14 @@ impl Clock {
           assert(i != cur.prev as int);
           assert(i != cur.next as int);
         };
+        assert(pending_no_stale_wf(self.pending_has_stale, self.pending_index, self.pending_fire@, self.timers@)) by {
+          reveal(pending_no_stale_wf);
+        };
       }
     }
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(30))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
@@ -2880,6 +3132,13 @@ impl Clock {
               ==> final(self).is_undelivered_spec(other))
             && (forall|other: TimerId| #[trigger] final(self).is_undelivered_spec(other)
               ==> (other as u32) != (id as u32) && old(self).is_undelivered_spec(other))
+        ),
+        (id as u32) >= u32::MAX - 1 ==> (
+          final(self)@ == old(self)@
+            && (forall|other: TimerId| #[trigger] final(self).is_undelivered_spec(other)
+              == old(self).is_undelivered_spec(other))
+            && (forall|other: TimerId| #[trigger] final(self).is_active_spec(other)
+              == old(self).is_active_spec(other))
         ),
     )
   )]
@@ -2996,6 +3255,9 @@ impl Clock {
       assert(all_timers_within_turn(self.timers@, self.current_tick, unlinked_one@)) by {
         reveal(all_timers_within_turn);
       };
+      assert(pending_no_stale_wf(self.pending_has_stale, self.pending_index, self.pending_fire@, self.timers@)) by {
+        reveal(pending_no_stale_wf);
+      };
     }
     #[cfg(verus_keep_ghost)]
     let cur_tick_g = ghost_u64(self.current_tick);
@@ -3091,11 +3353,14 @@ impl Clock {
       assert(all_timers_within_turn(self.timers@, self.current_tick, Set::empty())) by {
         reveal(all_timers_within_turn);
       };
+      assert(pending_no_stale_wf(self.pending_has_stale, self.pending_index, self.pending_fire@, self.timers@)) by {
+        reveal(pending_no_stale_wf);
+      };
     }
     true
   }
 
-  #[cfg_attr(verus_keep_ghost, verifier::rlimit(80))]
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(120))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
@@ -3112,6 +3377,10 @@ impl Clock {
         final(self).current_tick == old(self).current_tick,
         forall|id: TimerId| #[trigger] old(self).is_undelivered_spec(id)
           ==> final(self).is_undelivered_spec(id),
+        forall|id: TimerId| #[trigger] final(self).is_undelivered_spec(id)
+          ==> old(self).is_undelivered_spec(id) || old(self).is_active_spec(id),
+        forall|id: TimerId| #[trigger] final(self).is_active_spec(id)
+          ==> old(self).is_active_spec(id),
         forall|id: TimerId| #[trigger] old(self).is_active_spec(id)
           && !final(self).is_active_spec(id)
           ==> final(self).is_undelivered_spec(id),
@@ -3147,6 +3416,26 @@ impl Clock {
     proof! {
       lemma_no_dup_bounded_len(old_list_g@, self.timers@.len() as nat);
       assert(old_list_g@.subrange(0, old_list_g@.len() as int) =~= old_list_g@);
+      assert(slot_list_wf(old(self).levels, old(self).timers@, old(self).slot_lists@, level as int, slot as int, Set::empty()));
+      assert forall|j: int| #![auto] 0 <= j < old_list_g@.len() implies
+        after_take_timers@[old_list_g@[j] as int].level as int == level as int
+          && after_take_timers@[old_list_g@[j] as int].slot as usize == slot
+          && slot == super::wheel_math::slot_for_level_spec(after_take_timers@[old_list_g@[j] as int].entry.deadline_ticks, level as int)
+          && (level == 0 ==> (after_take_timers@[old_list_g@[j] as int].entry.deadline_ticks as int)
+            <= (self.current_tick as int) + (LEVEL_SIZE - 1) as int)
+      by {
+        reveal(slot_list_wf);
+        reveal(all_timers_within_turn);
+        assert(slot_elem(old_list_g@, j) == old_list_g@[j]);
+        let ti = old_list_g@[j] as int;
+        assert(old(self).timers@[ti] == after_take_timers@[ti]);
+        assert(old(self).timers@[ti].entry.pending_index == ACTIVE_TIMER);
+        if level == 0 {
+          let d = after_take_timers@[ti].entry.deadline_ticks;
+          let ct = self.current_tick;
+          assert((d >> 0u32) == d && (ct >> 0u32) == ct) by (bit_vector);
+        }
+      };
     }
     #[cfg(not(verus_keep_ghost))]
     assert!(!self.levels[level].is_marked(slot));
@@ -3158,6 +3447,8 @@ impl Clock {
       verus_spec(
         invariant
           level < LEVELS,
+          slot < LEVEL_SIZE,
+          slot == super::wheel_math::slot_for_level_spec(self.current_tick, level as int),
           next_level_g@ == (level + 1) as int,
           placed_tick@ <= self.current_tick,
           seq_unique(old_list_g@),
@@ -3168,10 +3459,22 @@ impl Clock {
           self.current_tick == old(self).current_tick,
           forall|id: TimerId| #[trigger] old(self).is_undelivered_spec(id)
             ==> self.is_undelivered_spec(id),
+          forall|id: TimerId| #[trigger] self.is_undelivered_spec(id)
+            ==> old(self).is_undelivered_spec(id) || old(self).is_active_spec(id),
+          forall|id: TimerId| #[trigger] self.is_active_spec(id)
+            ==> old(self).is_active_spec(id),
           forall|id: TimerId| #[trigger] old(self).is_active_spec(id)
             && !self.is_active_spec(id)
             ==> self.is_undelivered_spec(id),
           self.timers@.len() == after_take_timers@.len(),
+          after_take_timers@ == old(self).timers@,
+          forall|j: int| #![auto] 0 <= j < old_list_g@.len() ==> (
+            after_take_timers@[old_list_g@[j] as int].level as int == level as int
+              && after_take_timers@[old_list_g@[j] as int].slot as usize == slot
+              && slot == super::wheel_math::slot_for_level_spec(after_take_timers@[old_list_g@[j] as int].entry.deadline_ticks, level as int)
+              && (level == 0 ==> (after_take_timers@[old_list_g@[j] as int].entry.deadline_ticks as int)
+                <= (self.current_tick as int) + (LEVEL_SIZE - 1) as int)
+          ),
           remaining <= self.timers@.len(),
           !done ==> (
             (self.timers@.len() - remaining) < old_list_g@.len()
@@ -3211,6 +3514,8 @@ impl Clock {
           if p_idx >= EMPTY_TIMER {
             crate::verus_vec::oom_abort::<TimerId>();
           }
+          #[cfg(verus_keep_ghost)]
+          let pre_clock = snapshot_clock(self);
           #[cfg(verus_keep_ghost)]
           let pre_set = snapshot_timers(self);
           timer.entry.pending_index = p_idx;
@@ -3257,15 +3562,46 @@ impl Clock {
             assert(all_timers_within_turn(self.timers@, self.current_tick, tail)) by {
               reveal(all_timers_within_turn);
             };
+            assert(pending_no_stale_wf(self.pending_has_stale, self.pending_index, self.pending_fire@, self.timers@)) by {
+              reveal(pending_no_stale_wf);
+            };
             assert(self.is_undelivered_spec(timer.id));
+            assert(old(self).timers@[idx as int] == pre_set@[idx as int]);
+            assert(old(self).is_active_spec(timer.id));
             assert forall|other: TimerId| #[trigger] old(self).is_undelivered_spec(other)
               implies self.is_undelivered_spec(other) by {
               assert((other as u32) as int != idx as int);
             };
+            assert forall|other: TimerId| #[trigger] self.is_undelivered_spec(other)
+              implies old(self).is_undelivered_spec(other) || old(self).is_active_spec(other) by {
+              if other != timer.id {
+                assert((other as u32) as int != idx as int);
+                assert(pre_clock@.is_undelivered_spec(other));
+              }
+            };
+            assert forall|other: TimerId| #[trigger] self.is_active_spec(other)
+              implies old(self).is_active_spec(other) by {
+              assert((other as u32) as int != idx as int);
+              assert(pre_clock@.is_active_spec(other));
+            };
           }
         } else {
-          #[cfg(not(verus_keep_ghost))]
+          #[cfg(verus_keep_ghost)]
+          proof! {
+            if level == 0 {
+              let d = timer.entry.deadline_ticks;
+              let ct = self.current_tick;
+              assert(after_take_timers@[old_list_g@[cur_k as int] as int] == timer);
+              assert((d >> 0u32) == d && (ct >> 0u32) == ct) by (bit_vector);
+              super::wheel_math::lemma_mask_lt_256(d);
+              super::wheel_math::lemma_mask_lt_256(ct);
+              assert((d & 255u64) == (ct & 255u64));
+              assert((ct < d && d - ct < 256u64 && (d & 255u64) == (ct & 255u64)) ==> false) by (bit_vector);
+            }
+          }
           assert!(level != 0, "clock: timer {} in level 0 not due", timer.id);
+          #[cfg(verus_keep_ghost)]
+          let pre_clock = snapshot_clock(self);
           #[cfg(verus_keep_ghost)]
           let pre_link = snapshot_timers(self);
           #[cfg(verus_keep_ghost)]
@@ -3291,6 +3627,14 @@ impl Clock {
               let sub = old_list_g@.subrange((cur_k + 1) as int, old_list_g@.len() as int);
               assert(sub[j - (cur_k as int + 1)] == old_list_g@[j]);
               assert(rem_unlinked@.remove(idx as u32).contains(old_list_g@[j]));
+            };
+            assert forall|other: TimerId| #[trigger] self.is_undelivered_spec(other)
+              implies old(self).is_undelivered_spec(other) || old(self).is_active_spec(other) by {
+              assert(pre_clock@.is_undelivered_spec(other));
+            };
+            assert forall|other: TimerId| #[trigger] self.is_active_spec(other)
+              implies old(self).is_active_spec(other) by {
+              assert(pre_clock@.is_active_spec(other));
             };
           }
         }
@@ -3339,6 +3683,10 @@ impl Clock {
         final(self).current_tick == old(self).current_tick + 1,
         forall|id: TimerId| #[trigger] old(self).is_undelivered_spec(id)
           ==> final(self).is_undelivered_spec(id),
+        forall|id: TimerId| #[trigger] final(self).is_undelivered_spec(id)
+          ==> old(self).is_undelivered_spec(id) || old(self).is_active_spec(id),
+        forall|id: TimerId| #[trigger] final(self).is_active_spec(id)
+          ==> old(self).is_active_spec(id),
         forall|id: TimerId| #[trigger] old(self).is_active_spec(id)
           && !final(self).is_active_spec(id)
           ==> final(self).is_undelivered_spec(id),
@@ -3364,6 +3712,9 @@ impl Clock {
       assert(all_timers_within_turn(self.timers@, ct, Set::empty())) by {
         reveal(all_timers_within_turn);
       };
+      assert(all_slots_earliest_wf(self.levels, ct, old_tick_g@, 0)) by {
+        reveal(all_slots_earliest_wf);
+      };
       assert forall|id: TimerId| #[trigger] old(self).is_undelivered_spec(id)
         implies self.is_undelivered_spec(id) by {};
       assert forall|id: TimerId| #[trigger] old(self).is_active_spec(id)
@@ -3384,6 +3735,10 @@ impl Clock {
           self@ == old(self)@,
           forall|id: TimerId| #[trigger] old(self).is_undelivered_spec(id)
             ==> self.is_undelivered_spec(id),
+          forall|id: TimerId| #[trigger] self.is_undelivered_spec(id)
+            ==> old(self).is_undelivered_spec(id) || old(self).is_active_spec(id),
+          forall|id: TimerId| #[trigger] self.is_active_spec(id)
+            ==> old(self).is_active_spec(id),
           forall|id: TimerId| #[trigger] old(self).is_active_spec(id)
             && !self.is_active_spec(id)
             ==> self.is_undelivered_spec(id),
@@ -3419,6 +3774,22 @@ impl Clock {
               );
             }
           };
+          assert(all_slots_earliest_wf(self.levels, self.current_tick, self.current_tick, LEVELS as int)) by {
+            reveal(all_slots_earliest_wf);
+            assert forall|l: int, s: int|
+              0 <= l < LEVELS && 0 <= s < LEVEL_SIZE && #[trigger] self.levels[l].heads[s] != NIL
+              implies slot_earliest_for_tick(self.levels[l].earliest[s], l, s, self.current_tick)
+            by {
+              if l >= level as int {
+                super::wheel_math::lemma_tick_pos_step(old_tick_g@, l);
+                super::wheel_math::lemma_pos_gt_implies_deadline_gt(
+                  self.levels[l].earliest[s],
+                  self.current_tick,
+                  l,
+                );
+              }
+            };
+          };
         }
         return;
       }
@@ -3435,6 +3806,12 @@ impl Clock {
         old_tick_g,
       );
       level += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      assert(all_slots_earliest_wf(self.levels, self.current_tick, self.current_tick, LEVELS as int)) by {
+        reveal(all_slots_earliest_wf);
+      };
     }
   }
 
@@ -3459,12 +3836,17 @@ impl Clock {
         },
         forall|id: TimerId| #[trigger] old(self).is_undelivered_spec(id)
           ==> final(self).is_undelivered_spec(id),
+        forall|id: TimerId| #[trigger] final(self).is_undelivered_spec(id)
+          ==> old(self).is_undelivered_spec(id) || old(self).is_active_spec(id),
+        forall|id: TimerId| #[trigger] final(self).is_active_spec(id)
+          ==> old(self).is_active_spec(id),
         forall|id: TimerId| #[trigger] old(self).is_active_spec(id)
           && !final(self).is_active_spec(id)
           ==> final(self).is_undelivered_spec(id),
         forall|id: TimerId| #[trigger] old(self).is_active_spec(id)
-          && final(self).current_tick_spec() < u64::MAX
-          && old(self)@[id] <= final(self).current_tick_spec()
+          && ((final(self).current_tick_spec() < u64::MAX
+            && old(self)@[id] <= final(self).current_tick_spec())
+            || old(self)@[id] < final(self).current_tick_spec())
           ==> final(self).is_undelivered_spec(id),
     )
   )]
@@ -3482,6 +3864,10 @@ impl Clock {
           self@ == old(self)@,
           forall|id: TimerId| #[trigger] old(self).is_undelivered_spec(id)
             ==> self.is_undelivered_spec(id),
+          forall|id: TimerId| #[trigger] self.is_undelivered_spec(id)
+            ==> old(self).is_undelivered_spec(id) || old(self).is_active_spec(id),
+          forall|id: TimerId| #[trigger] self.is_active_spec(id)
+            ==> old(self).is_active_spec(id),
           forall|id: TimerId| #[trigger] old(self).is_active_spec(id)
             && !self.is_active_spec(id)
             ==> self.is_undelivered_spec(id),
@@ -3518,8 +3904,24 @@ impl Clock {
             assert(all_timers_within_turn(self.timers@, now_ticks, Set::empty())) by {
               reveal(all_timers_within_turn);
             };
+            assert(all_slots_earliest_wf(self.levels, now_ticks, now_ticks, LEVELS as int)) by {
+              reveal(all_slots_earliest_wf);
+            };
           }
+          #[cfg(verus_keep_ghost)]
+          let pre_clock = snapshot_clock(self);
           self.current_tick = now_ticks;
+          #[cfg(verus_keep_ghost)]
+          proof! {
+            assert forall|id: TimerId| #[trigger] self.is_undelivered_spec(id)
+              implies old(self).is_undelivered_spec(id) || old(self).is_active_spec(id) by {
+              assert(pre_clock@.is_undelivered_spec(id));
+            };
+            assert forall|id: TimerId| #[trigger] self.is_active_spec(id)
+              implies old(self).is_active_spec(id) by {
+              assert(pre_clock@.is_active_spec(id));
+            };
+          }
           return;
         }
       };
@@ -3553,8 +3955,32 @@ impl Clock {
               super::wheel_math::lemma_pos_mono(self.current_tick, now_ticks, l);
             };
           };
+          assert(all_slots_earliest_wf(self.levels, now_ticks, now_ticks, LEVELS as int)) by {
+            reveal(all_slots_earliest_wf);
+            assert forall|l: int, s: int|
+              0 <= l < LEVELS && 0 <= s < LEVEL_SIZE && #[trigger] self.levels[l].heads[s] != NIL
+              implies slot_earliest_for_tick(self.levels[l].earliest[s], l, s, now_ticks)
+            by {
+              assert(self.levels[l].is_marked_spec(s as usize));
+              let e = self.levels[l].earliest[s];
+              super::wheel_math::lemma_pos_gt_implies_deadline_gt(e, now_ticks, l);
+            };
+          };
         }
+        #[cfg(verus_keep_ghost)]
+        let pre_clock = snapshot_clock(self);
         self.current_tick = now_ticks;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          assert forall|id: TimerId| #[trigger] self.is_undelivered_spec(id)
+            implies old(self).is_undelivered_spec(id) || old(self).is_active_spec(id) by {
+            assert(pre_clock@.is_undelivered_spec(id));
+          };
+          assert forall|id: TimerId| #[trigger] self.is_active_spec(id)
+            implies old(self).is_active_spec(id) by {
+            assert(pre_clock@.is_active_spec(id));
+          };
+        }
         return;
       }
       #[cfg(verus_keep_ghost)]
@@ -3587,12 +4013,33 @@ impl Clock {
             super::wheel_math::lemma_pos_mono(self.current_tick, target, l);
           };
         };
+        assert(all_slots_earliest_wf(self.levels, target, target, LEVELS as int)) by {
+          reveal(all_slots_earliest_wf);
+          assert forall|l: int, s: int|
+            0 <= l < LEVELS && 0 <= s < LEVEL_SIZE && #[trigger] self.levels[l].heads[s] != NIL
+            implies slot_earliest_for_tick(self.levels[l].earliest[s], l, s, target)
+          by {
+            assert(self.levels[l].is_marked_spec(s as usize));
+            let e = self.levels[l].earliest[s];
+            super::wheel_math::lemma_pos_gt_implies_deadline_gt(e, target, l);
+          };
+        };
       }
+      #[cfg(verus_keep_ghost)]
+      let pre_clock = snapshot_clock(self);
       self.current_tick = next - 1;
       #[cfg(verus_keep_ghost)]
       proof! {
         assert forall|id: TimerId| #[trigger] old(self).is_undelivered_spec(id)
           implies self.is_undelivered_spec(id) by {};
+        assert forall|id: TimerId| #[trigger] self.is_undelivered_spec(id)
+          implies old(self).is_undelivered_spec(id) || old(self).is_active_spec(id) by {
+          assert(pre_clock@.is_undelivered_spec(id));
+        };
+        assert forall|id: TimerId| #[trigger] self.is_active_spec(id)
+          implies old(self).is_active_spec(id) by {
+          assert(pre_clock@.is_active_spec(id));
+        };
         assert forall|id: TimerId| #[trigger] old(self).is_active_spec(id)
           && !self.is_active_spec(id)
           implies self.is_undelivered_spec(id) by {};

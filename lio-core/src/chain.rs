@@ -352,9 +352,14 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
           let Some((mut ocqe, s)) = op_cqe.take() else {
             return false;
           };
-          if matches!(ocqe.result, Err(e) if e.kind() == ErrorKind::Cancelled)
-            && !matches!(tcqe.result, Err(e) if e.kind() == ErrorKind::Cancelled)
-          {
+          if matches!(
+            crate::model::timed_state::resolve_cancelled_primary(
+              matches!(ocqe.result, Err(e) if e.kind() == ErrorKind::Cancelled),
+              false,
+              !matches!(tcqe.result, Err(e) if e.kind() == ErrorKind::Cancelled),
+            ),
+            crate::model::timed_state::TimedResolution::TimedOut
+          ) {
             ocqe.result = Err(Error::timed_out());
           }
           let fctx = cx.finish_ctx();

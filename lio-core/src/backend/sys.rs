@@ -84,8 +84,18 @@ macro_rules! portable_flags {
   };
 }
 
-pub const FILE_OFFSET_MAX: u64 = i64::MAX as u64;
+pub const FILE_OFFSET_MAX: u64 = super::sys_valid::FILE_OFFSET_MAX;
 
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(ret =>
+    ensures
+      ret == match offset {
+        None => true,
+        Some(off) => off <= FILE_OFFSET_MAX,
+      },
+  )
+)]
 #[inline]
 pub const fn is_valid_file_offset(offset: Option<u64>) -> bool {
   super::sys_valid::is_valid_file_offset_raw(offset)
@@ -128,19 +138,69 @@ impl Cqe {
   pub closed spec fn has_more_spec(self) -> bool {
     (self.flags.bits_spec() & CqeFlags::MORE.bits_spec()) == CqeFlags::MORE.bits_spec()
   }
+
+  pub closed spec fn has_buf_id_spec(self) -> bool {
+    (self.flags.bits_spec() & CqeFlags::HAS_BUF_ID.bits_spec()) == CqeFlags::HAS_BUF_ID.bits_spec()
+  }
+
+  pub closed spec fn flags_raw_spec(self) -> u32 {
+    self.flags.bits_spec()
+  }
+}
+
+proof fn lemma_zero_cqe_flags()
+  ensures
+    (0u32 & CqeFlags::MORE.bits_spec()) != CqeFlags::MORE.bits_spec(),
+    (0u32 & CqeFlags::HAS_BUF_ID.bits_spec()) != CqeFlags::HAS_BUF_ID.bits_spec(),
+{
+  let m = CqeFlags::MORE.bits_spec();
+  let b = CqeFlags::HAS_BUF_ID.bits_spec();
+  assert(m == 1u32) by (bit_vector)
+    requires m == (1u32 << 0u32);
+  assert(b == 2u32) by (bit_vector)
+    requires b == (1u32 << 1u32);
+  assert((0u32 & 1u32) != 1u32 && (0u32 & 2u32) != 2u32) by (bit_vector);
 }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Cqe {
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret.id == id,
+        ret.result == Ok(value),
+        ret.flags_raw_spec() == 0,
+        !ret.has_more_spec(),
+        !ret.has_buf_id_spec(),
+        ret.aux == 0,
+    )
+  )]
   #[inline]
   pub const fn ok(id: OpId, value: usize) -> Self {
-    Self { id, result: Ok(value), flags: CqeFlags::empty(), aux: 0 }
+    #[cfg(verus_keep_ghost)]
+    proof! { lemma_zero_cqe_flags(); }
+    Self { id, result: Ok(value), flags: CqeFlags(0), aux: 0 }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret.id == id,
+        ret.result == Err(err),
+        ret.flags_raw_spec() == 0,
+        !ret.has_more_spec(),
+        !ret.has_buf_id_spec(),
+        ret.aux == 0,
+    )
+  )]
   #[inline]
   pub const fn err(id: OpId, err: Error) -> Self {
-    Self { id, result: Err(err), flags: CqeFlags::empty(), aux: 0 }
+    #[cfg(verus_keep_ghost)]
+    proof! { lemma_zero_cqe_flags(); }
+    Self { id, result: Err(err), flags: CqeFlags(0), aux: 0 }
   }
 
   #[cfg_attr(
@@ -155,9 +215,17 @@ impl Cqe {
     (self.flags.0 & CqeFlags::MORE.0) == CqeFlags::MORE.0
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        self.has_buf_id_spec() <==> ret.is_some(),
+        ret matches Some(bid) ==> bid == self.aux as u16,
+    )
+  )]
   #[inline]
   pub const fn buf_id(self) -> Option<u16> {
-    if self.flags.contains(CqeFlags::HAS_BUF_ID) {
+    if (self.flags.0 & CqeFlags::HAS_BUF_ID.0) == CqeFlags::HAS_BUF_ID.0 {
       Some(self.aux as u16)
     } else {
       None

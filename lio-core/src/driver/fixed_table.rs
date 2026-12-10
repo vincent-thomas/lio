@@ -29,6 +29,7 @@ impl FixedTable {
             && t.free_spec().len() == count as nat
             && forall|x: u32| t.free_set().contains(x)
               <==> (base <= x && (x - base) < count)
+            && t.pending_closes_spec().len() == 0
             && t.pending_close_set() =~= Set::empty(),
           Err(_) => true,
         },
@@ -184,6 +185,11 @@ impl FixedTable {
   )]
   #[inline]
   pub(crate) fn release_unused(&mut self, slot: FixedSlot) {
+    assert!(
+      self.owns(slot),
+      "fixed table: released slot {} outside owned range",
+      slot.as_raw()
+    );
     self.free.push(slot.as_raw());
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -220,7 +226,6 @@ impl FixedTable {
     verus_spec(
       requires
         old(self).wf(),
-        old(self).owns_raw_spec(slot.raw_spec()),
         !old(self).free_set().contains(slot.raw_spec()),
         !old(self).pending_close_set().contains(slot.raw_spec()),
       ensures
@@ -295,7 +300,6 @@ impl FixedTable {
               == old(self).pending_close_set(),
         old(self).pending_closes_spec().len() > 0 ==> match ret {
           Some(slot) => slot == old(self).pending_closes_spec().last()
-            && old(self).owns_raw_spec(slot.raw_spec())
             && old(self).pending_close_set().contains(slot.raw_spec())
             && final(self).pending_closes_spec()
               == old(self).pending_closes_spec().drop_last()
@@ -339,6 +343,70 @@ impl FixedTable {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+spec fn range_set(base: int, count: nat) -> Set<int>
+  decreases count,
+{
+  if count == 0 {
+    Set::empty()
+  } else {
+    range_set(base, (count - 1) as nat).insert(base + (count - 1) as int)
+  }
+}
+
+proof fn lemma_range_set(base: int, count: nat)
+  ensures
+    range_set(base, count).len() == count,
+    forall|x: int| range_set(base, count).contains(x) <==> (base <= x && x < base + count as int),
+  decreases count,
+{
+  if count > 0 {
+    lemma_range_set(base, (count - 1) as nat);
+  }
+}
+
+proof fn lemma_distinct_seq_to_int_set_len(s: Seq<u32>)
+  requires
+    s.no_duplicates(),
+  ensures
+    s.map_values(|x: u32| x as int).to_set().len() == s.len(),
+  decreases s.len(),
+{
+  let ints = s.map_values(|x: u32| x as int);
+  if s.len() > 0 {
+    let pref = s.drop_last();
+    lemma_distinct_seq_to_int_set_len(pref);
+    let pref_ints = pref.map_values(|x: u32| x as int);
+    let last = s.last() as int;
+    assert(ints.to_set() =~= pref_ints.to_set().insert(last)) by {
+      assert forall|v: int| #![auto] ints.to_set().contains(v) <==> pref_ints.to_set().insert(last).contains(v) by {
+        if ints.to_set().contains(v) {
+          let i = choose|i: int| 0 <= i < ints.len() && ints[i] == v;
+          if i < pref.len() {
+            assert(pref_ints[i] == v);
+          } else {
+            assert(v == last);
+          }
+        }
+        if pref_ints.to_set().contains(v) {
+          let i = choose|i: int| 0 <= i < pref_ints.len() && pref_ints[i] == v;
+          assert(ints[i] == v);
+        }
+        if v == last {
+          assert(ints[ints.len() - 1] == last);
+        }
+      };
+    };
+    assert(!pref_ints.to_set().contains(last)) by {
+      if pref_ints.to_set().contains(last) {
+        let i = choose|i: int| 0 <= i < pref_ints.len() && pref_ints[i] == last;
+        assert(s[i] == s[s.len() - 1]);
+      }
+    };
+  } else {
+    assert(ints.to_set() =~= Set::empty());
+  }
+}
+
 impl FixedTable {
   pub closed spec fn base_spec(&self) -> u32 {
     self.base
@@ -375,8 +443,6 @@ impl FixedTable {
       && (forall|i: int, j: int| #![auto]
         0 <= i < self.free@.len() && 0 <= j < self.free@.len() && i != j
           ==> self.free@[i] != self.free@[j])
-      && (forall|i: int| #![auto] 0 <= i < self.pending_closes@.len()
-        ==> self.owns_raw_spec(self.pending_closes@[i].raw_spec()))
       && (forall|i: int, j: int| #![auto]
         0 <= i < self.pending_closes@.len()
           && 0 <= j < self.pending_closes@.len()
@@ -386,6 +452,41 @@ impl FixedTable {
       && (forall|i: int, j: int| #![auto]
         0 <= i < self.free@.len() && 0 <= j < self.pending_closes@.len()
           ==> self.free@[i] != self.pending_closes@[j].raw_spec())
+  }
+
+  pub proof fn lemma_wf_properties(&self)
+    requires
+      self.wf(),
+    ensures
+      self.base_spec() as int + self.count_spec() as int <= u32::MAX as int,
+      self.free_spec().no_duplicates(),
+      self.free_set().disjoint(self.pending_close_set()),
+      self.free_spec().len() <= self.count_spec() as nat,
+      forall|x: u32| #[trigger] self.free_set().contains(x) ==> self.owns_raw_spec(x),
+  {
+    assert(self.free_set().disjoint(self.pending_close_set())) by {
+      assert forall|x: u32|
+        #[trigger] self.free_set().contains(x) && self.pending_close_set().contains(x)
+        implies false
+      by {
+        let i = choose|i: int| 0 <= i < self.free@.len() && self.free@[i] == x;
+        let mapped = self.pending_closes@.map_values(|s: FixedSlot| s.raw_spec());
+        let j = choose|j: int| 0 <= j < mapped.len() && mapped[j] == x;
+        assert(self.pending_closes@[j].raw_spec() == x);
+        assert(self.free@[i] != self.pending_closes@[j].raw_spec());
+      };
+    };
+    lemma_distinct_seq_to_int_set_len(self.free@);
+    let free_int_set = self.free@.map_values(|x: u32| x as int).to_set();
+    let rs = range_set(self.base as int, self.count as nat);
+    lemma_range_set(self.base as int, self.count as nat);
+    assert(free_int_set.subset_of(rs)) by {
+      assert forall|v: int| free_int_set.contains(v) implies rs.contains(v) by {
+        let i = choose|i: int| 0 <= i < self.free@.len() && self.free@[i] as int == v;
+        assert(self.owns_raw_spec(self.free@[i]));
+      };
+    };
+    vstd::set_lib::lemma_len_subset(free_int_set, rs);
   }
 }
 }

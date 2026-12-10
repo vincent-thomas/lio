@@ -491,7 +491,9 @@ pub const fn slot_for_level(tick: u64, level: usize) -> usize {
       deadline_ticks == current_tick ==> res.0 == 0,
       res.0 < LEVELS - 1
         ==> pos_for_level_spec(deadline_ticks, res.0 as int) as int
-          <= pos_for_level_spec(current_tick, res.0 as int) as int + LEVEL_SIZE as int,
+          <= pos_for_level_spec(current_tick, res.0 as int) as int
+            + (if res.0 == 0 { (LEVEL_SIZE - 1) as int } else { LEVEL_SIZE as int }),
+      res.0 == 0 ==> deadline_ticks - current_tick < LEVEL0_RANGE,
   )
 )]
 pub const fn place_slot(
@@ -518,6 +520,9 @@ pub const fn place_slot(
       lemma_place_slot_gt(current_tick, deadline_ticks, level as int);
     }
     if level < LEVELS - 1 {
+      if level == 0 {
+        assert((deadline_ticks >> 0u32) == deadline_ticks && (current_tick >> 0u32) == current_tick) by (bit_vector);
+      }
       lemma_place_slot_le_turn(current_tick, deadline_ticks, level as int);
     }
   }

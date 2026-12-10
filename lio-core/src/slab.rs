@@ -274,6 +274,197 @@ proof fn lemma_count_retired_update(headers: Seq<SlotHeader>, n: int, idx: int, 
   }
 }
 
+spec fn count_occupied_status(headers: Seq<SlotHeader>, n: int) -> nat
+  decreases n,
+{
+  if n <= 0 {
+    0
+  } else {
+    count_occupied_status(headers, n - 1)
+      + if headers[n - 1].status == Status::Occupied { 1nat } else { 0nat }
+  }
+}
+
+spec fn count_free_status(headers: Seq<SlotHeader>, n: int) -> nat
+  decreases n,
+{
+  if n <= 0 {
+    0
+  } else {
+    count_free_status(headers, n - 1)
+      + if headers[n - 1].status == Status::Free { 1nat } else { 0nat }
+  }
+}
+
+spec fn count_spent_status(headers: Seq<SlotHeader>, n: int) -> nat
+  decreases n,
+{
+  if n <= 0 {
+    0
+  } else {
+    count_spent_status(headers, n - 1)
+      + if headers[n - 1].status == Status::Spent { 1nat } else { 0nat }
+  }
+}
+
+proof fn lemma_status_counts_partition(headers: Seq<SlotHeader>, n: int)
+  requires
+    0 <= n <= headers.len(),
+  ensures
+    count_occupied_status(headers, n)
+      + count_retired(headers, n)
+      + count_free_status(headers, n)
+      + count_spent_status(headers, n) == n as nat,
+  decreases n,
+{
+  if n > 0 {
+    lemma_status_counts_partition(headers, n - 1);
+  }
+}
+
+spec fn status_index_set(headers: Seq<SlotHeader>, n: int, target: Status) -> Set<int>
+  decreases n,
+{
+  if n <= 0 {
+    Set::empty()
+  } else {
+    let prev = status_index_set(headers, n - 1, target);
+    if headers[n - 1].status == target {
+      prev.insert(n - 1)
+    } else {
+      prev
+    }
+  }
+}
+
+proof fn lemma_status_index_set_spec(headers: Seq<SlotHeader>, n: int, target: Status)
+  requires
+    0 <= n <= headers.len(),
+  ensures
+    forall|i: int| #![auto] status_index_set(headers, n, target).contains(i)
+      <==> (0 <= i < n && headers[i].status == target),
+    target == Status::Occupied ==> status_index_set(headers, n, target).len() == count_occupied_status(headers, n),
+    target == Status::Free ==> status_index_set(headers, n, target).len() == count_free_status(headers, n),
+  decreases n,
+{
+  if n > 0 {
+    lemma_status_index_set_spec(headers, n - 1, target);
+    let prev = status_index_set(headers, n - 1, target);
+    assert(!prev.contains(n - 1));
+    assert forall|i: int| #![auto]
+      status_index_set(headers, n, target).contains(i)
+        <==> (0 <= i < n && headers[i].status == target)
+    by {
+      if i < n - 1 {
+        assert(prev.contains(i) <==> (0 <= i < n - 1 && headers[i].status == target));
+      }
+    };
+  }
+}
+
+spec fn int_range_set(lo: int, hi: int) -> Set<int>
+  decreases if hi > lo { hi - lo } else { 0 },
+{
+  if hi <= lo {
+    Set::empty()
+  } else {
+    int_range_set(lo, hi - 1).insert(hi - 1)
+  }
+}
+
+proof fn lemma_int_range_set(lo: int, hi: int)
+  requires
+    lo <= hi,
+  ensures
+    int_range_set(lo, hi).len() == (hi - lo) as nat,
+    forall|i: int| int_range_set(lo, hi).contains(i) <==> (lo <= i < hi),
+  decreases hi - lo,
+{
+  if hi > lo {
+    lemma_int_range_set(lo, hi - 1);
+  }
+}
+
+proof fn lemma_seq_u32_no_dup_int_set_len(s: Seq<u32>)
+  requires
+    s.no_duplicates(),
+  ensures
+    s.map_values(|x: u32| x as int).to_set().len() == s.len(),
+  decreases s.len(),
+{
+  let ints = s.map_values(|x: u32| x as int);
+  if s.len() > 0 {
+    let pref = s.drop_last();
+    lemma_seq_u32_no_dup_int_set_len(pref);
+    let pref_ints = pref.map_values(|x: u32| x as int);
+    let last = s.last() as int;
+    assert(ints.to_set() =~= pref_ints.to_set().insert(last)) by {
+      assert forall|v: int| #![auto] ints.to_set().contains(v) <==> pref_ints.to_set().insert(last).contains(v) by {
+        if ints.to_set().contains(v) {
+          let i = choose|i: int| 0 <= i < ints.len() && ints[i] == v;
+          if i < pref.len() {
+            assert(pref_ints[i] == v);
+          }
+        }
+        if pref_ints.to_set().contains(v) {
+          let i = choose|i: int| 0 <= i < pref_ints.len() && pref_ints[i] == v;
+          assert(ints[i] == v);
+        }
+        if v == last {
+          assert(ints[ints.len() - 1] == last);
+        }
+      };
+    };
+    assert(!pref_ints.to_set().contains(last)) by {
+      if pref_ints.to_set().contains(last) {
+        let i = choose|i: int| 0 <= i < pref_ints.len() && pref_ints[i] == last;
+        assert(s[i] == s[s.len() - 1]);
+      }
+    };
+  } else {
+    assert(ints.to_set() =~= Set::empty());
+  }
+}
+
+proof fn lemma_bijection_card<A, B>(s: Set<A>, t: Set<B>, f: spec_fn(A) -> B, g: spec_fn(B) -> A)
+  requires
+    forall|a: A| #[trigger] s.contains(a) ==> t.contains(f(a)) && g(f(a)) == a,
+    forall|b: B| #[trigger] t.contains(b) ==> s.contains(g(b)) && f(g(b)) == b,
+  ensures
+    s.len() == t.len(),
+  decreases s.len(),
+{
+  if s.len() == 0 {
+    assert(t =~= Set::empty()) by {
+      assert forall|b: B| !t.contains(b) by {
+        if t.contains(b) {
+          assert(s.contains(g(b)));
+        }
+      };
+    };
+  } else {
+    let a0 = s.choose();
+    let b0 = f(a0);
+    let s1 = s.remove(a0);
+    let t1 = t.remove(b0);
+    assert forall|a: A| #[trigger] s1.contains(a) implies t1.contains(f(a)) && g(f(a)) == a by {
+      assert(s.contains(a));
+      if f(a) == b0 {
+        assert(a == g(f(a)));
+        assert(a == g(b0));
+      }
+    };
+    assert forall|b: B| #[trigger] t1.contains(b) implies s1.contains(g(b)) && f(g(b)) == b by {
+      assert(t.contains(b));
+      if g(b) == a0 {
+        assert(b == f(g(b)));
+        assert(b == f(a0));
+      }
+    };
+    lemma_bijection_card(s1, t1, f, g);
+  }
+}
+
 proof fn lemma_count_retired_le(headers: Seq<SlotHeader>, n: int)
   requires
     0 <= n <= headers.len(),
@@ -361,6 +552,11 @@ impl<T> SlotPool<T> {
       && self.capacity as usize == self.states@.len()
       && self.next_slot <= self.capacity
       && self.retired as nat == count_retired(self.headers@, self.headers@.len() as int)
+      && (forall|i: int| #![auto] 0 <= i < self.headers@.len() ==> (
+        (self.headers@[i].status == Status::Retired ==> self.headers@[i].generation >= 1)
+          && ((self.headers@[i].status == Status::Exhausted || self.headers@[i].status == Status::Spent)
+            ==> self.headers@[i].generation == u32::MAX)
+      ))
       && (self.free_head == u32::MAX
         || (self.free_head as usize) < self.headers@.len())
       && (forall|i: int| #![auto] 0 <= i < self.headers@.len() ==> (
@@ -408,6 +604,74 @@ impl<T> SlotPool<T> {
 
   pub closed spec fn wf(&self) -> bool {
     self.wf_except_free(-1)
+  }
+
+  pub closed spec fn capacity_spec(&self) -> usize {
+    self.capacity as usize
+  }
+
+  pub closed spec fn spent_count_spec(&self) -> nat {
+    count_spent_status(self.headers@, self.headers@.len() as int)
+  }
+
+  pub proof fn lemma_wf_bounds(&self)
+    requires
+      self.wf(),
+    ensures
+      self.capacity_spec() as nat <= self.slot_count_spec(),
+      self.retired_spec() as nat <= self.slot_count_spec(),
+      self@.dom().len()
+        + self.retired_spec() as nat
+        + self.free_count_spec()
+        + self.spent_count_spec() == self.slot_count_spec(),
+      forall|i: int| #![auto] 0 <= i < self.slot_count_spec() ==> (
+        (self.header_status_spec(i) == Status::Retired ==> self.header_generation_spec(i) >= 1)
+          && ((self.header_status_spec(i) == Status::Exhausted || self.header_status_spec(i) == Status::Spent)
+            ==> self.header_generation_spec(i) == u32::MAX)
+      ),
+      forall|k1: SlabKey, k2: SlabKey|
+        #[trigger] self@.dom().contains(k1) && #[trigger] self@.dom().contains(k2)
+          && k1.slot_spec() == k2.slot_spec()
+        ==> k1 == k2,
+  {
+    let n = self.headers@.len() as int;
+    lemma_count_retired_le(self.headers@, n);
+    lemma_status_counts_partition(self.headers@, n);
+    lemma_status_index_set_spec(self.headers@, n, Status::Occupied);
+    lemma_status_index_set_spec(self.headers@, n, Status::Free);
+
+    let occ_set = status_index_set(self.headers@, n, Status::Occupied);
+    let f_occ = |k: SlabKey| k.slot_spec() as int;
+    let g_occ = |i: int| SlabKey { slot: i as u32, generation: self.headers@[i].generation };
+    lemma_bijection_card(self.model@.dom(), occ_set, f_occ, g_occ);
+
+    let free_set = status_index_set(self.headers@, n, Status::Free);
+    let fl_set = self.free_list@.map_values(|x: u32| x as int).to_set();
+    let tail_set = int_range_set(self.next_slot as int, self.capacity as int);
+    lemma_seq_u32_no_dup_int_set_len(self.free_list@);
+    lemma_int_range_set(self.next_slot as int, self.capacity as int);
+    assert(fl_set.disjoint(tail_set)) by {
+      assert forall|i: int| fl_set.contains(i) && tail_set.contains(i) implies false by {
+        let k = choose|k: int| 0 <= k < self.free_list@.len() && self.free_list@[k] as int == i;
+        assert(!(self.next_slot <= self.free_list@[k] && self.free_list@[k] < self.capacity));
+      };
+    };
+    assert(free_set =~= fl_set.union(tail_set)) by {
+      assert forall|i: int| #![auto] free_set.contains(i) <==> fl_set.union(tail_set).contains(i) by {
+        if free_set.contains(i) {
+          if !(self.next_slot as int <= i && i < self.capacity as int) {
+            assert(self.free_list@.contains(i as u32));
+            let k = choose|k: int| 0 <= k < self.free_list@.len() && self.free_list@[k] == i as u32;
+            assert(self.free_list@.map_values(|x: u32| x as int)[k] == i);
+          }
+        }
+        if fl_set.contains(i) {
+          let k = choose|k: int| 0 <= k < self.free_list@.len() && self.free_list@[k] as int == i;
+          assert(self.headers@[self.free_list@[k] as int].status == Status::Free);
+        }
+      };
+    };
+    vstd::set_lib::lemma_set_disjoint_lens(fl_set, tail_set);
   }
 }
 
@@ -516,6 +780,7 @@ impl<T> SlotPool<T> {
       requires
         self.wf(),
       ensures
+        ret == self.capacity_spec(),
         ret as nat <= self.slot_count_spec(),
     )
   )]
@@ -686,13 +951,17 @@ impl<T> SlotPool<T> {
           ==> final(self).headers@[j] == old(self).headers@[j],
         match ret {
           Some(idx) => final(self).wf_except_free(idx as int)
+            && final(self).slot_count_spec() == old(self).slot_count_spec() + 1
+            && final(self).free_count_spec() == old(self).free_count_spec()
             && (idx as usize) == old(self).headers@.len()
             && (idx as usize) < final(self).headers@.len()
             && idx < u32::MAX
             && idx >= final(self).capacity
             && final(self).headers@[idx as int].status == Status::Free
             && !final(self).free_list@.contains(idx),
-          None => final(self).wf(),
+          None => final(self).wf()
+            && final(self).slot_count_spec() == old(self).slot_count_spec()
+            && final(self).free_count_spec() == old(self).free_count_spec(),
         },
     )
   )]
@@ -805,8 +1074,11 @@ impl<T> SlotPool<T> {
         forall|j: int| #![auto] 0 <= j < old(self).headers@.len()
           ==> final(self).headers@[j] == old(self).headers@[j],
         match ret {
-          Some(idx) => final(self).peek_free_spec() == Some(idx),
-          None => true,
+          Some(idx) => final(self).peek_free_spec() == Some(idx)
+            && final(self).slot_count_spec() == old(self).slot_count_spec() + 1
+            && final(self).free_count_spec() == old(self).free_count_spec() + 1,
+          None => final(self).slot_count_spec() == old(self).slot_count_spec()
+            && final(self).free_count_spec() == old(self).free_count_spec(),
         },
     )
   )]
@@ -819,19 +1091,22 @@ impl<T> SlotPool<T> {
     Some(idx)
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        self.wf(),
+        (slot_idx as nat) < self.slot_count_spec(),
+        self.header_status_spec(slot_idx as int) == Status::Free,
+    )
+  )]
   #[inline]
   pub(crate) fn assert_free(&self, slot_idx: u32) {
-    #[cfg(not(verus_keep_ghost))]
-    {
-      let hdr = self.headers.at(slot_idx as usize);
-      assert_eq!(
-        hdr.status,
-        Status::Free,
-        "slot pool: allocated slot {slot_idx}, which is not free"
-      );
-    }
-    #[cfg(verus_keep_ghost)]
-    let _ = slot_idx;
+    let hdr = self.headers.at(slot_idx as usize);
+    assert!(
+      matches!(hdr.status, Status::Free),
+      "slot pool: allocated slot {slot_idx}, which is not free"
+    );
   }
 
   #[cfg_attr(
@@ -843,8 +1118,17 @@ impl<T> SlotPool<T> {
       ensures
         final(self).wf(),
         ret.slot_spec() == slot_idx,
+        ret.generation_spec() == old(self).header_generation_spec(slot_idx as int),
         !old(self)@.dom().contains(ret),
         final(self)@ =~= old(self)@.insert(ret, old(self).slot_value_spec(slot_idx as int)),
+        final(self).slot_count_spec() == old(self).slot_count_spec(),
+        final(self).header_status_spec(slot_idx as int) == Status::Occupied,
+        final(self).header_generation_spec(slot_idx as int)
+          == old(self).header_generation_spec(slot_idx as int),
+        forall|j: int| #![auto] 0 <= j < old(self).slot_count_spec() && j != slot_idx as int ==> (
+          final(self).header_status_spec(j) == old(self).header_status_spec(j)
+            && final(self).header_generation_spec(j) == old(self).header_generation_spec(j)
+        ),
         final(self).free_count_spec() == old(self).free_count_spec() - 1,
         final(self).retired_spec() == old(self).retired_spec(),
     )
@@ -856,16 +1140,15 @@ impl<T> SlotPool<T> {
     let idx = slot_idx as usize;
     let mut hdr = *self.headers.at(idx);
     #[cfg(not(verus_keep_ghost))]
-    assert_eq!(
-      hdr.status,
-      Status::Free,
+    assert!(
+      matches!(hdr.status, Status::Free),
       "slot pool: allocated slot {slot_idx}, which is not free"
     );
     let next_free = hdr.next_free;
     let generation = hdr.generation;
     let next = transition_allocate(SlotMeta {
       generation: hdr.generation,
-      status: Status::Free,
+      status: hdr.status,
     });
     hdr.generation = next.generation;
     hdr.status = next.status;
@@ -977,12 +1260,13 @@ impl<T> SlotPool<T> {
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
   #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
+    verus_spec(ret =>
       requires
         old(self).wf(),
         (index as int) < old(self).headers@.len(),
         old(self).headers@[index as int].status != Status::Occupied,
       ensures
+        ret == old(self).slot_value_spec(index as int),
         final(self).wf(),
         final(self).headers@ == old(self).headers@,
         final(self).free_head == old(self).free_head,
@@ -991,6 +1275,9 @@ impl<T> SlotPool<T> {
         final(self).capacity == old(self).capacity,
         final(self).retired == old(self).retired,
         final(self)@ =~= old(self)@,
+        final(self).slot_value_spec(index as int) == replacement,
+        forall|j: int| #![auto] 0 <= j < old(self).headers@.len() && j != index as int
+          ==> final(self).slot_value_spec(j) == old(self).slot_value_spec(j),
     )
   )]
   #[inline]
@@ -1015,12 +1302,21 @@ impl<T> SlotPool<T> {
         final(self).wf(),
         final(self)@ =~= old(self)@,
         final(self).retired_spec() == old(self).retired_spec() - 1,
+        final(self).header_generation_spec(slot_idx as int)
+          == old(self).header_generation_spec(slot_idx as int),
+        forall|j: int| #![auto] 0 <= j < old(self).slot_count_spec() && j != slot_idx as int ==> (
+          final(self).header_status_spec(j) == old(self).header_status_spec(j)
+            && final(self).header_generation_spec(j) == old(self).header_generation_spec(j)
+        ),
         old(self).header_status_spec(slot_idx as int) == Status::Retired
           ==> final(self).header_status_spec(slot_idx as int) == Status::Free
+            && final(self).slot_count_spec() == old(self).slot_count_spec()
             && final(self).free_count_spec() == old(self).free_count_spec() + 1
             && final(self).peek_free_spec() == Some(slot_idx),
         old(self).header_status_spec(slot_idx as int) == Status::Exhausted
-          ==> final(self).header_status_spec(slot_idx as int) == Status::Spent,
+          ==> final(self).header_status_spec(slot_idx as int) == Status::Spent
+            && final(self).slot_count_spec() >= old(self).slot_count_spec()
+            && final(self).free_count_spec() >= old(self).free_count_spec(),
     )
   )]
   #[inline]
@@ -1094,17 +1390,37 @@ impl<T> SlotPool<T> {
         final(self).wf(),
         !final(self)@.dom().contains(key),
         final(self)@ =~= old(self)@.remove(key),
+        forall|j: int| #![auto] 0 <= j < old(self).slot_count_spec() && j != key.slot_spec() as int ==> (
+          final(self).header_status_spec(j) == old(self).header_status_spec(j)
+            && final(self).header_generation_spec(j) == old(self).header_generation_spec(j)
+        ),
         final(self).header_generation_spec(key.slot_spec() as int) > key.generation_spec()
           || final(self).header_status_spec(key.slot_spec() as int) == Status::Exhausted
           || final(self).header_status_spec(key.slot_spec() as int) == Status::Spent,
         retire ==> final(self).retired_spec() == old(self).retired_spec() + 1
-          && (final(self).header_status_spec(key.slot_spec() as int) == Status::Retired
-            || final(self).header_status_spec(key.slot_spec() as int) == Status::Exhausted),
+          && final(self).free_count_spec() == old(self).free_count_spec()
+          && final(self).slot_count_spec() == old(self).slot_count_spec()
+          && (key.generation_spec() < u32::MAX ==> (
+            final(self).header_status_spec(key.slot_spec() as int) == Status::Retired
+              && final(self).header_generation_spec(key.slot_spec() as int) == key.generation_spec() + 1
+          ))
+          && (key.generation_spec() == u32::MAX ==> (
+            final(self).header_status_spec(key.slot_spec() as int) == Status::Exhausted
+              && final(self).header_generation_spec(key.slot_spec() as int) == u32::MAX
+          )),
         !retire ==> final(self).retired_spec() == old(self).retired_spec()
           && (key.generation_spec() < u32::MAX ==> (
             final(self).header_status_spec(key.slot_spec() as int) == Status::Free
+              && final(self).header_generation_spec(key.slot_spec() as int) == key.generation_spec() + 1
+              && final(self).slot_count_spec() == old(self).slot_count_spec()
               && final(self).free_count_spec() == old(self).free_count_spec() + 1
               && final(self).peek_free_spec() == Some(key.slot_spec())
+          ))
+          && (key.generation_spec() == u32::MAX ==> (
+            final(self).header_status_spec(key.slot_spec() as int) == Status::Spent
+              && final(self).header_generation_spec(key.slot_spec() as int) == u32::MAX
+              && final(self).slot_count_spec() >= old(self).slot_count_spec()
+              && final(self).free_count_spec() >= old(self).free_count_spec()
           )),
     )
   )]

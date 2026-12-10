@@ -129,6 +129,18 @@ impl DeferredReturns {
           ==> slots[i].raw_spec() != slots[j].raw_spec())
   }
 
+  pub closed spec fn closes_queue_valid_for(
+    slots: Seq<FixedSlot>,
+    fixed: &FixedTable,
+  ) -> bool {
+    (forall|i: int| #![auto] 0 <= i < slots.len()
+      ==> !fixed.free_set().contains(slots[i].raw_spec())
+        && !fixed.pending_close_set().contains(slots[i].raw_spec()))
+      && (forall|i: int, j: int| #![auto]
+        0 <= i < slots.len() && 0 <= j < slots.len() && i != j
+          ==> slots[i].raw_spec() != slots[j].raw_spec())
+  }
+
   pub closed spec fn queues_disjoint(&self) -> bool {
     forall|i: int, j: int| #![auto]
       0 <= i < self.fixed_unused@.len() && 0 <= j < self.fixed_closes@.len()
@@ -162,10 +174,13 @@ impl DeferredReturns {
       requires
         old(fixed).wf(),
         Self::queue_valid_for(old(self).fixed_unused@, old(fixed)),
-        Self::queue_valid_for(old(self).fixed_closes@, old(fixed)),
+        Self::closes_queue_valid_for(old(self).fixed_closes@, old(fixed)),
         old(self).queues_disjoint(),
       ensures
         final(fixed).wf(),
+        final(fixed).base_spec() == old(fixed).base_spec(),
+        final(fixed).count_spec() == old(fixed).count_spec(),
+        final(self).buf_returns@ == old(self).buf_returns@,
         final(self).fixed_unused@.len() == 0,
         final(self).fixed_closes@.len() == 0,
         final(fixed).free_spec().len()
@@ -195,7 +210,7 @@ impl DeferredReturns {
           fixed.pending_closes_spec() == old(fixed).pending_closes_spec(),
           fixed.pending_close_set() == old(fixed).pending_close_set(),
           Self::queue_valid_for(self.fixed_unused@, fixed),
-          Self::queue_valid_for(self.fixed_closes@, fixed),
+          Self::closes_queue_valid_for(self.fixed_closes@, fixed),
           self.queues_disjoint(),
         decreases self.fixed_unused@.len(),
       )
@@ -245,7 +260,7 @@ impl DeferredReturns {
             == old(fixed).pending_closes_spec().len() + old(self).fixed_closes@.len(),
           fixed.pending_close_set().union(Self::slots_set(self.fixed_closes@))
             =~= old(fixed).pending_close_set().union(Self::slots_set(old(self).fixed_closes@)),
-          Self::queue_valid_for(self.fixed_closes@, fixed),
+          Self::closes_queue_valid_for(self.fixed_closes@, fixed),
         decreases self.fixed_closes@.len(),
       )
     )]
@@ -535,8 +550,21 @@ mod runtime {
         .backend
         .submit(&batch, &mut Completions::new(&mut self.completions));
       if let Err(err) = res {
+        let _ = self.process_completions();
         for sub in &batch {
-          if self.ops.slots.active_key(sub.id.0).is_some() {
+          let still_in_backend = self
+            .ops
+            .slots
+            .active_key(sub.id.0)
+            .and_then(|key| self.ops.slots.get(key))
+            .is_some_and(|slot| {
+              matches!(
+                &slot.kind,
+                OpKind::Single { in_backend: true, .. }
+                  | OpKind::Multi { in_backend: true, .. }
+              )
+            });
+          if still_in_backend {
             self.handle_cqe(Cqe::err(sub.id, err));
           }
         }
@@ -814,10 +842,17 @@ mod runtime {
               release_now = true;
             }
           }
-          OpKind::Timer { abandoned, .. } => {
-            *abandoned = true;
-            remove_timer = Some(u64::from(key.slot()));
-            release_now = true;
+          OpKind::Timer { fired, cancelled, abandoned } => {
+            let dec = op_flags::decide_timer_abandon(op_flags::TimerOpFlags {
+              fired: *fired,
+              cancelled: *cancelled,
+              abandoned: *abandoned,
+            });
+            *abandoned = dec.next.abandoned;
+            if dec.remove_timer {
+              remove_timer = Some(u64::from(key.slot()));
+            }
+            release_now = dec.release_now;
           }
           OpKind::Empty | OpKind::Multi { .. } => {}
         }
@@ -890,14 +925,12 @@ mod runtime {
           &self.alloc,
         );
       }
-      if *in_backend {
-        if !*cancelled {
-          *cancelled = true;
-          return (Some(OpId(key.slot())), false);
-        }
-        (None, false)
+      let decision = op_flags::decide_abandon(*in_backend, *cancelled);
+      *cancelled = decision.new_cancelled;
+      if decision.send_cancel {
+        (Some(OpId(key.slot())), decision.release_now)
       } else {
-        (None, true)
+        (None, decision.release_now)
       }
     }
 
@@ -924,16 +957,28 @@ mod runtime {
               }
             }
           }
-          OpKind::Multi { in_backend, cancelled, .. } => {
-            if !*cancelled && *in_backend {
-              *cancelled = true;
+          OpKind::Multi { in_backend, cancelled, abandoned, .. } => {
+            let dec = op_flags::decide_multi_cancel(op_flags::MultiOpFlags {
+              in_backend: *in_backend,
+              cancelled: *cancelled,
+              abandoned: *abandoned,
+            });
+            *cancelled = dec.next.cancelled;
+            if dec.send_cancel {
               cancel_id = Some(OpId(key.slot()));
             }
           }
-          OpKind::Timer { fired, cancelled, .. } => {
-            if !*fired && !*cancelled {
-              *cancelled = true;
+          OpKind::Timer { fired, cancelled, abandoned } => {
+            let dec = op_flags::decide_timer_cancel(op_flags::TimerOpFlags {
+              fired: *fired,
+              cancelled: *cancelled,
+              abandoned: *abandoned,
+            });
+            *cancelled = dec.next.cancelled;
+            if dec.remove_timer {
               self.time.remove(u64::from(key.slot()));
+            }
+            if dec.wake_parent {
               wake = Some(slot.parent_task);
             }
           }
@@ -1007,7 +1052,6 @@ mod runtime {
         drop(guard);
         self.tasks.finish_release(sidx);
       }
-      self.turn_batch.clear();
       let mut to_cancel = Vec::new_in(self.alloc.clone());
       for idx in 0..self.ops.slots.total_slots() {
         if let Some(key) = self.ops.slots.active_key(idx) {
@@ -1017,6 +1061,7 @@ mod runtime {
       for key in to_cancel {
         self.abandon_op(key);
       }
+      self.turn_batch.clear();
       for _ in 0..8 {
         let mut pending = false;
         self.ops.slots.for_each_occupied(|slot| {

@@ -24,6 +24,14 @@ pub struct Checked<B> {
   in_flight_set: Ghost<Set<u32>>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum CheckedViolation {
+  OutOfRange(u32),
+  DuplicateSubmission(u32),
+  UnknownCompletion(u32),
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 const fn empty_op_set() -> (r: Ghost<Set<u32>>)
@@ -114,6 +122,39 @@ proof fn lemma_count_true_pos_when_true(table: Seq<bool>, n: int, idx: int)
   }
 }
 
+spec fn cqes_all_valid(init: Set<u32>, cap: usize, cqes: Seq<Cqe>, n: int) -> bool
+  decreases n,
+{
+  if n <= 0 {
+    true
+  } else {
+    let prev = apply_cqes(init, cqes, n - 1);
+    let c = cqes[n - 1];
+    cqes_all_valid(init, cap, cqes, n - 1)
+      && (c.id.0 as usize) < cap
+      && prev.contains(c.id.0)
+  }
+}
+
+proof fn lemma_cqes_all_valid_prefix(
+  init: Set<u32>,
+  cap: usize,
+  cqes: Seq<Cqe>,
+  k: int,
+  n: int,
+)
+  requires
+    0 <= k <= n,
+    cqes_all_valid(init, cap, cqes, n),
+  ensures
+    cqes_all_valid(init, cap, cqes, k),
+  decreases n - k,
+{
+  if k < n {
+    lemma_cqes_all_valid_prefix(init, cap, cqes, k, n - 1);
+  }
+}
+
 spec fn apply_cqes(init: Set<u32>, cqes: Seq<Cqe>, n: int) -> Set<u32>
   decreases n,
 {
@@ -175,6 +216,8 @@ impl<B> Checked<B> {
         ret.wf(),
         ret.cap_spec().is_none(),
         ret.in_flight_view() =~= Set::empty(),
+        ret.active_count_spec() == 0,
+        !ret.poisoned_spec(),
     )
   )]
   #[inline]
@@ -200,12 +243,16 @@ impl<B> Checked<B> {
         cap > 0,
         cap <= u32::MAX as usize,
       ensures
+        final(self).poisoned_spec() == old(self).poisoned_spec(),
         match ret {
           Ok(()) => final(self).wf()
             && final(self).cap_spec() == Some(cap)
             && final(self).active_count_spec() == 0
             && final(self).in_flight_view() =~= Set::empty(),
-          Err(_) => final(self).wf(),
+          Err(_) => final(self).wf()
+            && final(self).cap_spec() == old(self).cap_spec()
+            && final(self).active_count_spec() == old(self).active_count_spec()
+            && final(self).in_flight_view() =~= old(self).in_flight_view(),
         },
     )
   )]
@@ -346,23 +393,37 @@ impl<B> Checked<B> {
   #[allow(clippy::manual_let_else, clippy::option_if_let_else)]
   #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
+    verus_spec(ret =>
       requires
         old(self).wf(),
         old(self).cap_spec() == Some(cap),
-        (id.0 as usize) < cap,
-        !old(self).in_flight_view().contains(id.0),
       ensures
         final(self).wf(),
         final(self).cap_spec() == Some(cap),
-        final(self).in_flight_view() =~= old(self).in_flight_view().insert(id.0),
-        final(self).active_count_spec() == old(self).active_count_spec() + 1,
+        final(self).poisoned_spec() == old(self).poisoned_spec(),
+        ((id.0 as usize) < cap && !old(self).in_flight_view().contains(id.0)) <==> ret.is_ok(),
+        ret.is_ok() ==> (
+          final(self).in_flight_view() =~= old(self).in_flight_view().insert(id.0)
+            && final(self).active_count_spec() == old(self).active_count_spec() + 1
+        ),
+        ret.is_err() ==> (
+          final(self).in_flight_view() =~= old(self).in_flight_view()
+            && final(self).active_count_spec() == old(self).active_count_spec()
+        ),
+        (id.0 as usize) >= cap ==> ret == Err(CheckedViolation::OutOfRange(id.0)),
+        (id.0 as usize) < cap && old(self).in_flight_view().contains(id.0)
+          ==> ret == Err(CheckedViolation::DuplicateSubmission(id.0)),
     )
   )]
-  fn record_submission(&mut self, id: OpId, cap: usize) {
+  fn try_record_submission(
+    &mut self,
+    id: OpId,
+    cap: usize,
+  ) -> core::result::Result<(), CheckedViolation> {
     let idx = id.0 as usize;
-    #[cfg(not(verus_keep_ghost))]
-    assert!(idx < cap, "Checked: OpId {} >= capacity {}", id.0, cap);
+    if idx >= cap {
+      return Err(CheckedViolation::OutOfRange(id.0));
+    }
     let mut table = match self.in_flight.take() {
       Some(t) => t,
       None => {
@@ -372,28 +433,21 @@ impl<B> Checked<B> {
         unreached()
       }
     };
+    if *table.at(idx) {
+      self.in_flight = Some(table);
+      return Err(CheckedViolation::DuplicateSubmission(id.0));
+    }
     #[cfg(verus_keep_ghost)]
     proof! {
       lemma_count_true_lt_when_false(table@, cap as int, idx as int);
     }
-    if idx < cap
-      && idx < table.len()
-      && !*table.at(idx)
-      && self.active_count < usize::MAX
-    {
-      Self::mark_submitted(&mut table, &mut self.active_count, idx);
-      #[cfg(verus_keep_ghost)]
-      proof! {
-        self.in_flight_set = Ghost(self.in_flight_set@.insert(id.0));
-      }
-    } else {
-      #[cfg(not(verus_keep_ghost))]
-      {
-        self.in_flight = Some(table);
-        panic!("Checked: duplicate or out-of-range in-flight OpId {}", id.0);
-      }
+    Self::mark_submitted(&mut table, &mut self.active_count, idx);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      self.in_flight_set = Ghost(self.in_flight_set@.insert(id.0));
     }
     self.in_flight = Some(table);
+    Ok(())
   }
 
   #[allow(clippy::manual_let_else, clippy::option_if_let_else)]
@@ -406,7 +460,9 @@ impl<B> Checked<B> {
       ensures
         final(self).wf(),
         final(self).cap_spec() == old(self).cap_spec(),
+        final(self).poisoned_spec() == old(self).poisoned_spec(),
         final(self).in_flight_view() =~= old(self).in_flight_view().remove(id.0),
+        final(self).active_count_spec() as nat == final(self).in_flight_view().len(),
     )
   )]
   fn rollback_submission(&mut self, id: OpId) {
@@ -434,22 +490,29 @@ impl<B> Checked<B> {
     self.in_flight = Some(table);
   }
 
-  #[allow(clippy::manual_let_else, clippy::option_if_let_else)]
+  #[allow(clippy::manual_let_else, clippy::option_if_let_else, clippy::too_many_lines)]
   #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
+    verus_spec(ret =>
       requires
         old(self).wf(),
         old(self).cap_spec() == Some(cap),
       ensures
         final(self).wf(),
         final(self).cap_spec() == Some(cap),
-        final(self).in_flight_view()
-          =~= apply_cqes(old(self).in_flight_view(), slice@, slice@.len() as int),
+        final(self).poisoned_spec() == old(self).poisoned_spec(),
+        final(self).active_count_spec() as nat == final(self).in_flight_view().len(),
         final(self).in_flight_view().subset_of(old(self).in_flight_view()),
+        ret.is_ok() <==> cqes_all_valid(old(self).in_flight_view(), cap, slice@, slice@.len() as int),
+        ret.is_ok() ==> final(self).in_flight_view()
+          =~= apply_cqes(old(self).in_flight_view(), slice@, slice@.len() as int),
     )
   )]
-  fn verify_completions(&mut self, slice: &[Cqe], cap: usize) {
+  fn try_verify_completions(
+    &mut self,
+    slice: &[Cqe],
+    cap: usize,
+  ) -> core::result::Result<(), CheckedViolation> {
     let mut table = match self.in_flight.take() {
       Some(t) => t,
       None => {
@@ -468,8 +531,11 @@ impl<B> Checked<B> {
           cap > 0,
           cap <= u32::MAX as usize,
           table@.len() == cap,
+          self.cap == Some(cap),
+          self.poisoned == old(self).poisoned,
           self.active_count as nat == count_true(table@, cap as int),
           self.active_count as nat == self.in_flight_set@.len(),
+          cqes_all_valid(old(self).in_flight_set@, cap, slice@, pos as int),
           self.in_flight_set@
             =~= apply_cqes(old(self).in_flight_set@, slice@, pos as int),
           self.in_flight_set@.subset_of(old(self).in_flight_set@),
@@ -483,14 +549,23 @@ impl<B> Checked<B> {
     while pos < slice.len() {
       let cqe = slice[pos];
       let idx = cqe.id.0 as usize;
-      #[cfg(not(verus_keep_ghost))]
-      assert!(idx < cap, "Checked: Cqe OpId {} >= capacity {}", cqe.id.0, cap);
+      if idx >= cap {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          if cqes_all_valid(old(self).in_flight_set@, cap, slice@, slice@.len() as int) {
+            lemma_cqes_all_valid_prefix(old(self).in_flight_set@, cap, slice@, (pos + 1) as int, slice@.len() as int);
+            assert(false);
+          }
+        }
+        self.in_flight = Some(table);
+        return Err(CheckedViolation::OutOfRange(cqe.id.0));
+      }
       let has_more = cqe.has_more();
-      if idx < cap
-        && idx < table.len()
-        && *table.at(idx)
-        && (has_more || self.active_count > 0)
-      {
+      if *table.at(idx) {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          lemma_count_true_pos_when_true(table@, cap as int, idx as int);
+        }
         Self::mark_completed(&mut table, &mut self.active_count, idx, has_more);
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -501,20 +576,18 @@ impl<B> Checked<B> {
       } else {
         #[cfg(verus_keep_ghost)]
         proof! {
-          if self.in_flight_set@.contains(cqe.id.0) {
-            lemma_count_true_pos_when_true(table@, cap as int, idx as int);
+          if cqes_all_valid(old(self).in_flight_set@, cap, slice@, slice@.len() as int) {
+            lemma_cqes_all_valid_prefix(old(self).in_flight_set@, cap, slice@, (pos + 1) as int, slice@.len() as int);
             assert(false);
           }
         }
-        #[cfg(not(verus_keep_ghost))]
-        panic!(
-          "Checked: backend completed unknown or retired OpId {}",
-          cqe.id.0
-        );
+        self.in_flight = Some(table);
+        return Err(CheckedViolation::UnknownCompletion(cqe.id.0));
       }
       pos += 1;
     }
     self.in_flight = Some(table);
+    Ok(())
   }
 }
 
@@ -545,14 +618,54 @@ impl<B> Drop for Checked<B> {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
+impl<B> Checked<B> {
+  fn record_submission(&mut self, id: OpId, cap: usize) {
+    match self.try_record_submission(id, cap) {
+      Ok(()) => {}
+      Err(CheckedViolation::OutOfRange(raw)) => {
+        panic!("Checked: OpId {raw} >= capacity {cap}");
+      }
+      Err(CheckedViolation::DuplicateSubmission(raw)) => {
+        panic!("Checked: duplicate in-flight OpId {raw}");
+      }
+      Err(CheckedViolation::UnknownCompletion(raw)) => {
+        unreachable!("unexpected violation for submission OpId {raw}");
+      }
+    }
+  }
+
+  fn verify_completions(&mut self, slice: &[Cqe], cap: usize) {
+    match self.try_verify_completions(slice, cap) {
+      Ok(()) => {}
+      Err(CheckedViolation::OutOfRange(raw)) => {
+        panic!("Checked: Cqe OpId {raw} >= capacity {cap}");
+      }
+      Err(CheckedViolation::UnknownCompletion(raw)) => {
+        panic!("Checked: backend completed unknown or retired OpId {raw}");
+      }
+      Err(CheckedViolation::DuplicateSubmission(raw)) => {
+        unreachable!("unexpected violation for completion OpId {raw}");
+      }
+    }
+  }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<B: IoBackend> IoBackend for Checked<B> {
   fn init(&mut self, cap: usize, alloc: AllocHandle) -> Result<()> {
     assert!(self.cap.is_none(), "Checked: backend initialized more than once");
     assert!(cap > 0, "Checked: capacity must be non-zero");
-    self.inner.init(cap, alloc.clone())?;
+    assert!(u32::try_from(cap).is_ok(), "Checked: capacity exceeds u32::MAX");
     self
-      .init_table(cap, alloc)
-      .map_err(|AllocError| Error::new(ErrorKind::OutOfMemory))
+      .init_table(cap, alloc.clone())
+      .map_err(|AllocError| Error::new(ErrorKind::OutOfMemory))?;
+    if let Err(err) = self.inner.init(cap, alloc) {
+      self.cap = None;
+      self.in_flight = None;
+      self.active_count = 0;
+      return Err(err);
+    }
+    Ok(())
   }
 
   #[inline]
@@ -593,7 +706,9 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     self.verify_completions(added, cap);
     if res.is_err() {
       for sub in batch {
-        self.rollback_submission(sub.id);
+        if !added.iter().any(|c| c.id == sub.id) {
+          self.rollback_submission(sub.id);
+        }
       }
     }
     self.poisoned = false;

@@ -9,7 +9,7 @@
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub(crate) mod io;
-mod timed_state;
+pub(crate) mod timed_state;
 
 pub(crate) use io::{Io, IoStream};
 pub use io::{IoFuture, Items, Unbound};
@@ -1450,7 +1450,14 @@ mod imp {
           SubmitStart::Parked => return Step::Pending(cx.park()),
           SubmitStart::EarlyErr(mut err, s) => {
             *timer = None;
-            if *expired && !*explicit_cancel {
+            if matches!(
+              super::timed_state::resolve_cancelled_primary(
+                err.kind() == ErrorKind::Cancelled,
+                *explicit_cancel,
+                *expired,
+              ),
+              super::timed_state::TimedResolution::TimedOut
+            ) {
               err = Error::timed_out();
             }
             let fctx = cx.finish_ctx();

@@ -27,6 +27,28 @@ pub struct TimerOpFlags {
   pub abandoned: bool,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+impl SingleOpFlags {
+  pub open spec fn wf(self) -> bool {
+    !(self.in_backend && self.has_cqe)
+      && (self.abandoned ==> (self.in_backend && self.cancelled))
+  }
+}
+
+impl MultiOpFlags {
+  pub open spec fn wf(self) -> bool {
+    self.abandoned ==> (self.in_backend && self.cancelled)
+  }
+}
+
+impl TimerOpFlags {
+  pub open spec fn wf(self) -> bool {
+    !(self.fired && self.cancelled)
+  }
+}
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AbandonDecision {
@@ -72,6 +94,29 @@ pub struct TimerFireOutcome {
   pub next: TimerOpFlags,
   pub release_now: bool,
   pub wake_parent: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultiCancelDecision {
+  pub next: MultiOpFlags,
+  pub send_cancel: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerCancelDecision {
+  pub next: TimerOpFlags,
+  pub remove_timer: bool,
+  pub wake_parent: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerAbandonDecision {
+  pub next: TimerOpFlags,
+  pub remove_timer: bool,
+  pub release_now: bool,
 }
 
 #[cfg_attr(
@@ -130,13 +175,19 @@ pub const fn decide_single_cancel(
 #[cfg_attr(
   verus_keep_ghost,
   verus_spec(res =>
+    requires
+      state.in_backend,
+      !state.has_cqe,
     ensures
       !res.next.in_backend,
-      res.release_now ==> !res.next.in_backend,
       res.next.abandoned == state.abandoned,
       res.next.cancelled == state.cancelled,
       state.abandoned ==> (
-        res.cleanup_cqe && !res.store_cqe && res.release_now && !res.wake_parent
+        res.cleanup_cqe
+          && !res.store_cqe
+          && res.next.has_cqe == state.has_cqe
+          && res.release_now
+          && !res.wake_parent
       ),
       !state.abandoned ==> (
         !res.cleanup_cqe
@@ -173,8 +224,10 @@ pub const fn on_single_cqe(
 #[cfg_attr(
   verus_keep_ghost,
   verus_spec(res =>
+    requires
+      state.in_backend,
     ensures
-      res.next.in_backend == (if has_more { state.in_backend } else { false }),
+      res.next.in_backend == has_more,
       res.next.abandoned == state.abandoned,
       res.next.cancelled == state.cancelled,
       res.release_now ==> !res.next.in_backend,
@@ -224,6 +277,8 @@ pub const fn on_multi_cqe(
 #[cfg_attr(
   verus_keep_ghost,
   verus_spec(res =>
+    requires
+      !state.fired,
     ensures
       res.next.abandoned == state.abandoned,
       res.next.cancelled == state.cancelled,
@@ -249,6 +304,78 @@ pub const fn on_timer_fire(state: TimerOpFlags) -> TimerFireOutcome {
   }
 }
 
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    requires
+      state.wf(),
+    ensures
+      res.next.wf(),
+      res.next.in_backend == state.in_backend,
+      res.next.abandoned == state.abandoned,
+      res.send_cancel == (state.in_backend && !state.cancelled),
+      res.next.cancelled == (state.cancelled || state.in_backend),
+  )
+)]
+pub const fn decide_multi_cancel(state: MultiOpFlags) -> MultiCancelDecision {
+  if !state.cancelled && state.in_backend {
+    MultiCancelDecision {
+      next: MultiOpFlags { cancelled: true, ..state },
+      send_cancel: true,
+    }
+  } else {
+    MultiCancelDecision { next: state, send_cancel: false }
+  }
+}
+
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    requires
+      state.wf(),
+    ensures
+      res.next.wf(),
+      res.next.fired == state.fired,
+      res.next.abandoned == state.abandoned,
+      res.remove_timer == (!state.fired && !state.cancelled),
+      res.wake_parent == (!state.fired && !state.cancelled),
+      res.next.cancelled == (state.cancelled || !state.fired),
+  )
+)]
+pub const fn decide_timer_cancel(state: TimerOpFlags) -> TimerCancelDecision {
+  if !state.fired && !state.cancelled {
+    TimerCancelDecision {
+      next: TimerOpFlags { cancelled: true, ..state },
+      remove_timer: true,
+      wake_parent: true,
+    }
+  } else {
+    TimerCancelDecision { next: state, remove_timer: false, wake_parent: false }
+  }
+}
+
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    requires
+      state.wf(),
+    ensures
+      res.next.wf(),
+      res.next.fired == state.fired,
+      res.next.cancelled == state.cancelled,
+      res.next.abandoned,
+      res.remove_timer,
+      res.release_now,
+  )
+)]
+pub const fn decide_timer_abandon(state: TimerOpFlags) -> TimerAbandonDecision {
+  TimerAbandonDecision {
+    next: TimerOpFlags { abandoned: true, ..state },
+    remove_timer: true,
+    release_now: true,
+  }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 fn verify_abandoned_in_flight_single_converges_on_cqe(
@@ -256,6 +383,7 @@ fn verify_abandoned_in_flight_single_converges_on_cqe(
   has_batch_leader: bool,
 )
   requires
+    state.wf(),
     state.in_backend,
 {
   let ab = decide_abandon(state.in_backend, state.cancelled);
@@ -267,6 +395,7 @@ fn verify_abandoned_in_flight_single_converges_on_cqe(
     abandoned: true,
     has_cqe: state.has_cqe,
   };
+  assert(after_ab.wf());
   let ab2 = decide_abandon(after_ab.in_backend, after_ab.cancelled);
   assert(!ab2.send_cancel);
   let cqe_out = on_single_cqe(after_ab, has_batch_leader);
@@ -279,16 +408,21 @@ fn verify_abandoned_in_flight_multi_stays_pinned_until_terminal(
   state: MultiOpFlags,
 )
   requires
+    state.wf(),
     state.in_backend,
 {
   let ab = decide_abandon(state.in_backend, state.cancelled);
   assert(!ab.release_now);
-  let mid = on_multi_cqe(
-    MultiOpFlags { in_backend: true, cancelled: true, abandoned: true },
-    true,
-  );
+  let after_ab = MultiOpFlags {
+    in_backend: state.in_backend,
+    cancelled: ab.new_cancelled,
+    abandoned: true,
+  };
+  assert(after_ab.wf());
+  let mid = on_multi_cqe(after_ab, true);
   assert(!mid.release_now);
   assert(mid.next.in_backend);
+  assert(mid.next.wf());
   assert(mid.cleanup_cqe);
   let term = on_multi_cqe(mid.next, false);
   assert(term.release_now);

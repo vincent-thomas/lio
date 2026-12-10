@@ -212,6 +212,16 @@ verus! {
     pub closed spec fn os_code_spec(self) -> i32 {
       self.os_code
     }
+
+    pub open spec fn wf(self) -> bool {
+      match self.tag_spec() {
+        SourceTag::None => self.reason_code_spec() == 0 && self.os_code_spec() == 0,
+        SourceTag::Os => self.os_code_spec() != 0 && self.reason_code_spec() == 0,
+        SourceTag::Reason => 1u8 <= self.reason_code_spec()
+          && self.reason_code_spec() <= 11u8
+          && self.os_code_spec() == 0,
+      }
+    }
   }
 }
 
@@ -222,6 +232,7 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
+        res.wf(),
         res.kind_spec() == kind,
         res.tag_spec() == SourceTag::None,
         res.reason_code_spec() == 0,
@@ -238,6 +249,7 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
+        res.wf(),
         res.kind_spec() == kind,
         res.tag_spec() == SourceTag::Reason,
         res.reason_code_spec() == reason as u8,
@@ -254,6 +266,7 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
+        res.wf(),
         res.kind_spec() == kind,
         code == 0 ==> (res.tag_spec() == SourceTag::None && res.os_code_spec() == 0),
         code != 0 ==> (res.tag_spec() == SourceTag::Os && res.os_code_spec() == code),
@@ -270,8 +283,11 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
+        res.wf(),
         res.kind_spec() == ErrorKind::Cancelled,
         res.tag_spec() == SourceTag::None,
+        res.reason_code_spec() == 0,
+        res.os_code_spec() == 0,
     )
   )]
   pub const fn cancelled() -> Self {
@@ -283,8 +299,11 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
+        res.wf(),
         res.kind_spec() == ErrorKind::TimedOut,
         res.tag_spec() == SourceTag::None,
+        res.reason_code_spec() == 0,
+        res.os_code_spec() == 0,
     )
   )]
   pub const fn timed_out() -> Self {
@@ -296,8 +315,11 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
+        res.wf(),
         res.kind_spec() == ErrorKind::Unsupported,
         res.tag_spec() == SourceTag::None,
+        res.reason_code_spec() == 0,
+        res.os_code_spec() == 0,
     )
   )]
   pub const fn unsupported() -> Self {
@@ -309,8 +331,11 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
+        res.wf(),
         res.kind_spec() == ErrorKind::WriteZero,
         res.tag_spec() == SourceTag::None,
+        res.reason_code_spec() == 0,
+        res.os_code_spec() == 0,
     )
   )]
   pub const fn write_zero() -> Self {
@@ -322,8 +347,11 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
+        res.wf(),
         res.kind_spec() == ErrorKind::UnexpectedEof,
         res.tag_spec() == SourceTag::None,
+        res.reason_code_spec() == 0,
+        res.os_code_spec() == 0,
     )
   )]
   pub const fn unexpected_eof() -> Self {
@@ -374,9 +402,10 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
-        (self.tag_spec() != SourceTag::Reason) ==> res.is_none(),
-        (self.tag_spec() == SourceTag::Reason && 1u8 <= self.reason_code_spec() && self.reason_code_spec() <= 11u8)
-          ==> (res matches Some(r) && r as u8 == self.reason_code_spec()),
+        (self.tag_spec() == SourceTag::Reason
+          && 1u8 <= self.reason_code_spec()
+          && self.reason_code_spec() <= 11u8) <==> res.is_some(),
+        res matches Some(r) ==> r as u8 == self.reason_code_spec(),
     )
   )]
   pub const fn reason(self) -> Option<Reason> {

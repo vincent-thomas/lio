@@ -104,6 +104,18 @@ pub const fn pause_state(state: TimeState, raw_now_ns: u64) -> TimeState {
     ensures
       matches!(res, TimeState::Running { .. }),
       spec_sample_ns(res, raw_now_ns) == spec_sample_ns(state, raw_now_ns),
+      match state {
+        TimeState::Paused { logical_ns } =>
+          res == (TimeState::Running { base_raw_ns: raw_now_ns, base_logical_ns: logical_ns })
+            && (forall|t: u64| t >= raw_now_ns ==> #[trigger] spec_sample_ns(res, t) == (
+              if (t - raw_now_ns) <= u64::MAX - logical_ns {
+                (logical_ns + (t - raw_now_ns)) as u64
+              } else {
+                u64::MAX
+              }
+            )),
+        TimeState::Running { .. } => res == state,
+      },
   )
 )]
 pub const fn resume_state(state: TimeState, raw_now_ns: u64) -> TimeState {
