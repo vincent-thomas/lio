@@ -104,6 +104,36 @@ pub proof fn lemma_unmark_bit_clear(word: u64, bit: usize)
   };
 }
 
+pub proof fn lemma_ahead_zero_clears_range(word: u64, bit: usize)
+  requires
+    bit < 64,
+    (word & (!0u64 << (bit as u64))) == 0u64,
+  ensures
+    forall|b: usize| bit <= b < 64 ==> !#[trigger] bit_is_set(word, b),
+{
+  let start = bit as u64;
+  assert forall|b: usize| bit <= b < 64 implies !bit_is_set(word, b) by {
+    let bi = b as u64;
+    assert(
+      start < 64u64 && start <= bi && bi < 64u64
+        && (word & (!0u64 << start)) == 0u64
+        ==> (word & (1u64 << bi)) == 0u64
+    ) by (bit_vector);
+  };
+}
+
+pub proof fn lemma_zero_word_clears_all(word: u64)
+  requires
+    word == 0u64,
+  ensures
+    forall|b: usize| b < 64 ==> !#[trigger] bit_is_set(word, b),
+{
+  assert forall|b: usize| b < 64 implies !bit_is_set(word, b) by {
+    let bi = b as u64;
+    assert(bi < 64u64 && word == 0u64 ==> (word & (1u64 << bi)) == 0u64) by (bit_vector);
+  };
+}
+
 pub proof fn lemma_shifted_step_gt_tick(tick: u64, shift: u32, ahead: u64, slots: u64, at: u64)
   requires
     shift == 0u32 || shift == 8u32 || shift == 16u32 || shift == 24u32,
@@ -179,6 +209,39 @@ pub const fn place_slot(
   let level: usize = if delta < LEVEL0_RANGE { 0 } else { 1 };
   let slot = slot_for_level(deadline_ticks, level);
   (level, slot)
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(ret =>
+    requires
+      word != 0u64,
+    ensures
+      ret < 64,
+      bit_is_set(word, ret),
+      forall|b: usize| b < ret ==> !#[trigger] bit_is_set(word, b),
+  )
+)]
+#[inline]
+pub const fn lowest_bit_index(word: u64) -> usize {
+  word.trailing_zeros() as usize
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+  use super::*;
+
+  #[kani::proof]
+  fn lowest_bit_index_exact() {
+    let word: u64 = kani::any();
+    kani::assume(word != 0);
+    let idx = lowest_bit_index(word);
+    assert!(idx < 64);
+    assert!((word & (1u64 << idx)) != 0);
+    let lower_mask = (1u64 << idx) - 1;
+    assert!((word & lower_mask) == 0);
+  }
 }
 
 #[cfg_attr(

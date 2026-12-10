@@ -114,6 +114,22 @@ proof fn lemma_count_true_pos_when_true(table: Seq<bool>, n: int, idx: int)
   }
 }
 
+spec fn apply_cqes(init: Set<u32>, cqes: Seq<Cqe>, n: int) -> Set<u32>
+  decreases n,
+{
+  if n <= 0 {
+    init
+  } else {
+    let prev = apply_cqes(init, cqes, n - 1);
+    let c = cqes[n - 1];
+    if prev.contains(c.id.0) && !c.has_more_spec() {
+      prev.remove(c.id.0)
+    } else {
+      prev
+    }
+  }
+}
+
 impl<B> Checked<B> {
   pub closed spec fn cap_spec(&self) -> Option<usize> {
     self.cap
@@ -336,7 +352,7 @@ impl<B> Checked<B> {
         #[cfg(not(verus_keep_ghost))]
         panic!("Checked: backend used before init");
         #[cfg(verus_keep_ghost)]
-        return;
+        unreached()
       }
     };
     #[cfg(verus_keep_ghost)]
@@ -383,7 +399,7 @@ impl<B> Checked<B> {
         #[cfg(not(verus_keep_ghost))]
         panic!("Checked: backend used before init");
         #[cfg(verus_keep_ghost)]
-        return;
+        unreached()
       }
     };
     let idx = id.0 as usize;
@@ -411,6 +427,8 @@ impl<B> Checked<B> {
       ensures
         final(self).wf(),
         final(self).cap_spec() == Some(cap),
+        final(self).in_flight_view()
+          =~= apply_cqes(old(self).in_flight_view(), slice@, slice@.len() as int),
         final(self).in_flight_view().subset_of(old(self).in_flight_view()),
     )
   )]
@@ -421,7 +439,7 @@ impl<B> Checked<B> {
         #[cfg(not(verus_keep_ghost))]
         panic!("Checked: backend used before init");
         #[cfg(verus_keep_ghost)]
-        return;
+        unreached()
       }
     };
     let mut pos = 0usize;
@@ -435,6 +453,8 @@ impl<B> Checked<B> {
           table@.len() == cap,
           self.active_count as nat == count_true(table@, cap as int),
           self.active_count as nat == self.in_flight_set@.len(),
+          self.in_flight_set@
+            =~= apply_cqes(old(self).in_flight_set@, slice@, pos as int),
           self.in_flight_set@.subset_of(old(self).in_flight_set@),
           forall|id: u32| #[trigger] self.in_flight_set@.contains(id)
             ==> (id as usize) < cap && table@[id as int],
@@ -462,6 +482,13 @@ impl<B> Checked<B> {
           }
         }
       } else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          if self.in_flight_set@.contains(cqe.id.0) {
+            lemma_count_true_pos_when_true(table@, cap as int, idx as int);
+            assert(false);
+          }
+        }
         #[cfg(not(verus_keep_ghost))]
         panic!(
           "Checked: backend completed unknown or retired OpId {}",

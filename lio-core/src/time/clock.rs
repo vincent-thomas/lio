@@ -153,6 +153,185 @@ fn empty_timer_map() -> (r: Ghost<Map<TimerId, u64>>)
   Ghost(Map::empty())
 }
 
+fn empty_slot_lists() -> (r: Ghost<Map<(int, int), Seq<u32>>>)
+  ensures
+    r@ == Map::<(int, int), Seq<u32>>::empty(),
+{
+  Ghost(Map::empty())
+}
+
+fn snapshot_slot_list(
+  clock: &Clock,
+  level: usize,
+  slot: usize,
+) -> (r: Ghost<Seq<u32>>)
+  ensures
+    r@ == clock.slot_list_at(level as int, slot as int),
+{
+  Ghost(clock.slot_list_at(level as int, slot as int))
+}
+
+fn snapshot_timers(clock: &Clock) -> (r: Ghost<Seq<TimerSlot>>)
+  ensures
+    r@ == clock.timers@,
+{
+  Ghost(clock.timers@)
+}
+
+fn ghost_singleton_set(x: u32) -> (r: Ghost<Set<u32>>)
+  ensures
+    r@ == Set::<u32>::empty().insert(x),
+{
+  Ghost(Set::empty().insert(x))
+}
+
+fn ghost_tail_set(s: Ghost<Seq<u32>>, start: usize) -> (r: Ghost<Set<u32>>)
+  requires
+    start <= s@.len(),
+  ensures
+    r@ == s@.subrange(start as int, s@.len() as int).to_set(),
+{
+  Ghost(s@.subrange(start as int, s@.len() as int).to_set())
+}
+
+#[verifier::opaque]
+spec fn seq_unique(s: Seq<u32>) -> bool {
+  s.no_duplicates()
+}
+
+proof fn lemma_seq_unique_empty()
+  ensures
+    seq_unique(Seq::<u32>::empty()),
+{
+  reveal(seq_unique);
+}
+
+proof fn lemma_seq_unique_neq(s: Seq<u32>, a: int, b: int)
+  requires
+    seq_unique(s),
+    0 <= a < s.len(),
+    0 <= b < s.len(),
+    a != b,
+  ensures
+    s[a] != s[b],
+{
+  reveal(seq_unique);
+}
+
+proof fn lemma_seq_unique_push(s: Seq<u32>, x: u32)
+  requires
+    seq_unique(s),
+    !s.contains(x),
+  ensures
+    seq_unique(s.push(x)),
+{
+  reveal(seq_unique);
+  let ns = s.push(x);
+  assert forall|a: int, b: int|
+    0 <= a < ns.len() && 0 <= b < ns.len() && a != b
+    implies ns[a] != ns[b] by {
+    if a == s.len() {
+      assert(s[b] != x);
+    } else if b == s.len() {
+      assert(s[a] != x);
+    } else {
+      assert(s[a] != s[b]);
+    }
+  };
+}
+
+proof fn lemma_seq_unique_remove(s: Seq<u32>, pos: int)
+  requires
+    seq_unique(s),
+    0 <= pos < s.len(),
+  ensures
+    seq_unique(s.subrange(0, pos).add(s.subrange(pos + 1, s.len() as int))),
+{
+  reveal(seq_unique);
+  let ns = s.subrange(0, pos).add(s.subrange(pos + 1, s.len() as int));
+  assert forall|a: int, b: int|
+    0 <= a < ns.len() && 0 <= b < ns.len() && a != b
+    implies ns[a] != ns[b] by {
+    let oa = if a < pos { a } else { a + 1 };
+    let ob = if b < pos { b } else { b + 1 };
+    assert(oa != ob);
+    assert(ns[a] == s[oa]);
+    assert(ns[b] == s[ob]);
+  };
+}
+
+proof fn lemma_no_dup_bounded_len(s: Seq<u32>, bound: nat)
+  requires
+    seq_unique(s),
+    forall|k: int| 0 <= k < s.len() ==> (s[k] as nat) < bound,
+  ensures
+    s.len() <= bound,
+{
+  reveal(seq_unique);
+  let set = s.to_set();
+  s.unique_seq_to_set();
+  let full = bounded_u32_set(bound);
+  lemma_bounded_u32_set_props(bound);
+  assert(set.subset_of(full)) by {
+    assert forall|x: u32| set.contains(x) implies full.contains(x) by {
+      let k = choose|k: int| 0 <= k < s.len() && s[k] == x;
+      assert((s[k] as nat) < bound);
+    };
+  };
+  vstd::set_lib::lemma_len_subset(set, full);
+}
+
+proof fn lemma_subrange_to_set_remove_head(s: Seq<u32>, k: int)
+  requires
+    seq_unique(s),
+    0 <= k < s.len(),
+  ensures
+    s.subrange(k, s.len() as int).to_set().contains(s[k]),
+    s.subrange(k, s.len() as int).to_set().remove(s[k])
+      =~= s.subrange(k + 1, s.len() as int).to_set(),
+{
+  reveal(seq_unique);
+  let cur = s.subrange(k, s.len() as int);
+  let nxt = s.subrange(k + 1, s.len() as int);
+  assert(cur[0] == s[k]);
+  assert forall|x: u32| #![auto]
+    cur.to_set().remove(s[k]).contains(x) <==> nxt.to_set().contains(x) by {
+    if cur.contains(x) && x != s[k] {
+      let j = choose|j: int| 0 <= j < cur.len() && cur[j] == x;
+      assert(j > 0);
+      assert(nxt[j - 1] == x);
+    }
+    if nxt.contains(x) {
+      let j = choose|j: int| 0 <= j < nxt.len() && nxt[j] == x;
+      assert(cur[j + 1] == x);
+      assert(s[k + 1 + j] != s[k]);
+    }
+  };
+}
+
+spec fn bounded_u32_set(bound: nat) -> Set<u32>
+  decreases bound,
+{
+  if bound == 0 {
+    Set::empty()
+  } else if bound - 1 <= u32::MAX as nat {
+    bounded_u32_set((bound - 1) as nat).insert((bound - 1) as u32)
+  } else {
+    bounded_u32_set((bound - 1) as nat)
+  }
+}
+
+proof fn lemma_bounded_u32_set_props(bound: nat)
+  ensures
+    bounded_u32_set(bound).len() <= bound,
+    forall|x: u32| (x as nat) < bound ==> #[trigger] bounded_u32_set(bound).contains(x),
+  decreases bound,
+{
+  if bound > 0 {
+    lemma_bounded_u32_set_props((bound - 1) as nat);
+  }
+}
+
 impl Wheel {
   pub closed spec fn is_marked_spec(&self, slot: usize) -> bool {
     super::wheel_math::bit_is_set(self.occupied[(slot / 64) as int], slot % 64)
@@ -166,8 +345,8 @@ impl Wheel {
     verus_keep_ghost,
     verus_spec(ret =>
       ensures
-        forall|s: usize| #![auto] s < LEVEL_SIZE ==>
-          ret.heads[s as int] == NIL && !ret.is_marked_spec(s),
+        forall|s: usize| #![trigger ret.heads[s as int]] #![trigger ret.is_marked_spec(s)]
+          s < LEVEL_SIZE ==> ret.heads[s as int] == NIL && !ret.is_marked_spec(s),
     )
   )]
   const fn new() -> Self {
@@ -255,16 +434,50 @@ impl Wheel {
         start < LEVEL_SIZE,
       ensures
         match ret {
-          Some(slot) => slot < LEVEL_SIZE,
-          None => true,
+          Some(slot) => slot < LEVEL_SIZE
+            && self.is_marked_spec(slot)
+            && (forall|s: usize| s < LEVEL_SIZE
+              && ((s as int - start as int + LEVEL_SIZE as int) % (LEVEL_SIZE as int))
+                < ((slot as int - start as int + LEVEL_SIZE as int) % (LEVEL_SIZE as int))
+              ==> !#[trigger] self.is_marked_spec(s)),
+          None => forall|s: usize| s < LEVEL_SIZE ==> !#[trigger] self.is_marked_spec(s),
         },
     )
   )]
+  #[allow(clippy::too_many_lines)]
   fn first_from(&self, start: usize) -> Option<usize> {
     let (word, bit) = super::wheel_math::slot_word_and_bit(start);
     let ahead = self.occupied[word] & (!0u64 << bit);
     if ahead != 0 {
-      return Some(word * 64 + ahead.trailing_zeros() as usize);
+      let tz = super::wheel_math::lowest_bit_index(ahead);
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        let wval = self.occupied[word as int];
+        let b = bit as u64;
+        let t = tz as u64;
+        assert(b < 64u64 && t < 64u64 && ((wval & (!0u64 << b)) & (1u64 << t)) != 0u64
+          ==> (wval & (1u64 << t)) != 0u64 && t >= b) by (bit_vector);
+        let slot = word * 64 + tz;
+        assert forall|s: usize| s < LEVEL_SIZE
+          && ((s as int - start as int + LEVEL_SIZE as int) % (LEVEL_SIZE as int))
+            < ((slot as int - start as int + LEVEL_SIZE as int) % (LEVEL_SIZE as int))
+          implies !self.is_marked_spec(s) by {
+          assert(start <= s && s < slot);
+          assert((s / 64) == word);
+          let sb = s % 64;
+          assert(bit <= sb && sb < tz);
+          assert(!super::wheel_math::bit_is_set(ahead, sb));
+          let sbu = sb as u64;
+          assert(b < 64u64 && b <= sbu && sbu < 64u64
+            && ((wval & (!0u64 << b)) & (1u64 << sbu)) == 0u64
+            ==> (wval & (1u64 << sbu)) == 0u64) by (bit_vector);
+        };
+      }
+      return Some(word * 64 + tz);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      super::wheel_math::lemma_ahead_zero_clears_range(self.occupied[word as int], bit);
     }
     let words = self.occupied.len();
     let mut step = 1usize;
@@ -274,7 +487,13 @@ impl Wheel {
         invariant
           words == LEVEL_WORDS,
           word < LEVEL_WORDS,
+          bit < 64,
+          start == word * 64 + bit,
           1 <= step <= LEVEL_WORDS + 1,
+          forall|b: usize| bit <= b < 64 ==> !#[trigger] super::wheel_math::bit_is_set(self.occupied[word as int], b),
+          forall|w: int| 0 <= w < words as int
+            && (if w > word as int { w - word as int } else { words as int + w - word as int }) < step as int
+            ==> #[trigger] self.occupied[w] == 0u64,
         decreases LEVEL_WORDS + 1 - step,
       )
     )]
@@ -282,9 +501,41 @@ impl Wheel {
       let at = (word + step) % words;
       let bits = self.occupied[at];
       if bits != 0 {
-        return Some(at * 64 + bits.trailing_zeros() as usize);
+        let tz = super::wheel_math::lowest_bit_index(bits);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          let slot = at * 64 + tz;
+          assert forall|s: usize| s < LEVEL_SIZE
+            && ((s as int - start as int + LEVEL_SIZE as int) % (LEVEL_SIZE as int))
+              < ((slot as int - start as int + LEVEL_SIZE as int) % (LEVEL_SIZE as int))
+            implies !self.is_marked_spec(s) by {
+            let sw = s / 64;
+            let sb = s % 64;
+            if sw == word && sb >= bit {
+              assert(!super::wheel_math::bit_is_set(self.occupied[word as int], sb));
+            } else if sw == at {
+              assert(sb < tz);
+              assert(!super::wheel_math::bit_is_set(bits, sb));
+            } else {
+              assert(self.occupied[sw as int] == 0u64);
+              super::wheel_math::lemma_zero_word_clears_all(self.occupied[sw as int]);
+              assert(!super::wheel_math::bit_is_set(self.occupied[sw as int], sb));
+            }
+          };
+        }
+        return Some(at * 64 + tz);
       }
       step += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      assert forall|s: usize| s < LEVEL_SIZE implies !self.is_marked_spec(s) by {
+        let w = (s / 64) as int;
+        let b = s % 64;
+        assert(self.occupied[w] == 0u64);
+        super::wheel_math::lemma_zero_word_clears_all(self.occupied[w]);
+        assert(!super::wheel_math::bit_is_set(self.occupied[w], b));
+      };
     }
     None
   }
@@ -354,16 +605,420 @@ pub struct Clock {
   pending_has_stale: bool,
   #[cfg(verus_keep_ghost)]
   model: Ghost<Map<TimerId, u64>>,
+  #[cfg(verus_keep_ghost)]
+  slot_lists: Ghost<Map<(int, int), Seq<u32>>>,
 }
 
 #[cfg(verus_keep_ghost)]
 verus! {
+spec fn slot_list_get(
+  slot_lists: Map<(int, int), Seq<u32>>,
+  l: int,
+  s: int,
+) -> Seq<u32> {
+  if slot_lists.dom().contains((l, s)) {
+    slot_lists[(l, s)]
+  } else {
+    Seq::empty()
+  }
+}
+
+spec fn circ_next(k: int, len: int) -> int {
+  if k + 1 < len { k + 1 } else { 0 }
+}
+
+spec fn circ_prev(k: int, len: int) -> int {
+  if k > 0 { k - 1 } else { len - 1 }
+}
+
+spec fn slot_elem(list: Seq<u32>, k: int) -> u32 {
+  list[k]
+}
+
+#[verifier::opaque]
+spec fn slot_list_wf(
+  levels: [Wheel; LEVELS],
+  timers: Seq<TimerSlot>,
+  slot_lists: Map<(int, int), Seq<u32>>,
+  l: int,
+  s: int,
+  unlinked: Set<u32>,
+) -> bool {
+  let list = slot_list_get(slot_lists, l, s);
+  seq_unique(list)
+    && (list.len() == 0 <==> levels[l].heads[s] == NIL)
+    && (list.len() > 0 ==> levels[l].heads[s] == list[0])
+    && (forall|k: int| 0 <= k < list.len() ==> (
+      (#[trigger] slot_elem(list, k) as int) < timers.len()
+        && !unlinked.contains(list[k])
+        && timers[list[k] as int].entry.pending_index == ACTIVE_TIMER
+        && timers[list[k] as int].level as int == l
+        && timers[list[k] as int].slot as int == s
+        && timers[list[k] as int].next == list[circ_next(k, list.len() as int)]
+        && timers[list[k] as int].prev == list[circ_prev(k, list.len() as int)]
+        && levels[l].earliest[s] <= timers[list[k] as int].entry.deadline_ticks
+    ))
+}
+
+proof fn lemma_slot_list_wf_empty(
+  levels: [Wheel; LEVELS],
+  timers: Seq<TimerSlot>,
+  slot_lists: Map<(int, int), Seq<u32>>,
+  l: int,
+  s: int,
+  unlinked: Set<u32>,
+)
+  requires
+    0 <= l < LEVELS,
+    0 <= s < LEVEL_SIZE,
+    levels[l].heads[s] == NIL,
+    slot_list_get(slot_lists, l, s) == Seq::<u32>::empty(),
+  ensures
+    slot_list_wf(levels, timers, slot_lists, l, s, unlinked),
+{
+  lemma_seq_unique_empty();
+  reveal(slot_list_wf);
+}
+
+proof fn lemma_slot_list_wf_frame(
+  old_levels: [Wheel; LEVELS],
+  old_timers: Seq<TimerSlot>,
+  old_lists: Map<(int, int), Seq<u32>>,
+  new_levels: [Wheel; LEVELS],
+  new_timers: Seq<TimerSlot>,
+  new_lists: Map<(int, int), Seq<u32>>,
+  l: int,
+  s: int,
+  old_unlinked: Set<u32>,
+  new_unlinked: Set<u32>,
+)
+  requires
+    0 <= l < LEVELS,
+    0 <= s < LEVEL_SIZE,
+    slot_list_wf(old_levels, old_timers, old_lists, l, s, old_unlinked),
+    slot_list_get(new_lists, l, s) == slot_list_get(old_lists, l, s),
+    new_levels[l].heads[s] == old_levels[l].heads[s],
+    new_levels[l].earliest[s] == old_levels[l].earliest[s],
+    new_timers.len() >= old_timers.len(),
+    forall|k: int| 0 <= k < slot_list_get(old_lists, l, s).len() ==> (
+      !new_unlinked.contains(#[trigger] slot_list_get(old_lists, l, s)[k])
+        && new_timers[slot_list_get(old_lists, l, s)[k] as int]
+          == old_timers[slot_list_get(old_lists, l, s)[k] as int]
+    ),
+  ensures
+    slot_list_wf(new_levels, new_timers, new_lists, l, s, new_unlinked),
+{
+  reveal(slot_list_wf);
+  let list = slot_list_get(old_lists, l, s);
+  assert forall|k: int| 0 <= k < list.len() implies
+    (#[trigger] slot_elem(list, k) as int) < new_timers.len()
+      && !new_unlinked.contains(list[k])
+      && new_timers[list[k] as int].entry.pending_index == ACTIVE_TIMER
+      && new_timers[list[k] as int].level as int == l
+      && new_timers[list[k] as int].slot as int == s
+      && new_timers[list[k] as int].next == list[circ_next(k, list.len() as int)]
+      && new_timers[list[k] as int].prev == list[circ_prev(k, list.len() as int)]
+      && new_levels[l].earliest[s] <= new_timers[list[k] as int].entry.deadline_ticks
+  by {
+    assert(slot_elem(list, k) == list[k]);
+  };
+}
+
+proof fn lemma_link_target_slot_wf(
+  old_levels: [Wheel; LEVELS],
+  old_timers: Seq<TimerSlot>,
+  old_lists: Map<(int, int), Seq<u32>>,
+  new_levels: [Wheel; LEVELS],
+  new_timers: Seq<TimerSlot>,
+  new_lists: Map<(int, int), Seq<u32>>,
+  level: int,
+  slot: int,
+  this: u32,
+  head: u32,
+  prev: u32,
+  deadline_ticks: u64,
+  old_unlinked: Set<u32>,
+)
+  requires
+    0 <= level < LEVELS,
+    0 <= slot < LEVEL_SIZE,
+    old_timers.len() < u32::MAX as usize,
+    (this as int) < old_timers.len(),
+    new_timers.len() == old_timers.len(),
+    old_unlinked.contains(this),
+    slot_list_wf(old_levels, old_timers, old_lists, level, slot, old_unlinked),
+    head == old_levels[level].heads[slot],
+    new_lists == old_lists.insert((level, slot), slot_list_get(old_lists, level, slot).push(this)),
+    head == NIL ==> (
+      prev == this
+        && new_levels[level].heads[slot] == this
+        && new_levels[level].earliest[slot] == deadline_ticks
+        && new_timers[this as int].entry.pending_index == ACTIVE_TIMER
+        && new_timers[this as int].entry.deadline_ticks == deadline_ticks
+        && new_timers[this as int].level as int == level
+        && new_timers[this as int].slot as int == slot
+        && new_timers[this as int].prev == this
+        && new_timers[this as int].next == this
+    ),
+    head != NIL ==> (
+      (head as int) < old_timers.len()
+        && prev == old_timers[head as int].prev
+        && (prev as int) < old_timers.len()
+        && new_levels[level].heads[slot] == head
+        && new_levels[level].earliest[slot] <= old_levels[level].earliest[slot]
+        && new_levels[level].earliest[slot] <= deadline_ticks
+        && new_timers[this as int].entry.pending_index == ACTIVE_TIMER
+        && new_timers[this as int].entry.deadline_ticks == deadline_ticks
+        && new_timers[this as int].level as int == level
+        && new_timers[this as int].slot as int == slot
+        && new_timers[this as int].prev == prev
+        && new_timers[this as int].next == head
+        && new_timers[prev as int].next == this
+        && new_timers[head as int].prev == this
+        && (head != prev ==> new_timers[prev as int].prev == old_timers[prev as int].prev
+          && new_timers[head as int].next == old_timers[head as int].next)
+        && new_timers[prev as int].entry == old_timers[prev as int].entry
+        && new_timers[prev as int].level == old_timers[prev as int].level
+        && new_timers[prev as int].slot == old_timers[prev as int].slot
+        && new_timers[head as int].entry == old_timers[head as int].entry
+        && new_timers[head as int].level == old_timers[head as int].level
+        && new_timers[head as int].slot == old_timers[head as int].slot
+        && (forall|idx: int| #![auto]
+          0 <= idx < old_timers.len() && idx != this as int && idx != head as int && idx != prev as int
+            ==> new_timers[idx] == old_timers[idx])
+    ),
+  ensures
+    slot_list_wf(new_levels, new_timers, new_lists, level, slot, old_unlinked.remove(this)),
+{
+  reveal(slot_list_wf);
+  let old_list = slot_list_get(old_lists, level, slot);
+  let new_list = old_list.push(this);
+  let next_unlinked = old_unlinked.remove(this);
+  assert(!old_list.contains(this)) by {
+    if old_list.contains(this) {
+      let k = choose|k: int| 0 <= k < old_list.len() && old_list[k] == this;
+      assert(slot_elem(old_list, k) == this);
+      assert(!old_unlinked.contains(old_list[k]));
+    }
+  };
+  lemma_seq_unique_push(old_list, this);
+  assert(new_list[0] == new_levels[level].heads[slot]);
+  assert(new_levels[level].heads[slot] != NIL) by {
+    if head == NIL {
+      assert(this < u32::MAX);
+    }
+  };
+  assert forall|k: int| 0 <= k < new_list.len() implies
+    (#[trigger] slot_elem(new_list, k) as int) < new_timers.len()
+      && !next_unlinked.contains(new_list[k])
+      && new_timers[new_list[k] as int].entry.pending_index == ACTIVE_TIMER
+      && new_timers[new_list[k] as int].level as int == level
+      && new_timers[new_list[k] as int].slot as int == slot
+      && new_timers[new_list[k] as int].next == new_list[circ_next(k, new_list.len() as int)]
+      && new_timers[new_list[k] as int].prev == new_list[circ_prev(k, new_list.len() as int)]
+      && new_levels[level].earliest[slot] <= new_timers[new_list[k] as int].entry.deadline_ticks
+  by {
+    if k == old_list.len() {
+      assert(new_list[k] == this);
+      if old_list.len() > 0 {
+        assert(slot_elem(old_list, 0) == head);
+        assert(slot_elem(old_list, old_list.len() - 1) == prev);
+      }
+    } else {
+      assert(slot_elem(old_list, k) == old_list[k]);
+      assert(new_list[k] == old_list[k]);
+      assert(!old_unlinked.contains(old_list[k]));
+      assert(old_list[k] != this);
+      if old_list.len() == 1 {
+        assert(k == 0);
+        assert(slot_elem(old_list, 0) == head);
+        assert(old_list[0] == prev);
+      } else if k == 0 {
+        assert(slot_elem(old_list, 0) == head);
+        assert(slot_elem(old_list, old_list.len() - 1) == prev);
+        lemma_seq_unique_neq(old_list, 0, old_list.len() - 1);
+        assert(old_list[0] != prev);
+      } else if k == old_list.len() - 1 {
+        assert(slot_elem(old_list, 0) == head);
+        assert(old_list[k] == prev);
+        lemma_seq_unique_neq(old_list, 0, old_list.len() - 1);
+        assert(old_list[k] != head);
+      } else {
+        assert(slot_elem(old_list, 0) == head);
+        assert(slot_elem(old_list, old_list.len() - 1) == prev);
+        lemma_seq_unique_neq(old_list, k, 0);
+        lemma_seq_unique_neq(old_list, k, old_list.len() - 1);
+        assert(old_list[k] != head);
+        assert(old_list[k] != prev);
+      }
+    }
+  };
+}
+
+proof fn lemma_unlink_target_slot_wf(
+  old_levels: [Wheel; LEVELS],
+  old_timers: Seq<TimerSlot>,
+  old_lists: Map<(int, int), Seq<u32>>,
+  new_levels: [Wheel; LEVELS],
+  new_timers: Seq<TimerSlot>,
+  new_lists: Map<(int, int), Seq<u32>>,
+  level: int,
+  slot: int,
+  index: u32,
+  pos: int,
+)
+  requires
+    0 <= level < LEVELS,
+    0 <= slot < LEVEL_SIZE,
+    old_timers.len() < u32::MAX as usize,
+    (index as int) < old_timers.len(),
+    new_timers.len() == old_timers.len(),
+    slot_list_wf(old_levels, old_timers, old_lists, level, slot, Set::empty()),
+    0 <= pos < slot_list_get(old_lists, level, slot).len(),
+    slot_list_get(old_lists, level, slot).len() >= 2,
+    slot_list_get(old_lists, level, slot)[pos] == index,
+    new_lists == old_lists.insert(
+      (level, slot),
+      slot_list_get(old_lists, level, slot).subrange(0, pos)
+        .add(slot_list_get(old_lists, level, slot).subrange(pos + 1, slot_list_get(old_lists, level, slot).len() as int)),
+    ),
+    new_levels[level].earliest[slot] == old_levels[level].earliest[slot],
+    new_levels[level].heads[slot] == if old_levels[level].heads[slot] == index {
+      old_timers[index as int].next
+    } else {
+      old_levels[level].heads[slot]
+    },
+    new_timers[old_timers[index as int].prev as int].next == old_timers[index as int].next,
+    new_timers[old_timers[index as int].next as int].prev == old_timers[index as int].prev,
+    old_timers[index as int].prev != old_timers[index as int].next ==> (
+      new_timers[old_timers[index as int].prev as int].prev == old_timers[old_timers[index as int].prev as int].prev
+        && new_timers[old_timers[index as int].next as int].next == old_timers[old_timers[index as int].next as int].next
+    ),
+    new_timers[old_timers[index as int].prev as int].entry == old_timers[old_timers[index as int].prev as int].entry,
+    new_timers[old_timers[index as int].prev as int].level == old_timers[old_timers[index as int].prev as int].level,
+    new_timers[old_timers[index as int].prev as int].slot == old_timers[old_timers[index as int].prev as int].slot,
+    new_timers[old_timers[index as int].next as int].entry == old_timers[old_timers[index as int].next as int].entry,
+    new_timers[old_timers[index as int].next as int].level == old_timers[old_timers[index as int].next as int].level,
+    new_timers[old_timers[index as int].next as int].slot == old_timers[old_timers[index as int].next as int].slot,
+    forall|idx: int| #![auto]
+      0 <= idx < old_timers.len()
+        && idx != old_timers[index as int].prev as int
+        && idx != old_timers[index as int].next as int
+      ==> new_timers[idx] == old_timers[idx],
+  ensures
+    slot_list_wf(new_levels, new_timers, new_lists, level, slot, Set::<u32>::empty().insert(index)),
+{
+  reveal(slot_list_wf);
+  let old_list = slot_list_get(old_lists, level, slot);
+  let new_list = old_list.subrange(0, pos).add(old_list.subrange(pos + 1, old_list.len() as int));
+  let cur = old_timers[index as int];
+  let u_one = Set::<u32>::empty().insert(index);
+  lemma_seq_unique_remove(old_list, pos);
+  assert(slot_elem(old_list, pos) == index);
+  assert(new_levels[level].heads[slot] == new_list[0]) by {
+    if pos == 0 {
+      assert(old_list[0] == index);
+      assert(cur.next == old_list[1]);
+      assert(new_list[0] == old_list[1]);
+    } else {
+      lemma_seq_unique_neq(old_list, 0, pos);
+      assert(old_list[0] != index);
+      assert(new_list[0] == old_list[0]);
+    }
+  };
+  assert(new_levels[level].heads[slot] != NIL) by {
+    let idx0 = if pos == 0 { 1int } else { 0int };
+    assert(slot_elem(old_list, idx0) == old_list[idx0]);
+    assert(new_list[0] == old_list[idx0]);
+    assert((new_list[0] as int) < old_timers.len());
+  };
+  assert forall|k: int| 0 <= k < new_list.len() implies
+    (#[trigger] slot_elem(new_list, k) as int) < new_timers.len()
+      && !u_one.contains(new_list[k])
+      && new_timers[new_list[k] as int].entry.pending_index == ACTIVE_TIMER
+      && new_timers[new_list[k] as int].level as int == level
+      && new_timers[new_list[k] as int].slot as int == slot
+      && new_timers[new_list[k] as int].next == new_list[circ_next(k, new_list.len() as int)]
+      && new_timers[new_list[k] as int].prev == new_list[circ_prev(k, new_list.len() as int)]
+      && new_levels[level].earliest[slot] <= new_timers[new_list[k] as int].entry.deadline_ticks
+  by {
+    let ok = if k < pos { k } else { k + 1 };
+    assert(slot_elem(old_list, ok) == old_list[ok]);
+    assert(new_list[k] == old_list[ok]);
+    assert(ok != pos);
+    lemma_seq_unique_neq(old_list, ok, pos);
+    assert(new_list[k] != index);
+    let p_pos = circ_prev(pos, old_list.len() as int);
+    let n_pos = circ_next(pos, old_list.len() as int);
+    assert(cur.prev == old_list[p_pos]);
+    assert(cur.next == old_list[n_pos]);
+    if ok == p_pos {
+      assert(new_list[circ_next(k, new_list.len() as int)] == cur.next);
+    } else {
+      lemma_seq_unique_neq(old_list, ok, p_pos);
+    }
+    if ok == n_pos {
+      assert(new_list[circ_prev(k, new_list.len() as int)] == cur.prev);
+    } else {
+      lemma_seq_unique_neq(old_list, ok, n_pos);
+    }
+  };
+}
+
+proof fn lemma_fire_preserves_slot_lists(
+  levels: [Wheel; LEVELS],
+  pre_timers: Seq<TimerSlot>,
+  post_timers: Seq<TimerSlot>,
+  slot_lists: Map<(int, int), Seq<u32>>,
+  idx: u32,
+  prev_u: Set<u32>,
+  tail: Set<u32>,
+)
+  requires
+    (idx as int) < pre_timers.len(),
+    post_timers.len() == pre_timers.len(),
+    prev_u.contains(idx),
+    tail =~= prev_u.remove(idx),
+    forall|i: int| #![auto] 0 <= i < pre_timers.len() && i != idx as int
+      ==> post_timers[i] == pre_timers[i],
+    forall|l: int, s: int| 0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+      ==> #[trigger] slot_list_wf(levels, pre_timers, slot_lists, l, s, prev_u),
+  ensures
+    forall|l: int, s: int| 0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+      ==> #[trigger] slot_list_wf(levels, post_timers, slot_lists, l, s, tail),
+{
+  assert forall|l: int, s: int|
+    0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+    implies #[trigger] slot_list_wf(levels, post_timers, slot_lists, l, s, tail) by {
+    assert(slot_list_wf(levels, pre_timers, slot_lists, l, s, prev_u));
+    let cur_list = slot_list_get(slot_lists, l, s);
+    assert forall|k: int| 0 <= k < cur_list.len() implies
+      !tail.contains(#[trigger] cur_list[k])
+        && post_timers[cur_list[k] as int] == pre_timers[cur_list[k] as int]
+    by {
+      reveal(slot_list_wf);
+      assert(slot_elem(cur_list, k) == cur_list[k]);
+      assert(!prev_u.contains(cur_list[k]));
+      assert(cur_list[k] != idx);
+    };
+    lemma_slot_list_wf_frame(
+      levels, pre_timers, slot_lists,
+      levels, post_timers, slot_lists,
+      l, s, prev_u, tail,
+    );
+  };
+}
+
 impl Clock {
   pub closed spec fn current_tick_spec(&self) -> u64 {
     self.current_tick
   }
 
-  pub closed spec fn wf(&self) -> bool {
+  pub closed spec fn slot_list_at(&self, l: int, s: int) -> Seq<u32> {
+    slot_list_get(self.slot_lists@, l, s)
+  }
+
+  pub closed spec fn wf_except(&self, unlinked: Set<u32>) -> bool {
     self.timers@.len() < u32::MAX as usize
       && self.pending_index <= self.pending_fire@.len()
       && self.timer_count as nat == self.model@.dom().len()
@@ -376,6 +1031,9 @@ impl Clock {
               (self.levels[l].heads[s as int] as int) < self.timers@.len()
             ))
         ))
+      && (forall|l: int, s: int|
+        0 <= l < LEVELS && 0 <= s < LEVEL_SIZE ==>
+          #[trigger] slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s, unlinked))
       && (forall|i: int| #![auto]
         0 <= i < self.timers@.len() ==> (
           (self.timers@[i].prev as int) < self.timers@.len()
@@ -392,6 +1050,14 @@ impl Clock {
           && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER ==> (
             (self.timers@[i].level as int) < LEVELS
               && (self.timers@[i].slot as int) < LEVEL_SIZE
+              && (!unlinked.contains(i as u32) ==>
+                self.slot_list_at(self.timers@[i].level as int, self.timers@[i].slot as int).contains(i as u32))
+          ))
+      && (forall|i: int|
+        0 <= i < self.timers@.len()
+          && #[trigger] self.timers@[i].entry.pending_index != EMPTY_TIMER
+          && self.timers@[i].entry.pending_index != ACTIVE_TIMER ==> (
+            self.timers@[i].entry.deadline_ticks <= self.current_tick
           ))
       && (forall|id: TimerId| #[trigger] self.model@.dom().contains(id) ==> (
         ((id as u32) as int) < self.timers@.len()
@@ -399,6 +1065,10 @@ impl Clock {
           && self.timers@[(id as u32) as int].id == id
           && self.model@[id] == self.timers@[(id as u32) as int].entry.deadline_ticks
       ))
+  }
+
+  pub closed spec fn wf(&self) -> bool {
+    self.wf_except(Set::empty())
   }
 }
 
@@ -413,7 +1083,7 @@ impl View for Clock {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Clock {
-  #[allow(clippy::question_mark)]
+  #[allow(clippy::question_mark, clippy::too_many_lines)]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
@@ -468,7 +1138,7 @@ impl Clock {
     let levels = [Wheel::new(), Wheel::new(), Wheel::new(), Wheel::new()];
     #[cfg(kani)]
     let levels = [Wheel::new(), Wheel::new()];
-    Ok(Self {
+    let clock = Self {
       levels,
       current_tick: 0,
       timers,
@@ -478,7 +1148,36 @@ impl Clock {
       pending_has_stale: false,
       #[cfg(verus_keep_ghost)]
       model: empty_timer_map(),
-    })
+      #[cfg(verus_keep_ghost)]
+      slot_lists: empty_slot_lists(),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      assert forall|l: int, s: usize|
+        0 <= l < LEVELS && s < LEVEL_SIZE
+        implies (clock.levels[l].is_marked_spec(s) <==> #[trigger] clock.levels[l].heads[s as int] != NIL)
+          && (clock.levels[l].heads[s as int] != NIL ==> (clock.levels[l].heads[s as int] as int) < clock.timers@.len())
+      by {
+        if l == 0 {
+          assert(clock.levels[0].heads[s as int] == NIL);
+        } else if l == 1 {
+          assert(clock.levels[1].heads[s as int] == NIL);
+        } else if l == 2 {
+          assert(clock.levels[2].heads[s as int] == NIL);
+        } else {
+          assert(clock.levels[3].heads[s as int] == NIL);
+        }
+      };
+      assert forall|l: int, s: int|
+        0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+        implies #[trigger] slot_list_wf(clock.levels, clock.timers@, clock.slot_lists@, l, s, Set::empty())
+      by {
+        assert(clock.levels[l].heads[s] == NIL);
+        assert(slot_list_get(clock.slot_lists@, l, s) == Seq::<u32>::empty());
+        lemma_slot_list_wf_empty(clock.levels, clock.timers@, clock.slot_lists@, l, s, Set::empty());
+      };
+    }
+    Ok(clock)
   }
 
   #[inline]
@@ -843,6 +1542,25 @@ impl Clock {
           self.timers@,
           self.timers@.len() as int,
         );
+        assert forall|l: int, s: int|
+          0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+          implies #[trigger] slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s, Set::empty()) by {
+          assert(slot_list_wf(old(self).levels, old(self).timers@, old(self).slot_lists@, l, s, Set::empty()));
+          assert forall|k: int| 0 <= k < slot_list_get(old(self).slot_lists@, l, s).len() implies
+            !Set::<u32>::empty().contains(#[trigger] slot_list_get(old(self).slot_lists@, l, s)[k])
+              && self.timers@[slot_list_get(old(self).slot_lists@, l, s)[k] as int]
+                == old(self).timers@[slot_list_get(old(self).slot_lists@, l, s)[k] as int]
+          by {
+            reveal(slot_list_wf);
+            assert(slot_elem(slot_list_get(old(self).slot_lists@, l, s), k)
+              == slot_list_get(old(self).slot_lists@, l, s)[k]);
+          };
+          lemma_slot_list_wf_frame(
+            old(self).levels, old(self).timers@, old(self).slot_lists@,
+            self.levels, self.timers@, self.slot_lists@,
+            l, s, Set::empty(), Set::empty(),
+          );
+        };
       }
     }
     Ok(())
@@ -863,6 +1581,7 @@ impl Clock {
     self.advance_to(self.current_tick.saturating_add(ticks));
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(20))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
@@ -871,11 +1590,22 @@ impl Clock {
         level < LEVELS,
         slot < LEVEL_SIZE,
       ensures
-        final(self).wf(),
+        final(self).wf_except(old(self).slot_list_at(level as int, slot as int).to_set()),
         final(self)@ == old(self)@,
         final(self).current_tick == old(self).current_tick,
         final(self).timers@ == old(self).timers@,
         !final(self).levels[level as int].is_marked_spec(slot),
+        final(self).slot_list_at(level as int, slot as int) == Seq::<u32>::empty(),
+        seq_unique(old(self).slot_list_at(level as int, slot as int)),
+        old(self).slot_list_at(level as int, slot as int).len() == 0 <==> ret == NIL,
+        old(self).slot_list_at(level as int, slot as int).len() > 0
+          ==> ret == old(self).slot_list_at(level as int, slot as int)[0],
+        forall|k: int| 0 <= k < old(self).slot_list_at(level as int, slot as int).len() ==> (
+          (#[trigger] old(self).slot_list_at(level as int, slot as int)[k] as int) < final(self).timers@.len()
+            && final(self).timers@[old(self).slot_list_at(level as int, slot as int)[k] as int].entry.pending_index == ACTIVE_TIMER
+            && final(self).timers@[old(self).slot_list_at(level as int, slot as int)[k] as int].next
+              == old(self).slot_list_at(level as int, slot as int)[circ_next(k, old(self).slot_list_at(level as int, slot as int).len() as int)]
+        ),
         ret == NIL || (ret as int) < final(self).timers@.len(),
     )
   )]
@@ -889,6 +1619,61 @@ impl Clock {
       "clock: level {level} slot {slot} is marked wrong"
     );
     self.levels[level].unmark(slot);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      let old_list = old(self).slot_list_at(level as int, slot as int);
+      let old_set = old_list.to_set();
+      self.slot_lists = Ghost(self.slot_lists@.insert((level as int, slot as int), Seq::empty()));
+      assert(slot_list_wf(old(self).levels, old(self).timers@, old(self).slot_lists@, level as int, slot as int, Set::empty()));
+      assert(seq_unique(old_list)
+        && (old_list.len() == 0 <==> head == NIL)
+        && (old_list.len() > 0 ==> head == old_list[0])
+        && (forall|k: int| 0 <= k < old_list.len() ==> (
+          (#[trigger] old_list[k] as int) < self.timers@.len()
+            && self.timers@[old_list[k] as int].entry.pending_index == ACTIVE_TIMER
+            && self.timers@[old_list[k] as int].level as int == level as int
+            && self.timers@[old_list[k] as int].slot as int == slot as int
+            && self.timers@[old_list[k] as int].next == old_list[circ_next(k, old_list.len() as int)]
+        ))) by {
+        reveal(slot_list_wf);
+        assert forall|k: int| 0 <= k < old_list.len() implies
+          (#[trigger] old_list[k] as int) < self.timers@.len()
+            && self.timers@[old_list[k] as int].entry.pending_index == ACTIVE_TIMER
+            && self.timers@[old_list[k] as int].level as int == level as int
+            && self.timers@[old_list[k] as int].slot as int == slot as int
+            && self.timers@[old_list[k] as int].next == old_list[circ_next(k, old_list.len() as int)]
+        by {
+          assert(slot_elem(old_list, k) == old_list[k]);
+        };
+      };
+      assert forall|l: int, s: int|
+        0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+        implies #[trigger] slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s, old_set) by {
+        if l == level as int && s == slot as int {
+          lemma_slot_list_wf_empty(self.levels, self.timers@, self.slot_lists@, l, s, old_set);
+        } else {
+          assert(slot_list_wf(old(self).levels, old(self).timers@, old(self).slot_lists@, l, s, Set::empty()));
+          let other = slot_list_get(old(self).slot_lists@, l, s);
+          assert forall|k: int| 0 <= k < other.len() implies !old_set.contains(#[trigger] other[k]) by {
+            reveal(slot_list_wf);
+            assert(slot_elem(other, k) == other[k]);
+            if old_set.contains(other[k]) {
+              let m = choose|m: int| 0 <= m < old_list.len() && old_list[m] == other[k];
+              assert(slot_elem(old_list, m) == old_list[m]);
+              assert(self.timers@[old_list[m] as int].level as int == level as int);
+              assert(self.timers@[old_list[m] as int].slot as int == slot as int);
+              assert(self.timers@[other[k] as int].level as int == l);
+              assert(self.timers@[other[k] as int].slot as int == s);
+            }
+          };
+          lemma_slot_list_wf_frame(
+            old(self).levels, old(self).timers@, old(self).slot_lists@,
+            self.levels, self.timers@, self.slot_lists@,
+            l, s, Set::empty(), old_set,
+          );
+        }
+      };
+    }
     head
   }
 
@@ -906,6 +1691,7 @@ impl Clock {
         final(self).pending_index == old(self).pending_index,
         final(self).pending_has_stale == old(self).pending_has_stale,
         final(self)@ == old(self)@,
+        final(self).slot_lists@ == old(self).slot_lists@,
         count_occupied(final(self).timers@, final(self).timers@.len() as int)
           + (if old(self).timers@[idx as int].entry.pending_index != EMPTY_TIMER { 1nat } else { 0nat })
           == count_occupied(old(self).timers@, old(self).timers@.len() as int)
@@ -930,19 +1716,29 @@ impl Clock {
     verus_keep_ghost,
     verus_spec(
       requires
-        old(self).wf(),
+        old(self).wf_except(unlinked@),
         index < old(self).timers@.len(),
         old(self).timers@[index as int].entry.pending_index == ACTIVE_TIMER,
+        old(self).timers@[index as int].entry.deadline_ticks == deadline_ticks,
         deadline_ticks >= old(self).current_tick,
+        unlinked@.contains(index as u32),
       ensures
-        final(self).wf(),
+        final(self).wf_except(unlinked@.remove(index as u32)),
         final(self)@ == old(self)@,
         final(self).timers@.len() == old(self).timers@.len(),
         final(self).current_tick == old(self).current_tick,
+        forall|u: u32| #![auto] unlinked@.remove(index as u32).contains(u) && (u as int) < old(self).timers@.len()
+          ==> final(self).timers@[u as int] == old(self).timers@[u as int],
     )
   )]
+  #[allow(clippy::too_many_lines)]
   #[inline]
-  fn link(&mut self, index: usize, deadline_ticks: u64) {
+  fn link(
+    &mut self,
+    index: usize,
+    deadline_ticks: u64,
+    #[cfg(verus_keep_ghost)] unlinked: Ghost<Set<u32>>,
+  ) {
     let (level, slot) = self.place(deadline_ticks);
     #[cfg(not(verus_keep_ghost))]
     assert_eq!(self.timers.at(index).entry.pending_index, ACTIVE_TIMER);
@@ -986,6 +1782,104 @@ impl Clock {
     timer.level = level as u8;
     timer.slot = slot as u8;
     self.set_timer(index, timer);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      let old_list = old(self).slot_list_at(level as int, slot as int);
+      let new_list = old_list.push(this);
+      let next_unlinked = unlinked@.remove(this);
+      self.slot_lists = Ghost(self.slot_lists@.insert((level as int, slot as int), new_list));
+      assert(slot_list_wf(old(self).levels, old(self).timers@, old(self).slot_lists@, level as int, slot as int, unlinked@));
+      if head != NIL {
+        assert(head != this && prev != this) by {
+          reveal(slot_list_wf);
+          assert(slot_elem(old_list, 0) == old_list[0]);
+          assert(slot_elem(old_list, old_list.len() - 1) == old_list[old_list.len() - 1]);
+          assert(!unlinked@.contains(old_list[0]));
+          assert(!unlinked@.contains(old_list[old_list.len() - 1]));
+        };
+      }
+      lemma_link_target_slot_wf(
+        old(self).levels, old(self).timers@, old(self).slot_lists@,
+        self.levels, self.timers@, self.slot_lists@,
+        level as int, slot as int, this, head, prev, deadline_ticks, unlinked@,
+      );
+      assert forall|l: int, s: int|
+        0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+        implies #[trigger] slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s, next_unlinked) by {
+        if !(l == level as int && s == slot as int) {
+          assert(slot_list_wf(old(self).levels, old(self).timers@, old(self).slot_lists@, l, s, unlinked@));
+          let cur_list = slot_list_get(old(self).slot_lists@, l, s);
+          assert forall|k: int| 0 <= k < cur_list.len() implies
+            !next_unlinked.contains(#[trigger] cur_list[k])
+              && self.timers@[cur_list[k] as int] == old(self).timers@[cur_list[k] as int]
+          by {
+            reveal(slot_list_wf);
+            assert(slot_elem(cur_list, k) == cur_list[k]);
+            assert(cur_list[k] != this);
+            assert(!unlinked@.contains(cur_list[k]));
+            if head != NIL {
+              assert(slot_elem(old_list, 0) == head);
+              assert(slot_elem(old_list, old_list.len() - 1) == prev);
+              assert(cur_list[k] != head) by {
+                if cur_list[k] == head {
+                  assert(old(self).timers@[head as int].level as int == level as int);
+                  assert(old(self).timers@[head as int].slot as int == slot as int);
+                }
+              };
+              assert(cur_list[k] != prev) by {
+                if cur_list[k] == prev {
+                  assert(old(self).timers@[prev as int].level as int == level as int);
+                  assert(old(self).timers@[prev as int].slot as int == slot as int);
+                }
+              };
+            }
+          };
+          lemma_slot_list_wf_frame(
+            old(self).levels, old(self).timers@, old(self).slot_lists@,
+            self.levels, self.timers@, self.slot_lists@,
+            l, s, unlinked@, next_unlinked,
+          );
+        }
+      };
+      assert forall|i: int|
+        0 <= i < self.timers@.len()
+          && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+          && !next_unlinked.contains(i as u32)
+        implies self.slot_list_at(self.timers@[i].level as int, self.timers@[i].slot as int).contains(i as u32)
+      by {
+        if i == index as int {
+          assert(new_list[old_list.len() as int] == this);
+        } else {
+          assert(!unlinked@.contains(i as u32));
+          let il = self.timers@[i].level as int;
+          let islot = self.timers@[i].slot as int;
+          if il == level as int && islot == slot as int {
+            assert(old_list.contains(i as u32));
+            let k = choose|k: int| 0 <= k < old_list.len() && old_list[k] == i as u32;
+            assert(new_list[k] == i as u32);
+          }
+        }
+      };
+      assert forall|u: u32| #![auto] next_unlinked.contains(u) && (u as int) < old(self).timers@.len()
+        implies self.timers@[u as int] == old(self).timers@[u as int] by {
+        reveal(slot_list_wf);
+        assert(u != this);
+        if head != NIL {
+          assert(slot_elem(old_list, 0) == head);
+          assert(slot_elem(old_list, old_list.len() - 1) == prev);
+          assert(u != head) by {
+            if u == head {
+              assert(unlinked@.contains(old_list[0]));
+            }
+          };
+          assert(u != prev) by {
+            if u == prev {
+              assert(unlinked@.contains(old_list[old_list.len() - 1]));
+            }
+          };
+        }
+      };
+    }
   }
 
   #[cfg_attr(
@@ -996,13 +1890,15 @@ impl Clock {
         index < old(self).timers@.len(),
         old(self).timers@[index as int].entry.pending_index == ACTIVE_TIMER,
       ensures
-        final(self).wf(),
+        final(self).wf_except(Set::<u32>::empty().insert(index as u32)),
         final(self)@ == old(self)@,
         final(self).timers@.len() == old(self).timers@.len(),
         final(self).current_tick == old(self).current_tick,
         final(self).timer_count == old(self).timer_count,
+        final(self).timers@[index as int] == old(self).timers@[index as int],
     )
   )]
+  #[allow(clippy::too_many_lines)]
   #[inline]
   fn unlink(&mut self, index: usize) {
     let cur = *self.timers.at(index);
@@ -1015,11 +1911,77 @@ impl Clock {
       self.levels[level].is_marked(slot),
       "clock: a timer's slot is not marked"
     );
+    #[cfg(verus_keep_ghost)]
+    let old_list_g = snapshot_slot_list(self, level, slot);
     if cur.next == index as u32 {
       #[cfg(not(verus_keep_ghost))]
       assert_eq!(cur.prev, cur.next, "clock: a lone timer's links disagree");
       self.levels[level].heads[slot] = NIL;
       self.levels[level].unmark(slot);
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        let old_list = old_list_g@;
+        assert(old_list.contains(index as u32));
+        let pos = choose|k: int| 0 <= k < old_list.len() && old_list[k] == index as u32;
+        let u_one = Set::<u32>::empty().insert(index as u32);
+        assert(slot_list_wf(old(self).levels, old(self).timers@, old(self).slot_lists@, level as int, slot as int, Set::empty()));
+        assert(old_list.len() == 1) by {
+          reveal(slot_list_wf);
+          assert(slot_elem(old_list, pos) == index as u32);
+          if old_list.len() > 1 {
+            let nxt = circ_next(pos, old_list.len() as int);
+            assert(nxt != pos);
+            lemma_seq_unique_neq(old_list, nxt, pos);
+            assert(old_list[nxt] == cur.next);
+            assert(old_list[nxt] == old_list[pos]);
+          }
+        };
+        self.slot_lists = Ghost(self.slot_lists@.insert((level as int, slot as int), Seq::empty()));
+        assert forall|l: int, s: int|
+          0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+          implies #[trigger] slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s, u_one) by {
+          if l == level as int && s == slot as int {
+            lemma_slot_list_wf_empty(self.levels, self.timers@, self.slot_lists@, l, s, u_one);
+          } else {
+            assert(slot_list_wf(old(self).levels, old(self).timers@, old(self).slot_lists@, l, s, Set::empty()));
+            let cur_list = slot_list_get(old(self).slot_lists@, l, s);
+            assert forall|k: int| 0 <= k < cur_list.len() implies
+              !u_one.contains(#[trigger] cur_list[k])
+                && self.timers@[cur_list[k] as int] == old(self).timers@[cur_list[k] as int]
+            by {
+              reveal(slot_list_wf);
+              assert(slot_elem(cur_list, k) == cur_list[k]);
+              assert(cur_list[k] != index as u32) by {
+                if cur_list[k] == index as u32 {
+                  assert(old(self).timers@[index as int].level as int == level as int);
+                  assert(old(self).timers@[index as int].slot as int == slot as int);
+                }
+              };
+            };
+            lemma_slot_list_wf_frame(
+              old(self).levels, old(self).timers@, old(self).slot_lists@,
+              self.levels, self.timers@, self.slot_lists@,
+              l, s, Set::empty(), u_one,
+            );
+          }
+        };
+        assert forall|i: int|
+          0 <= i < self.timers@.len()
+            && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+            && !u_one.contains(i as u32)
+          implies self.slot_list_at(self.timers@[i].level as int, self.timers@[i].slot as int).contains(i as u32)
+        by {
+          assert(i != index as int);
+          let il = self.timers@[i].level as int;
+          let islot = self.timers@[i].slot as int;
+          if il == level as int && islot == slot as int {
+            assert(old_list.contains(i as u32));
+            let ok = choose|k: int| 0 <= k < old_list.len() && old_list[k] == i as u32;
+            assert(ok == 0);
+            assert(old_list[0] == index as u32);
+          }
+        };
+      }
     } else {
       #[cfg(not(verus_keep_ghost))]
       assert_ne!(
@@ -1037,6 +1999,85 @@ impl Clock {
       if self.levels[level].heads[slot] == index as u32 {
         self.levels[level].heads[slot] = cur.next;
       }
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        let old_list = old_list_g@;
+        assert(old_list.contains(index as u32));
+        let pos = choose|k: int| 0 <= k < old_list.len() && old_list[k] == index as u32;
+        let u_one = Set::<u32>::empty().insert(index as u32);
+        assert(slot_list_wf(old(self).levels, old(self).timers@, old(self).slot_lists@, level as int, slot as int, Set::empty()));
+        assert(old_list.len() >= 2) by {
+          reveal(slot_list_wf);
+          assert(slot_elem(old_list, pos) == index as u32);
+          if old_list.len() == 1 {
+            assert(cur.next == old_list[0]);
+            assert(cur.next == index as u32);
+          }
+        };
+        let new_list = old_list.subrange(0, pos).add(old_list.subrange(pos + 1, old_list.len() as int));
+        self.slot_lists = Ghost(self.slot_lists@.insert((level as int, slot as int), new_list));
+        lemma_unlink_target_slot_wf(
+          old(self).levels, old(self).timers@, old(self).slot_lists@,
+          self.levels, self.timers@, self.slot_lists@,
+          level as int, slot as int, index as u32, pos,
+        );
+        assert forall|l: int, s: int|
+          0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+          implies #[trigger] slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s, u_one) by {
+          if !(l == level as int && s == slot as int) {
+            assert(slot_list_wf(old(self).levels, old(self).timers@, old(self).slot_lists@, l, s, Set::empty()));
+            let cur_list = slot_list_get(old(self).slot_lists@, l, s);
+            assert forall|k: int| 0 <= k < cur_list.len() implies
+              !u_one.contains(#[trigger] cur_list[k])
+                && self.timers@[cur_list[k] as int] == old(self).timers@[cur_list[k] as int]
+            by {
+              reveal(slot_list_wf);
+              assert(slot_elem(cur_list, k) == cur_list[k]);
+              assert(slot_elem(old_list, pos) == index as u32);
+              assert(slot_elem(old_list, circ_prev(pos, old_list.len() as int)) == cur.prev);
+              assert(slot_elem(old_list, circ_next(pos, old_list.len() as int)) == cur.next);
+              assert(cur_list[k] != index as u32);
+              assert(cur_list[k] != cur.prev) by {
+                if cur_list[k] == cur.prev {
+                  assert(old(self).timers@[cur.prev as int].level as int == level as int);
+                  assert(old(self).timers@[cur.prev as int].slot as int == slot as int);
+                }
+              };
+              assert(cur_list[k] != cur.next) by {
+                if cur_list[k] == cur.next {
+                  assert(old(self).timers@[cur.next as int].level as int == level as int);
+                  assert(old(self).timers@[cur.next as int].slot as int == slot as int);
+                }
+              };
+            };
+            lemma_slot_list_wf_frame(
+              old(self).levels, old(self).timers@, old(self).slot_lists@,
+              self.levels, self.timers@, self.slot_lists@,
+              l, s, Set::empty(), u_one,
+            );
+          }
+        };
+        assert forall|i: int|
+          0 <= i < self.timers@.len()
+            && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+            && !u_one.contains(i as u32)
+          implies self.slot_list_at(self.timers@[i].level as int, self.timers@[i].slot as int).contains(i as u32)
+        by {
+          assert(i != index as int);
+          let il = self.timers@[i].level as int;
+          let islot = self.timers@[i].slot as int;
+          if il == level as int && islot == slot as int {
+            assert(old_list.contains(i as u32));
+            let ok = choose|k: int| 0 <= k < old_list.len() && old_list[k] == i as u32;
+            assert(ok != pos);
+            if ok < pos {
+              assert(new_list[ok] == i as u32);
+            } else {
+              assert(new_list[ok - 1] == i as u32);
+            }
+          }
+        };
+      }
     }
   }
 
@@ -1048,8 +2089,24 @@ impl Clock {
       ensures
         final(self).wf(),
         final(self).current_tick_spec() == old(self).current_tick_spec(),
+        (id as u32) < u32::MAX - 1 ==> (
+          final(self)@.dom().contains(id)
+            && final(self)@[id] == (if deadline_ticks < old(self).current_tick_spec().saturating_add(1) {
+              old(self).current_tick_spec().saturating_add(1)
+            } else {
+              deadline_ticks
+            })
+            && (forall|other: TimerId| #[trigger] final(self)@.dom().contains(other) && other != id
+              ==> (other as u32) != (id as u32)
+                && old(self)@.dom().contains(other)
+                && final(self)@[other] == old(self)@[other])
+            && (forall|other: TimerId| #[trigger] old(self)@.dom().contains(other) && (other as u32) != (id as u32)
+              ==> final(self)@.dom().contains(other)
+                && final(self)@[other] == old(self)@[other])
+        ),
     )
   )]
+  #[allow(clippy::too_many_lines)]
   #[inline]
   pub(crate) fn schedule_at(&mut self, id: TimerId, deadline_ticks: u64) {
     let min_deadline = self.current_tick.saturating_add(1);
@@ -1062,10 +2119,7 @@ impl Clock {
         return;
       }
       if self.grow_timer_slots(index + 1).is_err() {
-        #[cfg(not(verus_keep_ghost))]
-        crate::alloc::oom(core::alloc::Layout::new::<TimerSlot>());
-        #[cfg(verus_keep_ghost)]
-        return;
+        crate::verus_vec::oom_abort::<TimerSlot>();
       }
     }
     let previous = *self.timers.at(index);
@@ -1093,6 +2147,8 @@ impl Clock {
     {
       self.pending_has_stale = true;
     }
+    #[cfg(verus_keep_ghost)]
+    let pre_set = snapshot_timers(self);
     let mut timer = *self.timers.at(index);
     timer.id = id;
     timer.entry = TimerEntry { deadline_ticks, pending_index: ACTIVE_TIMER };
@@ -1102,7 +2158,10 @@ impl Clock {
     timer.slot = 0;
     self.set_timer(index, timer);
     #[cfg(verus_keep_ghost)]
+    let unlinked_one = ghost_singleton_set(index as u32);
+    #[cfg(verus_keep_ghost)]
     proof! {
+      let _ = pre_set;
       if previous.entry.pending_index != EMPTY_TIMER {
         let removed = self.model@.remove(previous.id);
         assert(!removed.dom().contains(id)) by {
@@ -1119,8 +2178,55 @@ impl Clock {
         self.model = Ghost(self.model@.insert(id, deadline_ticks));
         assert(self.model@.dom().len() == old(self).model@.dom().len() + 1);
       }
+      assert forall|l: int, s: int|
+        0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+        implies #[trigger] slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s, unlinked_one@) by {
+        let prev_u = if previous.entry.pending_index == ACTIVE_TIMER { Set::<u32>::empty().insert(index as u32) } else { Set::<u32>::empty() };
+        assert(slot_list_wf(self.levels, pre_set@, self.slot_lists@, l, s, prev_u));
+        let cur_list = slot_list_get(self.slot_lists@, l, s);
+        assert forall|k: int| 0 <= k < cur_list.len() implies
+          !unlinked_one@.contains(#[trigger] cur_list[k])
+            && self.timers@[cur_list[k] as int] == pre_set@[cur_list[k] as int]
+        by {
+          reveal(slot_list_wf);
+          assert(slot_elem(cur_list, k) == cur_list[k]);
+          assert(cur_list[k] != index as u32) by {
+            if cur_list[k] == index as u32 {
+              if previous.entry.pending_index == ACTIVE_TIMER {
+                assert(prev_u.contains(index as u32));
+              } else {
+                assert(pre_set@[index as int].entry.pending_index != ACTIVE_TIMER);
+              }
+            }
+          };
+        };
+        lemma_slot_list_wf_frame(
+          self.levels, pre_set@, self.slot_lists@,
+          self.levels, self.timers@, self.slot_lists@,
+          l, s, prev_u, unlinked_one@,
+        );
+      };
+      assert forall|i: int|
+        0 <= i < self.timers@.len()
+          && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+          && !unlinked_one@.contains(i as u32)
+        implies self.slot_list_at(self.timers@[i].level as int, self.timers@[i].slot as int).contains(i as u32)
+      by {
+        assert(i != index as int);
+        let prev_u = if previous.entry.pending_index == ACTIVE_TIMER { Set::<u32>::empty().insert(index as u32) } else { Set::<u32>::empty() };
+        assert(!prev_u.contains(i as u32));
+      };
     }
-    self.link(index, deadline_ticks);
+    self.link(
+      index,
+      deadline_ticks,
+      #[cfg(verus_keep_ghost)]
+      unlinked_one,
+    );
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      assert(unlinked_one@.remove(index as u32) =~= Set::<u32>::empty());
+    }
   }
 
   #[cfg_attr(
@@ -1152,6 +2258,8 @@ impl Clock {
     } else if self.pending_is_undelivered(slot.id, slot.entry.pending_index) {
       self.pending_has_stale = true;
     }
+    #[cfg(verus_keep_ghost)]
+    let pre_set = snapshot_timers(self);
     self.set_timer(index, TimerSlot::EMPTY);
     #[cfg(not(verus_keep_ghost))]
     assert!(self.timer_count > 0, "clock: removed timer {id}, none counted");
@@ -1159,10 +2267,39 @@ impl Clock {
     #[cfg(verus_keep_ghost)]
     proof! {
       self.model = Ghost(self.model@.remove(id));
+      let prev_u = if slot.entry.pending_index == ACTIVE_TIMER { Set::<u32>::empty().insert(index as u32) } else { Set::<u32>::empty() };
+      assert forall|l: int, s: int|
+        0 <= l < LEVELS && 0 <= s < LEVEL_SIZE
+        implies #[trigger] slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s, Set::empty()) by {
+        assert(slot_list_wf(self.levels, pre_set@, self.slot_lists@, l, s, prev_u));
+        let cur_list = slot_list_get(self.slot_lists@, l, s);
+        assert forall|k: int| 0 <= k < cur_list.len() implies
+          !Set::<u32>::empty().contains(#[trigger] cur_list[k])
+            && self.timers@[cur_list[k] as int] == pre_set@[cur_list[k] as int]
+        by {
+          reveal(slot_list_wf);
+          assert(slot_elem(cur_list, k) == cur_list[k]);
+          assert(cur_list[k] != index as u32) by {
+            if cur_list[k] == index as u32 {
+              if slot.entry.pending_index == ACTIVE_TIMER {
+                assert(prev_u.contains(index as u32));
+              } else {
+                assert(pre_set@[index as int].entry.pending_index != ACTIVE_TIMER);
+              }
+            }
+          };
+        };
+        lemma_slot_list_wf_frame(
+          self.levels, pre_set@, self.slot_lists@,
+          self.levels, self.timers@, self.slot_lists@,
+          l, s, prev_u, Set::empty(),
+        );
+      };
     }
     true
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(25))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
@@ -1176,10 +2313,24 @@ impl Clock {
         final(self).current_tick == old(self).current_tick,
     )
   )]
+  #[allow(clippy::too_many_lines)]
   fn process_slot(&mut self, level: usize, slot: usize) {
+    #[cfg(verus_keep_ghost)]
+    let old_list_g = snapshot_slot_list(self, level, slot);
     let head = self.take_slot(level, slot);
     if head == NIL {
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        assert(old_list_g@.to_set() =~= Set::<u32>::empty());
+      }
       return;
+    }
+    #[cfg(verus_keep_ghost)]
+    let after_take_timers = snapshot_timers(self);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      lemma_no_dup_bounded_len(old_list_g@, self.timers@.len() as nat);
+      assert(old_list_g@.subrange(0, old_list_g@.len() as int) =~= old_list_g@);
     }
     #[cfg(not(verus_keep_ghost))]
     assert!(!self.levels[level].is_marked(slot));
@@ -1190,35 +2341,135 @@ impl Clock {
       verus_keep_ghost,
       verus_spec(
         invariant
-          self.wf(),
+          seq_unique(old_list_g@),
+          old_list_g@.len() > 0,
+          old_list_g@.len() <= self.timers@.len(),
+          old_list_g@[0] == head,
           self@ == old(self)@,
           self.current_tick == old(self).current_tick,
-          (at as int) < self.timers@.len(),
+          self.timers@.len() == after_take_timers@.len(),
+          remaining <= self.timers@.len(),
+          !done ==> (
+            (self.timers@.len() - remaining) < old_list_g@.len()
+              && (at as int) < self.timers@.len()
+              && at == old_list_g@[(self.timers@.len() - remaining) as int]
+              && self.wf_except(old_list_g@.subrange((self.timers@.len() - remaining) as int, old_list_g@.len() as int).to_set())
+              && (forall|j: int|
+                (self.timers@.len() - remaining) <= j < old_list_g@.len()
+                  ==> (#[trigger] old_list_g@[j] as int) < self.timers@.len()
+                    && self.timers@[old_list_g@[j] as int] == after_take_timers@[old_list_g@[j] as int]
+                    && self.timers@[old_list_g@[j] as int].entry.pending_index == ACTIVE_TIMER
+                    && self.timers@[old_list_g@[j] as int].next == old_list_g@[circ_next(j, old_list_g@.len() as int)])
+          ),
+          done ==> self.wf(),
         decreases remaining,
       )
     )]
     while !done && remaining > 0 {
+      #[cfg(verus_keep_ghost)]
+      let cur_k = self.timers.len() - remaining;
       let idx = at as usize;
       let mut timer = *self.timers.at(idx);
       let next = timer.next;
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        assert(next == old_list_g@[circ_next(cur_k as int, old_list_g@.len() as int)]);
+        lemma_subrange_to_set_remove_head(old_list_g@, cur_k as int);
+      }
       let deadline = timer.entry.deadline_ticks;
       if timer.entry.pending_index == ACTIVE_TIMER {
         if deadline <= self.current_tick {
           let p_idx = self.pending_fire.len();
-          if p_idx < EMPTY_TIMER {
-            timer.entry.pending_index = p_idx;
-            self.set_timer(idx, timer);
-            self.pending_fire.push(timer.id);
+          if p_idx >= EMPTY_TIMER {
+            crate::verus_vec::oom_abort::<TimerId>();
+          }
+          #[cfg(verus_keep_ghost)]
+          let pre_set = snapshot_timers(self);
+          timer.entry.pending_index = p_idx;
+          self.set_timer(idx, timer);
+          self.pending_fire.push(timer.id);
+          #[cfg(verus_keep_ghost)]
+          proof! {
+            let prev_u = old_list_g@.subrange(cur_k as int, old_list_g@.len() as int).to_set();
+            let tail = old_list_g@.subrange((cur_k + 1) as int, old_list_g@.len() as int).to_set();
+            assert(tail =~= prev_u.remove(idx as u32));
+            lemma_fire_preserves_slot_lists(
+              self.levels,
+              pre_set@,
+              self.timers@,
+              self.slot_lists@,
+              idx as u32,
+              prev_u,
+              tail,
+            );
+            assert forall|i: int|
+              0 <= i < self.timers@.len()
+                && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+                && !tail.contains(i as u32)
+              implies self.slot_list_at(self.timers@[i].level as int, self.timers@[i].slot as int).contains(i as u32)
+            by {
+              assert(i != idx as int);
+              assert(!prev_u.contains(i as u32));
+            };
+            assert forall|j: int| #![auto]
+              (cur_k as int) + 1 <= j < old_list_g@.len()
+              implies self.timers@[old_list_g@[j] as int] == after_take_timers@[old_list_g@[j] as int]
+            by {
+              lemma_seq_unique_neq(old_list_g@, j, cur_k as int);
+              assert(old_list_g@[j] != idx as u32);
+            };
           }
         } else {
           #[cfg(not(verus_keep_ghost))]
           assert!(level != 0, "clock: timer {} in level 0 not due", timer.id);
-          self.link(idx, deadline);
+          #[cfg(verus_keep_ghost)]
+          let pre_link = snapshot_timers(self);
+          #[cfg(verus_keep_ghost)]
+          let rem_unlinked = ghost_tail_set(old_list_g, cur_k);
+          self.link(
+            idx,
+            deadline,
+            #[cfg(verus_keep_ghost)]
+            rem_unlinked,
+          );
+          #[cfg(verus_keep_ghost)]
+          proof! {
+            assert(rem_unlinked@.remove(idx as u32) =~= old_list_g@.subrange((cur_k + 1) as int, old_list_g@.len() as int).to_set());
+            assert forall|j: int| #![auto]
+              (cur_k as int) + 1 <= j < old_list_g@.len()
+              implies self.timers@[old_list_g@[j] as int] == after_take_timers@[old_list_g@[j] as int] by {
+              assert((old_list_g@[j] as int) < pre_link@.len());
+              assert(pre_link@[old_list_g@[j] as int] == after_take_timers@[old_list_g@[j] as int]);
+              let sub = old_list_g@.subrange((cur_k + 1) as int, old_list_g@.len() as int);
+              assert(sub[j - (cur_k as int + 1)] == old_list_g@[j]);
+              assert(rem_unlinked@.remove(idx as u32).contains(old_list_g@[j]));
+            };
+          }
         }
       }
       if next == head || (next as usize) >= self.timers.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          assert((cur_k as int) + 1 == old_list_g@.len()) by {
+            if (cur_k as int) + 1 < old_list_g@.len() {
+              assert(next == old_list_g@[(cur_k as int) + 1]);
+              lemma_seq_unique_neq(old_list_g@, (cur_k as int) + 1, 0);
+              assert(old_list_g@[(cur_k as int) + 1] != old_list_g@[0]);
+            }
+          };
+          assert(old_list_g@.subrange((cur_k + 1) as int, old_list_g@.len() as int).to_set() =~= Set::<u32>::empty());
+        }
         done = true;
       } else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          assert((cur_k as int) + 1 < old_list_g@.len()) by {
+            if (cur_k as int) + 1 == old_list_g@.len() {
+              assert(next == head);
+            }
+          };
+          assert(next == old_list_g@[(cur_k as int) + 1]);
+        }
         at = next;
       }
       remaining -= 1;

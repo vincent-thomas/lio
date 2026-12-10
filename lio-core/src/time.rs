@@ -254,6 +254,7 @@ impl TimeManager {
         old(self).wf(),
       ensures
         final(self).wf(),
+        (id as u32) < u32::MAX - 1 ==> final(self).timers_view().dom().contains(id),
     )
   )]
   pub(crate) fn schedule(

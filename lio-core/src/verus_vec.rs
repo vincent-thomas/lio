@@ -7,8 +7,22 @@ use core::fmt;
 use vstd::prelude::*;
 
 use crate::alloc::{
-  AllocHandle, try_box_in, try_vec_resize_with, try_vec_with_capacity_in,
+  AllocHandle, oom, try_box_in, try_vec_resize_with, try_vec_with_capacity_in,
 };
+
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(
+    ensures
+      false,
+  )
+)]
+#[cold]
+#[inline(never)]
+pub fn oom_abort<T>() -> ! {
+  oom(core::alloc::Layout::new::<T>())
+}
 
 #[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]

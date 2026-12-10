@@ -1,5 +1,8 @@
 //! Portable `#![no_std]` syscall descriptors ([`SysOp`], [`Submission`], [`Cqe`]), capability masks ([`Caps`]), and flags.
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 use alloc_crate::vec::Vec;
 use core::ffi::CStr;
 use core::fmt;
@@ -113,6 +116,22 @@ pub struct Cqe {
   pub aux: u32,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+impl CqeFlags {
+  pub closed spec fn bits_spec(self) -> u32 {
+    self.0
+  }
+}
+
+impl Cqe {
+  pub closed spec fn has_more_spec(self) -> bool {
+    (self.flags.bits_spec() & CqeFlags::MORE.bits_spec()) == CqeFlags::MORE.bits_spec()
+  }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Cqe {
   #[inline]
   pub const fn ok(id: OpId, value: usize) -> Self {
@@ -124,9 +143,16 @@ impl Cqe {
     Self { id, result: Err(err), flags: CqeFlags::empty(), aux: 0 }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == self.has_more_spec(),
+    )
+  )]
   #[inline]
   pub const fn has_more(self) -> bool {
-    self.flags.contains(CqeFlags::MORE)
+    (self.flags.0 & CqeFlags::MORE.0) == CqeFlags::MORE.0
   }
 
   #[inline]

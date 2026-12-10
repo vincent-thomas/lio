@@ -104,7 +104,18 @@ struct DeferredReturns {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn snapshot_fixed(v: &AllocVec<FixedSlot>) -> (r: Ghost<Seq<FixedSlot>>)
+  ensures
+    r@ == v@,
+{
+  Ghost(v@)
+}
+
 impl DeferredReturns {
+  pub closed spec fn slots_set(slots: Seq<FixedSlot>) -> Set<u32> {
+    slots.map_values(|s: FixedSlot| s.raw_spec()).to_set()
+  }
+
   pub closed spec fn queue_valid_for(
     slots: Seq<FixedSlot>,
     fixed: &FixedTable,
@@ -152,8 +163,13 @@ impl DeferredReturns {
           == old(fixed).free_spec().len() + old(self).fixed_unused@.len(),
         final(fixed).pending_closes_spec().len()
           == old(fixed).pending_closes_spec().len() + old(self).fixed_closes@.len(),
+        final(fixed).free_set()
+          =~= old(fixed).free_set().union(Self::slots_set(old(self).fixed_unused@)),
+        final(fixed).pending_close_set()
+          =~= old(fixed).pending_close_set().union(Self::slots_set(old(self).fixed_closes@)),
     )
   )]
+  #[allow(clippy::too_many_lines)]
   fn drain_fixed_into(&mut self, fixed: &mut FixedTable) {
     #[cfg_attr(
       verus_keep_ghost,
@@ -165,6 +181,8 @@ impl DeferredReturns {
           self.fixed_closes@ == old(self).fixed_closes@,
           fixed.free_spec().len() + self.fixed_unused@.len()
             == old(fixed).free_spec().len() + old(self).fixed_unused@.len(),
+          fixed.free_set().union(Self::slots_set(self.fixed_unused@))
+            =~= old(fixed).free_set().union(Self::slots_set(old(self).fixed_unused@)),
           fixed.pending_closes_spec() == old(fixed).pending_closes_spec(),
           fixed.pending_close_set() == old(fixed).pending_close_set(),
           Self::queue_valid_for(self.fixed_unused@, fixed),
@@ -174,8 +192,32 @@ impl DeferredReturns {
       )
     )]
     while !self.fixed_unused.is_empty() {
+      #[cfg(verus_keep_ghost)]
+      let prev_unused = snapshot_fixed(&self.fixed_unused);
       if let Some(slot) = self.fixed_unused.pop() {
         fixed.release_unused(slot);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          let raw = slot.raw_spec();
+          let prev_mapped = prev_unused@.map_values(|s: FixedSlot| s.raw_spec());
+          let cur_mapped = self.fixed_unused@.map_values(|s: FixedSlot| s.raw_spec());
+          assert forall|x: u32| #![auto]
+            prev_mapped.contains(x) <==> (x == raw || cur_mapped.contains(x)) by {
+            if prev_mapped.contains(x) {
+              let j = choose|j: int| 0 <= j < prev_mapped.len() && prev_mapped[j] == x;
+              if j < cur_mapped.len() {
+                assert(cur_mapped[j] == x);
+              }
+            }
+            if cur_mapped.contains(x) {
+              let j = choose|j: int| 0 <= j < cur_mapped.len() && cur_mapped[j] == x;
+              assert(prev_mapped[j] == x);
+            }
+            if x == raw {
+              assert(prev_mapped[prev_mapped.len() - 1] == raw);
+            }
+          };
+        }
       }
     }
     #[cfg_attr(
@@ -188,15 +230,43 @@ impl DeferredReturns {
           self.fixed_unused@.len() == 0,
           fixed.free_spec().len()
             == old(fixed).free_spec().len() + old(self).fixed_unused@.len(),
+          fixed.free_set()
+            =~= old(fixed).free_set().union(Self::slots_set(old(self).fixed_unused@)),
           fixed.pending_closes_spec().len() + self.fixed_closes@.len()
             == old(fixed).pending_closes_spec().len() + old(self).fixed_closes@.len(),
+          fixed.pending_close_set().union(Self::slots_set(self.fixed_closes@))
+            =~= old(fixed).pending_close_set().union(Self::slots_set(old(self).fixed_closes@)),
           Self::queue_valid_for(self.fixed_closes@, fixed),
         decreases self.fixed_closes@.len(),
       )
     )]
     while !self.fixed_closes.is_empty() {
+      #[cfg(verus_keep_ghost)]
+      let prev_closes = snapshot_fixed(&self.fixed_closes);
       if let Some(slot) = self.fixed_closes.pop() {
         fixed.enqueue_close(slot);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          let raw = slot.raw_spec();
+          let prev_mapped = prev_closes@.map_values(|s: FixedSlot| s.raw_spec());
+          let cur_mapped = self.fixed_closes@.map_values(|s: FixedSlot| s.raw_spec());
+          assert forall|x: u32| #![auto]
+            prev_mapped.contains(x) <==> (x == raw || cur_mapped.contains(x)) by {
+            if prev_mapped.contains(x) {
+              let j = choose|j: int| 0 <= j < prev_mapped.len() && prev_mapped[j] == x;
+              if j < cur_mapped.len() {
+                assert(cur_mapped[j] == x);
+              }
+            }
+            if cur_mapped.contains(x) {
+              let j = choose|j: int| 0 <= j < cur_mapped.len() && cur_mapped[j] == x;
+              assert(prev_mapped[j] == x);
+            }
+            if x == raw {
+              assert(prev_mapped[prev_mapped.len() - 1] == raw);
+            }
+          };
+        }
       }
     }
   }
