@@ -14,6 +14,13 @@ pub type TimerId = u64;
 pub const TICK_MS: u64 = 1;
 
 /// The time `ticks` ticks span.
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(ret =>
+    ensures
+      super::dur_total_nanos(ret) == (ticks as nat) * 1_000_000nat,
+  )
+)]
 #[inline]
 pub fn ticks_duration(ticks: u64) -> Duration {
   Duration::from_millis(ticks * TICK_MS)
@@ -1277,6 +1284,13 @@ impl Clock {
     Ok(clock)
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == self.current_tick_spec(),
+    )
+  )]
   #[inline]
   pub const fn current_tick(&self) -> u64 {
     self.current_tick
@@ -1824,6 +1838,12 @@ impl Clock {
         self.wf(),
       ensures
         ret.is_some() <==> (exists|id: TimerId| #[trigger] self.is_active_spec(id)),
+        ret matches Some(dur) ==> (forall|id: TimerId| #[trigger] self.is_active_spec(id)
+          ==> super::dur_total_nanos(dur) <= (if self@[id] > self.current_tick_spec() {
+            (self@[id] - self.current_tick_spec()) as nat
+          } else {
+            0nat
+          }) * 1_000_000nat),
     )
   )]
   pub fn next_deadline(&self) -> Option<Duration> {
@@ -2106,6 +2126,10 @@ impl Clock {
             && (forall|other: TimerId| #[trigger] old(self)@.dom().contains(other) && (other as u32) != (id as u32)
               ==> final(self)@.dom().contains(other)
                 && final(self)@[other] == old(self)@[other])
+            && (forall|other: TimerId| #[trigger] old(self).is_undelivered_spec(other) && (other as u32) != (id as u32)
+              ==> final(self).is_undelivered_spec(other))
+            && (forall|other: TimerId| #[trigger] final(self).is_undelivered_spec(other)
+              ==> (other as u32) != (id as u32) && old(self).is_undelivered_spec(other))
         ),
     )
   )]
@@ -2126,9 +2150,15 @@ impl Clock {
         final(self).wf(),
         final(self)@ == old(self)@,
         final(self).current_tick == old(self).current_tick,
+        final(self).pending_fire@ == old(self).pending_fire@,
+        final(self).pending_index == old(self).pending_index,
         match ret {
           Ok(()) => final(self).timers@.len() >= required_len
-            && final(self).timers@.len() >= old(self).timers@.len(),
+            && final(self).timers@.len() >= old(self).timers@.len()
+            && (forall|i: int| #![auto] 0 <= i < old(self).timers@.len()
+              ==> final(self).timers@[i] == old(self).timers@[i])
+            && (forall|i: int| #![auto] old(self).timers@.len() <= i < final(self).timers@.len()
+              ==> final(self).timers@[i].entry.pending_index == EMPTY_TIMER),
           Err(_) => final(self).timers@ == old(self).timers@,
         },
     )
@@ -2191,7 +2221,7 @@ impl Clock {
   }
 
   #[allow(clippy::too_many_lines)]
-  #[cfg_attr(verus_keep_ghost, verifier::rlimit(55))]
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(70))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
@@ -2599,6 +2629,7 @@ impl Clock {
     }
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(30))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
@@ -2612,7 +2643,15 @@ impl Clock {
         final(self).timers@.len() == old(self).timers@.len(),
         final(self).current_tick == old(self).current_tick,
         final(self).timer_count == old(self).timer_count,
+        final(self).pending_fire@ == old(self).pending_fire@,
+        final(self).pending_index == old(self).pending_index,
         final(self).timers@[index as int] == old(self).timers@[index as int],
+        forall|i: int| #![auto] 0 <= i < old(self).timers@.len()
+          && old(self).timers@[i].entry.pending_index != ACTIVE_TIMER
+          ==> final(self).timers@[i] == old(self).timers@[i],
+        forall|i: int| #![auto] 0 <= i < old(self).timers@.len()
+          ==> (final(self).timers@[i].entry.pending_index == ACTIVE_TIMER)
+            == (old(self).timers@[i].entry.pending_index == ACTIVE_TIMER),
     )
   )]
   #[allow(clippy::too_many_lines)]
@@ -2800,6 +2839,16 @@ impl Clock {
         assert(all_timers_within_turn(self.timers@, self.current_tick, u_one)) by {
           reveal(all_timers_within_turn);
         };
+        assert forall|i: int| #![auto] 0 <= i < old(self).timers@.len()
+          && old(self).timers@[i].entry.pending_index != ACTIVE_TIMER
+          implies self.timers@[i] == old(self).timers@[i] by {
+          reveal(slot_list_wf);
+          assert(slot_elem(old_list, pos) == index as u32);
+          assert(slot_elem(old_list, circ_prev(pos, old_list.len() as int)) == cur.prev);
+          assert(slot_elem(old_list, circ_next(pos, old_list.len() as int)) == cur.next);
+          assert(i != cur.prev as int);
+          assert(i != cur.next as int);
+        };
       }
     }
   }
@@ -2827,6 +2876,10 @@ impl Clock {
             && (forall|other: TimerId| #[trigger] old(self)@.dom().contains(other) && (other as u32) != (id as u32)
               ==> final(self)@.dom().contains(other)
                 && final(self)@[other] == old(self)@[other])
+            && (forall|other: TimerId| #[trigger] old(self).is_undelivered_spec(other) && (other as u32) != (id as u32)
+              ==> final(self).is_undelivered_spec(other))
+            && (forall|other: TimerId| #[trigger] final(self).is_undelivered_spec(other)
+              ==> (other as u32) != (id as u32) && old(self).is_undelivered_spec(other))
         ),
     )
   )]
@@ -2974,6 +3027,11 @@ impl Clock {
         final(self).current_tick_spec() == old(self).current_tick_spec(),
         ret == old(self)@.dom().contains(id),
         final(self)@ =~= old(self)@.remove(id),
+        !final(self).is_undelivered_spec(id),
+        forall|other: TimerId| #[trigger] old(self).is_undelivered_spec(other) && other != id
+          ==> final(self).is_undelivered_spec(other),
+        forall|other: TimerId| #[trigger] final(self).is_undelivered_spec(other)
+          ==> other != id && old(self).is_undelivered_spec(other),
     )
   )]
   pub fn remove(&mut self, id: TimerId) -> bool {
@@ -3037,7 +3095,7 @@ impl Clock {
     true
   }
 
-  #[cfg_attr(verus_keep_ghost, verifier::rlimit(25))]
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(80))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
@@ -3198,6 +3256,11 @@ impl Clock {
             };
             assert(all_timers_within_turn(self.timers@, self.current_tick, tail)) by {
               reveal(all_timers_within_turn);
+            };
+            assert(self.is_undelivered_spec(timer.id));
+            assert forall|other: TimerId| #[trigger] old(self).is_undelivered_spec(other)
+              implies self.is_undelivered_spec(other) by {
+              assert((other as u32) as int != idx as int);
             };
           }
         } else {

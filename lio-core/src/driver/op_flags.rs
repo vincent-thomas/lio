@@ -225,6 +225,9 @@ pub const fn on_multi_cqe(
   verus_keep_ghost,
   verus_spec(res =>
     ensures
+      res.next.abandoned == state.abandoned,
+      res.next.cancelled == state.cancelled,
+      (state.abandoned || state.cancelled) ==> res.next.fired == state.fired,
       state.abandoned ==> (res.release_now && !res.wake_parent),
       (!state.abandoned && state.cancelled) ==> (!res.release_now && !res.wake_parent),
       (!state.abandoned && !state.cancelled) ==> (

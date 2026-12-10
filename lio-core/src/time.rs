@@ -54,9 +54,17 @@ verus! {
   pub uninterp spec fn dur_secs(d: core::time::Duration) -> u64;
   pub uninterp spec fn dur_subsec_nanos(d: core::time::Duration) -> u32;
 
+  pub open spec fn dur_total_nanos(d: core::time::Duration) -> nat {
+    (dur_secs(d) as nat) * 1_000_000_000nat + (dur_subsec_nanos(d) as nat)
+  }
+
   pub assume_specification [core::time::Duration::from_nanos] (_0: u64) -> core::time::Duration;
-  pub assume_specification [core::time::Duration::from_millis] (_0: u64) -> core::time::Duration;
-  pub assume_specification [core::time::Duration::as_nanos] (_0: &core::time::Duration) -> u128;
+  pub assume_specification [core::time::Duration::from_millis] (ms: u64) -> (r: core::time::Duration)
+    ensures
+      dur_secs(r) == ms / 1_000u64,
+      dur_subsec_nanos(r) == ((ms % 1_000u64) * 1_000_000u64) as u32;
+  pub assume_specification [core::time::Duration::as_nanos] (_0: &core::time::Duration) -> (r: u128)
+    ensures r as nat == dur_total_nanos(*_0);
   pub assume_specification [core::time::Duration::as_secs] (_0: &core::time::Duration) -> (r: u64)
     ensures r == dur_secs(*_0);
   pub assume_specification [core::time::Duration::subsec_nanos] (_0: &core::time::Duration) -> (r: u32)
@@ -240,6 +248,10 @@ impl TimeManager {
   pub closed spec fn has_active_timer_spec(&self) -> bool {
     exists|id: TimerId| #[trigger] self.clock.is_active_spec(id)
   }
+
+  pub closed spec fn is_active_timer_spec(&self, id: TimerId) -> bool {
+    self.clock@.dom().contains(id) && self.clock.is_active_spec(id)
+  }
 }
 }
 
@@ -381,9 +393,16 @@ impl TimeManager {
         final(self).wf(),
         final(self).timers_view() == old(self).timers_view(),
         final(self).is_paused_spec() == old(self).is_paused_spec(),
-        old(self).has_expired_spec() ==> ret.is_some(),
+        old(self).has_expired_spec() ==> (ret matches Some(dur) && dur_total_nanos(dur) == 0),
         !old(self).has_expired_spec() && !old(self).has_active_timer_spec() ==> ret.is_none(),
         !old(self).is_paused_spec() && old(self).has_active_timer_spec() ==> ret.is_some(),
+        ret matches Some(dur) ==> (forall|id: TimerId| #[trigger] old(self).is_active_timer_spec(id)
+          ==> old(self).timers_view().dom().contains(id)
+            && dur_total_nanos(dur) <= (if old(self).timers_view()[id] > final(self).current_tick_spec() {
+              (old(self).timers_view()[id] - final(self).current_tick_spec()) as nat
+            } else {
+              0nat
+            }) * 1_000_000nat),
     )
   )]
   pub(crate) fn next_deadline(&mut self, raw_now: Instant) -> Option<Duration> {
@@ -398,7 +417,22 @@ impl TimeManager {
     } else if self.is_paused() {
       None
     } else {
-      Some(ticks_duration(deadline_ticks - now_ticks))
+      let dur = ticks_duration(deadline_ticks - now_ticks);
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        assert forall|id: TimerId| #[trigger] old(self).is_active_timer_spec(id)
+          implies old(self).timers_view().dom().contains(id)
+            && dur_total_nanos(dur) <= (if old(self).timers_view()[id] > self.current_tick_spec() {
+              (old(self).timers_view()[id] - self.current_tick_spec()) as nat
+            } else {
+              0nat
+            }) * 1_000_000nat
+        by {
+          assert(old(self).clock.is_active_spec(id));
+          assert(deadline_ticks <= old(self).clock@[id]);
+        };
+      }
+      Some(dur)
     }
   }
 
@@ -484,6 +518,8 @@ impl TimeManager {
         final(self).wf(),
         final(self).timers_view() == old(self).timers_view(),
         final(self).is_paused_spec(),
+        forall|t: u64| #[trigger] time_state::spec_sample_ns(final(self).state_spec(), t)
+          == time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()),
     )
   )]
   pub(crate) fn pause(&mut self, raw_now: Instant) {
@@ -500,6 +536,8 @@ impl TimeManager {
         final(self).wf(),
         final(self).timers_view() == old(self).timers_view(),
         !final(self).is_paused_spec(),
+        time_state::spec_sample_ns(final(self).state_spec(), raw_now.nanos_spec())
+          == time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()),
     )
   )]
   pub(crate) fn resume(&mut self, raw_now: Instant) {
@@ -518,6 +556,7 @@ impl TimeManager {
     matches!(self.state, TimeState::Paused { .. })
   }
 
+  #[allow(clippy::cast_lossless)]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
@@ -527,12 +566,23 @@ impl TimeManager {
         final(self).wf(),
         final(self).timers_view() == old(self).timers_view(),
         final(self).is_paused_spec() == old(self).is_paused_spec(),
-        final(self).cached_now_spec().nanos_spec() >= time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()),
+        final(self).cached_now_spec().nanos_spec() as nat == (
+          if time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()) as nat
+            + dur_total_nanos(duration) <= u64::MAX as nat
+          {
+            time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()) as nat
+              + dur_total_nanos(duration)
+          } else {
+            u64::MAX as nat
+          }
+        ),
         final(self).current_tick_spec() >= old(self).current_tick_spec(),
     )
   )]
   pub(crate) fn advance(&mut self, raw_now: Instant, duration: Duration) {
-    let add_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+    let dur_ns = duration.as_nanos();
+    let add_ns =
+      if dur_ns <= u64::MAX as u128 { dur_ns as u64 } else { u64::MAX };
     self.state = advance_state(self.state, raw_now.as_nanos(), add_ns);
     self.sample(raw_now);
   }
