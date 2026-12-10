@@ -517,15 +517,23 @@ mod runtime {
           cqe: out_cqe,
           cleanup,
           in_backend,
+          cancelled,
           abandoned,
           batch_leader,
-          ..
         } = &mut slot.kind
         else {
           return;
         };
-        *in_backend = false;
-        if *abandoned {
+        let leader = *batch_leader;
+        let flags = op_flags::SingleOpFlags {
+          in_backend: *in_backend,
+          cancelled: *cancelled,
+          abandoned: *abandoned,
+          has_cqe: out_cqe.is_some(),
+        };
+        let out = op_flags::on_single_cqe(flags, leader != NO_IDX);
+        *in_backend = out.next.in_backend;
+        if out.cleanup_cqe {
           let clean = cleanup.clone();
           cleanup_raced_cqe(
             cqe,
@@ -536,7 +544,7 @@ mod runtime {
             &self.lease,
             &self.alloc,
           );
-          (None, true, NO_IDX, None)
+          (None, out.release_now, NO_IDX, None)
         } else {
           let mut ret = None;
           if let RacedCleanup::FixedTarget(h) = cleanup {
@@ -545,15 +553,26 @@ mod runtime {
               ret = h.fixed_slot();
             }
           }
-          *out_cqe = Some(cqe);
-          let leader = *batch_leader;
-          let wake = if leader == NO_IDX { Some(parent) } else { None };
-          (wake, false, leader, ret)
+          if out.store_cqe {
+            *out_cqe = Some(cqe);
+          }
+          (out.wake_parent.then_some(parent), out.release_now, leader, ret)
         }
       };
       if let Some(slot) = return_fixed {
         self.fixed.release_unused(slot);
       }
+      self.dec_batch_leader(dec_leader);
+      if let Some(p) = wake_parent {
+        self.wake_task(p);
+      }
+      if release_now {
+        self.ops.release_slot(key);
+        self.notify_op_freed();
+      }
+    }
+
+    fn dec_batch_leader(&mut self, dec_leader: u32) {
       if dec_leader != NO_IDX
         && let Some(lkey) = self.ops.slots.active_key(dec_leader)
         && let Some(lslot) = self.ops.slots.get_mut(lkey)
@@ -564,13 +583,6 @@ mod runtime {
           let p = lslot.parent_task;
           self.wake_task(p);
         }
-      }
-      if let Some(p) = wake_parent {
-        self.wake_task(p);
-      }
-      if release_now {
-        self.ops.release_slot(key);
-        self.notify_op_freed();
       }
     }
 
@@ -585,17 +597,22 @@ mod runtime {
           terminal,
           cleanup,
           in_backend,
+          cancelled,
           abandoned,
-          ..
         } = &mut slot.kind
         else {
           return;
         };
-        let more = cqe.has_more();
-        if !more {
-          *in_backend = false;
-        }
-        if *abandoned {
+        let outcome = op_flags::on_multi_cqe(
+          op_flags::MultiOpFlags {
+            in_backend: *in_backend,
+            cancelled: *cancelled,
+            abandoned: *abandoned,
+          },
+          cqe.has_more(),
+        );
+        *in_backend = outcome.next.in_backend;
+        if outcome.cleanup_cqe {
           let clean = cleanup.clone();
           cleanup_raced_cqe(
             cqe,
@@ -606,14 +623,15 @@ mod runtime {
             &self.lease,
             &self.alloc,
           );
-          (None, !more)
+          (None, outcome.release_now)
         } else {
-          if more {
+          if outcome.enqueue_more {
             cqes.push_back(cqe);
-          } else {
+          } else if outcome.store_terminal {
             *terminal = Some(cqe);
           }
-          (Some(parent), false)
+          let wake = if outcome.wake_parent { Some(parent) } else { None };
+          (wake, outcome.release_now)
         }
       };
       if let Some(p) = wake_parent {
@@ -646,10 +664,14 @@ mod runtime {
         if let Some(slot) = self.ops.slots.get_mut(key)
           && let OpKind::Timer { fired, abandoned, cancelled } = &mut slot.kind
         {
-          if *abandoned {
-            release = true;
-          } else if !*cancelled {
-            *fired = true;
+          let outcome = op_flags::on_timer_fire(op_flags::TimerOpFlags {
+            fired: *fired,
+            cancelled: *cancelled,
+            abandoned: *abandoned,
+          });
+          *fired = outcome.next.fired;
+          release = outcome.release_now;
+          if outcome.wake_parent {
             wake = Some(slot.parent_task);
             count += 1;
           }

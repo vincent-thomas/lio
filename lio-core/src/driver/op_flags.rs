@@ -1,6 +1,32 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[allow(clippy::struct_excessive_bools)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SingleOpFlags {
+  pub in_backend: bool,
+  pub cancelled: bool,
+  pub abandoned: bool,
+  pub has_cqe: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultiOpFlags {
+  pub in_backend: bool,
+  pub cancelled: bool,
+  pub abandoned: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerOpFlags {
+  pub fired: bool,
+  pub cancelled: bool,
+  pub abandoned: bool,
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AbandonDecision {
@@ -17,64 +43,41 @@ pub enum CancelDecision {
   ImmediateCancel,
 }
 
-#[cfg(verus_keep_ghost)]
-verus! {
-pub open spec fn decide_abandon_spec(
-  in_backend: bool,
-  cancelled: bool,
-) -> AbandonDecision {
-  if in_backend {
-    AbandonDecision {
-      new_cancelled: true,
-      send_cancel: !cancelled,
-      release_now: false,
-    }
-  } else {
-    AbandonDecision {
-      new_cancelled: cancelled,
-      send_cancel: false,
-      release_now: true,
-    }
-  }
+#[allow(clippy::struct_excessive_bools)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SingleCqeOutcome {
+  pub next: SingleOpFlags,
+  pub cleanup_cqe: bool,
+  pub store_cqe: bool,
+  pub release_now: bool,
+  pub wake_parent: bool,
 }
 
-pub open spec fn decide_single_cancel_spec(
-  in_backend: bool,
-  cancelled: bool,
-  already_done: bool,
-) -> CancelDecision {
-  if cancelled || already_done {
-    CancelDecision::NoOp
-  } else if in_backend {
-    CancelDecision::SendBackendCancel
-  } else {
-    CancelDecision::ImmediateCancel
-  }
+#[allow(clippy::struct_excessive_bools)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultiCqeOutcome {
+  pub next: MultiOpFlags,
+  pub cleanup_cqe: bool,
+  pub enqueue_more: bool,
+  pub store_terminal: bool,
+  pub release_now: bool,
+  pub wake_parent: bool,
 }
 
-proof fn lemma_abandon_makes_subsequent_abandon_not_send_cancel(
-  in_backend: bool,
-  cancelled: bool,
-)
-  ensures
-    in_backend ==> !decide_abandon_spec(
-      in_backend,
-      decide_abandon_spec(in_backend, cancelled).new_cancelled,
-    ).send_cancel,
-    in_backend ==> decide_single_cancel_spec(
-      in_backend,
-      decide_abandon_spec(in_backend, cancelled).new_cancelled,
-      false,
-    ) == CancelDecision::NoOp,
-{
-}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerFireOutcome {
+  pub next: TimerOpFlags,
+  pub release_now: bool,
+  pub wake_parent: bool,
 }
 
 #[cfg_attr(
   verus_keep_ghost,
   verus_spec(res =>
     ensures
-      res == decide_abandon_spec(in_backend, cancelled),
       in_backend ==> !res.release_now,
       !in_backend ==> res.release_now,
       res.send_cancel == (in_backend && !cancelled),
@@ -105,7 +108,6 @@ pub const fn decide_abandon(
   verus_keep_ghost,
   verus_spec(res =>
     ensures
-      res == decide_single_cancel_spec(in_backend, cancelled, already_done),
       (cancelled || already_done) ==> res == CancelDecision::NoOp,
       (!cancelled && !already_done && in_backend) ==> res == CancelDecision::SendBackendCancel,
       (!cancelled && !already_done && !in_backend) ==> res == CancelDecision::ImmediateCancel,
@@ -123,4 +125,171 @@ pub const fn decide_single_cancel(
   } else {
     CancelDecision::ImmediateCancel
   }
+}
+
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    ensures
+      !res.next.in_backend,
+      res.release_now ==> !res.next.in_backend,
+      res.next.abandoned == state.abandoned,
+      res.next.cancelled == state.cancelled,
+      state.abandoned ==> (
+        res.cleanup_cqe && !res.store_cqe && res.release_now && !res.wake_parent
+      ),
+      !state.abandoned ==> (
+        !res.cleanup_cqe
+          && res.store_cqe
+          && res.next.has_cqe
+          && !res.release_now
+          && res.wake_parent == !has_batch_leader
+      ),
+  )
+)]
+pub const fn on_single_cqe(
+  state: SingleOpFlags,
+  has_batch_leader: bool,
+) -> SingleCqeOutcome {
+  if state.abandoned {
+    SingleCqeOutcome {
+      next: SingleOpFlags { in_backend: false, ..state },
+      cleanup_cqe: true,
+      store_cqe: false,
+      release_now: true,
+      wake_parent: false,
+    }
+  } else {
+    SingleCqeOutcome {
+      next: SingleOpFlags { in_backend: false, has_cqe: true, ..state },
+      cleanup_cqe: false,
+      store_cqe: true,
+      release_now: false,
+      wake_parent: !has_batch_leader,
+    }
+  }
+}
+
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    ensures
+      res.next.in_backend == (if has_more { state.in_backend } else { false }),
+      res.next.abandoned == state.abandoned,
+      res.next.cancelled == state.cancelled,
+      res.release_now ==> !res.next.in_backend,
+      state.abandoned ==> (
+        res.cleanup_cqe
+          && !res.enqueue_more
+          && !res.store_terminal
+          && res.release_now == !has_more
+          && !res.wake_parent
+      ),
+      !state.abandoned ==> (
+        !res.cleanup_cqe
+          && res.enqueue_more == has_more
+          && res.store_terminal == !has_more
+          && !res.release_now
+          && res.wake_parent
+      ),
+  )
+)]
+pub const fn on_multi_cqe(
+  state: MultiOpFlags,
+  has_more: bool,
+) -> MultiCqeOutcome {
+  let next_in_backend = if has_more { state.in_backend } else { false };
+  let next = MultiOpFlags { in_backend: next_in_backend, ..state };
+  if state.abandoned {
+    MultiCqeOutcome {
+      next,
+      cleanup_cqe: true,
+      enqueue_more: false,
+      store_terminal: false,
+      release_now: !has_more,
+      wake_parent: false,
+    }
+  } else {
+    MultiCqeOutcome {
+      next,
+      cleanup_cqe: false,
+      enqueue_more: has_more,
+      store_terminal: !has_more,
+      release_now: false,
+      wake_parent: true,
+    }
+  }
+}
+
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    ensures
+      state.abandoned ==> (res.release_now && !res.wake_parent),
+      (!state.abandoned && state.cancelled) ==> (!res.release_now && !res.wake_parent),
+      (!state.abandoned && !state.cancelled) ==> (
+        res.next.fired && !res.release_now && res.wake_parent
+      ),
+  )
+)]
+pub const fn on_timer_fire(state: TimerOpFlags) -> TimerFireOutcome {
+  if state.abandoned {
+    TimerFireOutcome { next: state, release_now: true, wake_parent: false }
+  } else if state.cancelled {
+    TimerFireOutcome { next: state, release_now: false, wake_parent: false }
+  } else {
+    TimerFireOutcome {
+      next: TimerOpFlags { fired: true, ..state },
+      release_now: false,
+      wake_parent: true,
+    }
+  }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn verify_abandoned_in_flight_single_converges_on_cqe(
+  state: SingleOpFlags,
+  has_batch_leader: bool,
+)
+  requires
+    state.in_backend,
+{
+  let ab = decide_abandon(state.in_backend, state.cancelled);
+  assert(!ab.release_now);
+  assert(ab.new_cancelled);
+  let after_ab = SingleOpFlags {
+    in_backend: state.in_backend,
+    cancelled: ab.new_cancelled,
+    abandoned: true,
+    has_cqe: state.has_cqe,
+  };
+  let ab2 = decide_abandon(after_ab.in_backend, after_ab.cancelled);
+  assert(!ab2.send_cancel);
+  let cqe_out = on_single_cqe(after_ab, has_batch_leader);
+  assert(cqe_out.release_now);
+  assert(cqe_out.cleanup_cqe);
+  assert(!cqe_out.next.in_backend);
+}
+
+fn verify_abandoned_in_flight_multi_stays_pinned_until_terminal(
+  state: MultiOpFlags,
+)
+  requires
+    state.in_backend,
+{
+  let ab = decide_abandon(state.in_backend, state.cancelled);
+  assert(!ab.release_now);
+  let mid = on_multi_cqe(
+    MultiOpFlags { in_backend: true, cancelled: true, abandoned: true },
+    true,
+  );
+  assert(!mid.release_now);
+  assert(mid.next.in_backend);
+  assert(mid.cleanup_cqe);
+  let term = on_multi_cqe(mid.next, false);
+  assert(term.release_now);
+  assert(!term.next.in_backend);
+  assert(term.cleanup_cqe);
+}
 }
