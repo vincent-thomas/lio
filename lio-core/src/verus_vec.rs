@@ -10,6 +10,11 @@ use crate::alloc::{
   AllocHandle, try_box_in, try_vec_resize_with, try_vec_with_capacity_in,
 };
 
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExAllocHandle(AllocHandle);
+
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(T))]
 pub struct AllocBox<T> {

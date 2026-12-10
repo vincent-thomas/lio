@@ -225,40 +225,6 @@ macro_rules! op_states {
   };
 
   (
-    @steps [$state_enum:ident]
-    [ $( $acc:tt )* ]
-    $variant:ident ($op_id:ident : $op_ty:ty) -> $next_var:ident => $step_body:block
-    $( $rest:tt )+
-  ) => {
-    $crate::op_states!(
-      @steps [$state_enum]
-      [
-        $( $acc )*
-        $variant ($op_id : $op_ty) => {
-          let __next_op = $step_body;
-          $crate::model::Transition::Next($state_enum::$next_var(__next_op))
-        }
-      ]
-      $( $rest )+
-    );
-  };
-
-  (
-    @steps [$state_enum:ident]
-    [ $( $acc:tt )* ]
-    $last_var:ident ($last_op:ident : $last_ty:ty) => $last_body:block
-  ) => {
-    $crate::op_states!(
-      @emit_from_steps
-      $( $acc )*
-      $last_var ($last_op : $last_ty) => {
-        let __out = $last_body;
-        $crate::model::Transition::Done(__out)
-      }
-    );
-  };
-
-  (
     @steps_struct
     [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [$state_enum:ident] [$item:ty]
     [ $($fvis:vis $field:ident : $fty:ty),* ]

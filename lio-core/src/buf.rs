@@ -696,9 +696,10 @@ unsafe impl<B: IoBytesMut> IoBytesMut for SliceMut<B> {
   #[inline]
   unsafe fn set_init(&mut self, len: usize) {
     assert!(len <= self.end - self.start, "set_init exceeds SliceMut window");
-    // SAFETY: `0..self.start` was already initialized on construction, and the
-    // caller initialized `self.start..self.start + len`.
-    unsafe { self.buf.set_init(self.start + len) };
+    let new_len = (self.start + len).max(self.buf.as_slice().len());
+    // SAFETY: `0..self.buf.as_slice().len()` and `self.start..self.start + len`
+    // are both initialized, and `self.start <= self.buf.as_slice().len()`.
+    unsafe { self.buf.set_init(new_len) };
   }
 }
 
@@ -795,11 +796,13 @@ macro_rules! impl_io_buf_tuple {
 
       unsafe fn set_init(&mut self, mut bytes: usize) {
         $(
-          let cap = IoBytesMut::capacity(&self.$idx);
-          let take = bytes.min(cap);
-          // SAFETY: caller initialized `bytes` sequential bytes across tuple elements.
-          unsafe { IoBytesMut::set_init(&mut self.$idx, take) };
-          bytes -= take;
+          if bytes > 0 {
+            let cap = IoBytesMut::capacity(&self.$idx);
+            let take = bytes.min(cap);
+            // SAFETY: caller initialized `bytes` sequential bytes across tuple elements.
+            unsafe { IoBytesMut::set_init(&mut self.$idx, take) };
+            bytes -= take;
+          }
         )+
         assert_eq!(bytes, 0, "set_init exceeds tuple capacity");
       }
@@ -871,6 +874,9 @@ unsafe impl<B: IoBytesMut, const N: usize> IoBufMut for [B; N] {
 
   unsafe fn set_init(&mut self, mut bytes: usize) {
     for item in self {
+      if bytes == 0 {
+        break;
+      }
       let cap = IoBytesMut::capacity(item);
       let take = bytes.min(cap);
       // SAFETY: caller initialized `bytes` sequential bytes across array elements.
@@ -936,6 +942,9 @@ unsafe impl<B: IoBytesMut, A: Allocator> IoBufMut for Vec<B, A> {
 
   unsafe fn set_init(&mut self, mut bytes: usize) {
     for item in self {
+      if bytes == 0 {
+        break;
+      }
       let cap = IoBytesMut::capacity(item);
       let take = bytes.min(cap);
       // SAFETY: caller initialized `bytes` sequential bytes across `Vec` elements.
@@ -1403,6 +1412,28 @@ mod tests {
     assert_eq!(recorded.get().4, 1);
     drop(pool);
     assert_eq!(live.get(), 0);
+  }
+
+  #[test]
+  fn slice_mut_and_vectored_set_init_preserve_existing_bytes() {
+    let mut v = Vec::from(b"abcdef".as_slice());
+    let mut sm = SliceMut::new(v, 1, 5);
+    // SAFETY: `1..3` was already initialized and remains initialized.
+    unsafe { IoBytesMut::set_init(&mut sm, 2) };
+    v = sm.into_inner();
+    assert_eq!(v.as_slice(), b"abcdef");
+
+    let mut pair = (Vec::from(b"aa".as_slice()), Vec::from(b"bbb".as_slice()));
+    // SAFETY: 1 byte initialized in first element; second element untouched.
+    unsafe { IoBufMut::set_init(&mut pair, 1) };
+    assert_eq!(pair.0.len(), 1);
+    assert_eq!(pair.1.as_slice(), b"bbb");
+
+    let mut arr = [Vec::from(b"xx".as_slice()), Vec::from(b"yyy".as_slice())];
+    // SAFETY: 1 byte initialized in first element; second element untouched.
+    unsafe { IoBufMut::set_init(&mut arr, 1) };
+    assert_eq!(arr[0].len(), 1);
+    assert_eq!(arr[1].as_slice(), b"yyy");
   }
 }
 

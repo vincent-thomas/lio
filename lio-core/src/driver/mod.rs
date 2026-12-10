@@ -161,398 +161,572 @@ impl DeferredReturns {
   }
 }
 
+#[allow(clippy::redundant_pub_crate, clippy::wildcard_imports)]
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-pub struct SharedDeferred {
-  pub(crate) dirty: Cell<bool>,
-  active_polls: Cell<u32>,
-  queues: RefCell<DeferredReturns>,
-  driver: RefCell<Option<WeakDriver>>,
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl SharedDeferred {
-  fn new_in(alloc: AllocHandle) -> Self {
-    Self {
-      dirty: Cell::new(false),
-      active_polls: Cell::new(0),
-      queues: RefCell::new(DeferredReturns::new_in(alloc)),
-      driver: RefCell::new(None),
-    }
+mod runtime {
+  use super::*;
+  pub struct SharedDeferred {
+    pub(crate) dirty: Cell<bool>,
+    active_polls: Cell<u32>,
+    queues: RefCell<DeferredReturns>,
+    driver: RefCell<Option<WeakDriver>>,
   }
 
-  fn new_pair(
-    handle: &AllocHandle,
-  ) -> Result<(AllocRc<Self>, AllocRc<DriverLease>)> {
-    let oom = |_: AllocError| Error::new(ErrorKind::OutOfMemory);
-    let deferred =
-      AllocRc::try_new_in(Self::new_in(handle.clone()), handle.clone())
-        .map_err(oom)?;
-    let deferred_ptr = AllocRc::as_ptr(&deferred).cast_mut().cast::<()>();
-    let lease = AllocRc::try_new_in(
-      DriverLease::new(deferred_ptr, deferred_release_fixed),
-      handle.clone(),
-    )
-    .map_err(oom)?;
-    Ok((deferred, lease))
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-pub struct PollScope(AllocRc<SharedDeferred>);
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl PollScope {
-  #[inline]
-  pub(crate) fn enter(driver: &AllocRc<RefCell<DriverInner>>) -> Self {
-    let deferred = driver.borrow().deferred.clone();
-    Self::enter_deferred(deferred)
-  }
-
-  #[inline]
-  fn enter_deferred(deferred: AllocRc<SharedDeferred>) -> Self {
-    deferred.active_polls.set(deferred.active_polls.get() + 1);
-    Self(deferred)
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Drop for PollScope {
-  #[inline]
-  fn drop(&mut self) {
-    let cur = self.0.active_polls.get();
-    self.0.active_polls.set(cur - 1);
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn flush_deferred_close_now(shared: &SharedDeferred) {
-  let rc = shared.driver.borrow().as_ref().and_then(WeakDriver::upgrade);
-  let Some(rc) = rc else {
-    return;
-  };
-  if let Ok(mut drv) = rc.try_borrow_mut() {
-    let _scope = PollScope::enter_deferred(drv.deferred.clone());
-    let _ = drv.flush_turn_batch();
-  }
-  let _ = drain_pending_wakers(&rc);
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-unsafe fn deferred_release_fixed(ptr: *mut (), slot: FixedSlot, opened: bool) {
-  // SAFETY: `ptr` points to a live `SharedDeferred` until detached.
-  let shared = unsafe { &*(ptr as *const SharedDeferred) };
-  shared.dirty.set(true);
-  {
-    let mut d = shared.queues.borrow_mut();
-    if opened {
-      d.fixed_closes.push(slot);
-    } else {
-      d.fixed_unused.push(slot);
-    }
-  }
-  if opened && shared.active_polls.get() == 0 {
-    flush_deferred_close_now(shared);
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-unsafe fn deferred_replenish_buf(
-  ptr: *mut (),
-  group: u16,
-  buf_id: u16,
-  buf_ptr: *mut u8,
-  len: u32,
-) {
-  // SAFETY: `ptr` points to a live `SharedDeferred` until detached.
-  let shared = unsafe { &*(ptr as *const SharedDeferred) };
-  shared.dirty.set(true);
-  shared.queues.borrow_mut().buf_returns.push((group, buf_id, buf_ptr, len));
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-pub struct DriverInner {
-  pub(crate) backend: core::mem::ManuallyDrop<Box<dyn IoBackend, AllocHandle>>,
-  pub(crate) caps: Caps,
-  pub(crate) raw_close: RawCloseFn,
-  pub(crate) ops: OpPool,
-  pub(crate) tasks: TaskPool,
-  pub(crate) fixed: FixedTable,
-  pub(crate) buf_groups: BufGroupTable,
-  pub(crate) time: TimeManager,
-  pub(crate) turn_batch: Vec<Submission<'static>, AllocHandle>,
-  pub(crate) completions: Vec<Cqe, AllocHandle>,
-  fired_timers: Vec<u32, AllocHandle>,
-  pub(crate) lease: AllocRc<DriverLease>,
-  pub(crate) deferred: AllocRc<SharedDeferred>,
-  pub(crate) next_group_id: u32,
-  pub(crate) immediate_completions: bool,
-  pub(crate) alloc: AllocHandle,
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl DriverInner {
-  #[inline]
-  pub(crate) fn lease_id(&self) -> *const () {
-    AllocRc::as_ptr(&self.deferred).cast::<()>()
-  }
-
-  #[inline]
-  pub(crate) fn set_cap_waiter(&mut self, waker: Waker) {
-    self.tasks.cap_waiter = Some(waker);
-  }
-
-  pub(crate) fn drain_deferred(&mut self) {
-    if self.deferred.dirty.replace(false) {
-      let mut d = self.deferred.queues.borrow_mut();
-      d.drain_fixed_into(&mut self.fixed);
-      if !d.buf_returns.is_empty() {
-        if let Some(rings) = self.backend.buf_rings() {
-          for &(group, buf_id, ptr, len) in d.buf_returns.as_slice() {
-            // SAFETY: `ptr` and `len` came from the registered `BufPoolInner`.
-            unsafe { rings.replenish_buf(group, buf_id, ptr, len) };
-          }
-        }
-        d.buf_returns.clear();
+  impl SharedDeferred {
+    fn new_in(alloc: AllocHandle) -> Self {
+      Self {
+        dirty: Cell::new(false),
+        active_polls: Cell::new(0),
+        queues: RefCell::new(DeferredReturns::new_in(alloc)),
+        driver: RefCell::new(None),
       }
     }
-    self.stage_pending_fixed_closes();
-  }
 
-  fn stage_pending_fixed_closes(&mut self) {
-    while self.ops.can_alloc(1) {
-      let Some(slot) = self.fixed.pop_pending_close() else {
-        break;
-      };
-      let Some((key, _block, op_slot)) = self.ops.alloc_slot() else {
-        self.fixed.enqueue_close(slot);
-        break;
-      };
-      op_slot.kind = OpKind::Single {
-        cqe: None,
-        cleanup: RacedCleanup::ClosedFixed(slot),
-        in_backend: true,
-        cancelled: false,
-        abandoned: true,
-        batch_leader: NO_IDX,
-      };
-      self
-        .turn_batch
-        .push(Submission::new(OpId(key.slot()), SysOp::CloseFixed { slot }));
+    fn new_pair(
+      handle: &AllocHandle,
+    ) -> Result<(AllocRc<Self>, AllocRc<DriverLease>)> {
+      let oom = |_: AllocError| Error::new(ErrorKind::OutOfMemory);
+      let deferred =
+        AllocRc::try_new_in(Self::new_in(handle.clone()), handle.clone())
+          .map_err(oom)?;
+      let deferred_ptr = AllocRc::as_ptr(&deferred).cast_mut().cast::<()>();
+      let lease = AllocRc::try_new_in(
+        DriverLease::new(deferred_ptr, deferred_release_fixed),
+        handle.clone(),
+      )
+      .map_err(oom)?;
+      Ok((deferred, lease))
     }
   }
 
-  pub(crate) fn wake_task(&mut self, key: SlabKey) {
-    let parent_to_wake = {
-      let Some(slot) = self.tasks.slots.get_mut(key) else {
-        return;
-      };
-      match &mut slot.flavor {
-        TaskFlavor::Empty => return,
-        TaskFlavor::ExternalFuture { waker } => {
-          if slot.polling {
-            slot.woke_during_poll = true;
-            return;
-          }
-          if let Some(w) = waker.take() {
-            self.tasks.pending_wakers.push_back(w);
-          }
-          return;
-        }
-        TaskFlavor::Managed { .. } => {
-          if slot.polling {
-            slot.woke_during_poll = true;
-            return;
-          }
-          if slot.in_ready {
-            return;
-          }
-          slot.in_ready = true;
-          self.tasks.ready.push_back(key);
-          return;
-        }
-        TaskFlavor::GroupChild { parent, in_dirty, dirty_next, .. } => {
-          if *in_dirty {
-            return;
-          }
-          *in_dirty = true;
-          *dirty_next = NO_IDX;
-          *parent
-        }
-      }
+  pub struct PollScope(AllocRc<SharedDeferred>);
+
+  impl PollScope {
+    #[inline]
+    pub(crate) fn enter(driver: &AllocRc<RefCell<DriverInner>>) -> Self {
+      let deferred = driver.borrow().deferred.clone();
+      Self::enter_deferred(deferred)
+    }
+
+    #[inline]
+    fn enter_deferred(deferred: AllocRc<SharedDeferred>) -> Self {
+      deferred.active_polls.set(deferred.active_polls.get() + 1);
+      Self(deferred)
+    }
+  }
+
+  impl Drop for PollScope {
+    #[inline]
+    fn drop(&mut self) {
+      let cur = self.0.active_polls.get();
+      self.0.active_polls.set(cur - 1);
+    }
+  }
+
+  fn flush_deferred_close_now(shared: &SharedDeferred) {
+    let rc = shared.driver.borrow().as_ref().and_then(WeakDriver::upgrade);
+    let Some(rc) = rc else {
+      return;
     };
-    let child_idx = key.slot();
-    if let Some(parent_slot) = self.tasks.slots.get_mut(parent_to_wake) {
-      if parent_slot.child_dirty_tail == NO_IDX {
-        parent_slot.child_dirty_head = child_idx;
-        parent_slot.child_dirty_tail = child_idx;
+    if let Ok(mut drv) = rc.try_borrow_mut() {
+      let _scope = PollScope::enter_deferred(drv.deferred.clone());
+      let _ = drv.flush_turn_batch();
+    }
+    let _ = drain_pending_wakers(&rc);
+  }
+
+  unsafe fn deferred_release_fixed(
+    ptr: *mut (),
+    slot: FixedSlot,
+    opened: bool,
+  ) {
+    // SAFETY: `ptr` points to a live `SharedDeferred` until detached.
+    let shared = unsafe { &*(ptr as *const SharedDeferred) };
+    shared.dirty.set(true);
+    {
+      let mut d = shared.queues.borrow_mut();
+      if opened {
+        d.fixed_closes.push(slot);
       } else {
-        let tail = parent_slot.child_dirty_tail;
-        parent_slot.child_dirty_tail = child_idx;
-        if let Some(tk) = self.tasks.slots.active_key(tail)
-          && let Some(ts) = self.tasks.slots.get_mut(tk)
-          && let TaskFlavor::GroupChild { dirty_next, .. } = &mut ts.flavor
-        {
-          *dirty_next = child_idx;
-        }
+        d.fixed_unused.push(slot);
       }
     }
-    self.wake_task(parent_to_wake);
-  }
-
-  pub(crate) fn notify_op_freed(&mut self) {
-    if let Some(waiter) = self.tasks.pop_op_waiter() {
-      self.wake_task(waiter);
+    if opened && shared.active_polls.get() == 0 {
+      flush_deferred_close_now(shared);
     }
   }
 
-  pub(crate) fn flush_turn_batch(&mut self) -> Result<usize> {
-    self.drain_deferred();
-    if self.turn_batch.is_empty() {
-      return Ok(0);
+  unsafe fn deferred_replenish_buf(
+    ptr: *mut (),
+    group: u16,
+    buf_id: u16,
+    buf_ptr: *mut u8,
+    len: u32,
+  ) {
+    // SAFETY: `ptr` points to a live `SharedDeferred` until detached.
+    let shared = unsafe { &*(ptr as *const SharedDeferred) };
+    shared.dirty.set(true);
+    shared.queues.borrow_mut().buf_returns.push((group, buf_id, buf_ptr, len));
+  }
+
+  pub struct DriverInner {
+    pub(crate) backend:
+      core::mem::ManuallyDrop<Box<dyn IoBackend, AllocHandle>>,
+    pub(crate) caps: Caps,
+    pub(crate) raw_close: RawCloseFn,
+    pub(crate) ops: OpPool,
+    pub(crate) tasks: TaskPool,
+    pub(crate) fixed: FixedTable,
+    pub(crate) buf_groups: BufGroupTable,
+    pub(crate) time: TimeManager,
+    pub(crate) turn_batch: Vec<Submission<'static>, AllocHandle>,
+    pub(crate) completions: Vec<Cqe, AllocHandle>,
+    fired_timers: Vec<u32, AllocHandle>,
+    pub(crate) lease: AllocRc<DriverLease>,
+    pub(crate) deferred: AllocRc<SharedDeferred>,
+    pub(crate) next_group_id: u32,
+    pub(crate) immediate_completions: bool,
+    pub(crate) alloc: AllocHandle,
+  }
+
+  impl DriverInner {
+    #[inline]
+    pub(crate) fn lease_id(&self) -> *const () {
+      AllocRc::as_ptr(&self.deferred).cast::<()>()
     }
-    let mut batch = Vec::new_in(self.alloc.clone());
-    core::mem::swap(&mut batch, &mut self.turn_batch);
-    let res =
-      self.backend.submit(&batch, &mut Completions::new(&mut self.completions));
-    if let Err(err) = res {
-      for sub in &batch {
-        if self.ops.slots.active_key(sub.id.0).is_some() {
-          self.handle_cqe(Cqe::err(sub.id, err));
+
+    #[inline]
+    pub(crate) fn set_cap_waiter(&mut self, waker: Waker) {
+      self.tasks.cap_waiter = Some(waker);
+    }
+
+    pub(crate) fn drain_deferred(&mut self) {
+      if self.deferred.dirty.replace(false) {
+        let mut d = self.deferred.queues.borrow_mut();
+        d.drain_fixed_into(&mut self.fixed);
+        if !d.buf_returns.is_empty() {
+          if let Some(rings) = self.backend.buf_rings() {
+            for &(group, buf_id, ptr, len) in d.buf_returns.as_slice() {
+              // SAFETY: `ptr` and `len` came from the registered `BufPoolInner`.
+              unsafe { rings.replenish_buf(group, buf_id, ptr, len) };
+            }
+          }
+          d.buf_returns.clear();
         }
+      }
+      self.stage_pending_fixed_closes();
+    }
+
+    fn stage_pending_fixed_closes(&mut self) {
+      while self.ops.can_alloc(1) {
+        let Some(slot) = self.fixed.pop_pending_close() else {
+          break;
+        };
+        let Some((key, _block, op_slot)) = self.ops.alloc_slot() else {
+          self.fixed.enqueue_close(slot);
+          break;
+        };
+        op_slot.kind = OpKind::Single {
+          cqe: None,
+          cleanup: RacedCleanup::ClosedFixed(slot),
+          in_backend: true,
+          cancelled: false,
+          abandoned: true,
+          batch_leader: NO_IDX,
+        };
+        self
+          .turn_batch
+          .push(Submission::new(OpId(key.slot()), SysOp::CloseFixed { slot }));
+      }
+    }
+
+    pub(crate) fn wake_task(&mut self, key: SlabKey) {
+      let parent_to_wake = {
+        let Some(slot) = self.tasks.slots.get_mut(key) else {
+          return;
+        };
+        match &mut slot.flavor {
+          TaskFlavor::Empty => return,
+          TaskFlavor::ExternalFuture { waker } => {
+            if slot.polling {
+              slot.woke_during_poll = true;
+              return;
+            }
+            if let Some(w) = waker.take() {
+              self.tasks.pending_wakers.push_back(w);
+            }
+            return;
+          }
+          TaskFlavor::Managed { .. } => {
+            if slot.polling {
+              slot.woke_during_poll = true;
+              return;
+            }
+            if slot.in_ready {
+              return;
+            }
+            slot.in_ready = true;
+            self.tasks.ready.push_back(key);
+            return;
+          }
+          TaskFlavor::GroupChild { parent, in_dirty, dirty_next, .. } => {
+            if *in_dirty {
+              return;
+            }
+            *in_dirty = true;
+            *dirty_next = NO_IDX;
+            *parent
+          }
+        }
+      };
+      let child_idx = key.slot();
+      if let Some(parent_slot) = self.tasks.slots.get_mut(parent_to_wake) {
+        if parent_slot.child_dirty_tail == NO_IDX {
+          parent_slot.child_dirty_head = child_idx;
+          parent_slot.child_dirty_tail = child_idx;
+        } else {
+          let tail = parent_slot.child_dirty_tail;
+          parent_slot.child_dirty_tail = child_idx;
+          if let Some(tk) = self.tasks.slots.active_key(tail)
+            && let Some(ts) = self.tasks.slots.get_mut(tk)
+            && let TaskFlavor::GroupChild { dirty_next, .. } = &mut ts.flavor
+          {
+            *dirty_next = child_idx;
+          }
+        }
+      }
+      self.wake_task(parent_to_wake);
+    }
+
+    pub(crate) fn notify_op_freed(&mut self) {
+      if let Some(waiter) = self.tasks.pop_op_waiter() {
+        self.wake_task(waiter);
+      }
+    }
+
+    pub(crate) fn flush_turn_batch(&mut self) -> Result<usize> {
+      self.drain_deferred();
+      if self.turn_batch.is_empty() {
+        return Ok(0);
+      }
+      let mut batch = Vec::new_in(self.alloc.clone());
+      core::mem::swap(&mut batch, &mut self.turn_batch);
+      let res = self
+        .backend
+        .submit(&batch, &mut Completions::new(&mut self.completions));
+      if let Err(err) = res {
+        for sub in &batch {
+          if self.ops.slots.active_key(sub.id.0).is_some() {
+            self.handle_cqe(Cqe::err(sub.id, err));
+          }
+        }
+        batch.clear();
+        if self.turn_batch.is_empty() {
+          core::mem::swap(&mut batch, &mut self.turn_batch);
+        }
+        return Err(err);
       }
       batch.clear();
       if self.turn_batch.is_empty() {
         core::mem::swap(&mut batch, &mut self.turn_batch);
       }
-      return Err(err);
+      let completed = self.process_completions();
+      Ok(completed)
     }
-    batch.clear();
-    if self.turn_batch.is_empty() {
-      core::mem::swap(&mut batch, &mut self.turn_batch);
-    }
-    let completed = self.process_completions();
-    Ok(completed)
-  }
 
-  pub(crate) fn process_completions(&mut self) -> usize {
-    if self.completions.is_empty() {
-      return 0;
-    }
-    let mut cqes = Vec::new_in(self.alloc.clone());
-    core::mem::swap(&mut cqes, &mut self.completions);
-    let count = cqes.len();
-    for &cqe in &cqes {
-      self.handle_cqe(cqe);
-    }
-    cqes.clear();
-    if self.completions.is_empty() {
-      core::mem::swap(&mut cqes, &mut self.completions);
-    }
-    count
-  }
-
-  fn handle_cqe(&mut self, cqe: Cqe) {
-    let Some(key) = self.ops.slots.active_key(cqe.id.0) else {
-      return;
-    };
-    let is_multi = matches!(
-      self.ops.slots.get_mut(key).map(|s| &s.kind),
-      Some(OpKind::Multi { .. })
-    );
-    if is_multi {
-      self.handle_multi_cqe(key, cqe);
-    } else {
-      self.handle_single_cqe(key, cqe);
-    }
-  }
-
-  fn handle_single_cqe(&mut self, key: SlabKey, cqe: Cqe) {
-    let (wake_parent, release_now, dec_leader, return_fixed) = {
-      let Some(slot) = self.ops.slots.get_mut(key) else {
-        return;
-      };
-      let parent = slot.parent_task;
-      let OpKind::Single {
-        cqe: out_cqe,
-        cleanup,
-        in_backend,
-        abandoned,
-        batch_leader,
-        ..
-      } = &mut slot.kind
-      else {
-        return;
-      };
-      *in_backend = false;
-      if *abandoned {
-        let clean = cleanup.clone();
-        cleanup_raced_cqe(
-          cqe,
-          &clean,
-          self.raw_close,
-          &mut self.fixed,
-          &self.buf_groups,
-          &self.lease,
-          &self.alloc,
-        );
-        (None, true, NO_IDX, None)
-      } else {
-        let mut ret = None;
-        if let RacedCleanup::FixedTarget(h) = cleanup {
-          h.mark_fixed_opened(cqe.result.is_ok());
-          if cqe.result.is_err() {
-            ret = h.fixed_slot();
-          }
-        }
-        *out_cqe = Some(cqe);
-        let leader = *batch_leader;
-        let wake = if leader == NO_IDX { Some(parent) } else { None };
-        (wake, false, leader, ret)
+    pub(crate) fn process_completions(&mut self) -> usize {
+      if self.completions.is_empty() {
+        return 0;
       }
-    };
-    if let Some(slot) = return_fixed {
-      self.fixed.release_unused(slot);
+      let mut cqes = Vec::new_in(self.alloc.clone());
+      core::mem::swap(&mut cqes, &mut self.completions);
+      let count = cqes.len();
+      for &cqe in &cqes {
+        self.handle_cqe(cqe);
+      }
+      cqes.clear();
+      if self.completions.is_empty() {
+        core::mem::swap(&mut cqes, &mut self.completions);
+      }
+      count
     }
-    if dec_leader != NO_IDX
-      && let Some(lkey) = self.ops.slots.active_key(dec_leader)
-      && let Some(lslot) = self.ops.slots.get_mut(lkey)
-    {
-      assert!(lslot.batch_remaining > 0);
-      lslot.batch_remaining -= 1;
-      if lslot.batch_remaining == 0 {
-        let p = lslot.parent_task;
+
+    fn handle_cqe(&mut self, cqe: Cqe) {
+      let Some(key) = self.ops.slots.active_key(cqe.id.0) else {
+        return;
+      };
+      let is_multi = matches!(
+        self.ops.slots.get_mut(key).map(|s| &s.kind),
+        Some(OpKind::Multi { .. })
+      );
+      if is_multi {
+        self.handle_multi_cqe(key, cqe);
+      } else {
+        self.handle_single_cqe(key, cqe);
+      }
+    }
+
+    fn handle_single_cqe(&mut self, key: SlabKey, cqe: Cqe) {
+      let (wake_parent, release_now, dec_leader, return_fixed) = {
+        let Some(slot) = self.ops.slots.get_mut(key) else {
+          return;
+        };
+        let parent = slot.parent_task;
+        let OpKind::Single {
+          cqe: out_cqe,
+          cleanup,
+          in_backend,
+          abandoned,
+          batch_leader,
+          ..
+        } = &mut slot.kind
+        else {
+          return;
+        };
+        *in_backend = false;
+        if *abandoned {
+          let clean = cleanup.clone();
+          cleanup_raced_cqe(
+            cqe,
+            &clean,
+            self.raw_close,
+            &mut self.fixed,
+            &self.buf_groups,
+            &self.lease,
+            &self.alloc,
+          );
+          (None, true, NO_IDX, None)
+        } else {
+          let mut ret = None;
+          if let RacedCleanup::FixedTarget(h) = cleanup {
+            h.mark_fixed_opened(cqe.result.is_ok());
+            if cqe.result.is_err() {
+              ret = h.fixed_slot();
+            }
+          }
+          *out_cqe = Some(cqe);
+          let leader = *batch_leader;
+          let wake = if leader == NO_IDX { Some(parent) } else { None };
+          (wake, false, leader, ret)
+        }
+      };
+      if let Some(slot) = return_fixed {
+        self.fixed.release_unused(slot);
+      }
+      if dec_leader != NO_IDX
+        && let Some(lkey) = self.ops.slots.active_key(dec_leader)
+        && let Some(lslot) = self.ops.slots.get_mut(lkey)
+      {
+        assert!(lslot.batch_remaining > 0);
+        lslot.batch_remaining -= 1;
+        if lslot.batch_remaining == 0 {
+          let p = lslot.parent_task;
+          self.wake_task(p);
+        }
+      }
+      if let Some(p) = wake_parent {
         self.wake_task(p);
       }
+      if release_now {
+        self.ops.release_slot(key);
+        self.notify_op_freed();
+      }
     }
-    if let Some(p) = wake_parent {
-      self.wake_task(p);
-    }
-    if release_now {
-      self.ops.release_slot(key);
-      self.notify_op_freed();
-    }
-  }
 
-  fn handle_multi_cqe(&mut self, key: SlabKey, cqe: Cqe) {
-    let (wake_parent, release_now) = {
-      let Some(slot) = self.ops.slots.get_mut(key) else {
-        return;
+    fn handle_multi_cqe(&mut self, key: SlabKey, cqe: Cqe) {
+      let (wake_parent, release_now) = {
+        let Some(slot) = self.ops.slots.get_mut(key) else {
+          return;
+        };
+        let parent = slot.parent_task;
+        let OpKind::Multi {
+          cqes,
+          terminal,
+          cleanup,
+          in_backend,
+          abandoned,
+          ..
+        } = &mut slot.kind
+        else {
+          return;
+        };
+        let more = cqe.has_more();
+        if !more {
+          *in_backend = false;
+        }
+        if *abandoned {
+          let clean = cleanup.clone();
+          cleanup_raced_cqe(
+            cqe,
+            &clean,
+            self.raw_close,
+            &mut self.fixed,
+            &self.buf_groups,
+            &self.lease,
+            &self.alloc,
+          );
+          (None, !more)
+        } else {
+          if more {
+            cqes.push_back(cqe);
+          } else {
+            *terminal = Some(cqe);
+          }
+          (Some(parent), false)
+        }
       };
-      let parent = slot.parent_task;
+      if let Some(p) = wake_parent {
+        self.wake_task(p);
+      }
+      if release_now {
+        self.ops.release_slot(key);
+        self.notify_op_freed();
+      }
+    }
+
+    pub(crate) fn process_expired_timers(&mut self) -> usize {
+      if self.time.is_empty() {
+        return 0;
+      }
+      let raw_now = self.backend.now();
+      let mut fired_ids = Vec::new_in(self.alloc.clone());
+      core::mem::swap(&mut fired_ids, &mut self.fired_timers);
+      fired_ids.clear();
+      for timer_id in self.time.poll_expired(raw_now) {
+        fired_ids.push(timer_id as u32);
+      }
+      let mut count = 0usize;
+      for &idx in &fired_ids {
+        let Some(key) = self.ops.slots.active_key(idx) else {
+          continue;
+        };
+        let mut release = false;
+        let mut wake = None;
+        if let Some(slot) = self.ops.slots.get_mut(key)
+          && let OpKind::Timer { fired, abandoned, cancelled } = &mut slot.kind
+        {
+          if *abandoned {
+            release = true;
+          } else if !*cancelled {
+            *fired = true;
+            wake = Some(slot.parent_task);
+            count += 1;
+          }
+        }
+        if release {
+          self.ops.release_slot(key);
+          self.notify_op_freed();
+        }
+        if let Some(parent) = wake {
+          self.wake_task(parent);
+        }
+      }
+      fired_ids.clear();
+      if self.fired_timers.is_empty() {
+        core::mem::swap(&mut fired_ids, &mut self.fired_timers);
+      }
+      count
+    }
+
+    pub(crate) fn abandon_op(&mut self, key: SlabKey) {
+      let mut cancel_id = None;
+      let mut remove_timer = None;
+      let mut release_now = false;
+      let is_multi = matches!(
+        self.ops.slots.get(key).map(|s| &s.kind),
+        Some(OpKind::Multi { .. })
+      );
+      if is_multi {
+        (cancel_id, release_now) = self.abandon_multi_slot(key);
+      } else if let Some(slot) = self.ops.slots.get_mut(key) {
+        match &mut slot.kind {
+          OpKind::Single {
+            in_backend,
+            cancelled,
+            abandoned,
+            cleanup,
+            cqe,
+            ..
+          } => {
+            *abandoned = true;
+            let decision = op_flags::decide_abandon(*in_backend, *cancelled);
+            *cancelled = decision.new_cancelled;
+            if decision.send_cancel {
+              cancel_id = Some(OpId(key.slot()));
+            }
+            if decision.release_now {
+              if let Some(done_cqe) = cqe.take() {
+                let clean = cleanup.clone();
+                cleanup_raced_cqe(
+                  done_cqe,
+                  &clean,
+                  self.raw_close,
+                  &mut self.fixed,
+                  &self.buf_groups,
+                  &self.lease,
+                  &self.alloc,
+                );
+              }
+              release_now = true;
+            }
+          }
+          OpKind::Timer { abandoned, .. } => {
+            *abandoned = true;
+            remove_timer = Some(u64::from(key.slot()));
+            release_now = true;
+          }
+          OpKind::Empty | OpKind::Multi { .. } => {}
+        }
+      }
+      if let Some(tid) = remove_timer {
+        self.time.remove(tid);
+      }
+      if release_now {
+        self.ops.release_slot(key);
+        self.notify_op_freed();
+      }
+      if let Some(id) = cancel_id {
+        self.cancel_in_backend(id);
+      }
+    }
+
+    fn cancel_in_backend(&mut self, id: OpId) {
+      let mut was_unsubmitted = false;
+      self.turn_batch.retain(|sub| {
+        let rm = sub.id == id;
+        if rm {
+          was_unsubmitted = true;
+        }
+        !rm
+      });
+      if was_unsubmitted {
+        self.handle_cqe(Cqe::err(id, Error::cancelled()));
+      } else {
+        self.backend.cancel(id, &mut Completions::new(&mut self.completions));
+        let _ = self.process_completions();
+      }
+    }
+
+    fn abandon_multi_slot(&mut self, key: SlabKey) -> (Option<OpId>, bool) {
+      let Some(slot) = self.ops.slots.get_mut(key) else {
+        return (None, false);
+      };
       let OpKind::Multi {
-        cqes, terminal, cleanup, in_backend, abandoned, ..
+        cqes,
+        terminal,
+        cleanup,
+        in_backend,
+        cancelled,
+        abandoned,
       } = &mut slot.kind
       else {
-        return;
+        return (None, false);
       };
-      let more = cqe.has_more();
-      if !more {
-        *in_backend = false;
-      }
-      if *abandoned {
-        let clean = cleanup.clone();
+      *abandoned = true;
+      let clean = cleanup.clone();
+      while let Some(queued) = cqes.pop_front() {
         cleanup_raced_cqe(
-          cqe,
+          queued,
           &clean,
           self.raw_close,
           &mut self.fixed,
@@ -560,876 +734,704 @@ impl DriverInner {
           &self.lease,
           &self.alloc,
         );
-        (None, !more)
+      }
+      if let Some(term) = terminal.take() {
+        cleanup_raced_cqe(
+          term,
+          &clean,
+          self.raw_close,
+          &mut self.fixed,
+          &self.buf_groups,
+          &self.lease,
+          &self.alloc,
+        );
+      }
+      if *in_backend {
+        if !*cancelled {
+          *cancelled = true;
+          return (Some(OpId(key.slot())), false);
+        }
+        (None, false)
       } else {
-        if more {
-          cqes.push_back(cqe);
-        } else {
-          *terminal = Some(cqe);
-        }
-        (Some(parent), false)
+        (None, true)
       }
-    };
-    if let Some(p) = wake_parent {
-      self.wake_task(p);
     }
-    if release_now {
-      self.ops.release_slot(key);
-      self.notify_op_freed();
-    }
-  }
 
-  pub(crate) fn process_expired_timers(&mut self) -> usize {
-    if self.time.is_empty() {
-      return 0;
-    }
-    let raw_now = self.backend.now();
-    let mut fired_ids = Vec::new_in(self.alloc.clone());
-    core::mem::swap(&mut fired_ids, &mut self.fired_timers);
-    fired_ids.clear();
-    for timer_id in self.time.poll_expired(raw_now) {
-      fired_ids.push(timer_id as u32);
-    }
-    let mut count = 0usize;
-    for &idx in &fired_ids {
-      let Some(key) = self.ops.slots.active_key(idx) else {
-        continue;
-      };
-      let mut release = false;
+    pub(crate) fn cancel_op_soft(&mut self, key: SlabKey) {
+      let mut cancel_id = None;
+      let mut immediate_cancel = false;
       let mut wake = None;
-      if let Some(slot) = self.ops.slots.get_mut(key)
-        && let OpKind::Timer { fired, abandoned, cancelled } = &mut slot.kind
-      {
-        if *abandoned {
-          release = true;
-        } else if !*cancelled {
-          *fired = true;
-          wake = Some(slot.parent_task);
-          count += 1;
+      if let Some(slot) = self.ops.slots.get_mut(key) {
+        match &mut slot.kind {
+          OpKind::Single { in_backend, cancelled, cqe, .. } => {
+            match op_flags::decide_single_cancel(
+              *in_backend,
+              *cancelled,
+              cqe.is_some(),
+            ) {
+              op_flags::CancelDecision::NoOp => {}
+              op_flags::CancelDecision::SendBackendCancel => {
+                *cancelled = true;
+                cancel_id = Some(OpId(key.slot()));
+              }
+              op_flags::CancelDecision::ImmediateCancel => {
+                *cancelled = true;
+                immediate_cancel = true;
+              }
+            }
+          }
+          OpKind::Multi { in_backend, cancelled, .. } => {
+            if !*cancelled && *in_backend {
+              *cancelled = true;
+              cancel_id = Some(OpId(key.slot()));
+            }
+          }
+          OpKind::Timer { fired, cancelled, .. } => {
+            if !*fired && !*cancelled {
+              *cancelled = true;
+              self.time.remove(u64::from(key.slot()));
+              wake = Some(slot.parent_task);
+            }
+          }
+          OpKind::Empty => {}
         }
       }
-      if release {
-        self.ops.release_slot(key);
-        self.notify_op_freed();
+      if let Some(id) = cancel_id {
+        self.cancel_in_backend(id);
+      } else if immediate_cancel {
+        self.handle_cqe(Cqe::err(OpId(key.slot()), Error::cancelled()));
       }
       if let Some(parent) = wake {
         self.wake_task(parent);
       }
     }
-    fired_ids.clear();
-    if self.fired_timers.is_empty() {
-      core::mem::swap(&mut fired_ids, &mut self.fired_timers);
-    }
-    count
-  }
 
-  pub(crate) fn abandon_op(&mut self, key: SlabKey) {
-    let mut cancel_id = None;
-    let mut remove_timer = None;
-    let mut release_now = false;
-    let is_multi = matches!(
-      self.ops.slots.get(key).map(|s| &s.kind),
-      Some(OpKind::Multi { .. })
-    );
-    if is_multi {
-      (cancel_id, release_now) = self.abandon_multi_slot(key);
-    } else if let Some(slot) = self.ops.slots.get_mut(key) {
-      match &mut slot.kind {
-        OpKind::Single {
-          in_backend,
-          cancelled,
-          abandoned,
-          cleanup,
-          cqe,
-          ..
-        } => {
-          *abandoned = true;
-          let decision = op_flags::decide_abandon(*in_backend, *cancelled);
-          *cancelled = decision.new_cancelled;
-          if decision.send_cancel {
-            cancel_id = Some(OpId(key.slot()));
-          }
-          if decision.release_now {
-            if let Some(done_cqe) = cqe.take() {
-              let clean = cleanup.clone();
-              cleanup_raced_cqe(
-                done_cqe,
-                &clean,
-                self.raw_close,
-                &mut self.fixed,
-                &self.buf_groups,
-                &self.lease,
-                &self.alloc,
-              );
-            }
-            release_now = true;
-          }
+    pub(crate) fn submit_multi_in_slot<S: 'static>(
+      &mut self,
+      state: S,
+      build: ErasedBuildFn,
+      cleanup: RacedCleanup,
+      parent_task: SlabKey,
+    ) -> core::result::Result<SlabKey, (Error, S)> {
+      let lease_id = self.lease_id();
+      let alloc = self.alloc.clone();
+      let Some((key, block, slot)) = self.ops.alloc_slot() else {
+        return Err((Error::new(ErrorKind::ResourceBusy), state));
+      };
+      // SAFETY: `key` exclusively owns `block`.
+      let s_ptr =
+        unsafe { slot.state.store(state, block, &alloc) }.cast::<u8>();
+      // SAFETY: `s_ptr` points to the pinned `S` just stored in `slot.state`.
+      let op_result = unsafe { build(s_ptr, lease_id, &alloc) };
+      match op_result {
+        Ok(sys_op) => {
+          slot.parent_task = parent_task;
+          slot.kind = OpKind::Multi {
+            cqes: AllocDeque::new_in(alloc),
+            terminal: None,
+            cleanup,
+            in_backend: true,
+            cancelled: false,
+            abandoned: false,
+          };
+          self.turn_batch.push(Submission::new(OpId(key.slot()), sys_op));
+          Ok(key)
         }
-        OpKind::Timer { abandoned, .. } => {
-          *abandoned = true;
-          remove_timer = Some(u64::from(key.slot()));
-          release_now = true;
+        Err(err) => {
+          // SAFETY: `store::<S>` wrote `S` into `slot.state`.
+          let recovered = unsafe { slot.state.take::<S>(block, &alloc) };
+          let _ = self.ops.slots.try_remove(key);
+          Err((err, recovered))
         }
-        OpKind::Empty | OpKind::Multi { .. } => {}
       }
-    }
-    if let Some(tid) = remove_timer {
-      self.time.remove(tid);
-    }
-    if release_now {
-      self.ops.release_slot(key);
-      self.notify_op_freed();
-    }
-    if let Some(id) = cancel_id {
-      self.cancel_in_backend(id);
     }
   }
 
-  fn cancel_in_backend(&mut self, id: OpId) {
-    let mut was_unsubmitted = false;
-    self.turn_batch.retain(|sub| {
-      let rm = sub.id == id;
-      if rm {
-        was_unsubmitted = true;
+  impl Drop for DriverInner {
+    fn drop(&mut self) {
+      self.lease.detach();
+      self.buf_groups.detach_all();
+      let mut task_drops = Vec::new_in(self.alloc.clone());
+      for idx in 0..self.tasks.slots.total_slots() {
+        if let Some(key) = self.tasks.slots.active_key(idx)
+          && let Some((sidx, guard)) = self.tasks.prepare_release(key)
+        {
+          task_drops.push((sidx, guard));
+        }
       }
-      !rm
-    });
-    if was_unsubmitted {
-      self.handle_cqe(Cqe::err(id, Error::cancelled()));
-    } else {
-      self.backend.cancel(id, &mut Completions::new(&mut self.completions));
-      let _ = self.process_completions();
-    }
-  }
-
-  fn abandon_multi_slot(&mut self, key: SlabKey) -> (Option<OpId>, bool) {
-    let Some(slot) = self.ops.slots.get_mut(key) else {
-      return (None, false);
-    };
-    let OpKind::Multi {
-      cqes,
-      terminal,
-      cleanup,
-      in_backend,
-      cancelled,
-      abandoned,
-    } = &mut slot.kind
-    else {
-      return (None, false);
-    };
-    *abandoned = true;
-    let clean = cleanup.clone();
-    while let Some(queued) = cqes.pop_front() {
-      cleanup_raced_cqe(
-        queued,
-        &clean,
-        self.raw_close,
-        &mut self.fixed,
-        &self.buf_groups,
-        &self.lease,
-        &self.alloc,
-      );
-    }
-    if let Some(term) = terminal.take() {
-      cleanup_raced_cqe(
-        term,
-        &clean,
-        self.raw_close,
-        &mut self.fixed,
-        &self.buf_groups,
-        &self.lease,
-        &self.alloc,
-      );
-    }
-    if *in_backend {
-      if !*cancelled {
-        *cancelled = true;
-        return (Some(OpId(key.slot())), false);
+      for (sidx, guard) in task_drops {
+        drop(guard);
+        self.tasks.finish_release(sidx);
       }
-      (None, false)
-    } else {
-      (None, true)
-    }
-  }
-
-  pub(crate) fn cancel_op_soft(&mut self, key: SlabKey) {
-    let mut cancel_id = None;
-    let mut immediate_cancel = false;
-    let mut wake = None;
-    if let Some(slot) = self.ops.slots.get_mut(key) {
-      match &mut slot.kind {
-        OpKind::Single { in_backend, cancelled, cqe, .. } => {
-          match op_flags::decide_single_cancel(
-            *in_backend,
-            *cancelled,
-            cqe.is_some(),
+      self.turn_batch.clear();
+      let mut to_cancel = Vec::new_in(self.alloc.clone());
+      for idx in 0..self.ops.slots.total_slots() {
+        if let Some(key) = self.ops.slots.active_key(idx) {
+          to_cancel.push(key);
+        }
+      }
+      for key in to_cancel {
+        self.abandon_op(key);
+      }
+      for _ in 0..8 {
+        let mut pending = false;
+        self.ops.slots.for_each_occupied(|slot| {
+          if matches!(
+            &slot.kind,
+            OpKind::Single { in_backend: true, .. }
+              | OpKind::Multi { in_backend: true, .. }
           ) {
-            op_flags::CancelDecision::NoOp => {}
-            op_flags::CancelDecision::SendBackendCancel => {
-              *cancelled = true;
-              cancel_id = Some(OpId(key.slot()));
-            }
-            op_flags::CancelDecision::ImmediateCancel => {
-              *cancelled = true;
-              immediate_cancel = true;
-            }
+            pending = true;
           }
+        });
+        if !pending {
+          break;
         }
-        OpKind::Multi { in_backend, cancelled, .. } => {
-          if !*cancelled && *in_backend {
-            *cancelled = true;
-            cancel_id = Some(OpId(key.slot()));
-          }
-        }
-        OpKind::Timer { fired, cancelled, .. } => {
-          if !*fired && !*cancelled {
-            *cancelled = true;
-            self.time.remove(u64::from(key.slot()));
-            wake = Some(slot.parent_task);
-          }
-        }
-        OpKind::Empty => {}
+        let _ = self.backend.wait(
+          Some(Duration::from_millis(5)),
+          &mut Completions::new(&mut self.completions),
+        );
+        let _ = self.process_completions();
       }
-    }
-    if let Some(id) = cancel_id {
-      self.cancel_in_backend(id);
-    } else if immediate_cancel {
-      self.handle_cqe(Cqe::err(OpId(key.slot()), Error::cancelled()));
-    }
-    if let Some(parent) = wake {
-      self.wake_task(parent);
-    }
-  }
-
-  pub(crate) fn submit_multi_in_slot<S: 'static>(
-    &mut self,
-    state: S,
-    build: ErasedBuildFn,
-    cleanup: RacedCleanup,
-    parent_task: SlabKey,
-  ) -> core::result::Result<SlabKey, (Error, S)> {
-    let lease_id = self.lease_id();
-    let alloc = self.alloc.clone();
-    let Some((key, block, slot)) = self.ops.alloc_slot() else {
-      return Err((Error::new(ErrorKind::ResourceBusy), state));
-    };
-    // SAFETY: `key` exclusively owns `block`.
-    let s_ptr = unsafe { slot.state.store(state, block, &alloc) }.cast::<u8>();
-    // SAFETY: `s_ptr` points to the pinned `S` just stored in `slot.state`.
-    let op_result = unsafe { build(s_ptr, lease_id, &alloc) };
-    match op_result {
-      Ok(sys_op) => {
-        slot.parent_task = parent_task;
-        slot.kind = OpKind::Multi {
-          cqes: AllocDeque::new_in(alloc),
-          terminal: None,
-          cleanup,
-          in_backend: true,
-          cancelled: false,
-          abandoned: false,
-        };
-        self.turn_batch.push(Submission::new(OpId(key.slot()), sys_op));
-        Ok(key)
-      }
-      Err(err) => {
-        // SAFETY: `store::<S>` wrote `S` into `slot.state`.
-        let recovered = unsafe { slot.state.take::<S>(block, &alloc) };
-        let _ = self.ops.slots.try_remove(key);
-        Err((err, recovered))
-      }
-    }
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Drop for DriverInner {
-  fn drop(&mut self) {
-    self.lease.detach();
-    self.buf_groups.detach_all();
-    let mut task_drops = Vec::new_in(self.alloc.clone());
-    for idx in 0..self.tasks.slots.total_slots() {
-      if let Some(key) = self.tasks.slots.active_key(idx)
-        && let Some((sidx, guard)) = self.tasks.prepare_release(key)
-      {
-        task_drops.push((sidx, guard));
-      }
-    }
-    for (sidx, guard) in task_drops {
-      drop(guard);
-      self.tasks.finish_release(sidx);
-    }
-    self.turn_batch.clear();
-    let mut to_cancel = Vec::new_in(self.alloc.clone());
-    for idx in 0..self.ops.slots.total_slots() {
-      if let Some(key) = self.ops.slots.active_key(idx) {
-        to_cancel.push(key);
-      }
-    }
-    for key in to_cancel {
-      self.abandon_op(key);
-    }
-    for _ in 0..8 {
-      let mut pending = false;
+      let mut any_stuck = false;
       self.ops.slots.for_each_occupied(|slot| {
-        if matches!(
-          &slot.kind,
-          OpKind::Single { in_backend: true, .. }
-            | OpKind::Multi { in_backend: true, .. }
-        ) {
-          pending = true;
+        let in_flight = match &slot.kind {
+          OpKind::Single { in_backend, .. }
+          | OpKind::Multi { in_backend, .. } => *in_backend,
+          OpKind::Empty | OpKind::Timer { .. } => false,
+        };
+        if in_flight {
+          any_stuck = true;
         }
       });
-      if !pending {
-        break;
+      if any_stuck {
+        let replacement = OpPool::try_new_in(0, self.alloc.clone())
+          .unwrap_or_else(|_| {
+            unreachable!("zero-capacity OpPool never allocates")
+          });
+        let stuck_ops = core::mem::replace(&mut self.ops, replacement);
+        let _ = core::mem::ManuallyDrop::new(stuck_ops);
+      } else {
+        // SAFETY: all in-flight operations retired; drop backend before freeing
+        // pinned state memory.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.backend) };
       }
-      let _ = self.backend.wait(
-        Some(Duration::from_millis(5)),
-        &mut Completions::new(&mut self.completions),
-      );
-      let _ = self.process_completions();
     }
-    let mut any_stuck = false;
-    self.ops.slots.for_each_occupied(|slot| {
-      let in_flight = match &slot.kind {
-        OpKind::Single { in_backend, .. }
-        | OpKind::Multi { in_backend, .. } => *in_backend,
-        OpKind::Empty | OpKind::Timer { .. } => false,
-      };
-      if in_flight {
-        any_stuck = true;
+  }
+
+  pub struct WeakDriver(AllocWeak<RefCell<DriverInner>>);
+
+  impl Clone for WeakDriver {
+    #[inline]
+    fn clone(&self) -> Self {
+      Self(self.0.clone())
+    }
+  }
+
+  impl WeakDriver {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+      Self(AllocWeak::new())
+    }
+
+    #[inline]
+    pub(crate) fn from_rc(rc: &AllocRc<RefCell<DriverInner>>) -> Self {
+      Self(AllocRc::downgrade(rc))
+    }
+
+    #[inline]
+    pub(crate) fn upgrade(&self) -> Option<AllocRc<RefCell<DriverInner>>> {
+      self.0.upgrade()
+    }
+  }
+
+  impl fmt::Debug for WeakDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("WeakDriver")
+    }
+  }
+
+  /// Handle to a single-threaded `!Send` I/O driver.
+  ///
+  /// Cloning a `Lio` creates another handle to the same driver on the current
+  /// thread. Dropping the last `Lio` cancels in-flight operations and drains
+  /// kernel completions before releasing pinned operation memory.
+  pub struct Lio {
+    pub(crate) inner: AllocRc<RefCell<DriverInner>>,
+    _not_send: PhantomData<*const ()>,
+  }
+
+  impl Clone for Lio {
+    #[inline]
+    fn clone(&self) -> Self {
+      Self { inner: self.inner.clone(), _not_send: PhantomData }
+    }
+  }
+
+  impl fmt::Debug for Lio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("Lio")
+    }
+  }
+
+  impl Lio {
+    #[cfg(test)]
+    pub(crate) fn new_with_backend<B: IoBackend + 'static>(
+      backend: B,
+      capacity: usize,
+    ) -> Result<Self> {
+      Self::new_with_allocator(backend, capacity, crate::alloc::test_alloc())
+    }
+
+    pub fn new_with_allocator<
+      B: IoBackend + 'static,
+      A: Allocator + 'static,
+    >(
+      backend: B,
+      capacity: usize,
+      alloc: A,
+    ) -> Result<Self> {
+      Self::new_with_config(backend, LioConfig::with_capacity(capacity), alloc)
+    }
+
+    pub fn new_with_config<B: IoBackend + 'static, A: Allocator + 'static>(
+      mut backend: B,
+      config: LioConfig,
+      alloc: A,
+    ) -> Result<Self> {
+      if config.op_capacity == 0 || config.task_capacity == 0 {
+        return Err(Error::new(ErrorKind::InvalidInput));
       }
-    });
-    if any_stuck {
-      let replacement = OpPool::try_new_in(0, self.alloc.clone())
-        .unwrap_or_else(|_| {
-          unreachable!("zero-capacity OpPool never allocates")
-        });
-      let stuck_ops = core::mem::replace(&mut self.ops, replacement);
-      let _ = core::mem::ManuallyDrop::new(stuck_ops);
-    } else {
-      // SAFETY: all in-flight operations retired; drop backend before freeing
-      // pinned state memory.
-      unsafe { core::mem::ManuallyDrop::drop(&mut self.backend) };
-    }
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-pub struct WeakDriver(AllocWeak<RefCell<DriverInner>>);
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Clone for WeakDriver {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self(self.0.clone())
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl WeakDriver {
-  #[inline]
-  pub(crate) const fn empty() -> Self {
-    Self(AllocWeak::new())
-  }
-
-  #[inline]
-  pub(crate) fn from_rc(rc: &AllocRc<RefCell<DriverInner>>) -> Self {
-    Self(AllocRc::downgrade(rc))
-  }
-
-  #[inline]
-  pub(crate) fn upgrade(&self) -> Option<AllocRc<RefCell<DriverInner>>> {
-    self.0.upgrade()
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl fmt::Debug for WeakDriver {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("WeakDriver")
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-/// Handle to a single-threaded `!Send` I/O driver.
-///
-/// Cloning a `Lio` creates another handle to the same driver on the current
-/// thread. Dropping the last `Lio` cancels in-flight operations and drains
-/// kernel completions before releasing pinned operation memory.
-pub struct Lio {
-  pub(crate) inner: AllocRc<RefCell<DriverInner>>,
-  _not_send: PhantomData<*const ()>,
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Clone for Lio {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self { inner: self.inner.clone(), _not_send: PhantomData }
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl fmt::Debug for Lio {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("Lio")
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Lio {
-  #[cfg(test)]
-  pub(crate) fn new_with_backend<B: IoBackend + 'static>(
-    backend: B,
-    capacity: usize,
-  ) -> Result<Self> {
-    Self::new_with_allocator(backend, capacity, crate::alloc::test_alloc())
-  }
-
-  pub fn new_with_allocator<B: IoBackend + 'static, A: Allocator + 'static>(
-    backend: B,
-    capacity: usize,
-    alloc: A,
-  ) -> Result<Self> {
-    Self::new_with_config(backend, LioConfig::with_capacity(capacity), alloc)
-  }
-
-  pub fn new_with_config<B: IoBackend + 'static, A: Allocator + 'static>(
-    mut backend: B,
-    config: LioConfig,
-    alloc: A,
-  ) -> Result<Self> {
-    if config.op_capacity == 0 || config.task_capacity == 0 {
-      return Err(Error::new(ErrorKind::InvalidInput));
-    }
-    let handle = AllocHandle::new(alloc)
-      .map_err(|AllocError| Error::new(ErrorKind::OutOfMemory))?;
-    backend.init(config.op_capacity, handle.clone())?;
-    let caps = backend.capabilities();
-    let raw_close = backend.raw_close();
-    let origin = backend.now();
-    let boxed_backend: Box<dyn IoBackend, AllocHandle> =
-      try_box_in(backend, handle.clone())
+      let handle = AllocHandle::new(alloc)
         .map_err(|AllocError| Error::new(ErrorKind::OutOfMemory))?;
-    Self::finish_init(boxed_backend, caps, raw_close, origin, config, handle)
-  }
-
-  fn finish_init(
-    backend: Box<dyn IoBackend, AllocHandle>,
-    caps: Caps,
-    raw_close: RawCloseFn,
-    origin: Instant,
-    config: LioConfig,
-    handle: AllocHandle,
-  ) -> Result<Self> {
-    let oom = |_: AllocError| Error::new(ErrorKind::OutOfMemory);
-    let ops =
-      OpPool::try_new_in(config.op_capacity, handle.clone()).map_err(oom)?;
-    let tasks = TaskPool::try_new_in(
-      config.task_capacity,
-      config.growable_tasks,
-      handle.clone(),
-    )
-    .map_err(oom)?;
-    let fixed =
-      FixedTable::try_new_in(caps.fixed_base, caps.fixed_files, handle.clone())
-        .map_err(oom)?;
-    let buf_groups = BufGroupTable::new_in(handle.clone());
-    let time =
-      TimeManager::with_capacity_in(config.op_capacity, origin, handle.clone())
-        .map_err(oom)?;
-    let turn_batch =
-      try_vec_with_capacity_in(config.op_capacity, handle.clone())
-        .map_err(oom)?;
-    let completions =
-      try_vec_with_capacity_in(config.op_capacity, handle.clone())
-        .map_err(oom)?;
-    let fired_timers = Vec::new_in(handle.clone());
-    let (deferred, lease) = SharedDeferred::new_pair(&handle)?;
-    let deferred_bind = deferred.clone();
-    let rc_alloc = handle.clone();
-    let inner = AllocRc::try_new_in(
-      RefCell::new(DriverInner {
-        backend: core::mem::ManuallyDrop::new(backend),
-        caps,
-        raw_close,
-        ops,
-        tasks,
-        fixed,
-        buf_groups,
-        time,
-        turn_batch,
-        completions,
-        fired_timers,
-        lease,
-        deferred,
-        next_group_id: 1,
-        immediate_completions: false,
-        alloc: handle,
-      }),
-      rc_alloc,
-    )
-    .map_err(oom)?;
-    *deferred_bind.driver.borrow_mut() =
-      Some(WeakDriver(AllocRc::downgrade(&inner)));
-    Ok(Self { inner, _not_send: PhantomData })
-  }
-
-  #[inline]
-  pub(crate) fn downgrade(&self) -> WeakDriver {
-    WeakDriver(AllocRc::downgrade(&self.inner))
-  }
-
-  #[inline]
-  pub fn alloc(&self) -> AllocHandle {
-    self.inner.borrow().alloc.clone()
-  }
-
-  #[inline]
-  pub fn capabilities(&self) -> Caps {
-    self.inner.borrow().caps
-  }
-
-  #[inline]
-  pub fn now(&self) -> Instant {
-    let mut d = self.inner.borrow_mut();
-    let raw = d.backend.now();
-    d.time.sample(raw)
-  }
-
-  #[inline]
-  pub fn is_full(&self) -> bool {
-    let d = self.inner.borrow();
-    !d.ops.slots.has_free_slot() || !d.tasks.has_unreserved_slot()
-  }
-
-  pub(crate) fn pause_time(&self) {
-    let mut d = self.inner.borrow_mut();
-    let raw = d.backend.now();
-    d.time.pause(raw);
-  }
-
-  pub(crate) fn resume_time(&self) {
-    let mut d = self.inner.borrow_mut();
-    let raw = d.backend.now();
-    d.time.resume(raw);
-  }
-
-  pub(crate) fn advance_time(&self, duration: Duration) {
-    let mut d = self.inner.borrow_mut();
-    let raw = d.backend.now();
-    d.time.advance(raw, duration);
-  }
-
-  pub fn register_buf_group(
-    &self,
-    group: u16,
-    buf_size: u32,
-    count: u16,
-  ) -> Result<()> {
-    let mut d = self.inner.borrow_mut();
-    let deferred_ptr = AllocRc::as_ptr(&d.deferred).cast_mut().cast::<()>();
-    let pool = d.buf_groups.insert(
-      group,
-      buf_size,
-      count,
-      deferred_ptr,
-      deferred_replenish_buf,
-    )?;
-    let Some(rings) = d.backend.buf_rings() else {
-      let _ = d.buf_groups.remove(group);
-      return Err(Error::unsupported());
-    };
-    // SAFETY: `pool` keeps `base_ptr` valid until `unregister_buf_ring` or
-    // backend drop.
-    let res = unsafe {
-      rings.register_buf_ring(group, pool.base_ptr(), buf_size, count)
-    };
-    if let Err(err) = res {
-      let _ = d.buf_groups.remove(group);
-      return Err(err);
+      backend.init(config.op_capacity, handle.clone())?;
+      let caps = backend.capabilities();
+      let raw_close = backend.raw_close();
+      let origin = backend.now();
+      let boxed_backend: Box<dyn IoBackend, AllocHandle> =
+        try_box_in(backend, handle.clone())
+          .map_err(|AllocError| Error::new(ErrorKind::OutOfMemory))?;
+      Self::finish_init(boxed_backend, caps, raw_close, origin, config, handle)
     }
-    Ok(())
-  }
 
-  pub fn unregister_buf_group(&self, group: u16) -> Result<()> {
-    let mut d = self.inner.borrow_mut();
-    let Some(_pool) = d.buf_groups.remove(group) else {
-      return Err(Error::new(ErrorKind::NotFound));
-    };
-    if let Some(rings) = d.backend.buf_rings() {
-      rings.unregister_buf_ring(group)?;
+    fn finish_init(
+      backend: Box<dyn IoBackend, AllocHandle>,
+      caps: Caps,
+      raw_close: RawCloseFn,
+      origin: Instant,
+      config: LioConfig,
+      handle: AllocHandle,
+    ) -> Result<Self> {
+      let oom = |_: AllocError| Error::new(ErrorKind::OutOfMemory);
+      let ops =
+        OpPool::try_new_in(config.op_capacity, handle.clone()).map_err(oom)?;
+      let tasks = TaskPool::try_new_in(
+        config.task_capacity,
+        config.growable_tasks,
+        handle.clone(),
+      )
+      .map_err(oom)?;
+      let fixed = FixedTable::try_new_in(
+        caps.fixed_base,
+        caps.fixed_files,
+        handle.clone(),
+      )
+      .map_err(oom)?;
+      let buf_groups = BufGroupTable::new_in(handle.clone());
+      let time = TimeManager::with_capacity_in(
+        config.op_capacity,
+        origin,
+        handle.clone(),
+      )
+      .map_err(oom)?;
+      let turn_batch =
+        try_vec_with_capacity_in(config.op_capacity, handle.clone())
+          .map_err(oom)?;
+      let completions =
+        try_vec_with_capacity_in(config.op_capacity, handle.clone())
+          .map_err(oom)?;
+      let fired_timers = Vec::new_in(handle.clone());
+      let (deferred, lease) = SharedDeferred::new_pair(&handle)?;
+      let deferred_bind = deferred.clone();
+      let rc_alloc = handle.clone();
+      let inner = AllocRc::try_new_in(
+        RefCell::new(DriverInner {
+          backend: core::mem::ManuallyDrop::new(backend),
+          caps,
+          raw_close,
+          ops,
+          tasks,
+          fixed,
+          buf_groups,
+          time,
+          turn_batch,
+          completions,
+          fired_timers,
+          lease,
+          deferred,
+          next_group_id: 1,
+          immediate_completions: false,
+          alloc: handle,
+        }),
+        rc_alloc,
+      )
+      .map_err(oom)?;
+      *deferred_bind.driver.borrow_mut() =
+        Some(WeakDriver(AllocRc::downgrade(&inner)));
+      Ok(Self { inner, _not_send: PhantomData })
     }
-    Ok(())
-  }
 
-  #[inline]
-  pub fn try_run(&self) -> Result<usize> {
-    self.drive(Some(Duration::ZERO))
-  }
+    #[inline]
+    pub(crate) fn downgrade(&self) -> WeakDriver {
+      WeakDriver(AllocRc::downgrade(&self.inner))
+    }
 
-  #[inline]
-  pub fn run(&self) -> Result<usize> {
-    self.drive(None)
-  }
+    #[inline]
+    pub fn alloc(&self) -> AllocHandle {
+      self.inner.borrow().alloc.clone()
+    }
 
-  #[inline]
-  pub fn run_timeout(&self, timeout: Duration) -> Result<usize> {
-    self.drive(Some(timeout))
-  }
+    #[inline]
+    pub fn capabilities(&self) -> Caps {
+      self.inner.borrow().caps
+    }
 
-  fn drive(&self, timeout: Option<Duration>) -> Result<usize> {
-    let _poll_scope = PollScope::enter(&self.inner);
-    let mut progressed = self.step_ready_and_wakers();
-    progressed += self.flush_and_drain()?;
-    if progressed > 0 {
+    #[inline]
+    pub fn now(&self) -> Instant {
+      let mut d = self.inner.borrow_mut();
+      let raw = d.backend.now();
+      d.time.sample(raw)
+    }
+
+    #[inline]
+    pub fn is_full(&self) -> bool {
+      let d = self.inner.borrow();
+      !d.ops.slots.has_free_slot() || !d.tasks.has_unreserved_slot()
+    }
+
+    pub(crate) fn pause_time(&self) {
+      let mut d = self.inner.borrow_mut();
+      let raw = d.backend.now();
+      d.time.pause(raw);
+    }
+
+    pub(crate) fn resume_time(&self) {
+      let mut d = self.inner.borrow_mut();
+      let raw = d.backend.now();
+      d.time.resume(raw);
+    }
+
+    pub(crate) fn advance_time(&self, duration: Duration) {
+      let mut d = self.inner.borrow_mut();
+      let raw = d.backend.now();
+      d.time.advance(raw, duration);
+    }
+
+    pub fn register_buf_group(
+      &self,
+      group: u16,
+      buf_size: u32,
+      count: u16,
+    ) -> Result<()> {
+      let mut d = self.inner.borrow_mut();
+      let deferred_ptr = AllocRc::as_ptr(&d.deferred).cast_mut().cast::<()>();
+      let pool = d.buf_groups.insert(
+        group,
+        buf_size,
+        count,
+        deferred_ptr,
+        deferred_replenish_buf,
+      )?;
+      let Some(rings) = d.backend.buf_rings() else {
+        let _ = d.buf_groups.remove(group);
+        return Err(Error::unsupported());
+      };
+      // SAFETY: `pool` keeps `base_ptr` valid until `unregister_buf_ring` or
+      // backend drop.
+      let res = unsafe {
+        rings.register_buf_ring(group, pool.base_ptr(), buf_size, count)
+      };
+      if let Err(err) = res {
+        let _ = d.buf_groups.remove(group);
+        return Err(err);
+      }
+      Ok(())
+    }
+
+    pub fn unregister_buf_group(&self, group: u16) -> Result<()> {
+      let mut d = self.inner.borrow_mut();
+      let Some(_pool) = d.buf_groups.remove(group) else {
+        return Err(Error::new(ErrorKind::NotFound));
+      };
+      if let Some(rings) = d.backend.buf_rings() {
+        rings.unregister_buf_ring(group)?;
+      }
+      Ok(())
+    }
+
+    #[inline]
+    pub fn try_run(&self) -> Result<usize> {
+      self.drive(Some(Duration::ZERO))
+    }
+
+    #[inline]
+    pub fn run(&self) -> Result<usize> {
+      self.drive(None)
+    }
+
+    #[inline]
+    pub fn run_timeout(&self, timeout: Duration) -> Result<usize> {
+      self.drive(Some(timeout))
+    }
+
+    fn drive(&self, timeout: Option<Duration>) -> Result<usize> {
+      let _poll_scope = PollScope::enter(&self.inner);
+      let mut progressed = self.step_ready_and_wakers();
+      progressed += self.flush_and_drain()?;
+      if progressed > 0 {
+        progressed += self.step_ready_and_wakers();
+        progressed += self.flush_and_drain()?;
+        return Ok(progressed);
+      }
+      {
+        let mut d = self.inner.borrow_mut();
+        let had_immediate =
+          core::mem::replace(&mut d.immediate_completions, false);
+        let wait_dur = if had_immediate {
+          Some(Duration::ZERO)
+        } else if d.time.is_empty() {
+          timeout
+        } else {
+          let raw_now = d.backend.now();
+          d.time.sample(raw_now);
+          d.time.wait_timeout(raw_now, timeout)
+        };
+        let mut comps = Vec::new_in(d.alloc.clone());
+        core::mem::swap(&mut comps, &mut d.completions);
+        let res = d.backend.wait(wait_dur, &mut Completions::new(&mut comps));
+        core::mem::swap(&mut comps, &mut d.completions);
+        res?;
+        progressed += d.process_completions();
+        if !d.time.is_empty() {
+          let raw_after = d.backend.now();
+          d.time.sample(raw_after);
+          progressed += d.process_expired_timers();
+        }
+      }
       progressed += self.step_ready_and_wakers();
       progressed += self.flush_and_drain()?;
-      return Ok(progressed);
+      Ok(progressed)
     }
-    {
-      let mut d = self.inner.borrow_mut();
-      let had_immediate =
-        core::mem::replace(&mut d.immediate_completions, false);
-      let wait_dur = if had_immediate {
-        Some(Duration::ZERO)
-      } else if d.time.is_empty() {
-        timeout
-      } else {
-        let raw_now = d.backend.now();
-        d.time.sample(raw_now);
-        d.time.wait_timeout(raw_now, timeout)
+
+    fn flush_and_drain(&self) -> Result<usize> {
+      let count = self.inner.borrow_mut().flush_turn_batch()?;
+      Ok(count + drain_pending_wakers(&self.inner))
+    }
+
+    pub(crate) fn step_ready_and_wakers(&self) -> usize {
+      let max_turns = {
+        let d = self.inner.borrow();
+        if d.tasks.ready.is_empty() && d.tasks.pending_wakers.is_empty() {
+          return 0;
+        }
+        (d.tasks.slots.total_slots().max(1) as usize) * 4 + 4
       };
-      let mut comps = Vec::new_in(d.alloc.clone());
-      core::mem::swap(&mut comps, &mut d.completions);
-      let res = d.backend.wait(wait_dur, &mut Completions::new(&mut comps));
-      core::mem::swap(&mut comps, &mut d.completions);
-      res?;
-      progressed += d.process_completions();
-      if !d.time.is_empty() {
-        let raw_after = d.backend.now();
-        d.time.sample(raw_after);
-        progressed += d.process_expired_timers();
+      let mut count = 0usize;
+      for _ in 0..max_turns {
+        let woken = drain_pending_wakers(&self.inner);
+        count += woken;
+        let next = {
+          let mut d = self.inner.borrow_mut();
+          let Some(key) = d.tasks.ready.pop_front() else {
+            break;
+          };
+          let block = d.tasks.inline_block(key.slot());
+          let now = d.time.cached_now();
+          let alloc = d.alloc.clone();
+          let Some(slot) = d.tasks.slots.get_mut(key) else {
+            continue;
+          };
+          slot.in_ready = false;
+          let TaskFlavor::Managed { poll_fn } = slot.flavor else {
+            continue;
+          };
+          assert!(!slot.polling, "re-entrant poll of task slot");
+          slot.polling = true;
+          slot.woke_during_poll = false;
+          let ptr = slot.storage.data_ptr(block);
+          Some((key, ptr, poll_fn, now, alloc))
+        };
+        let Some((key, ptr, poll_fn, now, alloc)) = next else {
+          continue;
+        };
+        count += 1;
+        let guard = ManagedPollGuard::new(&self.inner, key);
+        let bound_task = Cell::new(Some(key));
+        let cx = Cx::new_bound(&self.inner, &bound_task, now, alloc);
+        // SAFETY: `slot.polling` holds exclusive access to `ptr` while
+        // `DriverInner` is unborrowed.
+        let step = unsafe { poll_fn(ptr, cx) };
+        guard.disarm();
+        self.finish_managed_poll(key, step);
+      }
+      count
+    }
+
+    pub(crate) fn release_task_safe(&self, key: SlabKey) {
+      let detached = self.inner.borrow_mut().tasks.prepare_release(key);
+      if let Some((slot_idx, guard)) = detached {
+        drop(guard);
+        self.inner.borrow_mut().tasks.finish_release(slot_idx);
+      }
+      let _ = drain_pending_wakers(&self.inner);
+    }
+
+    pub(crate) fn finish_managed_poll(&self, key: SlabKey, step: TaskStep) {
+      match step {
+        TaskStep::Done => {}
+        TaskStep::Pending => {
+          let mut cancel_now = false;
+          {
+            let mut d = self.inner.borrow_mut();
+            let mut requeue = false;
+            if let Some(slot) = d.tasks.slots.get_mut(key) {
+              slot.polling = false;
+              if slot.cancel_after_poll {
+                cancel_now = true;
+              } else if slot.woke_during_poll {
+                slot.woke_during_poll = false;
+                slot.in_ready = true;
+                requeue = true;
+              }
+            }
+            if requeue {
+              d.tasks.ready.push_back(key);
+            }
+          }
+          if cancel_now {
+            self.release_task_safe(key);
+          }
+        }
       }
     }
-    progressed += self.step_ready_and_wakers();
-    progressed += self.flush_and_drain()?;
-    Ok(progressed)
-  }
 
-  fn flush_and_drain(&self) -> Result<usize> {
-    let count = self.inner.borrow_mut().flush_turn_batch()?;
-    Ok(count + drain_pending_wakers(&self.inner))
-  }
+    pub fn block_on<M: OpModel>(&self, model: M) -> Result<M::Item> {
+      self.block_on_future(Io::on(model, self.clone()))
+    }
 
-  pub(crate) fn step_ready_and_wakers(&self) -> usize {
-    let max_turns = {
-      let d = self.inner.borrow();
-      if d.tasks.ready.is_empty() && d.tasks.pending_wakers.is_empty() {
-        return 0;
+    pub fn block_on_future<F: core::future::IntoFuture>(
+      &self,
+      fut: F,
+    ) -> Result<F::Output> {
+      let mut cx = Context::from_waker(Waker::noop());
+      let mut fut = core::pin::pin!(fut.into_future());
+      #[cfg(test)]
+      let mut turns = 0u32;
+      loop {
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+          let _ = self.flush_and_drain()?;
+          return Ok(out);
+        }
+        let _ = self.run()?;
+        #[cfg(test)]
+        test_budget::step(&mut turns);
       }
-      (d.tasks.slots.total_slots().max(1) as usize) * 4 + 4
-    };
+    }
+  }
+
+  pub fn drain_pending_wakers(rc: &AllocRc<RefCell<DriverInner>>) -> usize {
     let mut count = 0usize;
-    for _ in 0..max_turns {
-      let woken = drain_pending_wakers(&self.inner);
-      count += woken;
-      let next = {
-        let mut d = self.inner.borrow_mut();
-        let Some(key) = d.tasks.ready.pop_front() else {
-          break;
-        };
-        let block = d.tasks.inline_block(key.slot());
-        let now = d.time.cached_now();
-        let alloc = d.alloc.clone();
-        let Some(slot) = d.tasks.slots.get_mut(key) else {
-          continue;
-        };
-        slot.in_ready = false;
-        let TaskFlavor::Managed { poll_fn } = slot.flavor else {
-          continue;
-        };
-        assert!(!slot.polling, "re-entrant poll of task slot");
-        slot.polling = true;
-        slot.woke_during_poll = false;
-        let ptr = slot.storage.data_ptr(block);
-        Some((key, ptr, poll_fn, now, alloc))
+    loop {
+      let next = match rc.try_borrow_mut() {
+        Ok(mut d) => d.tasks.pending_wakers.pop_front(),
+        Err(_) => break,
       };
-      let Some((key, ptr, poll_fn, now, alloc)) = next else {
-        continue;
+      let Some(waker) = next else {
+        break;
       };
       count += 1;
-      let guard = ManagedPollGuard::new(&self.inner, key);
-      let bound_task = Cell::new(Some(key));
-      let cx = Cx::new_bound(&self.inner, &bound_task, now, alloc);
-      // SAFETY: `slot.polling` holds exclusive access to `ptr` while
-      // `DriverInner` is unborrowed.
-      let step = unsafe { poll_fn(ptr, cx) };
-      guard.disarm();
-      self.finish_managed_poll(key, step);
+      waker.wake();
     }
     count
   }
 
-  pub(crate) fn release_task_safe(&self, key: SlabKey) {
-    let detached = self.inner.borrow_mut().tasks.prepare_release(key);
+  pub fn retire_finished_managed_slot(
+    driver: &AllocRc<RefCell<DriverInner>>,
+    key: SlabKey,
+  ) -> bool {
+    let (cancelled, detached) = {
+      let mut d = driver.borrow_mut();
+      let Some(slot) = d.tasks.slots.get_mut(key) else {
+        return true;
+      };
+      let cancelled = slot.cancel_after_poll;
+      slot.polling = false;
+      (cancelled, d.tasks.prepare_release(key))
+    };
     if let Some((slot_idx, guard)) = detached {
       drop(guard);
-      self.inner.borrow_mut().tasks.finish_release(slot_idx);
+      driver.borrow_mut().tasks.finish_release(slot_idx);
+      let _ = drain_pending_wakers(driver);
     }
-    let _ = drain_pending_wakers(&self.inner);
+    cancelled
   }
 
-  pub(crate) fn finish_managed_poll(&self, key: SlabKey, step: TaskStep) {
-    match step {
-      TaskStep::Done => {}
-      TaskStep::Pending => {
-        let mut cancel_now = false;
-        {
-          let mut d = self.inner.borrow_mut();
-          let mut requeue = false;
-          if let Some(slot) = d.tasks.slots.get_mut(key) {
-            slot.polling = false;
-            if slot.cancel_after_poll {
-              cancel_now = true;
-            } else if slot.woke_during_poll {
-              slot.woke_during_poll = false;
-              slot.in_ready = true;
-              requeue = true;
-            }
-          }
-          if requeue {
-            d.tasks.ready.push_back(key);
-          }
-        }
-        if cancel_now {
-          self.release_task_safe(key);
-        }
-      }
-    }
-  }
-
-  pub fn block_on<M: OpModel>(&self, model: M) -> Result<M::Item> {
-    self.block_on_future(Io::on(model, self.clone()))
-  }
-
-  pub fn block_on_future<F: core::future::IntoFuture>(
-    &self,
-    fut: F,
-  ) -> Result<F::Output> {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut fut = core::pin::pin!(fut.into_future());
-    #[cfg(test)]
-    let mut turns = 0u32;
-    loop {
-      if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-        let _ = self.flush_and_drain()?;
-        return Ok(out);
-      }
-      let _ = self.run()?;
-      #[cfg(test)]
-      test_budget::step(&mut turns);
-    }
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-pub fn drain_pending_wakers(rc: &AllocRc<RefCell<DriverInner>>) -> usize {
-  let mut count = 0usize;
-  loop {
-    let next = match rc.try_borrow_mut() {
-      Ok(mut d) => d.tasks.pending_wakers.pop_front(),
-      Err(_) => break,
-    };
-    let Some(waker) = next else {
-      break;
-    };
-    count += 1;
-    waker.wake();
-  }
-  count
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-pub fn retire_finished_managed_slot(
-  driver: &AllocRc<RefCell<DriverInner>>,
-  key: SlabKey,
-) -> bool {
-  let (cancelled, detached) = {
-    let mut d = driver.borrow_mut();
-    let Some(slot) = d.tasks.slots.get_mut(key) else {
-      return true;
-    };
-    let cancelled = slot.cancel_after_poll;
-    slot.polling = false;
-    (cancelled, d.tasks.prepare_release(key))
-  };
-  if let Some((slot_idx, guard)) = detached {
-    drop(guard);
-    driver.borrow_mut().tasks.finish_release(slot_idx);
-    let _ = drain_pending_wakers(driver);
-  }
-  cancelled
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-pub struct ManagedPollGuard<'a> {
-  driver: &'a AllocRc<RefCell<DriverInner>>,
-  key: SlabKey,
-  armed: bool,
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl<'a> ManagedPollGuard<'a> {
-  #[inline]
-  pub(crate) fn new(
+  pub struct ManagedPollGuard<'a> {
     driver: &'a AllocRc<RefCell<DriverInner>>,
     key: SlabKey,
-  ) -> Self {
-    Self { driver, key, armed: true }
+    armed: bool,
   }
 
-  #[inline]
-  pub(crate) fn disarm(mut self) {
-    self.armed = false;
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Drop for ManagedPollGuard<'_> {
-  fn drop(&mut self) {
-    if !self.armed {
-      return;
+  impl<'a> ManagedPollGuard<'a> {
+    #[inline]
+    pub(crate) fn new(
+      driver: &'a AllocRc<RefCell<DriverInner>>,
+      key: SlabKey,
+    ) -> Self {
+      Self { driver, key, armed: true }
     }
-    let detached = match self.driver.try_borrow_mut() {
-      Ok(mut d) => {
-        if let Some(slot) = d.tasks.slots.get_mut(self.key) {
-          slot.polling = false;
-          d.tasks.prepare_release(self.key)
-        } else {
-          None
+
+    #[inline]
+    pub(crate) fn disarm(mut self) {
+      self.armed = false;
+    }
+  }
+
+  impl Drop for ManagedPollGuard<'_> {
+    fn drop(&mut self) {
+      if !self.armed {
+        return;
+      }
+      let detached = match self.driver.try_borrow_mut() {
+        Ok(mut d) => {
+          if let Some(slot) = d.tasks.slots.get_mut(self.key) {
+            slot.polling = false;
+            d.tasks.prepare_release(self.key)
+          } else {
+            None
+          }
         }
+        Err(_) => None,
+      };
+      if let Some((slot_idx, guard)) = detached {
+        drop(guard);
+        if let Ok(mut d) = self.driver.try_borrow_mut() {
+          d.tasks.finish_release(slot_idx);
+        }
+        let _ = drain_pending_wakers(self.driver);
       }
-      Err(_) => None,
-    };
-    if let Some((slot_idx, guard)) = detached {
-      drop(guard);
-      if let Ok(mut d) = self.driver.try_borrow_mut() {
-        d.tasks.finish_release(slot_idx);
-      }
-      let _ = drain_pending_wakers(self.driver);
     }
   }
-}
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-pub fn resolve_recv_buf(
-  driver: &AllocRc<RefCell<DriverInner>>,
-  group: u16,
-  cqe: Cqe,
-) -> Result<RecvBuf> {
-  driver.borrow().buf_groups.resolve(group, cqe)
+  pub fn resolve_recv_buf(
+    driver: &AllocRc<RefCell<DriverInner>>,
+    group: u16,
+    cqe: Cqe,
+  ) -> Result<RecvBuf> {
+    driver.borrow().buf_groups.resolve(group, cqe)
+  }
 }
+pub use runtime::*;
 
 #[cfg(test)]
 pub(crate) mod test_budget {

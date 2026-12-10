@@ -25,33 +25,3 @@ pub const fn decide_chain_mode(can_native: bool, native_ok: bool) -> ChainMode {
     ChainMode::Sequential { aborted: false }
   }
 }
-
-#[allow(dead_code)]
-#[cfg_attr(
-  verus_keep_ghost,
-  verus_spec(res =>
-    ensures
-      aborted ==> res,
-      (!aborted && !step_ok && !is_hard_link) ==> res,
-      (!aborted && (step_ok || is_hard_link)) ==> !res,
-  )
-)]
-pub const fn advance_sequential_abort(
-  aborted: bool,
-  step_ok: bool,
-  is_hard_link: bool,
-) -> bool {
-  aborted || (!step_ok && !is_hard_link)
-}
-
-#[allow(dead_code)]
-#[cfg_attr(
-  verus_keep_ghost,
-  verus_spec(res =>
-    ensures
-      res == (mode == ChainMode::Sequential { aborted: true }),
-  )
-)]
-pub const fn should_skip_step(mode: ChainMode) -> bool {
-  matches!(mode, ChainMode::Sequential { aborted: true })
-}

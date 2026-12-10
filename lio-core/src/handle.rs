@@ -35,72 +35,6 @@ impl RawHandle {
   }
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-pub struct RawCloseFn(unsafe fn(RawHandle));
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Copy for RawCloseFn {}
-
-#[allow(clippy::expl_impl_clone_on_copy)]
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Clone for RawCloseFn {
-  #[inline]
-  fn clone(&self) -> Self {
-    *self
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-unsafe fn noop_raw_close(_raw: RawHandle) {}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl RawCloseFn {
-  #[inline]
-  pub const fn noop() -> Self {
-    Self(noop_raw_close)
-  }
-
-  /// # Safety
-  ///
-  /// `close` must safely release an owned `RawHandle` produced by the same
-  /// backend when invoked once on final drop.
-  #[inline]
-  pub const unsafe fn new(close: unsafe fn(RawHandle)) -> Self {
-    Self(close)
-  }
-
-  /// # Safety
-  ///
-  /// `raw` must be an owned `RawHandle` paired with `self` and closed at most
-  /// once (or a sentinel handle, which is ignored).
-  #[inline]
-  pub unsafe fn call(self, raw: RawHandle) {
-    if !raw.is_sentinel() {
-      // SAFETY: caller guarantees `raw` is an owned handle paired with `self`
-      // and closed at most once.
-      unsafe { (self.0)(raw) };
-    }
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl fmt::Debug for RawCloseFn {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("RawCloseFn")
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl PartialEq for RawCloseFn {
-  #[inline]
-  fn eq(&self, other: &Self) -> bool {
-    core::ptr::fn_addr_eq(self.0, other.0)
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Eq for RawCloseFn {}
-
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct FixedSlot(u32);
 
@@ -133,593 +67,642 @@ pub enum OpTarget {
   Fixed(FixedSlot),
 }
 
-pub type FixedReleaseFn =
-  unsafe fn(driver_ptr: *mut (), slot: FixedSlot, opened: bool);
-
+#[allow(clippy::redundant_pub_crate, clippy::wildcard_imports)]
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-pub struct DriverLease {
-  driver_ptr: Cell<*mut ()>,
-  release_fixed: FixedReleaseFn,
-}
+mod imp {
+  use super::*;
+  pub struct RawCloseFn(unsafe fn(RawHandle));
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl DriverLease {
-  pub(crate) fn new(
-    driver_ptr: *mut (),
+  impl Copy for RawCloseFn {}
+
+  #[allow(clippy::expl_impl_clone_on_copy)]
+  impl Clone for RawCloseFn {
+    #[inline]
+    fn clone(&self) -> Self {
+      *self
+    }
+  }
+
+  unsafe fn noop_raw_close(_raw: RawHandle) {}
+
+  impl RawCloseFn {
+    #[inline]
+    pub const fn noop() -> Self {
+      Self(noop_raw_close)
+    }
+
+    /// # Safety
+    ///
+    /// `close` must safely release an owned `RawHandle` produced by the same
+    /// backend when invoked once on final drop.
+    #[inline]
+    pub const unsafe fn new(close: unsafe fn(RawHandle)) -> Self {
+      Self(close)
+    }
+
+    /// # Safety
+    ///
+    /// `raw` must be an owned `RawHandle` paired with `self` and closed at most
+    /// once (or a sentinel handle, which is ignored).
+    #[inline]
+    pub unsafe fn call(self, raw: RawHandle) {
+      if !raw.is_sentinel() {
+        // SAFETY: caller guarantees `raw` is an owned handle paired with `self`
+        // and closed at most once.
+        unsafe { (self.0)(raw) };
+      }
+    }
+  }
+
+  impl fmt::Debug for RawCloseFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("RawCloseFn")
+    }
+  }
+
+  impl PartialEq for RawCloseFn {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+      core::ptr::fn_addr_eq(self.0, other.0)
+    }
+  }
+
+  impl Eq for RawCloseFn {}
+
+  pub type FixedReleaseFn =
+    unsafe fn(driver_ptr: *mut (), slot: FixedSlot, opened: bool);
+
+  pub struct DriverLease {
+    driver_ptr: Cell<*mut ()>,
     release_fixed: FixedReleaseFn,
-  ) -> Self {
-    Self { driver_ptr: Cell::new(driver_ptr), release_fixed }
   }
 
-  #[inline]
-  pub(crate) fn detach(&self) {
-    self.driver_ptr.set(core::ptr::null_mut());
-  }
-
-  #[inline]
-  pub(crate) fn matches(&self, expected_ptr: *const ()) -> bool {
-    let cur = self.driver_ptr.get().cast_const();
-    !cur.is_null() && core::ptr::eq(cur, expected_ptr)
-  }
-}
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExRawCloseFn(RawCloseFn);
-
-struct OsInner {
-  raw: RawHandle,
-  close: Option<RawCloseFn>,
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Drop for OsInner {
-  fn drop(&mut self) {
-    if let Some(close) = self.close {
-      // SAFETY: `OsInner` owns `self.raw` and drops once when the last
-      // reference goes away.
-      unsafe { close.call(self.raw) };
+  impl DriverLease {
+    pub(crate) fn new(
+      driver_ptr: *mut (),
+      release_fixed: FixedReleaseFn,
+    ) -> Self {
+      Self { driver_ptr: Cell::new(driver_ptr), release_fixed }
     }
-  }
-}
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-pub struct FixedInner {
-  slot: FixedSlot,
-  opened: Cell<bool>,
-  handled: Cell<bool>,
-  closed_in_ring: Cell<bool>,
-  lease: AllocRc<DriverLease>,
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Drop for FixedInner {
-  fn drop(&mut self) {
-    if self.handled.get() {
-      return;
+    #[inline]
+    pub(crate) fn detach(&self) {
+      self.driver_ptr.set(core::ptr::null_mut());
     }
-    let ptr = self.lease.driver_ptr.get();
-    if !ptr.is_null() {
-      // SAFETY: `ptr` points to the live owning driver until `detach` clears it.
-      unsafe { (self.lease.release_fixed)(ptr, self.slot, self.opened.get()) };
-    }
-  }
-}
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-enum HandleRepr {
-  Static(RawHandle),
-  Os(AllocRc<OsInner>),
-  Fixed(AllocRc<FixedInner>),
-  Deferred(AllocRc<RefCell<Option<Handle>>>),
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Clone for HandleRepr {
-  #[inline]
-  fn clone(&self) -> Self {
-    match self {
-      Self::Static(r) => Self::Static(*r),
-      Self::Os(r) => Self::Os(r.clone()),
-      Self::Fixed(r) => Self::Fixed(r.clone()),
-      Self::Deferred(r) => Self::Deferred(r.clone()),
-    }
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-pub struct Handle {
-  repr: HandleRepr,
-  _not_send: PhantomData<*const ()>,
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Clone for Handle {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self { repr: self.repr.clone(), _not_send: PhantomData }
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Handle {
-  #[inline]
-  pub const fn cwd() -> Self {
-    Self { repr: HandleRepr::Static(RawHandle::CWD), _not_send: PhantomData }
-  }
-
-  #[inline]
-  pub const fn stdin() -> Self {
-    Self { repr: HandleRepr::Static(RawHandle::STDIN), _not_send: PhantomData }
-  }
-
-  #[inline]
-  pub const fn stdout() -> Self {
-    Self { repr: HandleRepr::Static(RawHandle::STDOUT), _not_send: PhantomData }
-  }
-
-  #[inline]
-  pub const fn stderr() -> Self {
-    Self { repr: HandleRepr::Static(RawHandle::STDERR), _not_send: PhantomData }
-  }
-
-  #[inline]
-  pub const fn invalid() -> Self {
-    Self {
-      repr: HandleRepr::Static(RawHandle::INVALID),
-      _not_send: PhantomData,
+    #[inline]
+    pub(crate) fn matches(&self, expected_ptr: *const ()) -> bool {
+      let cur = self.driver_ptr.get().cast_const();
+      !cur.is_null() && core::ptr::eq(cur, expected_ptr)
     }
   }
 
-  /// # Safety
-  ///
-  /// `raw` must either be a sentinel or remain open for every use of this
-  /// handle and its clones without being closed by `Handle`.
-  #[inline]
-  pub const unsafe fn borrow_raw(raw: RawHandle) -> Self {
-    Self { repr: HandleRepr::Static(raw), _not_send: PhantomData }
-  }
-
-  /// # Safety
-  ///
-  /// `raw` must be a newly owned handle paired with `close`.
-  pub unsafe fn from_raw_in(
+  struct OsInner {
     raw: RawHandle,
-    close: RawCloseFn,
-    alloc: AllocHandle,
-  ) -> Self {
-    Self {
-      repr: HandleRepr::Os(AllocRc::new_in(
-        OsInner { raw, close: Some(close) },
-        alloc,
-      )),
-      _not_send: PhantomData,
+    close: Option<RawCloseFn>,
+  }
+
+  impl Drop for OsInner {
+    fn drop(&mut self) {
+      if let Some(close) = self.close {
+        // SAFETY: `OsInner` owns `self.raw` and drops once when the last
+        // reference goes away.
+        unsafe { close.call(self.raw) };
+      }
     }
   }
 
-  pub(crate) fn from_fixed_in(
+  pub struct FixedInner {
     slot: FixedSlot,
-    opened: bool,
+    opened: Cell<bool>,
+    handled: Cell<bool>,
+    closed_in_ring: Cell<bool>,
     lease: AllocRc<DriverLease>,
-    alloc: AllocHandle,
-  ) -> Self {
-    Self {
-      repr: HandleRepr::Fixed(AllocRc::new_in(
-        FixedInner {
-          slot,
-          opened: Cell::new(opened),
-          handled: Cell::new(false),
-          closed_in_ring: Cell::new(false),
-          lease,
-        },
-        alloc,
-      )),
-      _not_send: PhantomData,
-    }
   }
 
-  #[inline]
-  pub(crate) fn mark_fixed_opened(&self, ok: bool) {
-    if let HandleRepr::Fixed(inner) = &self.repr {
-      if ok {
-        if !inner.closed_in_ring.get() {
-          inner.opened.set(true);
-        }
-      } else {
-        inner.handled.set(true);
+  impl Drop for FixedInner {
+    fn drop(&mut self) {
+      if self.handled.get() {
+        return;
+      }
+      let ptr = self.lease.driver_ptr.get();
+      if !ptr.is_null() {
+        // SAFETY: `ptr` points to the live owning driver until `detach` clears it.
+        unsafe {
+          (self.lease.release_fixed)(ptr, self.slot, self.opened.get());
+        };
       }
     }
   }
 
-  #[inline]
-  pub(crate) fn mark_closed_in_ring(&self) {
-    match &self.repr {
-      HandleRepr::Fixed(inner) => {
-        inner.closed_in_ring.set(true);
-        inner.opened.set(false);
-      }
-      HandleRepr::Deferred(slot) => {
-        if let Some(inner) = slot.borrow().as_ref() {
-          inner.mark_closed_in_ring();
-        }
-      }
-      HandleRepr::Static(_) | HandleRepr::Os(_) => {}
-    }
+  enum HandleRepr {
+    Static(RawHandle),
+    Os(AllocRc<OsInner>),
+    Fixed(AllocRc<FixedInner>),
+    Deferred(AllocRc<RefCell<Option<Handle>>>),
   }
 
-  pub(crate) fn deferred_in(
-    alloc: AllocHandle,
-  ) -> (Self, AllocRc<RefCell<Option<Self>>>) {
-    let slot = AllocRc::new_in(RefCell::new(None), alloc);
-    let h =
-      Self { repr: HandleRepr::Deferred(slot.clone()), _not_send: PhantomData };
-    (h, slot)
-  }
-
-  #[inline]
-  pub fn target(&self) -> OpTarget {
-    match &self.repr {
-      HandleRepr::Static(raw) => OpTarget::Os(*raw),
-      HandleRepr::Os(inner) => OpTarget::Os(inner.raw),
-      HandleRepr::Fixed(inner) => OpTarget::Fixed(inner.slot),
-      HandleRepr::Deferred(slot) => slot
-        .borrow()
-        .as_ref()
-        .map_or(OpTarget::Os(RawHandle::INVALID), Self::target),
-    }
-  }
-
-  #[inline]
-  pub(crate) fn checked_target(
-    &self,
-    driver_ptr: *const (),
-  ) -> Result<OpTarget> {
-    match &self.repr {
-      HandleRepr::Static(raw) => Ok(OpTarget::Os(*raw)),
-      HandleRepr::Os(inner) => Ok(OpTarget::Os(inner.raw)),
-      HandleRepr::Fixed(inner) => {
-        if inner.closed_in_ring.get() {
-          Err(Error::with_reason(ErrorKind::InvalidInput, Reason::Closed))
-        } else if inner.lease.matches(driver_ptr) {
-          Ok(OpTarget::Fixed(inner.slot))
-        } else {
-          Err(Error::with_reason(
-            ErrorKind::InvalidInput,
-            Reason::ForeignDriver,
-          ))
-        }
-      }
-      HandleRepr::Deferred(slot) => slot.borrow().as_ref().map_or_else(
-        || Err(Error::with_reason(ErrorKind::InvalidInput, Reason::Closed)),
-        |inner| inner.checked_target(driver_ptr),
-      ),
-    }
-  }
-
-  #[inline]
-  pub fn is_fixed(&self) -> bool {
-    match &self.repr {
-      HandleRepr::Fixed(_) => true,
-      HandleRepr::Deferred(s) => {
-        s.borrow().as_ref().is_some_and(Self::is_fixed)
-      }
-      HandleRepr::Static(_) | HandleRepr::Os(_) => false,
-    }
-  }
-
-  #[inline]
-  pub fn raw(&self) -> Option<RawHandle> {
-    match &self.repr {
-      HandleRepr::Static(raw) => Some(*raw),
-      HandleRepr::Os(inner) => Some(inner.raw),
-      HandleRepr::Fixed(_) => None,
-      HandleRepr::Deferred(s) => s.borrow().as_ref().and_then(Self::raw),
-    }
-  }
-
-  #[inline]
-  pub fn fixed_slot(&self) -> Option<FixedSlot> {
-    match &self.repr {
-      HandleRepr::Fixed(inner) => Some(inner.slot),
-      HandleRepr::Static(_) | HandleRepr::Os(_) => None,
-      HandleRepr::Deferred(s) => s.borrow().as_ref().and_then(Self::fixed_slot),
-    }
-  }
-
-  #[inline]
-  pub fn count(&self) -> usize {
-    match &self.repr {
-      HandleRepr::Static(_) => 1,
-      HandleRepr::Os(inner) => AllocRc::strong_count(inner),
-      HandleRepr::Fixed(inner) => AllocRc::strong_count(inner),
-      HandleRepr::Deferred(s) => s.borrow().as_ref().map_or(1, Self::count),
-    }
-  }
-
-  #[inline]
-  pub fn will_close(&self) -> bool {
-    match &self.repr {
-      HandleRepr::Static(_) => false,
-      HandleRepr::Os(inner) => {
-        inner.close.is_some() && AllocRc::strong_count(inner) == 1
-      }
-      HandleRepr::Fixed(inner) => {
-        !inner.handled.get()
-          && inner.opened.get()
-          && AllocRc::strong_count(inner) == 1
-      }
-      HandleRepr::Deferred(s) => {
-        s.borrow().as_ref().is_some_and(Self::will_close)
+  impl Clone for HandleRepr {
+    #[inline]
+    fn clone(&self) -> Self {
+      match self {
+        Self::Static(r) => Self::Static(*r),
+        Self::Os(r) => Self::Os(r.clone()),
+        Self::Fixed(r) => Self::Fixed(r.clone()),
+        Self::Deferred(r) => Self::Deferred(r.clone()),
       }
     }
   }
 
-  pub fn into_send(self) -> core::result::Result<SendHandle, (Error, Self)> {
-    match self.repr {
-      HandleRepr::Static(raw) => Ok(SendHandle { raw, close: None }),
-      HandleRepr::Fixed(inner) => Err((
-        Error::new(ErrorKind::Unsupported),
-        Self { repr: HandleRepr::Fixed(inner), _not_send: PhantomData },
-      )),
-      HandleRepr::Deferred(slot) => Err((
-        Error::new(ErrorKind::Unsupported),
-        Self { repr: HandleRepr::Deferred(slot), _not_send: PhantomData },
-      )),
-      HandleRepr::Os(rc) => match AllocRc::try_unwrap(rc) {
-        Ok(inner) => {
-          let inner = ManuallyDrop::new(inner);
-          Ok(SendHandle { raw: inner.raw, close: inner.close })
-        }
-        Err(rc) => Err((
-          Error::new(ErrorKind::ResourceBusy),
-          Self { repr: HandleRepr::Os(rc), _not_send: PhantomData },
+  pub struct Handle {
+    repr: HandleRepr,
+    _not_send: PhantomData<*const ()>,
+  }
+
+  impl Clone for Handle {
+    #[inline]
+    fn clone(&self) -> Self {
+      Self { repr: self.repr.clone(), _not_send: PhantomData }
+    }
+  }
+
+  impl Handle {
+    #[inline]
+    pub const fn cwd() -> Self {
+      Self { repr: HandleRepr::Static(RawHandle::CWD), _not_send: PhantomData }
+    }
+
+    #[inline]
+    pub const fn stdin() -> Self {
+      Self {
+        repr: HandleRepr::Static(RawHandle::STDIN),
+        _not_send: PhantomData,
+      }
+    }
+
+    #[inline]
+    pub const fn stdout() -> Self {
+      Self {
+        repr: HandleRepr::Static(RawHandle::STDOUT),
+        _not_send: PhantomData,
+      }
+    }
+
+    #[inline]
+    pub const fn stderr() -> Self {
+      Self {
+        repr: HandleRepr::Static(RawHandle::STDERR),
+        _not_send: PhantomData,
+      }
+    }
+
+    #[inline]
+    pub const fn invalid() -> Self {
+      Self {
+        repr: HandleRepr::Static(RawHandle::INVALID),
+        _not_send: PhantomData,
+      }
+    }
+
+    /// # Safety
+    ///
+    /// `raw` must either be a sentinel or remain open for every use of this
+    /// handle and its clones without being closed by `Handle`.
+    #[inline]
+    pub const unsafe fn borrow_raw(raw: RawHandle) -> Self {
+      Self { repr: HandleRepr::Static(raw), _not_send: PhantomData }
+    }
+
+    /// # Safety
+    ///
+    /// `raw` must be a newly owned handle paired with `close`.
+    pub unsafe fn from_raw_in(
+      raw: RawHandle,
+      close: RawCloseFn,
+      alloc: AllocHandle,
+    ) -> Self {
+      Self {
+        repr: HandleRepr::Os(AllocRc::new_in(
+          OsInner { raw, close: Some(close) },
+          alloc,
         )),
-      },
+        _not_send: PhantomData,
+      }
+    }
+
+    pub(crate) fn from_fixed_in(
+      slot: FixedSlot,
+      opened: bool,
+      lease: AllocRc<DriverLease>,
+      alloc: AllocHandle,
+    ) -> Self {
+      Self {
+        repr: HandleRepr::Fixed(AllocRc::new_in(
+          FixedInner {
+            slot,
+            opened: Cell::new(opened),
+            handled: Cell::new(false),
+            closed_in_ring: Cell::new(false),
+            lease,
+          },
+          alloc,
+        )),
+        _not_send: PhantomData,
+      }
+    }
+
+    #[inline]
+    pub(crate) fn mark_fixed_opened(&self, ok: bool) {
+      if let HandleRepr::Fixed(inner) = &self.repr {
+        if ok {
+          if !inner.closed_in_ring.get() {
+            inner.opened.set(true);
+          }
+        } else {
+          inner.handled.set(true);
+        }
+      }
+    }
+
+    #[inline]
+    pub(crate) fn mark_closed_in_ring(&self) {
+      match &self.repr {
+        HandleRepr::Fixed(inner) => {
+          inner.closed_in_ring.set(true);
+          inner.opened.set(false);
+        }
+        HandleRepr::Deferred(slot) => {
+          if let Some(inner) = slot.borrow().as_ref() {
+            inner.mark_closed_in_ring();
+          }
+        }
+        HandleRepr::Static(_) | HandleRepr::Os(_) => {}
+      }
+    }
+
+    pub(crate) fn deferred_in(
+      alloc: AllocHandle,
+    ) -> (Self, AllocRc<RefCell<Option<Self>>>) {
+      let slot = AllocRc::new_in(RefCell::new(None), alloc);
+      let h = Self {
+        repr: HandleRepr::Deferred(slot.clone()),
+        _not_send: PhantomData,
+      };
+      (h, slot)
+    }
+
+    #[inline]
+    pub fn target(&self) -> OpTarget {
+      match &self.repr {
+        HandleRepr::Static(raw) => OpTarget::Os(*raw),
+        HandleRepr::Os(inner) => OpTarget::Os(inner.raw),
+        HandleRepr::Fixed(inner) => OpTarget::Fixed(inner.slot),
+        HandleRepr::Deferred(slot) => slot
+          .borrow()
+          .as_ref()
+          .map_or(OpTarget::Os(RawHandle::INVALID), Self::target),
+      }
+    }
+
+    #[inline]
+    pub(crate) fn checked_target(
+      &self,
+      driver_ptr: *const (),
+    ) -> Result<OpTarget> {
+      match &self.repr {
+        HandleRepr::Static(raw) => Ok(OpTarget::Os(*raw)),
+        HandleRepr::Os(inner) => Ok(OpTarget::Os(inner.raw)),
+        HandleRepr::Fixed(inner) => {
+          if inner.closed_in_ring.get() {
+            Err(Error::with_reason(ErrorKind::InvalidInput, Reason::Closed))
+          } else if inner.lease.matches(driver_ptr) {
+            Ok(OpTarget::Fixed(inner.slot))
+          } else {
+            Err(Error::with_reason(
+              ErrorKind::InvalidInput,
+              Reason::ForeignDriver,
+            ))
+          }
+        }
+        HandleRepr::Deferred(slot) => slot.borrow().as_ref().map_or_else(
+          || Err(Error::with_reason(ErrorKind::InvalidInput, Reason::Closed)),
+          |inner| inner.checked_target(driver_ptr),
+        ),
+      }
+    }
+
+    #[inline]
+    pub fn is_fixed(&self) -> bool {
+      match &self.repr {
+        HandleRepr::Fixed(_) => true,
+        HandleRepr::Deferred(s) => {
+          s.borrow().as_ref().is_some_and(Self::is_fixed)
+        }
+        HandleRepr::Static(_) | HandleRepr::Os(_) => false,
+      }
+    }
+
+    #[inline]
+    pub fn raw(&self) -> Option<RawHandle> {
+      match &self.repr {
+        HandleRepr::Static(raw) => Some(*raw),
+        HandleRepr::Os(inner) => Some(inner.raw),
+        HandleRepr::Fixed(_) => None,
+        HandleRepr::Deferred(s) => s.borrow().as_ref().and_then(Self::raw),
+      }
+    }
+
+    #[inline]
+    pub fn fixed_slot(&self) -> Option<FixedSlot> {
+      match &self.repr {
+        HandleRepr::Fixed(inner) => Some(inner.slot),
+        HandleRepr::Static(_) | HandleRepr::Os(_) => None,
+        HandleRepr::Deferred(s) => {
+          s.borrow().as_ref().and_then(Self::fixed_slot)
+        }
+      }
+    }
+
+    #[inline]
+    pub fn count(&self) -> usize {
+      match &self.repr {
+        HandleRepr::Static(_) => 1,
+        HandleRepr::Os(inner) => AllocRc::strong_count(inner),
+        HandleRepr::Fixed(inner) => AllocRc::strong_count(inner),
+        HandleRepr::Deferred(s) => {
+          let outer = AllocRc::strong_count(s);
+          s.borrow().as_ref().map_or(outer, |inner| outer + inner.count() - 1)
+        }
+      }
+    }
+
+    #[inline]
+    pub fn will_close(&self) -> bool {
+      match &self.repr {
+        HandleRepr::Static(_) => false,
+        HandleRepr::Os(inner) => {
+          inner.close.is_some() && AllocRc::strong_count(inner) == 1
+        }
+        HandleRepr::Fixed(inner) => {
+          !inner.handled.get()
+            && inner.opened.get()
+            && AllocRc::strong_count(inner) == 1
+        }
+        HandleRepr::Deferred(s) => {
+          AllocRc::strong_count(s) == 1
+            && s.borrow().as_ref().is_some_and(Self::will_close)
+        }
+      }
+    }
+
+    pub fn into_send(self) -> core::result::Result<SendHandle, (Error, Self)> {
+      match self.repr {
+        HandleRepr::Static(raw) => Ok(SendHandle { raw, close: None }),
+        HandleRepr::Fixed(inner) => Err((
+          Error::new(ErrorKind::Unsupported),
+          Self { repr: HandleRepr::Fixed(inner), _not_send: PhantomData },
+        )),
+        HandleRepr::Deferred(slot) => Err((
+          Error::new(ErrorKind::Unsupported),
+          Self { repr: HandleRepr::Deferred(slot), _not_send: PhantomData },
+        )),
+        HandleRepr::Os(rc) => match AllocRc::try_unwrap(rc) {
+          Ok(inner) => {
+            let inner = ManuallyDrop::new(inner);
+            Ok(SendHandle { raw: inner.raw, close: inner.close })
+          }
+          Err(rc) => Err((
+            Error::new(ErrorKind::ResourceBusy),
+            Self { repr: HandleRepr::Os(rc), _not_send: PhantomData },
+          )),
+        },
+      }
+    }
+  }
+
+  impl fmt::Debug for Handle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      match &self.repr {
+        HandleRepr::Static(raw) => {
+          f.debug_tuple("Handle::Static").field(raw).finish()
+        }
+        HandleRepr::Os(inner) => {
+          f.debug_tuple("Handle::Os").field(&inner.raw).finish()
+        }
+        HandleRepr::Fixed(inner) => {
+          f.debug_tuple("Handle::Fixed").field(&inner.slot).finish()
+        }
+        HandleRepr::Deferred(_) => f.write_str("Handle::Deferred"),
+      }
+    }
+  }
+
+  pub struct SendHandle {
+    raw: RawHandle,
+    close: Option<RawCloseFn>,
+  }
+
+  impl Drop for SendHandle {
+    fn drop(&mut self) {
+      if let Some(close) = self.close {
+        // SAFETY: `SendHandle` uniquely owns `self.raw` and drops at most once.
+        unsafe { close.call(self.raw) };
+      }
+    }
+  }
+
+  impl SendHandle {
+    /// # Safety
+    ///
+    /// `raw` must be a newly owned handle paired with `close`.
+    #[inline]
+    pub const unsafe fn from_raw(raw: RawHandle, close: RawCloseFn) -> Self {
+      Self { raw, close: Some(close) }
+    }
+
+    /// # Safety
+    ///
+    /// `raw` must either be a sentinel or remain valid for every use without
+    /// being closed by `SendHandle`.
+    #[inline]
+    pub const unsafe fn borrow_raw(raw: RawHandle) -> Self {
+      Self { raw, close: None }
+    }
+
+    #[inline]
+    pub const fn raw(&self) -> RawHandle {
+      self.raw
+    }
+
+    #[inline]
+    pub const fn close_fn(&self) -> Option<RawCloseFn> {
+      self.close
+    }
+
+    #[inline]
+    pub fn into_raw(self) -> (RawHandle, Option<RawCloseFn>) {
+      let this = ManuallyDrop::new(self);
+      (this.raw, this.close)
+    }
+
+    pub fn into_local_in(self, alloc: AllocHandle) -> Handle {
+      let (raw, close) = self.into_raw();
+      close.map_or_else(
+        // SAFETY: `close == None` comes from a static/borrowed handle.
+        || unsafe { Handle::borrow_raw(raw) },
+        // SAFETY: `raw` was uniquely owned by `self` and paired with `close`.
+        |close| unsafe { Handle::from_raw_in(raw, close, alloc) },
+      )
+    }
+  }
+
+  impl fmt::Debug for SendHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_tuple("SendHandle").field(&self.raw).finish()
+    }
+  }
+
+  pub struct DirHandle(Handle);
+
+  impl Clone for DirHandle {
+    #[inline]
+    fn clone(&self) -> Self {
+      Self(self.0.clone())
+    }
+  }
+
+  impl DirHandle {
+    #[inline]
+    pub const fn cwd() -> Self {
+      Self(Handle::cwd())
+    }
+
+    pub fn try_from_handle(handle: &Handle) -> Result<Self> {
+      match &handle.repr {
+        HandleRepr::Static(_) | HandleRepr::Os(_) => Ok(Self(handle.clone())),
+        HandleRepr::Fixed(_) | HandleRepr::Deferred(_) => {
+          Err(Error::new(ErrorKind::Unsupported))
+        }
+      }
+    }
+
+    #[inline]
+    pub fn raw(&self) -> RawHandle {
+      match &self.0.repr {
+        HandleRepr::Static(raw) => *raw,
+        HandleRepr::Os(inner) => inner.raw,
+        HandleRepr::Fixed(_) | HandleRepr::Deferred(_) => {
+          unreachable!("DirHandle never wraps FixedSlot or Deferred")
+        }
+      }
+    }
+
+    #[inline]
+    pub fn as_handle(&self) -> &Handle {
+      &self.0
+    }
+  }
+
+  impl fmt::Debug for DirHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_tuple("DirHandle").field(&self.raw()).finish()
+    }
+  }
+
+  pub trait AsHandle {
+    fn as_handle(&self) -> &Handle;
+  }
+
+  impl AsHandle for Handle {
+    #[inline]
+    fn as_handle(&self) -> &Handle {
+      self
+    }
+  }
+
+  impl AsHandle for &Handle {
+    #[inline]
+    fn as_handle(&self) -> &Handle {
+      self
+    }
+  }
+
+  impl AsHandle for DirHandle {
+    #[inline]
+    fn as_handle(&self) -> &Handle {
+      &self.0
+    }
+  }
+
+  impl AsHandle for &DirHandle {
+    #[inline]
+    fn as_handle(&self) -> &Handle {
+      &self.0
+    }
+  }
+
+  pub trait IntoHandle {
+    fn into_handle(self) -> Handle;
+  }
+
+  impl IntoHandle for Handle {
+    #[inline]
+    fn into_handle(self) -> Handle {
+      self
+    }
+  }
+
+  impl IntoHandle for DirHandle {
+    #[inline]
+    fn into_handle(self) -> Handle {
+      self.0
+    }
+  }
+
+  pub trait FromHandle {
+    fn from_handle(handle: Handle) -> Self;
+  }
+
+  impl FromHandle for Handle {
+    #[inline]
+    fn from_handle(handle: Handle) -> Self {
+      handle
+    }
+  }
+
+  pub trait AsDirHandle {
+    fn to_dir_handle(&self) -> Result<DirHandle>;
+  }
+
+  impl AsDirHandle for DirHandle {
+    #[inline]
+    fn to_dir_handle(&self) -> Result<DirHandle> {
+      Ok(self.clone())
+    }
+  }
+
+  impl AsDirHandle for &DirHandle {
+    #[inline]
+    fn to_dir_handle(&self) -> Result<DirHandle> {
+      Ok((*self).clone())
+    }
+  }
+
+  impl AsDirHandle for Handle {
+    #[inline]
+    fn to_dir_handle(&self) -> Result<DirHandle> {
+      DirHandle::try_from_handle(self)
+    }
+  }
+
+  impl AsDirHandle for &Handle {
+    #[inline]
+    fn to_dir_handle(&self) -> Result<DirHandle> {
+      DirHandle::try_from_handle(self)
     }
   }
 }
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl fmt::Debug for Handle {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match &self.repr {
-      HandleRepr::Static(raw) => {
-        f.debug_tuple("Handle::Static").field(raw).finish()
-      }
-      HandleRepr::Os(inner) => {
-        f.debug_tuple("Handle::Os").field(&inner.raw).finish()
-      }
-      HandleRepr::Fixed(inner) => {
-        f.debug_tuple("Handle::Fixed").field(&inner.slot).finish()
-      }
-      HandleRepr::Deferred(_) => f.write_str("Handle::Deferred"),
-    }
-  }
-}
-
-pub struct SendHandle {
-  raw: RawHandle,
-  close: Option<RawCloseFn>,
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Drop for SendHandle {
-  fn drop(&mut self) {
-    if let Some(close) = self.close {
-      // SAFETY: `SendHandle` uniquely owns `self.raw` and drops at most once.
-      unsafe { close.call(self.raw) };
-    }
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl SendHandle {
-  /// # Safety
-  ///
-  /// `raw` must be a newly owned handle paired with `close`.
-  #[inline]
-  pub const unsafe fn from_raw(raw: RawHandle, close: RawCloseFn) -> Self {
-    Self { raw, close: Some(close) }
-  }
-
-  /// # Safety
-  ///
-  /// `raw` must either be a sentinel or remain valid for every use without
-  /// being closed by `SendHandle`.
-  #[inline]
-  pub const unsafe fn borrow_raw(raw: RawHandle) -> Self {
-    Self { raw, close: None }
-  }
-
-  #[inline]
-  pub const fn raw(&self) -> RawHandle {
-    self.raw
-  }
-
-  #[inline]
-  pub const fn close_fn(&self) -> Option<RawCloseFn> {
-    self.close
-  }
-
-  #[inline]
-  pub fn into_raw(self) -> (RawHandle, Option<RawCloseFn>) {
-    let this = ManuallyDrop::new(self);
-    (this.raw, this.close)
-  }
-
-  pub fn into_local_in(self, alloc: AllocHandle) -> Handle {
-    let (raw, close) = self.into_raw();
-    close.map_or_else(
-      // SAFETY: `close == None` comes from a static/borrowed handle.
-      || unsafe { Handle::borrow_raw(raw) },
-      // SAFETY: `raw` was uniquely owned by `self` and paired with `close`.
-      |close| unsafe { Handle::from_raw_in(raw, close, alloc) },
-    )
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl fmt::Debug for SendHandle {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("SendHandle").field(&self.raw).finish()
-  }
-}
-
-pub struct DirHandle(Handle);
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl Clone for DirHandle {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self(self.0.clone())
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl DirHandle {
-  #[inline]
-  pub const fn cwd() -> Self {
-    Self(Handle::cwd())
-  }
-
-  pub fn try_from_handle(handle: &Handle) -> Result<Self> {
-    match &handle.repr {
-      HandleRepr::Static(_) | HandleRepr::Os(_) => Ok(Self(handle.clone())),
-      HandleRepr::Fixed(_) | HandleRepr::Deferred(_) => {
-        Err(Error::new(ErrorKind::Unsupported))
-      }
-    }
-  }
-
-  #[inline]
-  pub fn raw(&self) -> RawHandle {
-    match &self.0.repr {
-      HandleRepr::Static(raw) => *raw,
-      HandleRepr::Os(inner) => inner.raw,
-      HandleRepr::Fixed(_) | HandleRepr::Deferred(_) => {
-        unreachable!("DirHandle never wraps FixedSlot or Deferred")
-      }
-    }
-  }
-
-  #[inline]
-  pub fn as_handle(&self) -> &Handle {
-    &self.0
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl fmt::Debug for DirHandle {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("DirHandle").field(&self.raw()).finish()
-  }
-}
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExHandle(Handle);
-
-pub trait AsHandle {
-  fn as_handle(&self) -> &Handle;
-}
-
-impl AsHandle for Handle {
-  #[inline]
-  fn as_handle(&self) -> &Handle {
-    self
-  }
-}
-
-impl AsHandle for &Handle {
-  #[inline]
-  fn as_handle(&self) -> &Handle {
-    self
-  }
-}
-
-impl AsHandle for DirHandle {
-  #[inline]
-  fn as_handle(&self) -> &Handle {
-    &self.0
-  }
-}
-
-impl AsHandle for &DirHandle {
-  #[inline]
-  fn as_handle(&self) -> &Handle {
-    &self.0
-  }
-}
-
-pub trait IntoHandle {
-  fn into_handle(self) -> Handle;
-}
-
-impl IntoHandle for Handle {
-  #[inline]
-  fn into_handle(self) -> Handle {
-    self
-  }
-}
-
-impl IntoHandle for DirHandle {
-  #[inline]
-  fn into_handle(self) -> Handle {
-    self.0
-  }
-}
-
-pub trait FromHandle {
-  fn from_handle(handle: Handle) -> Self;
-}
-
-impl FromHandle for Handle {
-  #[inline]
-  fn from_handle(handle: Handle) -> Self {
-    handle
-  }
-}
-
-#[cfg(verus_keep_ghost)]
-vstd::prelude::verus! {
-  pub assume_specification [DirHandle::try_from_handle] (_0: &Handle) -> Result<DirHandle>;
-}
-
-pub trait AsDirHandle {
-  fn to_dir_handle(&self) -> Result<DirHandle>;
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl AsDirHandle for DirHandle {
-  #[inline]
-  fn to_dir_handle(&self) -> Result<DirHandle> {
-    Ok(self.clone())
-  }
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-impl AsDirHandle for &DirHandle {
-  #[inline]
-  fn to_dir_handle(&self) -> Result<DirHandle> {
-    Ok((*self).clone())
-  }
-}
-
-impl AsDirHandle for Handle {
-  #[inline]
-  fn to_dir_handle(&self) -> Result<DirHandle> {
-    DirHandle::try_from_handle(self)
-  }
-}
-
-impl AsDirHandle for &Handle {
-  #[inline]
-  fn to_dir_handle(&self) -> Result<DirHandle> {
-    DirHandle::try_from_handle(self)
-  }
-}
+pub use imp::*;
 
 #[cfg(test)]
 mod tests {
@@ -727,7 +710,12 @@ mod tests {
   use alloc_crate::format;
   use core::sync::atomic::{AtomicUsize, Ordering};
 
+  static SENTINEL_CLOSED: AtomicUsize = AtomicUsize::new(0);
   static CLOSED: AtomicUsize = AtomicUsize::new(0);
+
+  unsafe fn record_sentinel_close(raw: RawHandle) {
+    SENTINEL_CLOSED.fetch_add(raw.0 as usize, Ordering::SeqCst);
+  }
 
   unsafe fn record_close(raw: RawHandle) {
     CLOSED.fetch_add(raw.0 as usize, Ordering::SeqCst);
@@ -741,7 +729,7 @@ mod tests {
 
   #[test]
   fn static_os_and_shared_handles_manage_lifetimes_and_traits() {
-    CLOSED.store(0, Ordering::SeqCst);
+    SENTINEL_CLOSED.store(0, Ordering::SeqCst);
     assert_eq!(RawHandle::CWD.0, u64::MAX);
     assert_eq!(RawHandle::INVALID.0, u64::MAX - 1);
     assert_eq!(RawHandle::STDIN.0, u64::MAX - 2);
@@ -750,14 +738,14 @@ mod tests {
     assert!(RawHandle::STDERR.is_sentinel());
     assert!(!RawHandle(RawHandle::STDERR.0 - 1).is_sentinel());
 
-    // SAFETY: `record_close` records the handle id without side effects.
-    let close = unsafe { RawCloseFn::new(record_close) };
+    // SAFETY: `record_sentinel_close` records the handle id without side effects.
+    let close = unsafe { RawCloseFn::new(record_sentinel_close) };
     assert_eq!(close, close);
     assert_ne!(close, RawCloseFn::noop());
     assert_eq!(format!("{close:?}"), "RawCloseFn");
     // SAFETY: sentinels must be ignored by `RawCloseFn::call`.
     unsafe { close.call(RawHandle::STDERR) };
-    assert_eq!(CLOSED.load(Ordering::SeqCst), 0);
+    assert_eq!(SENTINEL_CLOSED.load(Ordering::SeqCst), 0);
 
     assert_eq!(Handle::cwd().raw(), Some(RawHandle::CWD));
     assert_eq!(Handle::stdin().raw(), Some(RawHandle::STDIN));
@@ -873,7 +861,7 @@ mod tests {
     let slot4 = unsafe { FixedSlot::from_raw(4) };
     let (def, def_slot) = Handle::deferred_in(alloc.clone());
     assert_eq!(def.target(), OpTarget::Os(RawHandle::INVALID));
-    assert_eq!(def.count(), 1);
+    assert_eq!(def.count(), 2);
     assert!(!def.is_fixed());
     assert!(!def.will_close());
     assert_eq!(format!("{def:?}"), "Handle::Deferred");
@@ -883,6 +871,7 @@ mod tests {
     );
     let inner = Handle::from_fixed_in(slot4, true, lease.clone(), alloc);
     *def_slot.borrow_mut() = Some(inner);
+    drop(def_slot);
     assert!(def.is_fixed());
     assert_eq!(def.fixed_slot(), Some(slot4));
     assert_eq!(def.target(), OpTarget::Fixed(slot4));
@@ -898,8 +887,39 @@ mod tests {
     lease.detach();
     assert!(!lease.matches(ptr));
     drop(def);
-    drop(def_slot);
     assert_eq!(state.get().2, 1);
+  }
+
+  #[test]
+  fn deferred_handle_count_and_will_close_track_outer_clones() {
+    let alloc = crate::alloc::test_alloc();
+    let state = Cell::new((0u32, false, 0usize));
+    let ptr = (&raw const state).cast_mut().cast::<()>();
+    let lease =
+      AllocRc::try_new_in(DriverLease::new(ptr, record_fixed), alloc.clone())
+        .unwrap();
+    // SAFETY: test slot index 5.
+    let slot5 = unsafe { FixedSlot::from_raw(5) };
+    let (def, def_slot) = Handle::deferred_in(alloc.clone());
+    assert_eq!(def.count(), 2);
+    assert!(!def.will_close());
+
+    let inner = Handle::from_fixed_in(slot5, true, lease, alloc);
+    *def_slot.borrow_mut() = Some(inner);
+    assert_eq!(def.count(), 2);
+    assert!(!def.will_close());
+    drop(def_slot);
+
+    assert_eq!(def.count(), 1);
+    assert!(def.will_close());
+    let def_dup = def.clone();
+    assert_eq!(def.count(), 2);
+    assert!(!def.will_close());
+    drop(def_dup);
+    assert_eq!(def.count(), 1);
+    assert!(def.will_close());
+    drop(def);
+    assert_eq!(state.get(), (5, true, 1));
   }
 }
 

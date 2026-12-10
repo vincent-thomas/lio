@@ -2350,14 +2350,22 @@ pub struct RecvMulti {
   buf_group: u16,
   flags: RecvFlags,
   mode: RecvMultiMode,
+  cancelled: bool,
 }
 
 impl RecvMulti {
   pub(crate) fn new(socket: Handle, buf_group: u16, flags: RecvFlags) -> Self {
-    Self { socket, buf_group, flags, mode: RecvMultiMode::Idle }
+    Self {
+      socket,
+      buf_group,
+      flags,
+      mode: RecvMultiMode::Idle,
+      cancelled: false,
+    }
   }
 
   pub fn cancel(&mut self) {
+    self.cancelled = true;
     match &mut self.mode {
       RecvMultiMode::Idle => self.mode = RecvMultiMode::Ended,
       RecvMultiMode::Multi(ticket) => ticket.cancel(),
@@ -2449,6 +2457,7 @@ impl OpStream for RecvMulti {
             is_ok,
             is_eof,
             is_cancelled_err,
+            self.cancelled,
           ) {
             super::recv_multi_state::RecvDoneOutcome::EofEnd => {
               let _ = next_cx.finish_ctx().resolve_recv_buf(group, cqe);
@@ -2459,6 +2468,10 @@ impl OpStream for RecvMulti {
               let res = next_cx.finish_ctx().resolve_recv_buf(group, cqe);
               self.mode = RecvMultiMode::Idle;
               Next::Item(res, next_cx)
+            }
+            super::recv_multi_state::RecvDoneOutcome::Rearm => {
+              self.mode = RecvMultiMode::Idle;
+              self.poll_next(next_cx)
             }
             super::recv_multi_state::RecvDoneOutcome::CancelledEnd => {
               self.mode = RecvMultiMode::Ended;
@@ -2642,5 +2655,33 @@ mod tests {
       UnixAddr::from_net_addr(Some(ip)).unwrap_err().kind(),
       ErrorKind::Unsupported
     );
+  }
+
+  #[test]
+  fn recv_multi_spurious_cancel_rearms_while_explicit_cancel_ends() {
+    let caps = Caps { flags: CapFlags::RECV_MULTI, ..Caps::NONE };
+    let backend = ScriptedBackend::new().with_caps(caps);
+    let lio = Lio::new_with_backend(Checked::new(backend.clone()), 8).unwrap();
+    lio.register_buf_group(1, 16, 4).unwrap();
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    let task = api::recv_multi(&Handle::stdin(), 1, None)
+      .with_lio(&lio)
+      .for_each(move |item| sink.borrow_mut().push(item));
+
+    assert_eq!(backend.in_flight().len(), 1);
+    let id0 = backend.in_flight()[0];
+    backend.complete_err(id0, Error::cancelled());
+    lio.try_run().unwrap();
+    assert!(seen.borrow().is_empty());
+    assert_eq!(backend.in_flight().len(), 1);
+
+    let id1 = backend.in_flight()[0];
+    assert!(task.cancel());
+    backend.complete_err(id1, Error::cancelled());
+    lio.try_run().unwrap();
+    assert!(seen.borrow().is_empty());
+    assert!(backend.in_flight().is_empty());
   }
 }
