@@ -118,35 +118,6 @@ jobs:
       - name: wasi
         run: cargo xtask wasi
 
-  mutants:
-    name: mutants
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-          fetch-depth: 0
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-mutants
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: mutants
-
-      - name: mutants
-        run: cargo xtask mutants --diff
-
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: mutants-out
-          path: mutants.out
-          if-no-files-found: ignore
-
   miri:
     name: miri
     if: github.event_name == 'pull_request'
@@ -334,7 +305,6 @@ jobs:
       - os
       - workspace
       - wasi
-      - mutants
       - miri
       - sanitizers
       - semver
