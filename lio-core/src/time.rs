@@ -171,7 +171,17 @@ impl Sub<Self> for Instant {
 pub struct ExAllocError(AllocError);
 
 #[cfg(verus_keep_ghost)]
-verus! {}
+verus! {
+impl TimeManager {
+  pub closed spec fn wf(&self) -> bool {
+    self.clock.wf()
+  }
+
+  pub closed spec fn timers_view(&self) -> Map<TimerId, u64> {
+    self.clock@
+  }
+}
+}
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub(crate) struct TimeManager {
@@ -181,14 +191,30 @@ pub(crate) struct TimeManager {
   _not_send: PhantomData<*const ()>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl TimeManager {
+  #[allow(clippy::question_mark)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        match ret {
+          Ok(tm) => tm.wf() && tm.timers_view() =~= Map::empty(),
+          Err(_) => true,
+        },
+    )
+  )]
   pub(crate) fn with_capacity_in(
     capacity: usize,
     origin: Instant,
     alloc: AllocHandle,
   ) -> Result<Self, AllocError> {
+    let clock = match Clock::with_capacity_in(capacity, alloc) {
+      Ok(c) => c,
+      Err(e) => return Err(e),
+    };
     Ok(Self {
-      clock: Clock::with_capacity_in(capacity, alloc)?,
+      clock,
       state: TimeState::Running {
         base_raw_ns: origin.as_nanos(),
         base_logical_ns: 0,
@@ -203,6 +229,16 @@ impl TimeManager {
     self.cached_now
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        final(self).timers_view() == old(self).timers_view(),
+    )
+  )]
   #[inline]
   pub(crate) fn sample(&mut self, raw_now: Instant) -> Instant {
     let logical_ns = sample_ns(self.state, raw_now.as_nanos());
@@ -211,6 +247,15 @@ impl TimeManager {
     self.cached_now
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+    )
+  )]
   pub(crate) fn schedule(
     &mut self,
     id: TimerId,
@@ -240,6 +285,16 @@ impl TimeManager {
     self.clock.is_empty()
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        final(self).timers_view() == old(self).timers_view(),
+    )
+  )]
   pub(crate) fn next_deadline(&mut self, raw_now: Instant) -> Option<Duration> {
     if self.clock.has_expired() {
       return Some(Duration::from_millis(0));
@@ -256,6 +311,16 @@ impl TimeManager {
     }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        final(self).timers_view() == old(self).timers_view(),
+    )
+  )]
   pub(crate) fn wait_timeout(
     &mut self,
     raw_now: Instant,
@@ -292,16 +357,47 @@ impl TimeManager {
     self.clock.poll_expired()
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        ret == old(self).timers_view().dom().contains(id),
+        final(self).timers_view() =~= old(self).timers_view().remove(id),
+    )
+  )]
   #[inline]
   pub(crate) fn remove(&mut self, id: TimerId) -> bool {
     self.clock.remove(id)
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        final(self).timers_view() == old(self).timers_view(),
+    )
+  )]
   pub(crate) fn pause(&mut self, raw_now: Instant) {
     let _ = self.sample(raw_now);
     self.state = pause_state(self.state, raw_now.as_nanos());
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        final(self).timers_view() == old(self).timers_view(),
+    )
+  )]
   pub(crate) fn resume(&mut self, raw_now: Instant) {
     self.state = resume_state(self.state, raw_now.as_nanos());
   }
@@ -311,6 +407,16 @@ impl TimeManager {
     matches!(self.state, TimeState::Paused { .. })
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        final(self).timers_view() == old(self).timers_view(),
+    )
+  )]
   pub(crate) fn advance(&mut self, raw_now: Instant, duration: Duration) {
     let add_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
     self.state = advance_state(self.state, raw_now.as_nanos(), add_ns);

@@ -50,6 +50,87 @@ proof fn lemma_mask_lt_256(x: u64)
 {
   assert((x & 255u64) < 256u64) by (bit_vector);
 }
+
+pub proof fn lemma_clear_lowest_bit(bits: u64)
+  requires
+    bits != 0,
+  ensures
+    (bits & sub(bits, 1u64)) < bits,
+{
+  assert(bits != 0u64 ==> (bits & sub(bits, 1u64)) < bits) by (bit_vector);
+}
+
+pub open spec fn bit_is_set(word: u64, bit: usize) -> bool {
+  (word & (1u64 << (bit as u64))) != 0u64
+}
+
+pub proof fn lemma_mark_bit_set(word: u64, bit: usize)
+  requires
+    bit < 64,
+  ensures
+    bit_is_set(word | (1u64 << (bit as u64)), bit),
+    forall|other: usize| other < 64 && other != bit ==>
+      #[trigger] bit_is_set(word | (1u64 << (bit as u64)), other)
+        == bit_is_set(word, other),
+{
+  let b = bit as u64;
+  assert(b < 64u64 ==> ((word | (1u64 << b)) & (1u64 << b)) != 0u64) by (bit_vector);
+  assert forall|other: usize| other < 64 && other != bit implies
+    bit_is_set(word | (1u64 << (bit as u64)), other) == bit_is_set(word, other) by {
+    let o = other as u64;
+    assert(b < 64u64 && o < 64u64 && o != b ==>
+      (((word | (1u64 << b)) & (1u64 << o)) != 0u64) == ((word & (1u64 << o)) != 0u64)
+    ) by (bit_vector);
+  };
+}
+
+pub proof fn lemma_unmark_bit_clear(word: u64, bit: usize)
+  requires
+    bit < 64,
+  ensures
+    !bit_is_set(word & !(1u64 << (bit as u64)), bit),
+    forall|other: usize| other < 64 && other != bit ==>
+      #[trigger] bit_is_set(word & !(1u64 << (bit as u64)), other)
+        == bit_is_set(word, other),
+{
+  let b = bit as u64;
+  assert(b < 64u64 ==> ((word & !(1u64 << b)) & (1u64 << b)) == 0u64) by (bit_vector);
+  assert forall|other: usize| other < 64 && other != bit implies
+    bit_is_set(word & !(1u64 << (bit as u64)), other) == bit_is_set(word, other) by {
+    let o = other as u64;
+    assert(b < 64u64 && o < 64u64 && o != b ==>
+      (((word & !(1u64 << b)) & (1u64 << o)) != 0u64) == ((word & (1u64 << o)) != 0u64)
+    ) by (bit_vector);
+  };
+}
+
+pub proof fn lemma_shifted_step_gt_tick(tick: u64, shift: u32, ahead: u64, slots: u64, at: u64)
+  requires
+    shift == 0u32 || shift == 8u32 || shift == 16u32 || shift == 24u32,
+    slots as int == (tick >> shift) as int + ahead as int + 1,
+    at as int == slots as int * (1u64 << shift) as int,
+  ensures
+    at > tick,
+{
+  let base_hi = (tick >> shift) as u128;
+  let step = (1u64 << shift) as u128;
+  assert(
+    (shift == 0u32 || shift == 8u32 || shift == 16u32 || shift == 24u32)
+      ==> ((tick >> shift) as u128 + 1u128) * ((1u64 << shift) as u128) > (tick as u128)
+  ) by (bit_vector);
+  assert((base_hi + 1u128) * step > tick as u128);
+  assert(slots as int >= (tick >> shift) as int + 1);
+  assert(
+    (shift == 0u32 || shift == 8u32 || shift == 16u32 || shift == 24u32)
+      ==> ((1u64 << shift) >= 1u64)
+  ) by (bit_vector);
+  assert(step >= 1);
+  assert(at as int >= ((tick >> shift) as int + 1) * (step as int)) by (nonlinear_arith)
+    requires
+      at as int == slots as int * (step as int),
+      slots as int >= (tick >> shift) as int + 1,
+      step >= 1;
+}
 }
 
 #[cfg_attr(

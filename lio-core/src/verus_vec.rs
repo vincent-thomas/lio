@@ -115,18 +115,25 @@ impl<T: Clone> AllocVec<T> {
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
   #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
+    verus_spec(ret =>
       ensures
-        final(self)@.len() == new_len,
-        forall|i: int| #![auto] 0 <= i < old(self)@.len() && i < new_len as int
-          ==> final(self)@[i] == old(self)@[i],
-        forall|i: int| #![auto] old(self)@.len() <= i < new_len as int
-          ==> final(self)@[i] == value,
+        match ret {
+          Ok(()) => final(self)@.len() == new_len
+            && (forall|i: int| #![auto] 0 <= i < old(self)@.len() && i < new_len as int
+              ==> final(self)@[i] == old(self)@[i])
+            && (forall|i: int| #![auto] old(self)@.len() <= i < new_len as int
+              ==> final(self)@[i] == value),
+          Err(_) => final(self)@ == old(self)@,
+        },
     )
   )]
   #[inline]
-  pub(crate) fn resize(&mut self, new_len: usize, value: T) {
-    self.inner.resize(new_len, value);
+  pub(crate) fn try_resize(
+    &mut self,
+    new_len: usize,
+    value: T,
+  ) -> Result<(), AllocError> {
+    try_vec_resize_with(&mut self.inner, new_len, || Ok(value.clone()))
   }
 }
 
@@ -352,7 +359,7 @@ mod tests {
     assert_eq!(v.replace(1, 40), 30);
     assert_eq!(v.as_slice(), &[10, 40]);
 
-    v.resize(4, 99);
+    v.try_resize(4, 99).unwrap();
     assert_eq!(v.as_slice(), &[10, 40, 99, 99]);
 
     v.try_resize_with(6, || 5).unwrap();
