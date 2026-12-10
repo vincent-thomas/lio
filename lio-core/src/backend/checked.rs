@@ -490,7 +490,11 @@ impl<B> Checked<B> {
     self.in_flight = Some(table);
   }
 
-  #[allow(clippy::manual_let_else, clippy::option_if_let_else, clippy::too_many_lines)]
+  #[allow(
+    clippy::manual_let_else,
+    clippy::option_if_let_else,
+    clippy::too_many_lines
+  )]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
