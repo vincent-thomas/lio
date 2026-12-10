@@ -524,8 +524,11 @@ impl<T> SlotPool<T> {
         ret == self.peek_free_spec(),
         match ret {
           Some(idx) => (idx as nat) < self.slot_count_spec()
-            && self.header_status_spec(idx as int) == Status::Free,
-          None => true,
+            && self.header_status_spec(idx as int) == Status::Free
+            && self.free_count_spec() > 0,
+          None => self.free_count_spec() == 0
+            && (forall|i: int| #![auto] 0 <= i < self.slot_count_spec()
+              ==> self.header_status_spec(i) != Status::Free),
         },
     )
   )]
@@ -548,9 +551,12 @@ impl<T> SlotPool<T> {
 
   #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
+    verus_spec(ret =>
       requires
         self.wf(),
+      ensures
+        ret == (self.free_count_spec() > 0),
+        ret == self.peek_free_spec().is_some(),
     )
   )]
   #[inline]
@@ -814,6 +820,8 @@ impl<T> SlotPool<T> {
         ret.slot_spec() == slot_idx,
         !old(self)@.dom().contains(ret),
         final(self)@ =~= old(self)@.insert(ret, old(self).slot_value_spec(slot_idx as int)),
+        final(self).free_count_spec() == old(self).free_count_spec() - 1,
+        final(self).retired_spec() == old(self).retired_spec(),
     )
   )]
   #[allow(clippy::too_many_lines)]

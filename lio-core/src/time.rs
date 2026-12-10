@@ -86,14 +86,41 @@ impl Ord for Instant {
   }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+impl Instant {
+  pub closed spec fn nanos_spec(self) -> u64 {
+    self.0
+  }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Instant {
   pub const ZERO: Self = Self(0);
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Instant {
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret.nanos_spec() == nanos,
+    )
+  )]
   #[inline]
   pub const fn from_nanos(nanos: u64) -> Self {
     Self(nanos)
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == self.nanos_spec(),
+    )
+  )]
   #[inline]
   pub const fn as_nanos(self) -> u64 {
     self.0
@@ -193,6 +220,26 @@ impl TimeManager {
   pub closed spec fn is_empty_spec(&self) -> bool {
     self.clock@.dom().len() == 0
   }
+
+  pub closed spec fn state_spec(&self) -> TimeState {
+    self.state
+  }
+
+  pub closed spec fn cached_now_spec(&self) -> Instant {
+    self.cached_now
+  }
+
+  pub closed spec fn current_tick_spec(&self) -> u64 {
+    self.clock.current_tick_spec()
+  }
+
+  pub closed spec fn has_expired_spec(&self) -> bool {
+    self.clock.has_expired_spec()
+  }
+
+  pub closed spec fn has_active_timer_spec(&self) -> bool {
+    exists|id: TimerId| #[trigger] self.clock.is_active_spec(id)
+  }
 }
 }
 
@@ -232,7 +279,7 @@ impl TimeManager {
         base_raw_ns: origin.as_nanos(),
         base_logical_ns: 0,
       },
-      cached_now: Instant::ZERO,
+      cached_now: Instant::from_nanos(0),
       _not_send: PhantomData,
     })
   }
@@ -244,12 +291,18 @@ impl TimeManager {
 
   #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
+    verus_spec(ret =>
       requires
         old(self).wf(),
       ensures
         final(self).wf(),
         final(self).timers_view() == old(self).timers_view(),
+        final(self).state_spec() == old(self).state_spec(),
+        final(self).is_paused_spec() == old(self).is_paused_spec(),
+        ret == final(self).cached_now_spec(),
+        ret.nanos_spec() == time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()),
+        final(self).current_tick_spec() >= old(self).current_tick_spec(),
+        final(self).current_tick_spec() >= time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()) / 1_000_000u64,
     )
   )]
   #[inline]
@@ -267,7 +320,18 @@ impl TimeManager {
         old(self).wf(),
       ensures
         final(self).wf(),
-        (id as u32) < u32::MAX - 1 ==> final(self).timers_view().dom().contains(id),
+        final(self).current_tick_spec() >= old(self).current_tick_spec(),
+        (id as u32) < u32::MAX - 1 ==> (
+          final(self).timers_view().dom().contains(id)
+            && final(self).timers_view()[id] >= final(self).current_tick_spec()
+            && (forall|other: TimerId| #[trigger] final(self).timers_view().dom().contains(other) && other != id
+              ==> (other as u32) != (id as u32)
+                && old(self).timers_view().dom().contains(other)
+                && final(self).timers_view()[other] == old(self).timers_view()[other])
+            && (forall|other: TimerId| #[trigger] old(self).timers_view().dom().contains(other) && (other as u32) != (id as u32)
+              ==> final(self).timers_view().dom().contains(other)
+                && final(self).timers_view()[other] == old(self).timers_view()[other])
+        ),
     )
   )]
   pub(crate) fn schedule(
@@ -310,12 +374,16 @@ impl TimeManager {
 
   #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
+    verus_spec(ret =>
       requires
         old(self).wf(),
       ensures
         final(self).wf(),
         final(self).timers_view() == old(self).timers_view(),
+        final(self).is_paused_spec() == old(self).is_paused_spec(),
+        old(self).has_expired_spec() ==> ret.is_some(),
+        !old(self).has_expired_spec() && !old(self).has_active_timer_spec() ==> ret.is_none(),
+        !old(self).is_paused_spec() && old(self).has_active_timer_spec() ==> ret.is_some(),
     )
   )]
   pub(crate) fn next_deadline(&mut self, raw_now: Instant) -> Option<Duration> {
@@ -343,6 +411,9 @@ impl TimeManager {
         final(self).wf(),
         final(self).timers_view() == old(self).timers_view(),
         old(self).is_empty_spec() ==> ret == timeout,
+        !old(self).is_empty_spec() && old(self).has_expired_spec() ==> ret.is_some(),
+        !old(self).is_empty_spec() && !old(self).is_paused_spec() && old(self).has_active_timer_spec()
+          ==> ret.is_some(),
         match (timeout, ret) {
           (Some(user), Some(res)) =>
             dur_secs(res) < dur_secs(user)
@@ -455,6 +526,9 @@ impl TimeManager {
       ensures
         final(self).wf(),
         final(self).timers_view() == old(self).timers_view(),
+        final(self).is_paused_spec() == old(self).is_paused_spec(),
+        final(self).cached_now_spec().nanos_spec() >= time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()),
+        final(self).current_tick_spec() >= old(self).current_tick_spec(),
     )
   )]
   pub(crate) fn advance(&mut self, raw_now: Instant, duration: Duration) {

@@ -60,6 +60,76 @@ pub proof fn lemma_clear_lowest_bit(bits: u64)
   assert(bits != 0u64 ==> (bits & sub(bits, 1u64)) < bits) by (bit_vector);
 }
 
+proof fn lemma_low_bits_zero(bits: u64, n: usize)
+  requires
+    n < 64,
+    forall|k: usize| k < n ==> !#[trigger] bit_is_set(bits, k),
+  ensures
+    (bits & sub(1u64 << (n as u64), 1u64)) == 0u64,
+  decreases n,
+{
+  if n == 0 {
+    assert((bits & sub(1u64 << 0u64, 1u64)) == 0u64) by (bit_vector);
+  } else {
+    lemma_low_bits_zero(bits, (n - 1) as usize);
+    assert(!bit_is_set(bits, (n - 1) as usize));
+    let m = (n - 1) as u64;
+    let nu = n as u64;
+    assert(
+      nu < 64u64 && nu == add(m, 1u64)
+        && (bits & sub(1u64 << m, 1u64)) == 0u64
+        && (bits & (1u64 << m)) == 0u64
+        ==> (bits & sub(1u64 << nu, 1u64)) == 0u64
+    ) by (bit_vector);
+  }
+}
+
+pub proof fn lemma_clear_lowest_bit_exact(bits: u64, bit: usize)
+  requires
+    bits != 0,
+    bit < 64,
+    bit_is_set(bits, bit),
+    forall|k: usize| k < bit ==> !#[trigger] bit_is_set(bits, k),
+  ensures
+    (bits & sub(bits, 1u64)) < bits,
+    !bit_is_set(bits & sub(bits, 1u64), bit),
+    forall|other: usize| other < 64 && other != bit
+      ==> (#[trigger] bit_is_set(bits & sub(bits, 1u64), other) == bit_is_set(bits, other)),
+    forall|other: usize| other < 64 && #[trigger] bit_is_set(bits & sub(bits, 1u64), other)
+      ==> bit_is_set(bits, other),
+{
+  let b = bit as u64;
+  lemma_low_bits_zero(bits, bit);
+  assert(
+    bits != 0u64 && b < 64u64
+      && (bits & (1u64 << b)) != 0u64
+      && (bits & sub(1u64 << b, 1u64)) == 0u64
+      ==> (bits & sub(bits, 1u64)) < bits
+        && ((bits & sub(bits, 1u64)) & (1u64 << b)) == 0u64
+  ) by (bit_vector);
+  assert forall|other: usize| other < 64 && other != bit implies
+    bit_is_set(bits & sub(bits, 1u64), other) == bit_is_set(bits, other)
+  by {
+    let o = other as u64;
+    if other < bit {
+      assert(!bit_is_set(bits, other));
+      assert(o < 64u64 && (bits & (1u64 << o)) == 0u64
+        ==> ((bits & sub(bits, 1u64)) & (1u64 << o)) == 0u64) by (bit_vector);
+    } else {
+      assert(b < 64u64 && o < 64u64 && o > b && (bits & (1u64 << b)) != 0u64
+        ==> (((bits & sub(bits, 1u64)) & (1u64 << o)) != 0u64) == ((bits & (1u64 << o)) != 0u64)
+      ) by (bit_vector);
+    }
+  };
+  assert forall|other: usize| other < 64 && bit_is_set(bits & sub(bits, 1u64), other) implies
+    bit_is_set(bits, other)
+  by {
+    let o = other as u64;
+    assert(o < 64u64 && ((bits & sub(bits, 1u64)) & (1u64 << o)) != 0u64
+      ==> (bits & (1u64 << o)) != 0u64) by (bit_vector);
+  };
+}
+
 pub open spec fn bit_is_set(word: u64, bit: usize) -> bool {
   (word & (1u64 << (bit as u64))) != 0u64
 }
@@ -316,6 +386,76 @@ pub proof fn lemma_shifted_step_gt_tick(tick: u64, shift: u32, ahead: u64, slots
       slots as int >= (tick >> shift) as int + 1,
       step >= 1;
 }
+
+pub proof fn lemma_place_slot_le_turn(tick: u64, deadline: u64, level: int)
+  requires
+    0 <= level < 3,
+    deadline >= tick,
+    level == 0 ==> deadline - tick < LEVEL0_RANGE,
+    level == 1 ==> deadline - tick < LEVEL1_RANGE,
+    level == 2 ==> deadline - tick < LEVEL2_RANGE,
+  ensures
+    pos_for_level_spec(deadline, level) as int
+      <= pos_for_level_spec(tick, level) as int + LEVEL_SIZE as int,
+{
+  if level == 0 {
+    assert(
+      deadline >= tick && sub(deadline, tick) < 256u64
+        ==> (deadline >> 0u32) as int <= (tick >> 0u32) as int + 256
+    ) by (bit_vector);
+  } else if level == 1 {
+    assert(
+      deadline >= tick && sub(deadline, tick) < 65536u64
+        ==> (deadline >> 8u32) as int <= (tick >> 8u32) as int + 256
+    ) by (bit_vector);
+  } else {
+    assert(
+      deadline >= tick && sub(deadline, tick) < 16777216u64
+        ==> (deadline >> 16u32) as int <= (tick >> 16u32) as int + 256
+    ) by (bit_vector);
+  }
+}
+
+pub proof fn lemma_pos_mono(t1: u64, t2: u64, level: int)
+  requires
+    0 <= level < LEVELS,
+    t1 <= t2,
+  ensures
+    pos_for_level_spec(t1, level) <= pos_for_level_spec(t2, level),
+{
+  if level == 0 {
+    assert(t1 <= t2 ==> (t1 >> 0u32) <= (t2 >> 0u32)) by (bit_vector);
+  } else if level == 1 {
+    assert(t1 <= t2 ==> (t1 >> 8u32) <= (t2 >> 8u32)) by (bit_vector);
+  } else if level == 2 {
+    assert(t1 <= t2 ==> (t1 >> 16u32) <= (t2 >> 16u32)) by (bit_vector);
+  } else {
+    assert(t1 <= t2 ==> (t1 >> 24u32) <= (t2 >> 24u32)) by (bit_vector);
+  }
+}
+
+pub proof fn lemma_circular_dist_eq_pos_diff(tick: u64, deadline: u64, level: int)
+  requires
+    0 <= level < 3,
+    pos_for_level_spec(deadline, level) > pos_for_level_spec(tick, level),
+    pos_for_level_spec(deadline, level) as int
+      <= pos_for_level_spec(tick, level) as int + LEVEL_SIZE as int,
+  ensures
+    ((slot_for_level_spec(deadline, level) as int
+      - ((slot_for_level_spec(tick, level) as int + 1) % 256)
+      + 256) % 256)
+      == pos_for_level_spec(deadline, level) as int
+        - pos_for_level_spec(tick, level) as int - 1,
+{
+  let pt = pos_for_level_spec(tick, level);
+  let pd = pos_for_level_spec(deadline, level);
+  lemma_mask_lt_256(pt);
+  lemma_mask_lt_256(pd);
+  assert((pt & 0xFFu64) == pt % 256u64) by (bit_vector);
+  assert((pd & 0xFFu64) == pd % 256u64) by (bit_vector);
+  assert(slot_for_level_spec(tick, level) as int == (pt % 256u64) as int);
+  assert(slot_for_level_spec(deadline, level) as int == (pd % 256u64) as int);
+}
 }
 
 #[cfg_attr(
@@ -349,6 +489,9 @@ pub const fn slot_for_level(tick: u64, level: usize) -> usize {
         ==> pos_for_level_spec(deadline_ticks, res.0 as int)
           > pos_for_level_spec(current_tick, res.0 as int),
       deadline_ticks == current_tick ==> res.0 == 0,
+      res.0 < LEVELS - 1
+        ==> pos_for_level_spec(deadline_ticks, res.0 as int) as int
+          <= pos_for_level_spec(current_tick, res.0 as int) as int + LEVEL_SIZE as int,
   )
 )]
 pub const fn place_slot(
@@ -373,6 +516,9 @@ pub const fn place_slot(
   proof! {
     if deadline_ticks > current_tick {
       lemma_place_slot_gt(current_tick, deadline_ticks, level as int);
+    }
+    if level < LEVELS - 1 {
+      lemma_place_slot_le_turn(current_tick, deadline_ticks, level as int);
     }
   }
   (level, slot)
