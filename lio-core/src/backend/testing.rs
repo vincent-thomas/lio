@@ -584,11 +584,19 @@ mod kani_proofs {
   use super::*;
 
   #[kani::proof]
-  #[kani::unwind(4)]
+  #[kani::unwind(6)]
   fn scripted_backend_init_and_now() {
+    let cap: usize = kani::any();
+    let now_ns: u64 = kani::any();
+    kani::assume(cap >= 1);
+    kani::assume(cap <= 4);
+
     let alloc = crate::alloc::test_alloc();
     let mut backend = ScriptedBackend::new_in(alloc.clone());
-    assert!(backend.init(2, alloc).is_ok());
+    assert!(backend.init(cap, alloc).is_ok());
+    assert_eq!(backend.capacity(), Some(cap));
     assert_eq!(backend.now(), Instant::ZERO);
+    backend.inner.borrow_mut().now = Instant::from_nanos(now_ns);
+    assert_eq!(backend.now(), Instant::from_nanos(now_ns));
   }
 }

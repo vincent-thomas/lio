@@ -90,7 +90,8 @@ pub const fn sample_ns(state: TimeState, raw_now_ns: u64) -> u64 {
   verus_keep_ghost,
   verus_spec(res =>
     ensures
-      matches!(res, TimeState::Paused { .. }),
+      res == (TimeState::Paused { logical_ns: spec_sample_ns(state, raw_now_ns) }),
+      forall|t: u64| #[trigger] spec_sample_ns(res, t) == spec_sample_ns(state, raw_now_ns),
   )
 )]
 pub const fn pause_state(state: TimeState, raw_now_ns: u64) -> TimeState {
@@ -102,6 +103,19 @@ pub const fn pause_state(state: TimeState, raw_now_ns: u64) -> TimeState {
   verus_spec(res =>
     ensures
       matches!(res, TimeState::Running { .. }),
+      spec_sample_ns(res, raw_now_ns) == spec_sample_ns(state, raw_now_ns),
+      match state {
+        TimeState::Paused { logical_ns } =>
+          res == (TimeState::Running { base_raw_ns: raw_now_ns, base_logical_ns: logical_ns })
+            && (forall|t: u64| t >= raw_now_ns ==> #[trigger] spec_sample_ns(res, t) == (
+              if (t - raw_now_ns) <= u64::MAX - logical_ns {
+                (logical_ns + (t - raw_now_ns)) as u64
+              } else {
+                u64::MAX
+              }
+            )),
+        TimeState::Running { .. } => res == state,
+      },
   )
 )]
 pub const fn resume_state(state: TimeState, raw_now_ns: u64) -> TimeState {
@@ -118,12 +132,21 @@ pub const fn resume_state(state: TimeState, raw_now_ns: u64) -> TimeState {
   verus_keep_ghost,
   verus_spec(res =>
     ensures
+      spec_sample_ns(res, raw_now_ns) == (
+        if add_ns <= u64::MAX - spec_sample_ns(state, raw_now_ns) {
+          (spec_sample_ns(state, raw_now_ns) + add_ns) as u64
+        } else {
+          u64::MAX
+        }
+      ),
       match (state, res) {
         (TimeState::Paused { .. }, TimeState::Paused { logical_ns }) => {
-          logical_ns >= spec_sample_ns(state, raw_now_ns)
+          logical_ns == spec_sample_ns(res, raw_now_ns)
+            && logical_ns >= spec_sample_ns(state, raw_now_ns)
         }
         (TimeState::Running { .. }, TimeState::Running { base_raw_ns, base_logical_ns }) => {
           base_raw_ns == raw_now_ns
+            && base_logical_ns == spec_sample_ns(res, raw_now_ns)
             && base_logical_ns >= spec_sample_ns(state, raw_now_ns)
         }
         _ => false,

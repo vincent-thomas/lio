@@ -352,9 +352,14 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
           let Some((mut ocqe, s)) = op_cqe.take() else {
             return false;
           };
-          if matches!(ocqe.result, Err(e) if e.kind() == ErrorKind::Cancelled)
-            && !matches!(tcqe.result, Err(e) if e.kind() == ErrorKind::Cancelled)
-          {
+          if matches!(
+            crate::model::timed_state::resolve_cancelled_primary(
+              matches!(ocqe.result, Err(e) if e.kind() == ErrorKind::Cancelled),
+              false,
+              !matches!(tcqe.result, Err(e) if e.kind() == ErrorKind::Cancelled),
+            ),
+            crate::model::timed_state::TimedResolution::TimedOut
+          ) {
             ocqe.result = Err(Error::timed_out());
           }
           let fctx = cx.finish_ctx();
@@ -380,9 +385,11 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
     {
       *slot_rc.borrow_mut() = Some(h);
     }
-    if !(self.check_ok)(&out) && self.edge == Link::Soft {
-      *aborted = true;
-    }
+    *aborted = crate::chain_state::next_sequential_aborted(
+      *aborted,
+      (self.check_ok)(&out),
+      self.edge,
+    );
     self.inner = StepRunInner::Done(Some(out));
     true
   }
@@ -399,9 +406,9 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
         let Step::Done(out, _) = leaf.poll(cx.reborrow()) else {
           unreachable!("cancelled idle leaf finishes immediately")
         };
-        if self.edge == Link::Hard {
-          *aborted = false;
-        }
+        *aborted = crate::chain_state::next_sequential_aborted(
+          *aborted, false, self.edge,
+        );
         self.inner = StepRunInner::Done(Some(out));
         return true;
       }

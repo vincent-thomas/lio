@@ -29,16 +29,20 @@ pub const fn dec_group_len(len: u32) -> u32 {
   len - 1
 }
 
-#[allow(dead_code)]
 #[cfg_attr(
   verus_keep_ghost,
   verus_spec(res =>
+    requires
+      rem > 0,
     ensures
-      res == (len < capacity),
+      res.0 == rem - 1,
+      res.1 == (rem == 1),
+      (res.0 == 0) <==> res.1,
   )
 )]
-pub const fn group_has_capacity(len: u32, capacity: u32) -> bool {
-  len < capacity
+pub const fn dec_batch_remaining(rem: u32) -> (u32, bool) {
+  let next = rem - 1;
+  (next, next == 0)
 }
 
 #[cfg(verus_keep_ghost)]
@@ -52,13 +56,15 @@ fn verify_group_push_remove_round_trip(len: u32)
   assert(after_remove == len);
 }
 
-fn verify_group_push_respects_capacity(len: u32, capacity: u32)
+fn verify_batch_wakes_only_on_last_completion(rem: u32)
   requires
-    len < capacity,
+    rem > 1,
 {
-  let has_cap = group_has_capacity(len, capacity);
-  assert(has_cap);
-  let next = inc_group_len(len);
-  assert(next <= capacity);
+  let (next, wake) = dec_batch_remaining(rem);
+  assert(!wake);
+  assert(next == rem - 1);
+  let (zero, final_wake) = dec_batch_remaining(1);
+  assert(zero == 0);
+  assert(final_wake);
 }
 }

@@ -69,7 +69,16 @@ pub enum Reason {
   Closed = 11,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Reason {
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        (1u8 <= val && val <= 11u8) <==> res.is_some(),
+        res matches Some(r) ==> r as u8 == val,
+    )
+  )]
   const fn from_u8(val: u8) -> Option<Self> {
     match val {
       1 => Some(Self::InteriorNul),
@@ -203,6 +212,16 @@ verus! {
     pub closed spec fn os_code_spec(self) -> i32 {
       self.os_code
     }
+
+    pub open spec fn wf(self) -> bool {
+      match self.tag_spec() {
+        SourceTag::None => self.reason_code_spec() == 0 && self.os_code_spec() == 0,
+        SourceTag::Os => self.os_code_spec() != 0 && self.reason_code_spec() == 0,
+        SourceTag::Reason => 1u8 <= self.reason_code_spec()
+          && self.reason_code_spec() <= 11u8
+          && self.os_code_spec() == 0,
+      }
+    }
   }
 }
 
@@ -213,6 +232,7 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
+        res.wf(),
         res.kind_spec() == kind,
         res.tag_spec() == SourceTag::None,
         res.reason_code_spec() == 0,
@@ -229,6 +249,7 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
+        res.wf(),
         res.kind_spec() == kind,
         res.tag_spec() == SourceTag::Reason,
         res.reason_code_spec() == reason as u8,
@@ -245,6 +266,7 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
+        res.wf(),
         res.kind_spec() == kind,
         code == 0 ==> (res.tag_spec() == SourceTag::None && res.os_code_spec() == 0),
         code != 0 ==> (res.tag_spec() == SourceTag::Os && res.os_code_spec() == code),
@@ -257,46 +279,135 @@ impl Error {
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.wf(),
+        res.kind_spec() == ErrorKind::Cancelled,
+        res.tag_spec() == SourceTag::None,
+        res.reason_code_spec() == 0,
+        res.os_code_spec() == 0,
+    )
+  )]
   pub const fn cancelled() -> Self {
     Self::new(ErrorKind::Cancelled)
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.wf(),
+        res.kind_spec() == ErrorKind::TimedOut,
+        res.tag_spec() == SourceTag::None,
+        res.reason_code_spec() == 0,
+        res.os_code_spec() == 0,
+    )
+  )]
   pub const fn timed_out() -> Self {
     Self::new(ErrorKind::TimedOut)
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.wf(),
+        res.kind_spec() == ErrorKind::Unsupported,
+        res.tag_spec() == SourceTag::None,
+        res.reason_code_spec() == 0,
+        res.os_code_spec() == 0,
+    )
+  )]
   pub const fn unsupported() -> Self {
     Self::new(ErrorKind::Unsupported)
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.wf(),
+        res.kind_spec() == ErrorKind::WriteZero,
+        res.tag_spec() == SourceTag::None,
+        res.reason_code_spec() == 0,
+        res.os_code_spec() == 0,
+    )
+  )]
   pub const fn write_zero() -> Self {
     Self::new(ErrorKind::WriteZero)
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.wf(),
+        res.kind_spec() == ErrorKind::UnexpectedEof,
+        res.tag_spec() == SourceTag::None,
+        res.reason_code_spec() == 0,
+        res.os_code_spec() == 0,
+    )
+  )]
   pub const fn unexpected_eof() -> Self {
     Self::new(ErrorKind::UnexpectedEof)
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res == self.kind_spec(),
+    )
+  )]
   pub const fn kind(self) -> ErrorKind {
     self.kind
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.tag == self.tag_spec(),
+        res.reason == self.reason_code_spec(),
+        res.os_code == self.os_code_spec(),
+    )
+  )]
   const fn source(self) -> ErrorSource {
     ErrorSource { tag: self.tag, reason: self.reason, os_code: self.os_code }
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        (self.tag_spec() == SourceTag::Os) ==> res == Some(self.os_code_spec()),
+        (self.tag_spec() != SourceTag::Os) ==> res.is_none(),
+    )
+  )]
   pub const fn raw_os_error(self) -> Option<i32> {
     raw_os_code(self.source())
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        (self.tag_spec() == SourceTag::Reason
+          && 1u8 <= self.reason_code_spec()
+          && self.reason_code_spec() <= 11u8) <==> res.is_some(),
+        res matches Some(r) ==> r as u8 == self.reason_code_spec(),
+    )
+  )]
   pub const fn reason(self) -> Option<Reason> {
     match raw_reason_code(self.source()) {
       Some(r) => Reason::from_u8(r),

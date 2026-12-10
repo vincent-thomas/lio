@@ -7,8 +7,27 @@ use core::fmt;
 use vstd::prelude::*;
 
 use crate::alloc::{
-  AllocHandle, try_box_in, try_vec_resize_with, try_vec_with_capacity_in,
+  AllocHandle, oom, try_box_in, try_vec_resize_with, try_vec_with_capacity_in,
 };
+
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(
+    ensures
+      false,
+  )
+)]
+#[cold]
+#[inline(never)]
+pub fn oom_abort<T>() -> ! {
+  oom(core::alloc::Layout::new::<T>())
+}
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExAllocHandle(AllocHandle);
 
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(T))]
@@ -23,10 +42,29 @@ impl<T: fmt::Debug> fmt::Debug for AllocBox<T> {
   }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+impl<T> View for AllocBox<T> {
+  type V = T;
+
+  uninterp spec fn view(&self) -> T;
+}
+}
+
 #[allow(dead_code)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<T> AllocBox<T> {
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        match ret {
+          Ok(boxed) => boxed@ == value,
+          Err(_) => true,
+        },
+    )
+  )]
   #[inline]
   pub(crate) fn try_new_in(
     value: T,
@@ -36,6 +74,13 @@ impl<T> AllocBox<T> {
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        *ret == self@,
+    )
+  )]
   #[inline]
   pub(crate) fn get(&self) -> &T {
     &self.inner
@@ -80,18 +125,29 @@ impl<T> core::ops::IndexMut<usize> for AllocVec<T> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<T: Clone> AllocVec<T> {
+impl<T: Copy> AllocVec<T> {
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
   #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
+    verus_spec(ret =>
       ensures
-        final(self)@.len() == new_len,
+        match ret {
+          Ok(()) => final(self)@.len() == new_len
+            && (forall|i: int| #![auto] 0 <= i < old(self)@.len() && i < new_len as int
+              ==> final(self)@[i] == old(self)@[i])
+            && (forall|i: int| #![auto] old(self)@.len() <= i < new_len as int
+              ==> final(self)@[i] == value),
+          Err(_) => final(self)@ == old(self)@,
+        },
     )
   )]
   #[inline]
-  pub(crate) fn resize(&mut self, new_len: usize, value: T) {
-    self.inner.resize(new_len, value);
+  pub(crate) fn try_resize(
+    &mut self,
+    new_len: usize,
+    value: T,
+  ) -> Result<(), AllocError> {
+    try_vec_resize_with(&mut self.inner, new_len, || Ok(value))
   }
 }
 
@@ -204,13 +260,13 @@ impl<T> AllocVec<T> {
     )
   )]
   #[inline]
-  pub(crate) fn get(&self, index: usize) -> &T {
+  pub(crate) fn at(&self, index: usize) -> &T {
     &self.inner[index]
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::external)]
   #[inline]
-  pub(crate) fn get_mut(&mut self, index: usize) -> &mut T {
+  pub(crate) fn at_mut(&mut self, index: usize) -> &mut T {
     &mut self.inner[index]
   }
 
@@ -276,7 +332,9 @@ impl<T> AllocVec<T> {
     verus_spec(ret =>
       ensures
         match ret {
-          Ok(()) => final(self)@.len() == new_len,
+          Ok(()) => final(self)@.len() == new_len
+            && forall|i: int| #![auto] 0 <= i < old(self)@.len() && i < new_len as int
+              ==> final(self)@[i] == old(self)@[i],
           Err(_) => final(self)@ == old(self)@,
         },
     )
@@ -288,6 +346,42 @@ impl<T> AllocVec<T> {
     mut f: impl FnMut() -> T,
   ) -> Result<(), AllocError> {
     try_vec_resize_with(&mut self.inner, new_len, || Ok(f()))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::alloc::test_alloc;
+
+  #[test]
+  fn alloc_box_and_vec_basic_operations() {
+    let alloc = test_alloc();
+    let mut boxed = AllocBox::try_new_in(7u32, alloc.clone()).unwrap();
+    assert_eq!(*boxed.get(), 7);
+    *boxed.get_mut() = 42;
+    assert_eq!(*boxed.get(), 42);
+
+    let mut v = AllocVec::<u32>::try_with_capacity_in(4, alloc).unwrap();
+    assert!(v.is_empty());
+    v.push(10);
+    v.push(20);
+    assert_eq!(v.len(), 2);
+    assert_eq!(*v.at(0), 10);
+    assert_eq!(v[1], 20);
+    *v.at_mut(1) = 30;
+    assert_eq!(v.replace(1, 40), 30);
+    assert_eq!(v.as_slice(), &[10, 40]);
+
+    v.try_resize(4, 99).unwrap();
+    assert_eq!(v.as_slice(), &[10, 40, 99, 99]);
+
+    v.try_resize_with(6, || 5).unwrap();
+    assert_eq!(v.as_slice(), &[10, 40, 99, 99, 5, 5]);
+
+    assert_eq!(v.pop(), Some(5));
+    v.clear();
+    assert!(v.is_empty());
   }
 }
 
@@ -304,10 +398,10 @@ mod kani_proofs {
     let b: u64 = kani::any();
     v.push(a);
     assert_eq!(v.len(), 1);
-    assert_eq!(*v.get(0), a);
+    assert_eq!(*v.at(0), a);
     let prev = v.replace(0, b);
     assert_eq!(prev, a);
-    assert_eq!(*v.get(0), b);
+    assert_eq!(*v.at(0), b);
     assert_eq!(v.pop(), Some(b));
     assert!(v.is_empty());
   }

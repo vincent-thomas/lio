@@ -1,6 +1,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use crate::backend::sys::Link;
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum ChainMode {
@@ -26,32 +28,25 @@ pub const fn decide_chain_mode(can_native: bool, native_ok: bool) -> ChainMode {
   }
 }
 
-#[allow(dead_code)]
 #[cfg_attr(
   verus_keep_ghost,
   verus_spec(res =>
     ensures
-      aborted ==> res,
-      (!aborted && !step_ok && !is_hard_link) ==> res,
-      (!aborted && (step_ok || is_hard_link)) ==> !res,
+      matches!(edge, Link::Hard) ==> !res,
+      (!prev_aborted && step_ok) ==> !res,
+      (!prev_aborted && !step_ok && matches!(edge, Link::Soft)) ==> res,
+      (prev_aborted && !matches!(edge, Link::Hard)) ==> res,
+      matches!(edge, Link::None) ==> res == prev_aborted,
   )
 )]
-pub const fn advance_sequential_abort(
-  aborted: bool,
+pub const fn next_sequential_aborted(
+  prev_aborted: bool,
   step_ok: bool,
-  is_hard_link: bool,
+  edge: Link,
 ) -> bool {
-  aborted || (!step_ok && !is_hard_link)
-}
-
-#[allow(dead_code)]
-#[cfg_attr(
-  verus_keep_ghost,
-  verus_spec(res =>
-    ensures
-      res == (mode == ChainMode::Sequential { aborted: true }),
-  )
-)]
-pub const fn should_skip_step(mode: ChainMode) -> bool {
-  matches!(mode, ChainMode::Sequential { aborted: true })
+  if prev_aborted {
+    !matches!(edge, Link::Hard)
+  } else {
+    !step_ok && matches!(edge, Link::Soft)
+  }
 }

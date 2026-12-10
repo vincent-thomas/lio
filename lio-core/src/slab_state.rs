@@ -35,6 +35,17 @@ pub struct SlotMeta {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+impl SlotMeta {
+  pub open spec fn wf(self) -> bool {
+    (self.status == SlotStatus::Retired ==> self.generation >= 1)
+      && ((self.status == SlotStatus::Exhausted || self.status == SlotStatus::Spent)
+        ==> self.generation == u32::MAX)
+  }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
 proof fn lemma_pack_unpack(slot: u32, generation: u32)
   ensures
     ((((generation as u64) << 32) | (slot as u64)) as u32) == slot,
@@ -99,8 +110,10 @@ pub const fn unpack_key(packed: u64) -> (u32, u32) {
   verus_keep_ghost,
   verus_spec(res =>
     requires
+      meta.wf(),
       meta.status == SlotStatus::Free,
     ensures
+      res.wf(),
       res.status == SlotStatus::Occupied,
       res.generation == meta.generation,
   )
@@ -113,8 +126,10 @@ pub const fn transition_allocate(meta: SlotMeta) -> SlotMeta {
   verus_keep_ghost,
   verus_spec(res =>
     requires
+      meta.wf(),
       meta.status == SlotStatus::Occupied,
     ensures
+      res.0.wf(),
       res.0.status != SlotStatus::Occupied,
       res.0.generation >= meta.generation,
       retire ==> (res.1 == RemoveAction::Retired),
@@ -172,8 +187,10 @@ pub const fn transition_remove(
   verus_keep_ghost,
   verus_spec(res =>
     requires
+      meta.wf(),
       meta.status == SlotStatus::Retired || meta.status == SlotStatus::Exhausted,
     ensures
+      res.0.wf(),
       meta.status == SlotStatus::Retired ==> (
         res.0.status == SlotStatus::Free
           && res.0.generation == meta.generation
@@ -192,9 +209,12 @@ pub const fn transition_release(meta: SlotMeta) -> (SlotMeta, ReleaseAction) {
       SlotMeta { generation: meta.generation, status: SlotStatus::Free },
       ReleaseAction::PushFree,
     ),
-    _ => (
+    SlotStatus::Exhausted => (
       SlotMeta { generation: meta.generation, status: SlotStatus::Spent },
       ReleaseAction::ReplaceSpare,
     ),
+    SlotStatus::Free | SlotStatus::Occupied | SlotStatus::Spent => {
+      unreachable!()
+    }
   }
 }
