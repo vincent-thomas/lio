@@ -633,6 +633,9 @@ mod kani_proofs {
   #[kani::proof]
   #[kani::unwind(6)]
   fn checked_poisoned_drop_allows_in_flight() {
+    let slot: u32 = kani::any();
+    kani::assume(slot < 2);
+
     let alloc = crate::alloc::test_alloc();
     let mut in_flight = AllocVec::new_in(alloc);
     in_flight.push(false);
@@ -644,7 +647,7 @@ mod kani_proofs {
       active_count: 0,
       poisoned: false,
     };
-    checked.record_submission(OpId(0), 2);
+    checked.record_submission(OpId(slot), 2);
     checked.poison();
   }
 }

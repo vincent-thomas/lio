@@ -380,9 +380,12 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
     {
       *slot_rc.borrow_mut() = Some(h);
     }
-    if !(self.check_ok)(&out) && self.edge == Link::Soft {
-      *aborted = true;
-    }
+    *aborted = crate::chain_state::next_sequential_aborted(
+      *aborted,
+      (self.check_ok)(&out),
+      self.edge == Link::Soft,
+      self.edge == Link::Hard,
+    );
     self.inner = StepRunInner::Done(Some(out));
     true
   }
@@ -399,9 +402,12 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
         let Step::Done(out, _) = leaf.poll(cx.reborrow()) else {
           unreachable!("cancelled idle leaf finishes immediately")
         };
-        if self.edge == Link::Hard {
-          *aborted = false;
-        }
+        *aborted = crate::chain_state::next_sequential_aborted(
+          *aborted,
+          false,
+          self.edge == Link::Soft,
+          self.edge == Link::Hard,
+        );
         self.inner = StepRunInner::Done(Some(out));
         return true;
       }

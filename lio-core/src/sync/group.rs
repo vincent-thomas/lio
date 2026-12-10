@@ -1,0 +1,438 @@
+#[allow(clippy::wildcard_imports)]
+use super::*;
+
+pub use crate::slab::SlabKey as ChildId;
+
+#[allow(clippy::struct_field_names)]
+pub struct Group<M> {
+  driver: WeakDriver,
+  group_id: u32,
+  head: u32,
+  tail: u32,
+  ready_head: u32,
+  ready_tail: u32,
+  len: u32,
+  _ty: PhantomData<M>,
+}
+
+impl<M> Default for Group<M> {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl<M> Group<M> {
+  #[inline]
+  pub const fn new() -> Self {
+    Self {
+      driver: WeakDriver::empty(),
+      group_id: 0,
+      head: NO_IDX,
+      tail: NO_IDX,
+      ready_head: NO_IDX,
+      ready_tail: NO_IDX,
+      len: 0,
+      _ty: PhantomData,
+    }
+  }
+
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.len as usize
+  }
+
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  fn push_local_ready(&mut self, d: &mut crate::driver::DriverInner, idx: u32) {
+    if self.ready_head == NO_IDX {
+      self.ready_head = idx;
+      self.ready_tail = idx;
+    } else {
+      let prev_tail = self.ready_tail;
+      self.ready_tail = idx;
+      if let Some(tk) = d.tasks.slots.active_key(prev_tail)
+        && let Some(ts) = d.tasks.slots.get_mut(tk)
+        && let TaskFlavor::GroupChild { dirty_next, .. } = &mut ts.flavor
+      {
+        *dirty_next = idx;
+      }
+    }
+  }
+
+  fn unlink_child(&mut self, d: &mut crate::driver::DriverInner, idx: u32) {
+    let (prev, next, parent, in_dirty) = {
+      let Some(k) = d.tasks.slots.active_key(idx) else {
+        return;
+      };
+      let Some(slot) = d.tasks.slots.get(k) else {
+        return;
+      };
+      let TaskFlavor::GroupChild { prev, next, parent, in_dirty, .. } =
+        slot.flavor
+      else {
+        return;
+      };
+      (prev, next, parent, in_dirty)
+    };
+    if prev == NO_IDX {
+      self.head = next;
+    } else if let Some(pk) = d.tasks.slots.active_key(prev)
+      && let Some(ps) = d.tasks.slots.get_mut(pk)
+      && let TaskFlavor::GroupChild { next: pnext, .. } = &mut ps.flavor
+    {
+      *pnext = next;
+    }
+    if next == NO_IDX {
+      self.tail = prev;
+    } else if let Some(nk) = d.tasks.slots.active_key(next)
+      && let Some(ns) = d.tasks.slots.get_mut(nk)
+      && let TaskFlavor::GroupChild { prev: nprev, .. } = &mut ns.flavor
+    {
+      *nprev = prev;
+    }
+    if in_dirty
+      && !remove_from_dirty_list(
+        &mut d.tasks.slots,
+        &mut self.ready_head,
+        &mut self.ready_tail,
+        idx,
+      )
+      && let Some(ps) = d.tasks.slots.get(parent)
+    {
+      let (mut ph, mut pt) = (ps.child_dirty_head, ps.child_dirty_tail);
+      if remove_from_dirty_list(&mut d.tasks.slots, &mut ph, &mut pt, idx)
+        && let Some(pm) = d.tasks.slots.get_mut(parent)
+      {
+        pm.child_dirty_head = ph;
+        pm.child_dirty_tail = pt;
+      }
+    }
+  }
+}
+
+fn remove_from_dirty_list(
+  slots: &mut crate::slab::SlotPool<crate::driver::tasks::TaskSlot>,
+  head: &mut u32,
+  tail: &mut u32,
+  target: u32,
+) -> bool {
+  let mut prev = NO_IDX;
+  let mut cur = *head;
+  for _ in 0..slots.total_slots() {
+    if cur == NO_IDX {
+      break;
+    }
+    let next = slots
+      .active_key(cur)
+      .and_then(|k| slots.get(k))
+      .and_then(|s| match s.flavor {
+        TaskFlavor::GroupChild { dirty_next, .. } => Some(dirty_next),
+        _ => None,
+      })
+      .unwrap_or(NO_IDX);
+    if cur == target {
+      if prev == NO_IDX {
+        *head = next;
+      } else if let Some(pk) = slots.active_key(prev)
+        && let Some(ps) = slots.get_mut(pk)
+        && let TaskFlavor::GroupChild { dirty_next, .. } = &mut ps.flavor
+      {
+        *dirty_next = next;
+      }
+      if next == NO_IDX {
+        *tail = prev;
+      }
+      return true;
+    }
+    prev = cur;
+    cur = next;
+  }
+  false
+}
+
+impl<M: OpModel + 'static> Group<M> {
+  pub fn try_push(
+    &mut self,
+    cx: &mut Cx<'_>,
+    model: M,
+  ) -> core::result::Result<ChildId, Full<M>> {
+    let mut d = cx.driver().borrow_mut();
+    let parent_key = cx.task_key_in(&mut d);
+    if self.group_id == 0 {
+      self.group_id = d.next_group_id;
+      d.next_group_id = d.next_group_id.wrapping_add(1).max(1);
+      self.driver = WeakDriver::from_rc(cx.driver());
+    }
+    let alloc = d.alloc.clone();
+    let Some((key, _)) = d.tasks.try_alloc() else {
+      return Err(Full(model));
+    };
+    let idx = key.slot();
+    let block = d.tasks.inline_block(idx);
+    let Some(slot) = d.tasks.slots.get_mut(key) else { unreachable!() };
+    // SAFETY: `key` exclusively owns `block`.
+    let init_res = unsafe { slot.storage.init(model, block, &alloc) };
+    let Ok(_) = init_res else {
+      let Err((_, recovered)) = init_res else { unreachable!() };
+      let _ = d.tasks.slots.try_remove(key);
+      return Err(Full(recovered));
+    };
+    let prev = self.tail;
+    slot.flavor = TaskFlavor::GroupChild {
+      parent: parent_key,
+      group_id: self.group_id,
+      prev,
+      next: NO_IDX,
+      dirty_next: NO_IDX,
+      in_dirty: true,
+    };
+    if prev == NO_IDX {
+      self.head = idx;
+    } else if let Some(pk) = d.tasks.slots.active_key(prev)
+      && let Some(ps) = d.tasks.slots.get_mut(pk)
+      && let TaskFlavor::GroupChild { next: pnext, .. } = &mut ps.flavor
+    {
+      *pnext = idx;
+    }
+    self.tail = idx;
+    self.len = crate::sync_state::inc_group_len(self.len);
+    self.push_local_ready(&mut d, idx);
+    Ok(key)
+  }
+
+  pub fn push(&mut self, cx: &mut Cx<'_>, model: M) -> ChildId {
+    self
+      .try_push(cx, model)
+      .unwrap_or_else(|_| panic!("Group::push exceeded Lio task capacity"))
+  }
+
+  pub fn cancel(&mut self, key: ChildId) -> bool {
+    let Some(rc) = self.driver.upgrade() else {
+      return false;
+    };
+    let detached = {
+      let mut d = rc.borrow_mut();
+      let belongs = matches!(
+        d.tasks.slots.get(key).map(|s| &s.flavor),
+        Some(TaskFlavor::GroupChild { group_id, .. }) if *group_id == self.group_id
+      );
+      if !belongs {
+        return false;
+      }
+      self.unlink_child(&mut d, key.slot());
+      self.len = crate::sync_state::dec_group_len(self.len);
+      d.tasks.prepare_release(key)
+    };
+    if let Some((slot_idx, guard)) = detached {
+      drop(guard);
+      rc.borrow_mut().tasks.finish_release(slot_idx);
+      let _ = drain_pending_wakers(&rc);
+    }
+    true
+  }
+
+  fn absorb_parent_dirty(&mut self, cx: &Cx<'_>) {
+    let mut d = cx.driver().borrow_mut();
+    let parent_key = cx.task_key_in(&mut d);
+    let Some(pslot) = d.tasks.slots.get_mut(parent_key) else {
+      return;
+    };
+    let mut cur = pslot.child_dirty_head;
+    pslot.child_dirty_head = NO_IDX;
+    pslot.child_dirty_tail = NO_IDX;
+    let mut foreign_head = NO_IDX;
+    let mut foreign_tail = NO_IDX;
+    while cur != NO_IDX {
+      let Some(ck) = d.tasks.slots.active_key(cur) else {
+        break;
+      };
+      let (gid, next) = {
+        let Some(cs) = d.tasks.slots.get_mut(ck) else {
+          break;
+        };
+        let TaskFlavor::GroupChild { group_id, dirty_next, parent, .. } =
+          &mut cs.flavor
+        else {
+          break;
+        };
+        *parent = parent_key;
+        let next = *dirty_next;
+        *dirty_next = NO_IDX;
+        (*group_id, next)
+      };
+      if gid == self.group_id {
+        self.push_local_ready(&mut d, cur);
+      } else if foreign_tail == NO_IDX {
+        foreign_head = cur;
+        foreign_tail = cur;
+      } else {
+        if let Some(fk) = d.tasks.slots.active_key(foreign_tail)
+          && let Some(fs) = d.tasks.slots.get_mut(fk)
+          && let TaskFlavor::GroupChild { dirty_next, .. } = &mut fs.flavor
+        {
+          *dirty_next = cur;
+        }
+        foreign_tail = cur;
+      }
+      cur = next;
+    }
+    if let Some(pslot) = d.tasks.slots.get_mut(parent_key) {
+      pslot.child_dirty_head = foreign_head;
+      pslot.child_dirty_tail = foreign_tail;
+    }
+  }
+
+  fn pop_ready_child(&mut self, cx: &Cx<'_>) -> Option<(SlabKey, *mut M)> {
+    let mut d = cx.driver().borrow_mut();
+    let parent_key = cx.task_key_in(&mut d);
+    while self.ready_head != NO_IDX {
+      let idx = self.ready_head;
+      let Some(key) = d.tasks.slots.active_key(idx) else {
+        self.ready_head = NO_IDX;
+        self.ready_tail = NO_IDX;
+        return None;
+      };
+      let block = d.tasks.inline_block(idx);
+      let Some(slot) = d.tasks.slots.get_mut(key) else {
+        self.ready_head = NO_IDX;
+        self.ready_tail = NO_IDX;
+        return None;
+      };
+      let TaskFlavor::GroupChild {
+        group_id, dirty_next, in_dirty, parent, ..
+      } = &mut slot.flavor
+      else {
+        self.ready_head = NO_IDX;
+        self.ready_tail = NO_IDX;
+        return None;
+      };
+      let next = *dirty_next;
+      *dirty_next = NO_IDX;
+      *in_dirty = false;
+      *parent = parent_key;
+      self.ready_head = next;
+      if *group_id != self.group_id {
+        continue;
+      }
+      slot.polling = true;
+      let ptr = if size_of::<M>() == 0 {
+        core::ptr::NonNull::<M>::dangling().as_ptr()
+      } else {
+        slot.storage.data_ptr(block).cast::<M>()
+      };
+      return Some((key, ptr));
+    }
+    None
+  }
+}
+
+impl<M: OpModel + 'static> OpStream for Group<M> {
+  type Item = M::Item;
+
+  fn poll_next<'a>(&mut self, cx: Cx<'a>) -> Next<'a, Self::Item> {
+    if self.len == 0 {
+      return Next::End(cx);
+    }
+    self.absorb_parent_dirty(&cx);
+    let max_polls = self.len;
+    for _ in 0..max_polls {
+      let Some((child_key, model_ptr)) = self.pop_ready_child(&cx) else {
+        break;
+      };
+      let reset = ChildPollGuard { driver: cx.driver(), key: child_key };
+      let child_slot = core::cell::Cell::new(Some(child_key));
+      let child_cx =
+        Cx::new_bound(cx.driver(), &child_slot, cx.now(), cx.alloc());
+      // SAFETY: `slot.polling` grants exclusive access to `model_ptr` while
+      // `DriverInner` is unborrowed.
+      let step = unsafe { (*model_ptr).poll(child_cx) };
+      drop(reset);
+      if let Step::Done(item, _) = step {
+        let detached = {
+          let mut d = cx.driver().borrow_mut();
+          self.unlink_child(&mut d, child_key.slot());
+          self.len = crate::sync_state::dec_group_len(self.len);
+          d.tasks.prepare_release(child_key)
+        };
+        if let Some((sidx, guard)) = detached {
+          drop(guard);
+          cx.driver().borrow_mut().tasks.finish_release(sidx);
+          let _ = drain_pending_wakers(cx.driver());
+        }
+        return Next::Item(item, cx);
+      }
+    }
+    if self.len == 0 { Next::End(cx) } else { Next::Pending(cx.park()) }
+  }
+}
+
+struct ChildPollGuard<'a> {
+  driver: &'a AllocRc<RefCell<DriverInner>>,
+  key: SlabKey,
+}
+
+impl Drop for ChildPollGuard<'_> {
+  fn drop(&mut self) {
+    if let Ok(mut d) = self.driver.try_borrow_mut()
+      && let Some(slot) = d.tasks.slots.get_mut(self.key)
+    {
+      slot.polling = false;
+    }
+  }
+}
+
+impl<M: OpModel + 'static> SelectArm for &mut Group<M> {
+  type Output = M::Item;
+
+  fn poll_select(&mut self, cx: &mut Cx<'_>) -> ArmPoll<Self::Output> {
+    if self.is_empty() {
+      return ArmPoll::Disabled;
+    }
+    match self.poll_next(cx.reborrow()) {
+      Next::Pending(_) => ArmPoll::Pending,
+      Next::Item(item, _) => ArmPoll::Ready(item),
+      Next::End(_) => ArmPoll::Disabled,
+    }
+  }
+}
+
+impl<M> Drop for Group<M> {
+  fn drop(&mut self) {
+    if self.len == 0 {
+      return;
+    }
+    let Some(rc) = self.driver.upgrade() else {
+      return;
+    };
+    for _ in 0..self.len {
+      let detached = {
+        let mut d = rc.borrow_mut();
+        let idx = self.head;
+        if idx == NO_IDX {
+          break;
+        }
+        self.unlink_child(&mut d, idx);
+        let Some(key) = d.tasks.slots.active_key(idx) else {
+          continue;
+        };
+        d.tasks.prepare_release(key)
+      };
+      if let Some((slot_idx, guard)) = detached {
+        drop(guard);
+        rc.borrow_mut().tasks.finish_release(slot_idx);
+      }
+    }
+    self.len = 0;
+    let _ = drain_pending_wakers(&rc);
+  }
+}
+
+impl<M> fmt::Debug for Group<M> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Group").field("len", &self.len).finish_non_exhaustive()
+  }
+}

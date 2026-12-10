@@ -1302,12 +1302,20 @@ mod kani_proofs {
 
   #[kani::proof]
   fn cpath_static_roundtrip() {
-    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(b"/tmp\0") else {
-      unreachable!();
-    };
-    let p = CPath::from_static(cstr);
-    let cloned = p.clone();
-    assert_eq!(p, cloned);
-    assert_eq!(p.to_bytes(), b"/tmp");
+    fn check(bytes: &'static [u8]) {
+      let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(bytes) else {
+        unreachable!();
+      };
+      let p = CPath::from_static(cstr);
+      let cloned = p.clone();
+      assert_eq!(p, cloned);
+      assert_eq!(p.to_bytes(), cstr.to_bytes());
+    }
+    let choice: u8 = kani::any();
+    match choice % 3 {
+      0 => check(b"/\0"),
+      1 => check(b"/tmp\0"),
+      _ => check(b"a/b\0"),
+    }
   }
 }

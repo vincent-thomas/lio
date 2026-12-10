@@ -578,8 +578,10 @@ mod runtime {
         && let Some(lslot) = self.ops.slots.get_mut(lkey)
       {
         assert!(lslot.batch_remaining > 0);
-        lslot.batch_remaining -= 1;
-        if lslot.batch_remaining == 0 {
+        let (next, wake) =
+          crate::sync_state::dec_batch_remaining(lslot.batch_remaining);
+        lslot.batch_remaining = next;
+        if wake {
           let p = lslot.parent_task;
           self.wake_task(p);
         }
@@ -1493,6 +1495,39 @@ mod runtime {
   ) -> Result<RecvBuf> {
     driver.borrow().buf_groups.resolve(group, cqe)
   }
+
+  #[cfg(kani)]
+  mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn poll_scope_nested_depth_returns_to_zero() {
+      let alloc = crate::alloc::test_alloc();
+      let shared =
+        AllocRc::try_new_in(SharedDeferred::new_in(alloc.clone()), alloc)
+          .unwrap();
+      assert_eq!(shared.active_polls.get(), 0);
+      {
+        shared.active_polls.set(shared.active_polls.get() + 1);
+        let _outer = PollScope(shared.clone());
+        assert_eq!(shared.active_polls.get(), 1);
+        {
+          shared.active_polls.set(shared.active_polls.get() + 1);
+          let _inner = PollScope(shared.clone());
+          assert_eq!(shared.active_polls.get(), 2);
+        }
+        assert_eq!(shared.active_polls.get(), 1);
+      }
+      assert_eq!(shared.active_polls.get(), 0);
+    }
+
+    #[kani::proof]
+    fn lio_config_with_capacity_sets_capacity() {
+      let cap: usize = kani::any();
+      let cfg = LioConfig::with_capacity(cap);
+      assert_eq!(cfg.op_capacity, cap);
+    }
+  }
 }
 pub use runtime::*;
 
@@ -1501,38 +1536,5 @@ pub(crate) mod test_budget {
   pub(crate) fn step(turns: &mut u32) {
     *turns += 1;
     assert!(*turns < 4096, "driver loop exceeded test turn budget");
-  }
-}
-
-#[cfg(kani)]
-mod kani_proofs {
-  use super::*;
-
-  #[kani::proof]
-  fn poll_scope_nested_depth_returns_to_zero() {
-    let alloc = crate::alloc::test_alloc();
-    let shared =
-      AllocRc::try_new_in(SharedDeferred::new_in(alloc.clone()), alloc)
-        .unwrap();
-    assert_eq!(shared.active_polls.get(), 0);
-    {
-      shared.active_polls.set(shared.active_polls.get() + 1);
-      let _outer = PollScope(shared.clone());
-      assert_eq!(shared.active_polls.get(), 1);
-      {
-        shared.active_polls.set(shared.active_polls.get() + 1);
-        let _inner = PollScope(shared.clone());
-        assert_eq!(shared.active_polls.get(), 2);
-      }
-      assert_eq!(shared.active_polls.get(), 1);
-    }
-    assert_eq!(shared.active_polls.get(), 0);
-  }
-
-  #[kani::proof]
-  fn lio_config_with_capacity_sets_capacity() {
-    let cap: usize = kani::any();
-    let cfg = LioConfig::with_capacity(cap);
-    assert_eq!(cfg.op_capacity, cap);
   }
 }
