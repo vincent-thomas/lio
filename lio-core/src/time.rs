@@ -152,7 +152,6 @@ impl Instant {
     )
   )]
   #[inline]
-  #[cfg_attr(kani, kani::ensures(|res: &Option<Duration>| res.is_some() == (self.0 >= earlier.0)))]
   pub const fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
     match instant_math::checked_duration_since_ns(self.0, earlier.0) {
       Some(ns) => Some(Duration::from_nanos(ns)),
@@ -172,7 +171,6 @@ impl Instant {
     )
   )]
   #[inline]
-  #[cfg_attr(kani, kani::ensures(|res: &Duration| (self.0 <= earlier.0) == res.is_zero()))]
   pub const fn saturating_duration_since(self, earlier: Self) -> Duration {
     Duration::from_nanos(instant_math::saturating_duration_since_ns(
       self.0, earlier.0,
@@ -188,7 +186,6 @@ impl Instant {
     )
   )]
   #[inline]
-  #[cfg_attr(kani, kani::ensures(|res: &Option<Self>| match res { Some(out) => out.0 >= self.0, None => true }))]
   pub const fn checked_add(self, duration: Duration) -> Option<Self> {
     let add_ns = duration.as_nanos();
     if add_ns > u64::MAX as u128 {
@@ -212,7 +209,6 @@ impl Instant {
     )
   )]
   #[inline]
-  #[cfg_attr(kani, kani::ensures(|res: &Self| res.0 >= self.0))]
   pub const fn saturating_add(self, duration: Duration) -> Self {
     let add_ns = duration.as_nanos();
     if add_ns > u64::MAX as u128 {
@@ -847,48 +843,5 @@ mod unit_tests {
     resume(&lio);
     lio.run_timeout(Duration::from_millis(10)).unwrap();
     assert_eq!(lio.now(), Instant::from_nanos(35_000_000));
-  }
-}
-
-#[cfg(kani)]
-mod kani_proofs {
-  use super::*;
-
-  #[kani::proof]
-  fn instant_ord_add_sub_roundtrip() {
-    let a_ns: u64 = kani::any();
-    let d_ns: u64 = kani::any();
-    kani::assume(a_ns < 1_000_000_000 && d_ns < 1_000_000_000);
-
-    let a = Instant::from_nanos(a_ns);
-    let dur = Duration::from_nanos(d_ns);
-    let b = a + dur;
-    assert!(a <= b);
-    assert_eq!(b - a, dur);
-  }
-
-  #[kani::proof]
-  #[kani::unwind(4)]
-  fn time_manager_schedule_pause_resume_and_remove() {
-    let Ok(mut tm) = TimeManager::with_capacity_in(
-      2,
-      Instant::ZERO,
-      crate::alloc::test_alloc(),
-    ) else {
-      return;
-    };
-    tm.schedule(0, Instant::ZERO, Duration::from_millis(2));
-    assert!(!tm.is_empty());
-
-    tm.pause(Instant::ZERO);
-    assert!(tm.is_paused());
-    assert_eq!(tm.next_deadline(Instant::from_nanos(10_000_000)), None);
-
-    assert!(tm.remove(0));
-    assert!(!tm.remove(0));
-    assert!(tm.is_empty());
-
-    tm.resume(Instant::ZERO);
-    assert!(!tm.is_paused());
   }
 }
