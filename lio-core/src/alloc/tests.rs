@@ -1,14 +1,12 @@
 use alloc_crate::boxed::Box;
 use alloc_crate::format;
 use alloc_crate::string::String;
-use alloc_crate::vec;
 use alloc_crate::vec::Vec;
 use std::alloc::{AllocError, Allocator, Global, Layout};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::thread_local;
 
 use super::*;
 
@@ -385,58 +383,26 @@ fn std_vec_with_alloc_handle_and_zst() {
 }
 
 #[test]
-fn alloc_deque_wrap_grow_extend_remove_retain() {
+fn alloc_deque_fifo_and_drop() {
   let (tracking, stats) = TrackingAlloc::new();
   let handle = AllocHandle::new(tracking).unwrap();
 
   let mut d = AllocDeque::try_with_capacity_in(4, handle.clone()).unwrap();
-  // Advance head so the ring wraps around.
   for i in 0..3 {
     d.push_back(i);
   }
   assert_eq!(d.pop_front(), Some(0));
   assert_eq!(d.pop_front(), Some(1));
-  // Now head == 2, len == 1, cap == 4. Push 3 more to wrap around to physical 0, 1.
-  for i in 3..6 {
+  for i in 3..12 {
     d.push_back(i);
   }
-  // Growing while wrapped preserves logical FIFO order.
-  for i in 6..12 {
-    d.push_back(i);
-  }
-  let items: Vec<i32> = d.iter().copied().collect();
-  assert_eq!(items, (2..12).collect::<Vec<_>>());
-
-  // Remove front, middle, back, and out-of-bounds.
-  assert_eq!(d.remove(0), Some(2));
-  assert_eq!(d.remove(4), Some(7));
-  assert_eq!(d.remove(d.len() - 1), Some(11));
-  assert_eq!(d.remove(99), None);
-  let items: Vec<i32> = d.iter().copied().collect();
-  assert_eq!(items, vec![3, 4, 5, 6, 8, 9, 10]);
-
-  // Retain even numbers only (preserving order).
-  d.retain(|&x| x % 2 == 0);
-  let items: Vec<i32> = d.iter().copied().collect();
-  assert_eq!(items, vec![4, 6, 8, 10]);
-
-  // `extend_from_vec` wrapping around the ring buffer.
-  let mut src = Vec::new_in(handle.clone());
-  for i in 100..110 {
-    src.push(i);
-  }
-  d.extend_from_vec(&mut src);
-  assert!(src.is_empty());
   let mut drained = Vec::new();
   while let Some(x) = d.pop_front() {
     drained.push(x);
   }
-  assert_eq!(
-    drained,
-    vec![4, 6, 8, 10, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109]
-  );
+  assert_eq!(drained, (2..12).collect::<Vec<_>>());
+  assert!(d.is_empty());
 
-  // Drop non-empty wrapped deque of Drop types.
   let drops = Rc::new(Cell::new(0));
   struct CountDrop(Rc<Cell<usize>>);
   impl Drop for CountDrop {
@@ -449,16 +415,12 @@ fn alloc_deque_wrap_grow_extend_remove_retain() {
     dd.push_back(CountDrop(Rc::clone(&drops)));
   }
   drop(dd.pop_front());
-  drop(dd.pop_front());
-  for _ in 0..3 {
-    dd.push_back(CountDrop(Rc::clone(&drops)));
-  }
-  assert_eq!(drops.get(), 2);
+  dd.push_back(CountDrop(Rc::clone(&drops)));
+  assert_eq!(drops.get(), 1);
   drop(dd);
-  assert_eq!(drops.get(), 6);
+  assert_eq!(drops.get(), 4);
 
   drop(d);
-  drop(src);
   drop(handle);
   assert_eq!(stats.borrow().live_bytes, 0);
 }
@@ -523,134 +485,6 @@ fn alloc_rc_debug_and_vec_helpers_edge_cases() {
   assert_eq!(drops.get(), 3);
   drop(v);
   assert_eq!(drops.get(), 5);
-
-  drop(h1);
-  assert_eq!(s1.borrow().live_bytes, 0);
-  assert!(s1.borrow().live.is_empty());
-}
-
-#[test]
-fn alloc_deque_wrapped_extend_grow_and_zst() {
-  thread_local! {
-    static ZST_DROPS: Cell<usize> = const { Cell::new(0) };
-  }
-  struct TrueZstDrop;
-  impl Drop for TrueZstDrop {
-    fn drop(&mut self) {
-      ZST_DROPS.with(|c| c.set(c.get() + 1));
-    }
-  }
-
-  let (t1, s1) = TrackingAlloc::new();
-  let h1 = AllocHandle::new(t1).unwrap();
-
-  // `AllocDeque::extend_from_vec`: empty no-op and wrapped copy (`second > 0`).
-  let mut dq_wrap = AllocDeque::try_with_capacity_in(4, h1.clone()).unwrap();
-  let mut empty_src = Vec::new_in(h1.clone());
-  dq_wrap.extend_from_vec(&mut empty_src);
-  assert!(dq_wrap.is_empty());
-  dq_wrap.push_back(1usize);
-  dq_wrap.push_back(2);
-  dq_wrap.push_back(3);
-  assert_eq!(dq_wrap.pop_front(), Some(1));
-  assert_eq!(dq_wrap.pop_front(), Some(2));
-  let mut more = Vec::new_in(h1.clone());
-  more.push(4usize);
-  more.push(5);
-  more.push(6);
-  dq_wrap.extend_from_vec(&mut more);
-  assert_eq!(dq_wrap.iter().copied().collect::<Vec<_>>(), [3, 4, 5, 6]);
-  assert_eq!(dq_wrap.remove(4), None);
-  assert_eq!(dq_wrap.remove(2), Some(5));
-  assert_eq!(dq_wrap.iter().copied().collect::<Vec<_>>(), [3, 4, 6]);
-  drop((empty_src, more, dq_wrap));
-
-  // Asymmetric wrapped `try_reserve`: `cap = 8, head = 5` so `cap - head != cap / head`.
-  let mut dq_grow = AllocDeque::try_with_capacity_in(8, h1.clone()).unwrap();
-  for x in 0usize..5 {
-    dq_grow.push_back(x);
-  }
-  for x in 0usize..5 {
-    assert_eq!(dq_grow.pop_front(), Some(x));
-  }
-  for x in 10usize..19 {
-    dq_grow.push_back(x);
-  }
-  assert_eq!(
-    dq_grow.iter().copied().collect::<Vec<_>>(),
-    [10, 11, 12, 13, 14, 15, 16, 17, 18]
-  );
-  drop(dq_grow);
-
-  // ZST `AllocDeque::clear`, `Drop`, `remove`, and `extend_from_vec`.
-  ZST_DROPS.with(|c| c.set(0));
-  let mut zst_dq = AllocDeque::new_in(h1.clone());
-  let mut zst_src = Vec::new_in(h1.clone());
-  zst_src.push(TrueZstDrop);
-  zst_src.push(TrueZstDrop);
-  zst_dq.extend_from_vec(&mut zst_src);
-  assert_eq!(zst_dq.len(), 2);
-  drop(zst_dq.remove(0));
-  assert_eq!(ZST_DROPS.with(Cell::get), 1);
-  zst_dq.clear();
-  assert_eq!(ZST_DROPS.with(Cell::get), 2);
-  zst_dq.push_back(TrueZstDrop);
-  drop((zst_dq, zst_src));
-  assert_eq!(ZST_DROPS.with(Cell::get), 3);
-
-  drop(h1);
-  assert_eq!(s1.borrow().live_bytes, 0);
-  assert!(s1.borrow().live.is_empty());
-}
-
-#[test]
-fn alloc_deque_wrapped_clear_and_drop_order() {
-  struct OrderedDrop {
-    id: usize,
-    log: Rc<RefCell<Vec<usize>>>,
-  }
-  impl Drop for OrderedDrop {
-    fn drop(&mut self) {
-      self.log.borrow_mut().push(self.id);
-    }
-  }
-
-  let (t1, s1) = TrackingAlloc::new();
-  let h1 = AllocHandle::new(t1).unwrap();
-  let drop_order = Rc::new(RefCell::new(Vec::<usize>::new()));
-
-  let mut dq_drop = AllocDeque::try_with_capacity_in(8, h1.clone()).unwrap();
-  for id in 0..5 {
-    dq_drop.push_back(OrderedDrop { id, log: Rc::clone(&drop_order) });
-  }
-  for _ in 0..5 {
-    drop(dq_drop.pop_front());
-  }
-  drop_order.borrow_mut().clear();
-  // head = 5, cap = 8, len = 5 -> slots 5, 6, 7, 0, 1 are live; 2, 3, 4 are uninit.
-  for id in 10..15 {
-    dq_drop.push_back(OrderedDrop { id, log: Rc::clone(&drop_order) });
-  }
-  dq_drop.clear();
-  assert!(dq_drop.is_empty());
-  assert_eq!(*drop_order.borrow(), [10, 11, 12, 13, 14]);
-  dq_drop.clear();
-  assert_eq!(*drop_order.borrow(), [10, 11, 12, 13, 14]);
-
-  // Wrap again (head = 5, cap = 8, len = 5) and test `Drop`.
-  drop_order.borrow_mut().clear();
-  for id in 0..5 {
-    dq_drop.push_back(OrderedDrop { id, log: Rc::clone(&drop_order) });
-  }
-  for _ in 0..5 {
-    drop(dq_drop.pop_front());
-  }
-  drop_order.borrow_mut().clear();
-  for id in 20..25 {
-    dq_drop.push_back(OrderedDrop { id, log: Rc::clone(&drop_order) });
-  }
-  drop(dq_drop);
-  assert_eq!(*drop_order.borrow(), [20, 21, 22, 23, 24]);
 
   drop(h1);
   assert_eq!(s1.borrow().live_bytes, 0);

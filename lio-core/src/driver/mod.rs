@@ -416,7 +416,8 @@ mod runtime {
     pub(crate) time: TimeManager,
     pub(crate) turn_batch: Vec<Submission<'static>, AllocHandle>,
     pub(crate) completions: Vec<Cqe, AllocHandle>,
-    fired_timers: Vec<u32, AllocHandle>,
+    scratch_cqes: Vec<Cqe, AllocHandle>,
+    fired_timers: Vec<u64, AllocHandle>,
     pub(crate) lease: AllocRc<DriverLease>,
     pub(crate) deferred: AllocRc<SharedDeferred>,
     pub(crate) next_group_id: u32,
@@ -453,6 +454,9 @@ mod runtime {
     }
 
     fn stage_pending_fixed_closes(&mut self) {
+      if self.fixed.pending_close_count() == 0 {
+        return;
+      }
       while self.ops.can_alloc(1) {
         let Some(slot) = self.fixed.pop_pending_close() else {
           break;
@@ -476,6 +480,7 @@ mod runtime {
     }
 
     pub(crate) fn wake_task(&mut self, key: SlabKey) {
+      self.tasks.unlink_op_waiter(key);
       let parent_to_wake = {
         let Some(slot) = self.tasks.slots.get_mut(key) else {
           return;
@@ -504,11 +509,18 @@ mod runtime {
             self.tasks.ready.push_back(key);
             return;
           }
-          TaskFlavor::GroupChild { parent, in_dirty, dirty_next, .. } => {
-            if *in_dirty {
+          TaskFlavor::GroupChild {
+            parent,
+            dirty_list,
+            dirty_prev,
+            dirty_next,
+            ..
+          } => {
+            if *dirty_list != super::tasks::DirtyList::None {
               return;
             }
-            *in_dirty = true;
+            *dirty_list = super::tasks::DirtyList::ParentDirty;
+            *dirty_prev = NO_IDX;
             *dirty_next = NO_IDX;
             *parent
           }
@@ -528,6 +540,11 @@ mod runtime {
           {
             *dirty_next = child_idx;
           }
+          if let Some(cs) = self.tasks.slots.get_mut(key)
+            && let TaskFlavor::GroupChild { dirty_prev, .. } = &mut cs.flavor
+          {
+            *dirty_prev = tail;
+          }
         }
       }
       self.wake_task(parent_to_wake);
@@ -544,12 +561,12 @@ mod runtime {
       if self.turn_batch.is_empty() {
         return Ok(0);
       }
-      let mut batch = Vec::new_in(self.alloc.clone());
-      core::mem::swap(&mut batch, &mut self.turn_batch);
       let res = self
         .backend
-        .submit(&batch, &mut Completions::new(&mut self.completions));
+        .submit(&self.turn_batch, &mut Completions::new(&mut self.completions));
       if let Err(err) = res {
+        let mut batch = Vec::new_in(self.alloc.clone());
+        core::mem::swap(&mut batch, &mut self.turn_batch);
         let _ = self.process_completions();
         for sub in &batch {
           let still_in_backend = self
@@ -574,28 +591,34 @@ mod runtime {
         }
         return Err(err);
       }
-      batch.clear();
-      if self.turn_batch.is_empty() {
-        core::mem::swap(&mut batch, &mut self.turn_batch);
-      }
+      self.turn_batch.clear();
       let completed = self.process_completions();
       Ok(completed)
     }
 
     pub(crate) fn process_completions(&mut self) -> usize {
-      if self.completions.is_empty() {
+      let len = self.completions.len();
+      if len == 0 {
         return 0;
       }
-      let mut cqes = Vec::new_in(self.alloc.clone());
+      if len == 1 {
+        let Some(cqe) = self.completions.pop() else {
+          return 0;
+        };
+        self.handle_cqe(cqe);
+        return 1;
+      }
+      let mut cqes = core::mem::replace(
+        &mut self.scratch_cqes,
+        Vec::new_in(self.alloc.clone()),
+      );
       core::mem::swap(&mut cqes, &mut self.completions);
       let count = cqes.len();
       for &cqe in &cqes {
         self.handle_cqe(cqe);
       }
       cqes.clear();
-      if self.completions.is_empty() {
-        core::mem::swap(&mut cqes, &mut self.completions);
-      }
+      self.scratch_cqes = cqes;
       count
     }
 
@@ -752,19 +775,22 @@ mod runtime {
       }
     }
 
-    pub(crate) fn process_expired_timers(&mut self) -> usize {
+    pub(crate) fn process_expired_timers_at(
+      &mut self,
+      raw_now: Instant,
+    ) -> usize {
       if self.time.is_empty() {
         return 0;
       }
-      let raw_now = self.backend.now();
-      let mut fired_ids = Vec::new_in(self.alloc.clone());
-      core::mem::swap(&mut fired_ids, &mut self.fired_timers);
-      fired_ids.clear();
-      for timer_id in self.time.poll_expired(raw_now) {
-        fired_ids.push(timer_id as u32);
+      self.fired_timers.clear();
+      self.time.drain_expired_into(raw_now, &mut self.fired_timers);
+      let len = self.fired_timers.len();
+      if len == 0 {
+        return 0;
       }
       let mut count = 0usize;
-      for &idx in &fired_ids {
+      for i in 0..len {
+        let idx = self.fired_timers[i] as u32;
         let Some(key) = self.ops.slots.active_key(idx) else {
           continue;
         };
@@ -793,10 +819,7 @@ mod runtime {
           self.wake_task(parent);
         }
       }
-      fired_ids.clear();
-      if self.fired_timers.is_empty() {
-        core::mem::swap(&mut fired_ids, &mut self.fired_timers);
-      }
+      self.fired_timers.clear();
       count
     }
 
@@ -870,20 +893,21 @@ mod runtime {
     }
 
     fn cancel_in_backend(&mut self, id: OpId) {
-      let mut was_unsubmitted = false;
-      self.turn_batch.retain(|sub| {
-        let rm = sub.id == id;
-        if rm {
-          was_unsubmitted = true;
+      if !self.turn_batch.is_empty()
+        && let Some(pos) = self.turn_batch.iter().position(|sub| sub.id == id)
+      {
+        if pos > 0
+          && self.turn_batch[pos].link == crate::backend::Link::None
+          && self.turn_batch[pos - 1].link != crate::backend::Link::None
+        {
+          self.turn_batch[pos - 1].link = crate::backend::Link::None;
         }
-        !rm
-      });
-      if was_unsubmitted {
+        self.turn_batch.remove(pos);
         self.handle_cqe(Cqe::err(id, Error::cancelled()));
-      } else {
-        self.backend.cancel(id, &mut Completions::new(&mut self.completions));
-        let _ = self.process_completions();
+        return;
       }
+      self.backend.cancel(id, &mut Completions::new(&mut self.completions));
+      let _ = self.process_completions();
     }
 
     fn abandon_multi_slot(&mut self, key: SlabKey) -> (Option<OpId>, bool) {
@@ -1052,6 +1076,11 @@ mod runtime {
         drop(guard);
         self.tasks.finish_release(sidx);
       }
+      let mut queued = Vec::new_in(self.alloc.clone());
+      core::mem::swap(&mut queued, &mut self.turn_batch);
+      for sub in queued {
+        self.handle_cqe(Cqe::err(sub.id, Error::cancelled()));
+      }
       let mut to_cancel = Vec::new_in(self.alloc.clone());
       for idx in 0..self.ops.slots.total_slots() {
         if let Some(key) = self.ops.slots.active_key(idx) {
@@ -1131,6 +1160,14 @@ mod runtime {
     #[inline]
     pub(crate) fn upgrade(&self) -> Option<AllocRc<RefCell<DriverInner>>> {
       self.0.upgrade()
+    }
+
+    #[inline]
+    pub(crate) fn is_same(
+      &self,
+      other: &AllocRc<RefCell<DriverInner>>,
+    ) -> bool {
+      self.0.ptr_eq_rc(other)
     }
   }
 
@@ -1239,6 +1276,7 @@ mod runtime {
       let completions =
         try_vec_with_capacity_in(config.op_capacity, handle.clone())
           .map_err(oom)?;
+      let scratch_cqes = Vec::new_in(handle.clone());
       let fired_timers = Vec::new_in(handle.clone());
       let (deferred, lease) = SharedDeferred::new_pair(&handle)?;
       let deferred_bind = deferred.clone();
@@ -1255,6 +1293,7 @@ mod runtime {
           time,
           turn_batch,
           completions,
+          scratch_cqes,
           fired_timers,
           lease,
           deferred,
@@ -1383,7 +1422,8 @@ mod runtime {
         return Ok(progressed);
       }
       {
-        let mut d = self.inner.borrow_mut();
+        let mut d_ref = self.inner.borrow_mut();
+        let d = &mut *d_ref;
         let had_immediate =
           core::mem::replace(&mut d.immediate_completions, false);
         let wait_dur = if had_immediate {
@@ -1392,19 +1432,13 @@ mod runtime {
           timeout
         } else {
           let raw_now = d.backend.now();
-          d.time.sample(raw_now);
           d.time.wait_timeout(raw_now, timeout)
         };
-        let mut comps = Vec::new_in(d.alloc.clone());
-        core::mem::swap(&mut comps, &mut d.completions);
-        let res = d.backend.wait(wait_dur, &mut Completions::new(&mut comps));
-        core::mem::swap(&mut comps, &mut d.completions);
-        res?;
+        d.backend.wait(wait_dur, &mut Completions::new(&mut d.completions))?;
         progressed += d.process_completions();
         if !d.time.is_empty() {
           let raw_after = d.backend.now();
-          d.time.sample(raw_after);
-          progressed += d.process_expired_timers();
+          progressed += d.process_expired_timers_at(raw_after);
         }
       }
       progressed += self.step_ready_and_wakers();

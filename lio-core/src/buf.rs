@@ -770,7 +770,7 @@ macro_rules! impl_io_buf_tuple {
       }
 
       fn total_len(&self) -> usize {
-        0 $(+ self.$idx.as_slice().len())+
+        0usize $(.saturating_add(self.$idx.as_slice().len()))+
       }
     }
 
@@ -791,7 +791,7 @@ macro_rules! impl_io_buf_tuple {
       }
 
       fn total_capacity(&self) -> usize {
-        0 $(+ IoBytesMut::capacity(&self.$idx))+
+        0usize $(.saturating_add(IoBytesMut::capacity(&self.$idx)))+
       }
 
       unsafe fn set_init(&mut self, mut bytes: usize) {
@@ -838,9 +838,9 @@ unsafe impl<B: IoBytes, const N: usize> IoBuf for [B; N] {
   }
 
   fn total_len(&self) -> usize {
-    let mut sum = 0;
+    let mut sum = 0usize;
     for item in self {
-      sum += item.as_slice().len();
+      sum = sum.saturating_add(item.as_slice().len());
     }
     sum
   }
@@ -865,9 +865,9 @@ unsafe impl<B: IoBytesMut, const N: usize> IoBufMut for [B; N] {
   }
 
   fn total_capacity(&self) -> usize {
-    let mut sum = 0;
+    let mut sum = 0usize;
     for item in self {
-      sum += IoBytesMut::capacity(item);
+      sum = sum.saturating_add(IoBytesMut::capacity(item));
     }
     sum
   }
@@ -906,9 +906,9 @@ unsafe impl<B: IoBytes, A: Allocator> IoBuf for Vec<B, A> {
   }
 
   fn total_len(&self) -> usize {
-    let mut sum = 0;
+    let mut sum = 0usize;
     for item in self {
-      sum += item.as_slice().len();
+      sum = sum.saturating_add(item.as_slice().len());
     }
     sum
   }
@@ -933,9 +933,9 @@ unsafe impl<B: IoBytesMut, A: Allocator> IoBufMut for Vec<B, A> {
   }
 
   fn total_capacity(&self) -> usize {
-    let mut sum = 0;
+    let mut sum = 0usize;
     for item in self {
-      sum += IoBytesMut::capacity(item);
+      sum = sum.saturating_add(IoBytesMut::capacity(item));
     }
     sum
   }

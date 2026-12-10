@@ -124,6 +124,7 @@ impl<T> core::ops::IndexMut<usize> for AllocVec<T> {
   }
 }
 
+#[allow(dead_code)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<T: Copy> AllocVec<T> {
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]

@@ -177,6 +177,7 @@ pub struct SlotPool<T> {
   init_slot: SlotInitFn<T>,
   /// Head of the intrusive free list, or `u32::MAX` when empty.
   free_head: u32,
+  free_list_len: u32,
   /// Next slot to bump-allocate
   next_slot: u32,
   /// Maximum capacity
@@ -568,6 +569,7 @@ impl<T> SlotPool<T> {
           && self.headers@[i].next_free == u32::MAX
       ))
       && self.free_list@.no_duplicates()
+      && (self.free_list_len as int == self.free_list@.len())
       && (self.free_list@.len() == 0 ==> self.free_head == u32::MAX)
       && (self.free_list@.len() > 0 ==> self.free_head == self.free_list@[0])
       && (forall|k: int| 0 <= k < self.free_list@.len() ==> (
@@ -927,6 +929,7 @@ impl<T> SlotPool<T> {
       alloc,
       init_slot,
       free_head: u32::MAX,
+      free_list_len: 0,
       next_slot: 0,
       capacity: cap_u32,
       retired: 0,
@@ -1023,6 +1026,20 @@ impl<T> SlotPool<T> {
     self.free_head = slot_idx;
     #[cfg(verus_keep_ghost)]
     proof! {
+      assert(self.free_list@.len() < self.headers@.len()) by {
+        lemma_seq_u32_no_dup_int_set_len(self.free_list@);
+        let s = self.free_list@.map_values(|x: u32| x as int).to_set();
+        let all = vstd::set_lib::set_int_range(0, self.headers@.len() as int);
+        vstd::set_lib::lemma_int_range(0, self.headers@.len() as int);
+        assert(s.subset_of(all));
+        assert(!s.contains(slot_idx as int));
+        assert(all.contains(slot_idx as int));
+        vstd::set_lib::lemma_len_subset(s.insert(slot_idx as int), all);
+      };
+    }
+    self.free_list_len += 1;
+    #[cfg(verus_keep_ghost)]
+    proof! {
       lemma_count_retired_update(
         old(self).headers@,
         old(self).headers@.len() as int,
@@ -1108,6 +1125,8 @@ impl<T> SlotPool<T> {
     );
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(30))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
@@ -1163,6 +1182,7 @@ impl<T> SlotPool<T> {
     }
     if is_free_head {
       self.free_head = next_free;
+      self.free_list_len -= 1;
       #[cfg(verus_keep_ghost)]
       proof! {
         let old_fl = self.free_list@;
@@ -1224,36 +1244,8 @@ impl<T> SlotPool<T> {
   #[inline]
   pub(crate) fn has_free_slots(&self, count: usize) -> bool {
     let bump_free = (self.capacity - self.next_slot) as usize;
-    if bump_free >= count {
-      return true;
-    }
-    let mut cur = self.free_head;
-    let mut remaining = count - bump_free;
-    #[cfg_attr(
-      verus_keep_ghost,
-      verus_spec(
-        invariant
-          self.wf(),
-          bump_free == (self.capacity - self.next_slot) as usize,
-          bump_free < count,
-          remaining <= count - bump_free,
-          (count - bump_free - remaining) <= self.free_list@.len(),
-          ((count - bump_free - remaining) < self.free_list@.len()
-            ==> cur == self.free_list@[(count - bump_free - remaining) as int]),
-          ((count - bump_free - remaining) == self.free_list@.len()
-            ==> cur == u32::MAX),
-        decreases remaining,
-      )
-    )]
-    while remaining > 0 {
-      if cur == u32::MAX {
-        return false;
-      }
-      let idx = cur as usize;
-      cur = self.headers.at(idx).next_free;
-      remaining -= 1;
-    }
-    true
+    let total = bump_free.saturating_add(self.free_list_len as usize);
+    total >= count
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
@@ -1269,6 +1261,7 @@ impl<T> SlotPool<T> {
         final(self).wf(),
         final(self).headers@ == old(self).headers@,
         final(self).free_head == old(self).free_head,
+        final(self).free_list_len == old(self).free_list_len,
         final(self).free_list@ == old(self).free_list@,
         final(self).next_slot == old(self).next_slot,
         final(self).capacity == old(self).capacity,

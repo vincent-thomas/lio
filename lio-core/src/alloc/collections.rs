@@ -9,33 +9,6 @@ use core::ptr::{self, NonNull};
 
 use super::{AllocHandle, oom};
 
-/// Frees a raw allocation on drop, ensuring memory is not leaked if a value's
-/// destructor unwinds.
-struct DeallocGuard<'a> {
-  ptr: NonNull<u8>,
-  layout: Layout,
-  alloc: &'a AllocHandle,
-}
-
-impl Drop for DeallocGuard<'_> {
-  fn drop(&mut self) {
-    // SAFETY: caller guarantees `ptr` was allocated by `alloc` with `layout`
-    // and all values inside it have already been dropped.
-    unsafe { self.alloc.deallocate(self.ptr, self.layout) };
-  }
-}
-
-/// Drops a raw slice on drop, ensuring the second segment of a wrapped ring
-/// buffer is still dropped if the first segment unwinds.
-struct DropSliceGuard<T>(*mut [T]);
-
-impl<T> Drop for DropSliceGuard<T> {
-  fn drop(&mut self) {
-    // SAFETY: caller guarantees the slice is initialized and uniquely owned.
-    unsafe { ptr::drop_in_place(self.0) };
-  }
-}
-
 pub fn try_box_in<T>(
   value: T,
   alloc: AllocHandle,
@@ -365,6 +338,11 @@ impl<T> Clone for AllocWeak<T> {
 }
 
 impl<T> AllocWeak<T> {
+  #[inline]
+  pub(crate) fn ptr_eq_rc(&self, rc: &AllocRc<T>) -> bool {
+    self.ptr == Some(rc.ptr)
+  }
+
   #[cold]
   #[inline(never)]
   unsafe fn drop_slow(ptr: NonNull<RcBox<T>>) {
@@ -395,329 +373,46 @@ impl<T> Drop for AllocWeak<T> {
   }
 }
 
-// ============================================================================
-// AllocDeque<T>
-// ============================================================================
-
-/// Power-of-two ring buffer backed by [`AllocHandle`].
 pub struct AllocDeque<T> {
-  ptr: NonNull<T>,
-  /// Always 0 or a power of two when `size_of::<T>() > 0`; `usize::MAX` for ZSTs.
-  cap: usize,
-  /// Physical start index in `0..cap` (always 0 when `cap == 0` or ZST).
-  head: usize,
-  /// Number of initialized elements.
-  len: usize,
-  alloc: AllocHandle,
+  front: Vec<T, AllocHandle>,
+  back: Vec<T, AllocHandle>,
 }
 
 impl<T> AllocDeque<T> {
-  /// Creates an empty deque backed by `alloc` without allocating.
   #[inline]
   pub(crate) fn new_in(alloc: AllocHandle) -> Self {
-    let cap = if size_of::<T>() == 0 { usize::MAX } else { 0 };
-    Self { ptr: NonNull::dangling(), cap, head: 0, len: 0, alloc }
+    Self { front: Vec::new_in(alloc.clone()), back: Vec::new_in(alloc) }
   }
 
-  /// Creates an empty deque with room for at least `cap` elements.
   pub(crate) fn try_with_capacity_in(
     cap: usize,
     alloc: AllocHandle,
   ) -> Result<Self, AllocError> {
-    if cap == 0 || size_of::<T>() == 0 {
-      return Ok(Self::new_in(alloc));
-    }
-    let cap = cap.checked_next_power_of_two().ok_or(AllocError)?;
-    let layout = Layout::array::<T>(cap).map_err(|_| AllocError)?;
-    let block = alloc.allocate(layout)?;
-    Ok(Self { ptr: block.cast::<T>(), cap, head: 0, len: 0, alloc })
-  }
-
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn len(&self) -> usize {
-    self.len
+    let back = try_vec_with_capacity_in(cap, alloc.clone())?;
+    Ok(Self { front: Vec::new_in(alloc), back })
   }
 
   #[inline]
   pub(crate) fn is_empty(&self) -> bool {
-    self.len == 0
-  }
-
-  /// Maps a logical offset `offset < self.cap` to its physical slot index.
-  #[inline]
-  #[cfg_attr(kani, kani::requires(self.cap.is_power_of_two()))]
-  #[cfg_attr(kani, kani::ensures(|res: &usize| *res < self.cap))]
-  fn physical(&self, offset: usize) -> usize {
-    if size_of::<T>() == 0 {
-      return 0;
-    }
-    self.head.wrapping_add(offset) & (self.cap - 1)
-  }
-
-  fn try_reserve(&mut self, additional: usize) -> Result<(), AllocError> {
-    let required = self.len.checked_add(additional).ok_or(AllocError)?;
-    if required <= self.cap {
-      return Ok(());
-    }
-    if size_of::<T>() == 0 {
-      return Err(AllocError);
-    }
-    let new_cap =
-      required.max(4).checked_next_power_of_two().ok_or(AllocError)?;
-    let new_layout = Layout::array::<T>(new_cap).map_err(|_| AllocError)?;
-    let block = self.alloc.allocate(new_layout)?;
-    let new_ptr = block.cast::<T>();
-    if self.len != 0 {
-      let first = self.len.min(self.cap - self.head);
-      let second = self.len - first;
-      // SAFETY: `new_ptr` is a fresh buffer of size `new_cap >= self.len`,
-      // disjoint from `self.ptr`; `first + second == self.len` covers all
-      // initialized elements in logical order. Copying 0 elements when
-      // `second == 0` is a no-op on valid aligned non-null pointers.
-      unsafe {
-        ptr::copy_nonoverlapping(
-          self.ptr.as_ptr().add(self.head),
-          new_ptr.as_ptr(),
-          first,
-        );
-        ptr::copy_nonoverlapping(
-          self.ptr.as_ptr(),
-          new_ptr.as_ptr().add(first),
-          second,
-        );
-      }
-    }
-    if self.cap != 0 {
-      let Ok(old_layout) = Layout::array::<T>(self.cap) else {
-        unreachable!("AllocDeque capacity always has a valid array layout");
-      };
-      // SAFETY: `self.ptr` was allocated by `self.alloc` with `old_layout`.
-      unsafe { self.alloc.deallocate(self.ptr.cast::<u8>(), old_layout) };
-    }
-    self.ptr = new_ptr;
-    self.cap = new_cap;
-    self.head = 0;
-    Ok(())
+    self.front.is_empty() && self.back.is_empty()
   }
 
   #[inline]
   pub(crate) fn push_back(&mut self, value: T) {
-    if self.len == self.cap {
-      self.grow_one();
-    }
-    let idx = self.physical(self.len);
-    // SAFETY: `self.len < self.cap`, so `idx` is an uninitialized slot in bounds.
-    unsafe {
-      self.ptr.as_ptr().add(idx).write(value);
-    }
-    self.len += 1;
-  }
-
-  #[cold]
-  #[inline(never)]
-  fn grow_one(&mut self) {
-    if self.try_reserve(1) == Err(AllocError) {
-      oom(Layout::new::<T>());
-    }
+    self.back.push(value);
   }
 
   #[inline]
   pub(crate) fn pop_front(&mut self) -> Option<T> {
-    if self.len == 0 {
+    if let Some(v) = self.front.pop() {
+      return Some(v);
+    }
+    if self.back.is_empty() {
       return None;
     }
-    let idx = self.head;
-    if size_of::<T>() != 0 {
-      self.head = (self.head + 1) & (self.cap - 1);
-    }
-    self.len -= 1;
-    // SAFETY: `idx` held the initialized front element.
-    Some(unsafe { self.ptr.as_ptr().add(idx).read() })
-  }
-
-  /// Appends all elements from `src` in bulk, leaving `src` empty while
-  /// preserving its capacity.
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn extend_from_vec(&mut self, src: &mut Vec<T, AllocHandle>) {
-    let count = src.len();
-    if count == 0 {
-      return;
-    }
-    if self.try_reserve(count) == Err(AllocError) {
-      oom(Layout::new::<T>());
-    }
-    if size_of::<T>() != 0 {
-      let tail = self.physical(self.len);
-      let first = count.min(self.cap - tail);
-      let second = count - first;
-      // SAFETY: `self` has room for at least `count` elements, and `src` is a
-      // distinct allocation with `count` initialized elements. Copying 0
-      // elements when `second == 0` is a no-op on valid aligned pointers.
-      unsafe {
-        ptr::copy_nonoverlapping(
-          src.as_ptr(),
-          self.ptr.as_ptr().add(tail),
-          first,
-        );
-        ptr::copy_nonoverlapping(
-          src.as_ptr().add(first),
-          self.ptr.as_ptr(),
-          second,
-        );
-      }
-    }
-    self.len += count;
-    // SAFETY: all `count` elements have been moved into `self` and must not be
-    // dropped by `src`.
-    unsafe {
-      src.set_len(0);
-    }
-  }
-
-  /// Removes and returns the element at logical `index`, preserving the order
-  /// of the remaining elements.
-  #[cfg(test)]
-  pub(crate) fn remove(&mut self, index: usize) -> Option<T> {
-    if index >= self.len {
-      return None;
-    }
-    let slot = self.physical(index);
-    // SAFETY: `index < self.len`, so `slot` holds an initialized element.
-    let removed = unsafe { self.ptr.as_ptr().add(slot).read() };
-    self.len -= 1;
-    if size_of::<T>() != 0 {
-      for i in index..self.len {
-        let dst = self.physical(i);
-        let src = self.physical(i + 1);
-        // SAFETY: `src` is initialized and `dst` was just moved out of.
-        unsafe {
-          let val = self.ptr.as_ptr().add(src).read();
-          self.ptr.as_ptr().add(dst).write(val);
-        }
-      }
-    }
-    Some(removed)
-  }
-
-  /// Retains only the elements specified by the predicate, preserving order.
-  #[cfg(test)]
-  pub(crate) fn retain(&mut self, mut f: impl FnMut(&T) -> bool) {
-    for _ in 0..self.len {
-      let Some(item) = self.pop_front() else {
-        break;
-      };
-      if f(&item) {
-        self.push_back(item);
-      }
-    }
-  }
-
-  /// Iterates over elements from front to back.
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn iter(&self) -> DequeIter<'_, T> {
-    DequeIter { deque: self, pos: 0 }
-  }
-
-  /// Drops all elements, resetting the deque to empty while keeping capacity.
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn clear(&mut self) {
-    let old_head = self.head;
-    let old_len = self.len;
-    self.head = 0;
-    self.len = 0;
-    if old_len == 0 {
-      return;
-    }
-    if size_of::<T>() == 0 {
-      // SAFETY: `old_len` ZST elements were initialized.
-      unsafe {
-        ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-          self.ptr.as_ptr(),
-          old_len,
-        ));
-      }
-      return;
-    }
-    let first = old_len.min(self.cap - old_head);
-    let second = old_len - first;
-    let _second_guard =
-      DropSliceGuard(ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), second));
-    // SAFETY: `old_head..old_head + first` are initialized and no longer
-    // reachable from `self`.
-    unsafe {
-      ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-        self.ptr.as_ptr().add(old_head),
-        first,
-      ));
-    }
-  }
-}
-
-impl<T> Drop for AllocDeque<T> {
-  fn drop(&mut self) {
-    let old_head = self.head;
-    let old_len = self.len;
-    self.head = 0;
-    self.len = 0;
-    let ptr = self.ptr;
-    let cap = self.cap;
-    let _dealloc = (cap != 0 && size_of::<T>() != 0).then(|| {
-      let Ok(layout) = Layout::array::<T>(cap) else {
-        unreachable!("AllocDeque capacity always has a valid array layout");
-      };
-      DeallocGuard { ptr: ptr.cast::<u8>(), layout, alloc: &self.alloc }
-    });
-    if old_len == 0 {
-      return;
-    }
-    if size_of::<T>() == 0 {
-      // SAFETY: `old_len` ZST elements were initialized.
-      unsafe {
-        ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-          ptr.as_ptr(),
-          old_len,
-        ));
-      }
-      return;
-    }
-    let first = old_len.min(cap - old_head);
-    let second = old_len - first;
-    let _second_guard =
-      DropSliceGuard(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), second));
-    // SAFETY: `old_head..old_head + first` are initialized elements in bounds.
-    unsafe {
-      ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-        ptr.as_ptr().add(old_head),
-        first,
-      ));
-    }
-  }
-}
-
-/// Front-to-back iterator over an [`AllocDeque`].
-#[cfg(test)]
-pub(crate) struct DequeIter<'a, T> {
-  deque: &'a AllocDeque<T>,
-  pos: usize,
-}
-
-#[cfg(test)]
-impl<'a, T> Iterator for DequeIter<'a, T> {
-  type Item = &'a T;
-
-  #[inline]
-  fn next(&mut self) -> Option<&'a T> {
-    if self.pos == self.deque.len {
-      return None;
-    }
-    let idx = self.deque.physical(self.pos);
-    self.pos += 1;
-    // SAFETY: `idx` holds an initialized element for the lifetime `'a`.
-    Some(unsafe { &*self.deque.ptr.as_ptr().add(idx) })
+    core::mem::swap(&mut self.front, &mut self.back);
+    self.front.reverse();
+    self.front.pop()
   }
 }
 
@@ -753,18 +448,6 @@ mod kani_proofs {
     drop(rc2);
   }
 
-  #[kani::proof_for_contract(AllocDeque::physical)]
-  fn verify_alloc_deque_physical_contract() {
-    let mut dq = AllocDeque::<u64>::new_in(test_alloc());
-    let shift: u32 = kani::any();
-    kani::assume(shift < 16);
-    dq.cap = 1usize << shift;
-    dq.head = kani::any();
-    let offset: usize = kani::any();
-    let _ = dq.physical(offset);
-    dq.cap = 0;
-  }
-
   #[kani::proof]
   #[kani::unwind(6)]
   fn alloc_deque_push_pop_wrap_and_drop() {
@@ -776,11 +459,9 @@ mod kani_proofs {
     let d: u64 = kani::any();
     dq.push_back(a);
     dq.push_back(b);
-    assert_eq!(dq.len, 2);
     assert_eq!(dq.pop_front(), Some(a));
     dq.push_back(c);
     dq.push_back(d);
-    assert_eq!(dq.len, 3);
     assert_eq!(dq.pop_front(), Some(b));
     assert_eq!(dq.pop_front(), Some(c));
     assert_eq!(dq.pop_front(), Some(d));

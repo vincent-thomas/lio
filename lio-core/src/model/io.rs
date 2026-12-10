@@ -366,7 +366,7 @@ where
     }
   };
   if let Some((now, alloc)) = fast {
-    return Ok(spawn_managed_lazy(lio, now, alloc, model, sender));
+    return spawn_managed_lazy(lio, now, alloc, model, sender);
   }
   spawn_managed_slow(lio, model, sender)
 }
@@ -431,7 +431,7 @@ fn spawn_managed_lazy<M, S>(
   alloc: AllocHandle,
   model: M,
   sender: S,
-) -> Task
+) -> core::result::Result<Task, Full<(M, S)>>
 where
   M: OpModel + 'static,
   S: Sender<M::Item> + 'static,
@@ -455,15 +455,15 @@ where
         }
         drop(poll_scope);
         cell.sender.take().unwrap_or_else(|| unreachable!()).send(item);
-        return Task {
+        return Ok(Task {
           key: SlabKey::from_u64(0),
           driver: WeakDriver::empty(),
           _not_send: PhantomData,
-        };
+        });
       }
       Step::Pending(_) => {
         let key = ensure_lazy_key(lio, &task_slot, lazy);
-        if let Some(next_now) = try_repoll_or_park_inline(
+        match try_repoll_or_park_inline(
           lio,
           key,
           &alloc,
@@ -471,14 +471,30 @@ where
           &mut guard.armed,
           has_repoll_budget(attempt),
         ) {
-          now = next_now;
-          continue;
+          InlineParkOutcome::Repoll(next_now) => {
+            now = next_now;
+          }
+          InlineParkOutcome::Parked => {
+            return Ok(Task {
+              key,
+              driver: lio.downgrade(),
+              _not_send: PhantomData,
+            });
+          }
+          InlineParkOutcome::Oom(model, sender) => {
+            return Err(Full((model, sender)));
+          }
         }
-        return Task { key, driver: lio.downgrade(), _not_send: PhantomData };
       }
     }
   }
   unreachable!()
+}
+
+enum InlineParkOutcome<M, S> {
+  Repoll(crate::time::Instant),
+  Parked,
+  Oom(M, S),
 }
 
 fn try_repoll_or_park_inline<M, S>(
@@ -488,12 +504,12 @@ fn try_repoll_or_park_inline<M, S>(
   cell: &mut ManagedCell<M, S>,
   guard_armed: &mut bool,
   repoll_budget_left: bool,
-) -> Option<crate::time::Instant>
+) -> InlineParkOutcome<M, S>
 where
   M: OpModel + 'static,
   S: Sender<M::Item> + 'static,
 {
-  {
+  let oom = {
     let mut d = lio.inner.borrow_mut();
     let _ = d.flush_turn_batch();
     let now = d.time.cached_now();
@@ -501,23 +517,39 @@ where
     let Some(slot) = d.tasks.slots.get_mut(key) else { unreachable!() };
     if slot.woke_during_poll && repoll_budget_left {
       slot.woke_during_poll = false;
-      return Some(now);
+      return InlineParkOutcome::Repoll(now);
     }
     let moved =
       ManagedCell { model: cell.model.take(), sender: cell.sender.take() };
-    // SAFETY: `key` exclusively owns `block` and `fits_inline` was verified.
-    let res = unsafe { slot.storage.init(moved, block, alloc) };
-    assert!(res.is_ok(), "inline TaskStorage::init cannot fail");
-    *guard_armed = false;
-    slot.polling = false;
-    if slot.woke_during_poll {
-      slot.woke_during_poll = false;
-      slot.in_ready = true;
-      d.tasks.ready.push_back(key);
+    // SAFETY: `key` exclusively owns `block`.
+    let init_res = unsafe { slot.storage.init(moved, block, alloc) };
+    match init_res {
+      Ok(_) => {
+        *guard_armed = false;
+        slot.polling = false;
+        if slot.woke_during_poll {
+          slot.woke_during_poll = false;
+          slot.in_ready = true;
+          d.tasks.ready.push_back(key);
+        }
+        None
+      }
+      Err((_, mut recovered)) => {
+        slot.polling = false;
+        d.tasks.release_empty(key);
+        *guard_armed = false;
+        Some((
+          recovered.model.take().unwrap_or_else(|| unreachable!()),
+          recovered.sender.take().unwrap_or_else(|| unreachable!()),
+        ))
+      }
     }
-  }
+  };
   let _ = drain_pending_wakers(&lio.inner);
-  None
+  match oom {
+    Some((model, sender)) => InlineParkOutcome::Oom(model, sender),
+    None => InlineParkOutcome::Parked,
+  }
 }
 
 #[inline]
@@ -689,10 +721,13 @@ impl Drop for ExternalPollGuard<'_> {
         }
       }
       Some(key) => {
-        if let Ok(mut d) = self.driver.try_borrow_mut()
-          && let Some(slot) = d.tasks.slots.get_mut(key)
-        {
-          slot.polling = false;
+        if let Ok(mut d) = self.driver.try_borrow_mut() {
+          if let Some(slot) = d.tasks.slots.get_mut(key) {
+            slot.polling = false;
+          }
+          if !self.was_bound {
+            d.tasks.release_empty(key);
+          }
         }
       }
     }

@@ -84,16 +84,43 @@ impl<S: 'static, Out> BatchSlot<S, Out> {
     }
   }
 
-  fn poll_slot(&mut self, cx: &mut Cx<'_>) -> bool {
+  fn poll_slot_in(
+    &mut self,
+    d: &mut crate::driver::DriverInner,
+    task: SlabKey,
+    weak: &WeakDriver,
+    fctx: &crate::model::FinishCtx<'_>,
+  ) -> bool {
     match self {
-      Self::Pending(_) => false,
+      Self::Pending(leaf) => {
+        match leaf.try_submit_into_batch(d, task, Link::None, NO_IDX) {
+          SubmitStart::Parked => false,
+          SubmitStart::EarlyErr(err, s) => {
+            let out = leaf.complete_early(err, s, fctx);
+            *self = Self::Done(Some(out));
+            true
+          }
+          SubmitStart::Submitted { key, fixed_handle } => {
+            let Self::Pending(moved_leaf) =
+              core::mem::replace(self, Self::Done(None))
+            else {
+              unreachable!()
+            };
+            *self = Self::Running {
+              leaf: moved_leaf,
+              ticket: Ticket::new(key, weak.clone()),
+              fixed_handle,
+            };
+            false
+          }
+        }
+      }
       Self::Done(_) => true,
       Self::Running { leaf, ticket, fixed_handle } => {
-        match ticket.poll(cx.reborrow()) {
-          Step::Pending(_) => false,
-          Step::Done((cqe, s), _) => {
-            let fctx = cx.finish_ctx();
-            let out = leaf.complete_cqe(cqe, s, fixed_handle.take(), &fctx);
+        match ticket.poll_in(d, task) {
+          None => false,
+          Some((cqe, s)) => {
+            let out = leaf.complete_cqe(cqe, s, fixed_handle.take(), fctx);
             *self = Self::Done(Some(out));
             true
           }
@@ -132,44 +159,46 @@ macro_rules! impl_batch_tuple {
     {
       type Output = ($($O,)+);
 
-      fn poll_batch<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Output> {
-        if !self.started {
-          let fctx = cx.finish_ctx();
-          let weak = WeakDriver::from_rc(cx.driver());
+      fn poll_batch<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output> {
+        let fctx = cx.finish_ctx();
+        let weak = WeakDriver::from_rc(cx.driver());
+        let (all_done, has_wakers) = {
           let mut d = cx.driver().borrow_mut();
           let task = cx.task_key_in(&mut d);
-          if !d.ops.can_alloc($count) {
-            d.tasks.push_op_waiter(task);
+          if !self.started {
+            if $count <= d.ops.slots.max_capacity() {
+              if !d.ops.can_alloc($count) {
+                d.tasks.push_op_waiter(task);
+                drop(d);
+                return Step::Pending(cx.park());
+              }
+              $(
+                self.slots.$idx.submit_in_group(
+                  &mut d,
+                  task,
+                  &mut self.leader,
+                  &weak,
+                  &fctx,
+                );
+              )+
+            }
+            self.started = true;
+          }
+          if let Some(lk) = self.leader
+            && d.ops.slots.get(lk).is_some_and(|s| s.batch_remaining > 0)
+          {
             drop(d);
             return Step::Pending(cx.park());
           }
+          let mut all_done = true;
           $(
-            self.slots.$idx.submit_in_group(
-              &mut d,
-              task,
-              &mut self.leader,
-              &weak,
-              &fctx,
-            );
+            all_done &= self.slots.$idx.poll_slot_in(&mut d, task, &weak, &fctx);
           )+
-          self.started = true;
+          (all_done, !d.tasks.pending_wakers.is_empty())
+        };
+        if has_wakers {
+          let _ = crate::driver::drain_pending_wakers(cx.driver());
         }
-        if let Some(lk) = self.leader {
-          let pending = cx
-            .driver()
-            .borrow()
-            .ops
-            .slots
-            .get(lk)
-            .is_some_and(|s| s.batch_remaining > 0);
-          if pending {
-            return Step::Pending(cx.park());
-          }
-        }
-        let mut all_done = true;
-        $(
-          all_done &= self.slots.$idx.poll_slot(&mut cx);
-        )+
         if all_done {
           Step::Done(($(self.slots.$idx.take_out(),)+), cx)
         } else {
@@ -247,12 +276,11 @@ impl<L: IntoLeaf, A: Allocator> BatchVecState<L, A> {
     &mut self,
     alloc: AllocHandle,
   ) -> &mut sealed::BatchSlotVec<L::State, L::Out> {
-    if let Some(mut pending) = self.pending.take() {
+    if let Some(pending) = self.pending.take() {
       let mut slots = Vec::with_capacity_in(pending.len(), alloc);
-      while let Some(item) = pending.pop() {
+      for item in pending {
         slots.push(BatchSlot::new(item.into_leaf()));
       }
-      slots.reverse();
       self.slots = Some(slots);
     }
     self.slots.as_mut().unwrap_or_else(|| unreachable!())
@@ -262,50 +290,52 @@ impl<L: IntoLeaf, A: Allocator> BatchVecState<L, A> {
 impl<L: IntoLeaf, A: Allocator> BatchPoll for BatchVecState<L, A> {
   type Output = Vec<L::Out, AllocHandle>;
 
-  fn poll_batch<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Output> {
+  fn poll_batch<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output> {
     let alloc = cx.alloc();
     if self.slots.is_none() && self.pending.as_ref().is_some_and(Vec::is_empty)
     {
       self.pending = None;
       return Step::Done(Vec::new_in(alloc), cx);
     }
-    if !self.started {
-      let fctx = cx.finish_ctx();
-      let weak = WeakDriver::from_rc(cx.driver());
+    let fctx = cx.finish_ctx();
+    let weak = WeakDriver::from_rc(cx.driver());
+    let (all_done, has_wakers) = {
       let mut d = cx.driver().borrow_mut();
       let task = cx.task_key_in(&mut d);
       self.ensure_slots(alloc.clone());
       let slots = self.slots.as_mut().unwrap_or_else(|| unreachable!());
-      if !d.ops.can_alloc(slots.len()) {
-        d.tasks.push_op_waiter(task);
+      if !self.started {
+        if slots.len() <= d.ops.slots.max_capacity() {
+          if !d.ops.can_alloc(slots.len()) {
+            d.tasks.push_op_waiter(task);
+            drop(d);
+            return Step::Pending(cx.park());
+          }
+          for slot in slots.iter_mut() {
+            slot.submit_in_group(&mut d, task, &mut self.leader, &weak, &fctx);
+          }
+        }
+        self.started = true;
+      }
+      if let Some(lk) = self.leader
+        && d.ops.slots.get(lk).is_some_and(|s| s.batch_remaining > 0)
+      {
         drop(d);
         return Step::Pending(cx.park());
       }
-      for slot in slots {
-        slot.submit_in_group(&mut d, task, &mut self.leader, &weak, &fctx);
+      let mut all_done = true;
+      for slot in slots.iter_mut() {
+        if !slot.poll_slot_in(&mut d, task, &weak, &fctx) {
+          all_done = false;
+        }
       }
-      self.started = true;
-    }
-    if let Some(lk) = self.leader {
-      let pending = cx
-        .driver()
-        .borrow()
-        .ops
-        .slots
-        .get(lk)
-        .is_some_and(|s| s.batch_remaining > 0);
-      if pending {
-        return Step::Pending(cx.park());
-      }
-    }
-    let slots = self.ensure_slots(alloc.clone());
-    let mut all_done = true;
-    for slot in slots.iter_mut() {
-      if !slot.poll_slot(&mut cx) {
-        all_done = false;
-      }
+      (all_done, !d.tasks.pending_wakers.is_empty())
+    };
+    if has_wakers {
+      let _ = crate::driver::drain_pending_wakers(cx.driver());
     }
     if all_done {
+      let slots = self.ensure_slots(alloc.clone());
       let mut out = Vec::with_capacity_in(slots.len(), alloc);
       for slot in slots.iter_mut() {
         out.push(slot.take_out());
