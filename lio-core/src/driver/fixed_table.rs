@@ -37,25 +37,6 @@ impl FixedTable {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl FixedTable {
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      requires
-        base as int + rem as int <= u32::MAX as int,
-      ensures
-        final(free)@.len() == old(free)@.len() + rem as int,
-      decreases rem,
-    )
-  )]
-  fn push_range_rev(free: &mut AllocVec<u32>, base: u32, rem: u32) {
-    if rem == 0 {
-      return;
-    }
-    let next_rem = rem - 1;
-    free.push(base + next_rem);
-    Self::push_range_rev(free, base, next_rem);
-  }
-
   #[allow(clippy::question_mark)]
   pub(crate) fn try_new_in(
     base: u32,
@@ -70,7 +51,21 @@ impl FixedTable {
         Ok(v) => v,
         Err(e) => return Err(e),
       };
-    Self::push_range_rev(&mut free, base, count);
+    let mut rem = count;
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          base as int + count as int <= u32::MAX as int,
+          rem <= count,
+          free@.len() == (count - rem) as int,
+        decreases rem,
+      )
+    )]
+    while rem > 0 {
+      rem -= 1;
+      free.push(base + rem);
+    }
     let pending_closes = AllocVec::new_in(alloc);
     Ok(Self { base, count, free, pending_closes })
   }

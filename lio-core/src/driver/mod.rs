@@ -117,44 +117,6 @@ impl DeferredReturns {
     verus_spec(
       ensures
         final(self).fixed_unused@.len() == 0,
-        final(self).fixed_closes@ == old(self).fixed_closes@,
-        final(fixed).free_spec().len()
-          == old(fixed).free_spec().len() + old(self).fixed_unused@.len(),
-        final(fixed).pending_closes_spec() == old(fixed).pending_closes_spec(),
-      decreases old(self).fixed_unused@.len(),
-    )
-  )]
-  fn drain_unused_into(&mut self, fixed: &mut FixedTable) {
-    if let Some(slot) = self.fixed_unused.pop() {
-      fixed.release_unused(slot);
-      self.drain_unused_into(fixed);
-    }
-  }
-
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      ensures
-        final(self).fixed_closes@.len() == 0,
-        final(self).fixed_unused@ == old(self).fixed_unused@,
-        final(fixed).pending_closes_spec().len()
-          == old(fixed).pending_closes_spec().len() + old(self).fixed_closes@.len(),
-        final(fixed).free_spec() == old(fixed).free_spec(),
-      decreases old(self).fixed_closes@.len(),
-    )
-  )]
-  fn drain_closes_into(&mut self, fixed: &mut FixedTable) {
-    if let Some(slot) = self.fixed_closes.pop() {
-      fixed.enqueue_close(slot);
-      self.drain_closes_into(fixed);
-    }
-  }
-
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      ensures
-        final(self).fixed_unused@.len() == 0,
         final(self).fixed_closes@.len() == 0,
         final(fixed).free_spec().len()
           == old(fixed).free_spec().len() + old(self).fixed_unused@.len(),
@@ -163,8 +125,39 @@ impl DeferredReturns {
     )
   )]
   fn drain_fixed_into(&mut self, fixed: &mut FixedTable) {
-    self.drain_unused_into(fixed);
-    self.drain_closes_into(fixed);
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          self.fixed_closes@ == old(self).fixed_closes@,
+          fixed.free_spec().len() + self.fixed_unused@.len()
+            == old(fixed).free_spec().len() + old(self).fixed_unused@.len(),
+          fixed.pending_closes_spec() == old(fixed).pending_closes_spec(),
+        decreases self.fixed_unused@.len(),
+      )
+    )]
+    while !self.fixed_unused.is_empty() {
+      if let Some(slot) = self.fixed_unused.pop() {
+        fixed.release_unused(slot);
+      }
+    }
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          self.fixed_unused@.len() == 0,
+          fixed.free_spec().len()
+            == old(fixed).free_spec().len() + old(self).fixed_unused@.len(),
+          fixed.pending_closes_spec().len() + self.fixed_closes@.len()
+            == old(fixed).pending_closes_spec().len() + old(self).fixed_closes@.len(),
+        decreases self.fixed_closes@.len(),
+      )
+    )]
+    while !self.fixed_closes.is_empty() {
+      if let Some(slot) = self.fixed_closes.pop() {
+        fixed.enqueue_close(slot);
+      }
+    }
   }
 }
 

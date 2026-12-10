@@ -127,7 +127,7 @@ impl<B> Checked<B> {
     };
     if idx < cap
       && idx < table.len()
-      && !*table.get(idx)
+      && !*table.at(idx)
       && self.active_count < usize::MAX
     {
       Self::mark_submitted(&mut table, &mut self.active_count, idx);
@@ -141,42 +141,6 @@ impl<B> Checked<B> {
     self.in_flight = Some(table);
   }
 
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      requires
-        pos <= slice@.len(),
-      decreases slice@.len() - pos,
-    )
-  )]
-  fn verify_completions_from(
-    table: &mut AllocVec<bool>,
-    active_count: &mut usize,
-    slice: &[Cqe],
-    pos: usize,
-    cap: usize,
-  ) {
-    if pos >= slice.len() {
-      return;
-    }
-    let cqe = slice[pos];
-    let idx = cqe.id.0 as usize;
-    #[cfg(not(verus_keep_ghost))]
-    assert!(idx < cap, "Checked: Cqe OpId {} >= capacity {}", cqe.id.0, cap);
-    let has_more = cqe.has_more();
-    if idx < cap
-      && idx < table.len()
-      && *table.get(idx)
-      && (has_more || *active_count > 0)
-    {
-      Self::mark_completed(table, active_count, idx, has_more);
-    } else {
-      #[cfg(not(verus_keep_ghost))]
-      panic!("Checked: backend completed unknown or retired OpId {}", cqe.id.0);
-    }
-    Self::verify_completions_from(table, active_count, slice, pos + 1, cap);
-  }
-
   #[allow(clippy::manual_let_else, clippy::option_if_let_else)]
   fn verify_completions(&mut self, slice: &[Cqe], cap: usize) {
     let mut table = match self.in_flight.take() {
@@ -188,13 +152,36 @@ impl<B> Checked<B> {
         return;
       }
     };
-    Self::verify_completions_from(
-      &mut table,
-      &mut self.active_count,
-      slice,
-      0,
-      cap,
-    );
+    let mut pos = 0usize;
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          pos <= slice@.len(),
+        decreases slice@.len() - pos,
+      )
+    )]
+    while pos < slice.len() {
+      let cqe = slice[pos];
+      let idx = cqe.id.0 as usize;
+      #[cfg(not(verus_keep_ghost))]
+      assert!(idx < cap, "Checked: Cqe OpId {} >= capacity {}", cqe.id.0, cap);
+      let has_more = cqe.has_more();
+      if idx < cap
+        && idx < table.len()
+        && *table.at(idx)
+        && (has_more || self.active_count > 0)
+      {
+        Self::mark_completed(&mut table, &mut self.active_count, idx, has_more);
+      } else {
+        #[cfg(not(verus_keep_ghost))]
+        panic!(
+          "Checked: backend completed unknown or retired OpId {}",
+          cqe.id.0
+        );
+      }
+      pos += 1;
+    }
     self.in_flight = Some(table);
   }
 }
@@ -281,7 +268,7 @@ impl<B: IoBackend> IoBackend for Checked<B> {
       for sub in batch {
         let idx = sub.id.0 as usize;
         let table = self.in_flight_mut();
-        if *table.get(idx) {
+        if *table.at(idx) {
           table.set(idx, false);
           self.active_count -= 1;
         }

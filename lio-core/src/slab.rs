@@ -186,7 +186,7 @@ impl<T> SlotPool<T> {
   fn header_ref(&self, index: u32) -> Option<SlotHeader> {
     let index = index as usize;
     if index < self.headers.len() {
-      Some(*self.headers.get(index))
+      Some(*self.headers.at(index))
     } else {
       None
     }
@@ -197,11 +197,11 @@ impl<T> SlotPool<T> {
     let index = index as usize;
     let states_len = self.states.len();
     if index < states_len {
-      Some(self.states.get(index))
+      Some(self.states.at(index))
     } else {
       let spare = index - states_len;
       if spare < self.spares.len() {
-        Some(self.spares.get(spare).get())
+        Some(self.spares.at(spare).get())
       } else {
         None
       }
@@ -290,44 +290,6 @@ impl<T> SlotPool<T> {
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
-      requires
-        old(headers)@.len() == old(states)@.len(),
-        forall|i: int| #![auto] 0 <= i < old(headers)@.len() ==>
-          old(headers)@[i].next_free == u32::MAX,
-      ensures
-        match ret {
-          Ok(()) => final(headers)@.len() == old(headers)@.len() + rem as int
-            && final(states)@.len() == old(states)@.len() + rem as int
-            && forall|i: int| #![auto] 0 <= i < final(headers)@.len() ==>
-              final(headers)@[i].next_free == u32::MAX,
-          Err(_) => true,
-        },
-      decreases rem,
-    )
-  )]
-  fn push_initial_slots(
-    headers: &mut AllocVec<SlotHeader>,
-    states: &mut AllocVec<T>,
-    alloc: &AllocHandle,
-    init_slot: &SlotInitFn<T>,
-    rem: u32,
-  ) -> Result<(), AllocError> {
-    if rem == 0 {
-      return Ok(());
-    }
-    let state = match init_slot.call(alloc) {
-      Ok(s) => s,
-      Err(e) => return Err(e),
-    };
-    headers.push(SlotHeader::FREE);
-    states.push(state);
-    Self::push_initial_slots(headers, states, alloc, init_slot, rem - 1)
-  }
-
-  #[allow(clippy::question_mark)]
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(ret =>
       ensures
         match ret {
           Ok(pool) => pool.wf(),
@@ -352,14 +314,27 @@ impl<T> SlotPool<T> {
         Ok(v) => v,
         Err(e) => return Err(e),
       };
-    if let Err(e) = Self::push_initial_slots(
-      &mut headers,
-      &mut states,
-      &alloc,
-      &init_slot,
-      cap_u32,
-    ) {
-      return Err(e);
+    let mut rem = cap_u32;
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          rem <= cap_u32,
+          headers@.len() == (cap_u32 - rem) as int,
+          states@.len() == (cap_u32 - rem) as int,
+          forall|i: int| #![auto] 0 <= i < headers@.len() ==>
+            headers@[i].next_free == u32::MAX,
+        decreases rem,
+      )
+    )]
+    while rem > 0 {
+      let state = match init_slot.call(&alloc) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+      };
+      headers.push(SlotHeader::FREE);
+      states.push(state);
+      rem -= 1;
     }
     let spares = AllocVec::new_in(alloc.clone());
     Ok(Self {
@@ -409,7 +384,7 @@ impl<T> SlotPool<T> {
   pub(crate) fn assert_free(&self, slot_idx: u32) {
     #[cfg(not(verus_keep_ghost))]
     {
-      let hdr = self.headers.get(slot_idx as usize);
+      let hdr = self.headers.at(slot_idx as usize);
       assert_eq!(
         hdr.status,
         Status::Free,
@@ -440,7 +415,7 @@ impl<T> SlotPool<T> {
       #[cfg(verus_keep_ghost)]
       return SlabKey { slot: slot_idx, generation: 0 };
     }
-    let mut hdr = *self.headers.get(idx);
+    let mut hdr = *self.headers.at(idx);
     #[cfg(not(verus_keep_ghost))]
     assert_eq!(
       hdr.status,
@@ -479,27 +454,6 @@ impl<T> SlotPool<T> {
     SlabKey { slot: slot_idx, generation }
   }
 
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      decreases remaining,
-    )
-  )]
-  fn walk_free_list(&self, cur: u32, remaining: usize) -> bool {
-    if remaining == 0 {
-      return true;
-    }
-    if cur == u32::MAX {
-      return false;
-    }
-    let idx = cur as usize;
-    if idx >= self.headers.len() {
-      return false;
-    }
-    let next = self.headers.get(idx).next_free;
-    self.walk_free_list(next, remaining - 1)
-  }
-
   #[inline]
   pub(crate) fn has_free_slots(&self, count: usize) -> bool {
     let bump_free = if self.next_slot <= self.capacity {
@@ -510,7 +464,26 @@ impl<T> SlotPool<T> {
     if bump_free >= count {
       return true;
     }
-    self.walk_free_list(self.free_head, count - bump_free)
+    let mut cur = self.free_head;
+    let mut remaining = count - bump_free;
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        decreases remaining,
+      )
+    )]
+    while remaining > 0 {
+      if cur == u32::MAX {
+        return false;
+      }
+      let idx = cur as usize;
+      if idx >= self.headers.len() {
+        return false;
+      }
+      cur = self.headers.at(idx).next_free;
+      remaining -= 1;
+    }
+    true
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
@@ -555,7 +528,7 @@ impl<T> SlotPool<T> {
       #[cfg(verus_keep_ghost)]
       return;
     }
-    let mut hdr = *self.headers.get(idx);
+    let mut hdr = *self.headers.at(idx);
     let valid = matches!(hdr.status, Status::Retired | Status::Exhausted);
     if !valid {
       #[cfg(not(verus_keep_ghost))]
@@ -597,7 +570,7 @@ impl<T> SlotPool<T> {
     if let Some(free) = free {
       let free_idx = free as usize;
       if free_idx < self.headers.len() {
-        let mut free_hdr = *self.headers.get(free_idx);
+        let mut free_hdr = *self.headers.at(free_idx);
         #[cfg(not(verus_keep_ghost))]
         assert_eq!(free_hdr.status, Status::Free);
         free_hdr.next_free = self.free_head;
@@ -665,7 +638,7 @@ impl<T> SlotPool<T> {
     let Some(idx) = self.add_spare(state) else {
       return Ok(None);
     };
-    let mut hdr = *self.headers.get(idx as usize);
+    let mut hdr = *self.headers.at(idx as usize);
     hdr.next_free = self.free_head;
     self.headers.set(idx as usize, hdr);
     self.free_head = idx;
@@ -750,7 +723,7 @@ impl<T> SlotPool<T> {
         };
         let state = core::mem::replace(self.state_mut(slot_idx), replacement);
         if let Some(free) = self.add_spare(state) {
-          let mut free_hdr = *self.headers.get(free as usize);
+          let mut free_hdr = *self.headers.at(free as usize);
           free_hdr.next_free = free_head;
           self.headers.set(free as usize, free_hdr);
           self.free_head = free;
@@ -770,10 +743,10 @@ impl<T> SlotPool<T> {
   fn state_mut_opt(&mut self, index: u32) -> Option<&mut T> {
     let index = index as usize;
     match index.checked_sub(self.states.len()) {
-      None => Some(self.states.get_mut(index)),
+      None => Some(self.states.at_mut(index)),
       Some(spare) => {
         if spare < self.spares.len() {
-          Some(self.spares.get_mut(spare).get_mut())
+          Some(self.spares.at_mut(spare).get_mut())
         } else {
           None
         }
@@ -808,7 +781,7 @@ impl<T> SlotPool<T> {
 
   #[cfg(test)]
   pub(crate) fn set_generation(&mut self, index: u32, generation: u32) {
-    let mut hdr = *self.headers.get(index as usize);
+    let mut hdr = *self.headers.at(index as usize);
     hdr.generation = generation;
     self.headers.set(index as usize, hdr);
   }

@@ -74,33 +74,6 @@ impl Wheel {
     self.occupied[word] & (1 << bit) != 0
   }
 
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(ret =>
-      requires
-        word < LEVEL_SIZE / 64,
-        1 <= step <= LEVEL_SIZE / 64 + 1,
-      ensures
-        match ret {
-          Some(slot) => slot < LEVEL_SIZE,
-          None => true,
-        },
-      decreases LEVEL_SIZE / 64 + 1 - step,
-    )
-  )]
-  fn first_from_step(&self, word: usize, step: usize) -> Option<usize> {
-    let words = self.occupied.len();
-    if step > words {
-      return None;
-    }
-    let at = (word + step) % words;
-    let bits = self.occupied[at];
-    if bits != 0 {
-      return Some(at * 64 + bits.trailing_zeros() as usize);
-    }
-    self.first_from_step(word, step + 1)
-  }
-
   /// The first slot holding timers at or after `start`, going round.
   #[cfg_attr(
     verus_keep_ghost,
@@ -120,7 +93,27 @@ impl Wheel {
     if ahead != 0 {
       return Some(word * 64 + ahead.trailing_zeros() as usize);
     }
-    self.first_from_step(word, 1)
+    let words = self.occupied.len();
+    let mut step = 1usize;
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          words == LEVEL_WORDS,
+          word < LEVEL_WORDS,
+          1 <= step <= LEVEL_WORDS + 1,
+        decreases LEVEL_WORDS + 1 - step,
+      )
+    )]
+    while step <= words {
+      let at = (word + step) % words;
+      let bits = self.occupied[at];
+      if bits != 0 {
+        return Some(at * 64 + bits.trailing_zeros() as usize);
+      }
+      step += 1;
+    }
+    None
   }
 }
 
@@ -222,7 +215,7 @@ impl Clock {
   fn pending_is_undelivered(&self, id: TimerId, index: usize) -> bool {
     index >= self.pending_index
       && index < self.pending_fire.len()
-      && *self.pending_fire.get(index) == id
+      && *self.pending_fire.at(index) == id
   }
 
   #[cfg_attr(
@@ -233,53 +226,48 @@ impl Clock {
     )
   )]
   fn pending_is_live(&self, index: usize) -> bool {
-    let id = *self.pending_fire.get(index);
+    let id = *self.pending_fire.at(index);
     let idx = (id as u32) as usize;
     if idx < self.timers.len() {
-      let timer = self.timers.get(idx);
+      let timer = self.timers.at(idx);
       timer.id == id && timer.entry.pending_index == index
     } else {
       false
     }
   }
 
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      requires
-        index <= old(self).pending_fire@.len(),
-      decreases old(self).pending_fire@.len() - index,
-    )
-  )]
-  fn pop_expired_from(&mut self, index: usize) -> Option<TimerId> {
-    if index >= self.pending_fire.len() {
-      self.pending_fire.clear();
-      self.pending_index = 0;
-      self.pending_has_stale = false;
-      return None;
-    }
-    let id = *self.pending_fire.get(index);
-    self.pending_index = index + 1;
-    let live = self.pending_is_live(index);
-    #[cfg(not(verus_keep_ghost))]
-    if !live {
-      assert!(
-        self.pending_has_stale,
-        "clock: delivering stale timer {id}, which is not marked stale"
-      );
-    }
-    if live { Some(id) } else { self.pop_expired_from(index + 1) }
-  }
-
   #[inline]
   fn pop_expired(&mut self) -> Option<TimerId> {
-    if self.pending_index > self.pending_fire.len() {
-      self.pending_fire.clear();
-      self.pending_index = 0;
-      self.pending_has_stale = false;
-      return None;
+    let mut index = self.pending_index;
+    let len = self.pending_fire.len();
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          len == self.pending_fire@.len(),
+        decreases if index <= len { len - index } else { 0 },
+      )
+    )]
+    while index < len {
+      let id = *self.pending_fire.at(index);
+      self.pending_index = index + 1;
+      let live = self.pending_is_live(index);
+      #[cfg(not(verus_keep_ghost))]
+      if !live {
+        assert!(
+          self.pending_has_stale,
+          "clock: delivering stale timer {id}, which is not marked stale"
+        );
+      }
+      if live {
+        return Some(id);
+      }
+      index += 1;
     }
-    self.pop_expired_from(self.pending_index)
+    self.pending_fire.clear();
+    self.pending_index = 0;
+    self.pending_has_stale = false;
+    None
   }
 
   #[cfg_attr(
@@ -303,71 +291,52 @@ impl Clock {
     super::wheel_math::place_slot(self.current_tick, deadline_ticks)
   }
 
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      requires
-        slot <= LEVEL_SIZE,
-      decreases LEVEL_SIZE - slot,
-    )
-  )]
-  fn earliest_in_top_from(
-    &self,
-    slot: usize,
-    earliest: Option<u64>,
-  ) -> Option<u64> {
-    if slot >= LEVEL_SIZE {
-      return earliest;
-    }
-    let top = &self.levels[LEVELS - 1];
-    let next = if top.is_marked(slot) {
-      let tick = top.earliest[slot];
-      match earliest {
-        Some(known) if known <= tick => Some(known),
-        _ => Some(tick),
-      }
-    } else {
-      earliest
-    };
-    self.earliest_in_top_from(slot + 1, next)
-  }
-
   #[allow(clippy::option_if_let_else)]
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      requires
-        level <= LEVELS - 1,
-      decreases LEVELS - 1 - level,
-    )
-  )]
-  fn earliest_in_lower_from(
-    &self,
-    level: usize,
-    earliest: Option<u64>,
-  ) -> Option<u64> {
-    if level >= LEVELS - 1 {
-      return earliest;
-    }
-    let start = (super::wheel_math::slot_for_level(self.current_tick, level)
-      + 1)
-      % LEVEL_SIZE;
-    let next = match self.levels[level].first_from(start) {
-      Some(slot) => {
+  pub(crate) fn earliest_active_deadline(&self) -> Option<u64> {
+    let mut earliest: Option<u64> = None;
+    let mut level = 0usize;
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          level <= LEVELS - 1,
+        decreases LEVELS - 1 - level,
+      )
+    )]
+    while level < LEVELS - 1 {
+      let start = (super::wheel_math::slot_for_level(self.current_tick, level)
+        + 1)
+        % LEVEL_SIZE;
+      if let Some(slot) = self.levels[level].first_from(start) {
         let tick = self.levels[level].earliest[slot];
-        match earliest {
+        earliest = match earliest {
           Some(known) if known <= tick => Some(known),
           _ => Some(tick),
-        }
+        };
       }
-      None => earliest,
-    };
-    self.earliest_in_lower_from(level + 1, next)
-  }
-
-  pub(crate) fn earliest_active_deadline(&self) -> Option<u64> {
-    let lower = self.earliest_in_lower_from(0, None);
-    self.earliest_in_top_from(0, lower)
+      level += 1;
+    }
+    let top = &self.levels[LEVELS - 1];
+    let mut slot = 0usize;
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          slot <= LEVEL_SIZE,
+        decreases LEVEL_SIZE - slot,
+      )
+    )]
+    while slot < LEVEL_SIZE {
+      if top.is_marked(slot) {
+        let tick = top.earliest[slot];
+        earliest = match earliest {
+          Some(known) if known <= tick => Some(known),
+          _ => Some(tick),
+        };
+      }
+      slot += 1;
+    }
+    earliest
   }
 
   #[inline]
@@ -381,7 +350,7 @@ impl Clock {
     if index >= self.timers.len() {
       return false;
     }
-    let slot = self.timers.get(index);
+    let slot = self.timers.at(index);
     slot.is_occupied() && slot.id == id
   }
 
@@ -460,40 +429,27 @@ impl Clock {
   }
 
   #[allow(clippy::option_if_let_else)]
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      requires
-        level <= LEVELS,
-      decreases LEVELS - level,
-    )
-  )]
-  fn next_busy_tick_from(
-    &self,
-    level: usize,
-    best: Option<u64>,
-  ) -> Option<u64> {
-    if level == LEVELS {
-      return best;
-    }
-    let next_best = match self.next_slot(level) {
-      Some((_, at)) => match best {
-        Some(b) => {
-          if at < b {
-            Some(at)
-          } else {
-            Some(b)
-          }
-        }
-        None => Some(at),
-      },
-      None => best,
-    };
-    self.next_busy_tick_from(level + 1, next_best)
-  }
-
   fn next_busy_tick(&self) -> Option<u64> {
-    self.next_busy_tick_from(0, None)
+    let mut best: Option<u64> = None;
+    let mut level = 0usize;
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          level <= LEVELS,
+        decreases LEVELS - level,
+      )
+    )]
+    while level < LEVELS {
+      if let Some((_, at)) = self.next_slot(level) {
+        best = match best {
+          Some(b) if b <= at => Some(b),
+          _ => Some(at),
+        };
+      }
+      level += 1;
+    }
+    best
   }
 
   #[inline]
@@ -564,7 +520,7 @@ impl Clock {
   fn link(&mut self, index: usize, deadline_ticks: u64) {
     let (level, slot) = self.place(deadline_ticks);
     #[cfg(not(verus_keep_ghost))]
-    assert_eq!(self.timers.get(index).entry.pending_index, ACTIVE_TIMER);
+    assert_eq!(self.timers.at(index).entry.pending_index, ACTIVE_TIMER);
     let head = self.levels[level].heads[slot];
     let this = index as u32;
     let (prev, next) = if head == NIL {
@@ -585,14 +541,14 @@ impl Clock {
       );
       let head_idx = head as usize;
       if head_idx < self.timers.len() {
-        let head_slot = *self.timers.get(head_idx);
+        let head_slot = *self.timers.at(head_idx);
         let tail = head_slot.prev;
         let tail_idx = tail as usize;
         if tail_idx < self.timers.len() {
-          let mut tail_slot = *self.timers.get(tail_idx);
+          let mut tail_slot = *self.timers.at(tail_idx);
           tail_slot.next = this;
           self.timers.set(tail_idx, tail_slot);
-          let mut head_slot = *self.timers.get(head_idx);
+          let mut head_slot = *self.timers.at(head_idx);
           head_slot.prev = this;
           self.timers.set(head_idx, head_slot);
         }
@@ -605,7 +561,7 @@ impl Clock {
         (this, this)
       }
     };
-    let mut timer = *self.timers.get(index);
+    let mut timer = *self.timers.at(index);
     timer.prev = prev;
     timer.next = next;
     timer.level = level as u8;
@@ -626,7 +582,7 @@ impl Clock {
   )]
   #[inline]
   fn unlink(&mut self, index: usize) {
-    let cur = *self.timers.get(index);
+    let cur = *self.timers.at(index);
     #[cfg(not(verus_keep_ghost))]
     assert_eq!(cur.entry.pending_index, ACTIVE_TIMER);
     let level = cur.level as usize;
@@ -653,12 +609,12 @@ impl Clock {
       let prev_idx = cur.prev as usize;
       let next_idx = cur.next as usize;
       if prev_idx < self.timers.len() {
-        let mut prev_slot = *self.timers.get(prev_idx);
+        let mut prev_slot = *self.timers.at(prev_idx);
         prev_slot.next = cur.next;
         self.timers.set(prev_idx, prev_slot);
       }
       if next_idx < self.timers.len() {
-        let mut next_slot = *self.timers.get(next_idx);
+        let mut next_slot = *self.timers.at(next_idx);
         next_slot.prev = cur.prev;
         self.timers.set(next_idx, next_slot);
       }
@@ -681,7 +637,7 @@ impl Clock {
         None => return,
       }
     }
-    let previous = *self.timers.get(index);
+    let previous = *self.timers.at(index);
     if !previous.is_occupied() {
       self.timer_count = self.timer_count.saturating_add(1);
       #[cfg(not(verus_keep_ghost))]
@@ -698,7 +654,7 @@ impl Clock {
     {
       self.pending_has_stale = true;
     }
-    let mut timer = *self.timers.get(index);
+    let mut timer = *self.timers.at(index);
     timer.id = id;
     timer.entry = TimerEntry { deadline_ticks, pending_index: ACTIVE_TIMER };
     self.timers.set(index, timer);
@@ -713,7 +669,7 @@ impl Clock {
     if index >= self.timers.len() {
       return false;
     }
-    let slot = *self.timers.get(index);
+    let slot = *self.timers.at(index);
     if !slot.is_occupied() || slot.id != id {
       return false;
     }
@@ -727,41 +683,6 @@ impl Clock {
     assert!(self.timer_count > 0, "clock: removed timer {id}, none counted");
     self.timer_count -= 1;
     true
-  }
-
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      ensures
-        final(self).current_tick == old(self).current_tick,
-      decreases remaining,
-    )
-  )]
-  fn process_slot_walk(&mut self, level: usize, at: u32, remaining: usize) {
-    if at == NIL || remaining == 0 {
-      #[cfg(not(verus_keep_ghost))]
-      assert_eq!(at, NIL, "clock: a wheel slot lists more timers than exist");
-      return;
-    }
-    let idx = at as usize;
-    if idx >= self.timers.len() {
-      return;
-    }
-    let mut timer = *self.timers.get(idx);
-    let next = timer.next;
-    let deadline = timer.entry.deadline_ticks;
-    if deadline <= self.current_tick {
-      #[cfg(not(verus_keep_ghost))]
-      assert_eq!(timer.entry.pending_index, ACTIVE_TIMER);
-      timer.entry.pending_index = self.pending_fire.len();
-      self.timers.set(idx, timer);
-      self.pending_fire.push(timer.id);
-    } else {
-      #[cfg(not(verus_keep_ghost))]
-      assert!(level != 0, "clock: timer {} in level 0 not due", timer.id);
-      self.link(idx, deadline);
-    }
-    self.process_slot_walk(level, next, remaining - 1);
   }
 
   #[cfg_attr(
@@ -785,38 +706,47 @@ impl Clock {
     if head_idx >= self.timers.len() {
       return;
     }
-    let tail = self.timers.get(head_idx).prev;
+    let tail = self.timers.at(head_idx).prev;
     let tail_idx = tail as usize;
     if tail_idx < self.timers.len() {
-      let mut tail_slot = *self.timers.get(tail_idx);
+      let mut tail_slot = *self.timers.at(tail_idx);
       tail_slot.next = NIL;
       self.timers.set(tail_idx, tail_slot);
     }
-    let limit = self.timers.len();
-    self.process_slot_walk(level, head, limit);
-  }
-
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      requires
-        1 <= level <= LEVELS,
-      ensures
-        final(self).current_tick == old(self).current_tick,
-      decreases LEVELS - level,
-    )
-  )]
-  fn tick_higher_levels(&mut self, level: usize) {
-    if level >= LEVELS {
-      return;
+    let mut at = head;
+    let mut remaining = self.timers.len();
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          self.current_tick == old(self).current_tick,
+        decreases remaining,
+      )
+    )]
+    while at != NIL && remaining > 0 {
+      let idx = at as usize;
+      if idx >= self.timers.len() {
+        return;
+      }
+      let mut timer = *self.timers.at(idx);
+      let next = timer.next;
+      let deadline = timer.entry.deadline_ticks;
+      if deadline <= self.current_tick {
+        #[cfg(not(verus_keep_ghost))]
+        assert_eq!(timer.entry.pending_index, ACTIVE_TIMER);
+        timer.entry.pending_index = self.pending_fire.len();
+        self.timers.set(idx, timer);
+        self.pending_fire.push(timer.id);
+      } else {
+        #[cfg(not(verus_keep_ghost))]
+        assert!(level != 0, "clock: timer {} in level 0 not due", timer.id);
+        self.link(idx, deadline);
+      }
+      at = next;
+      remaining -= 1;
     }
-    let lower = (self.position(level - 1) % (LEVEL_SIZE as u64)) as usize;
-    if lower != 0 {
-      return;
-    }
-    let slot = (self.position(level) % (LEVEL_SIZE as u64)) as usize;
-    self.process_slot(level, slot);
-    self.tick_higher_levels(level + 1);
+    #[cfg(not(verus_keep_ghost))]
+    assert_eq!(at, NIL, "clock: a wheel slot lists more timers than exist");
   }
 
   #[cfg_attr(
@@ -835,7 +765,25 @@ impl Clock {
 
     let slot0 = (self.current_tick % (LEVEL_SIZE as u64)) as usize;
     self.process_slot(0, slot0);
-    self.tick_higher_levels(1);
+    let mut level = 1usize;
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          1 <= level <= LEVELS,
+          self.current_tick == old(self).current_tick + 1,
+        decreases LEVELS - level,
+      )
+    )]
+    while level < LEVELS {
+      let lower = (self.position(level - 1) % (LEVEL_SIZE as u64)) as usize;
+      if lower != 0 {
+        break;
+      }
+      let slot = (self.position(level) % (LEVEL_SIZE as u64)) as usize;
+      self.process_slot(level, slot);
+      level += 1;
+    }
   }
 
   #[allow(
@@ -843,52 +791,46 @@ impl Clock {
     clippy::single_match_else,
     clippy::manual_assert
   )]
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(
-      decreases if now_ticks > old(self).current_tick {
-        now_ticks - old(self).current_tick
-      } else {
-        0
-      },
-    )
-  )]
-  fn advance_to_loop(&mut self, now_ticks: u64) {
-    if self.current_tick >= now_ticks {
-      return;
-    }
-    let next = match self.next_busy_tick() {
-      Some(t) => t,
-      None => {
-        self.current_tick = now_ticks;
-        return;
-      }
-    };
-    if next > now_ticks {
-      self.current_tick = now_ticks;
-      return;
-    }
-    if next <= self.current_tick {
-      #[cfg(not(verus_keep_ghost))]
-      panic!(
-        "clock: the next busy tick {next} is not after tick {}",
-        self.current_tick
-      );
-      #[cfg(verus_keep_ghost)]
-      return;
-    }
-    self.current_tick = next - 1;
-    self.tick();
-    self.advance_to_loop(now_ticks);
-  }
-
   #[inline]
   pub fn advance_to(&mut self, now_ticks: u64) {
     if self.current_tick.checked_add(1) == Some(now_ticks) {
       self.tick();
       return;
     }
-    self.advance_to_loop(now_ticks);
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        decreases if now_ticks > self.current_tick {
+          now_ticks - self.current_tick
+        } else {
+          0
+        },
+      )
+    )]
+    while self.current_tick < now_ticks {
+      let next = match self.next_busy_tick() {
+        Some(t) => t,
+        None => {
+          self.current_tick = now_ticks;
+          return;
+        }
+      };
+      if next > now_ticks {
+        self.current_tick = now_ticks;
+        return;
+      }
+      if next <= self.current_tick {
+        #[cfg(not(verus_keep_ghost))]
+        panic!(
+          "clock: the next busy tick {next} is not after tick {}",
+          self.current_tick
+        );
+        #[cfg(verus_keep_ghost)]
+        return;
+      }
+      self.current_tick = next - 1;
+      self.tick();
+    }
   }
 }
 
