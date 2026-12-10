@@ -10,6 +10,9 @@
 //! Use [`DirHandle`] for `*at` directory bases and [`SendHandle`] (`Send`) to
 //! move an owned raw handle across threads without heap allocation.
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::marker::PhantomData;
@@ -38,7 +41,24 @@ impl RawHandle {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct FixedSlot(u32);
 
+#[cfg(verus_keep_ghost)]
+vstd::prelude::verus! {
 impl FixedSlot {
+  pub closed spec fn raw_spec(self) -> u32 {
+    self.0
+  }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl FixedSlot {
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret.raw_spec() == index,
+    )
+  )]
   #[inline]
   pub(crate) const fn from_table_index(index: u32) -> Self {
     Self(index)
@@ -48,12 +68,26 @@ impl FixedSlot {
   ///
   /// `index` must refer to a valid fixed-file slot managed by the owning
   /// driver.
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret.raw_spec() == index,
+    )
+  )]
   #[inline]
   #[cfg_attr(kani, kani::ensures(|res: &Self| res.0 == index))]
   pub const unsafe fn from_raw(index: u32) -> Self {
     Self(index)
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == self.raw_spec(),
+    )
+  )]
   #[inline]
   #[cfg_attr(kani, kani::ensures(|res: &u32| *res == self.0))]
   pub const fn as_raw(self) -> u32 {

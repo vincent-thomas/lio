@@ -102,6 +102,30 @@ struct DeferredReturns {
   buf_returns: AllocVec<(u16, u16, *mut u8, u32)>,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+impl DeferredReturns {
+  pub closed spec fn queue_valid_for(
+    slots: Seq<FixedSlot>,
+    fixed: &FixedTable,
+  ) -> bool {
+    (forall|i: int| #![auto] 0 <= i < slots.len()
+      ==> fixed.owns_raw_spec(slots[i].raw_spec())
+        && !fixed.free_set().contains(slots[i].raw_spec())
+        && !fixed.pending_close_set().contains(slots[i].raw_spec()))
+      && (forall|i: int, j: int| #![auto]
+        0 <= i < slots.len() && 0 <= j < slots.len() && i != j
+          ==> slots[i].raw_spec() != slots[j].raw_spec())
+  }
+
+  pub closed spec fn queues_disjoint(&self) -> bool {
+    forall|i: int, j: int| #![auto]
+      0 <= i < self.fixed_unused@.len() && 0 <= j < self.fixed_closes@.len()
+        ==> self.fixed_unused@[i].raw_spec() != self.fixed_closes@[j].raw_spec()
+  }
+}
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl DeferredReturns {
   fn new_in(alloc: AllocHandle) -> Self {
@@ -115,7 +139,13 @@ impl DeferredReturns {
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
+      requires
+        old(fixed).wf(),
+        Self::queue_valid_for(old(self).fixed_unused@, old(fixed)),
+        Self::queue_valid_for(old(self).fixed_closes@, old(fixed)),
+        old(self).queues_disjoint(),
       ensures
+        final(fixed).wf(),
         final(self).fixed_unused@.len() == 0,
         final(self).fixed_closes@.len() == 0,
         final(fixed).free_spec().len()
@@ -129,10 +159,17 @@ impl DeferredReturns {
       verus_keep_ghost,
       verus_spec(
         invariant
+          fixed.wf(),
+          fixed.base_spec() == old(fixed).base_spec(),
+          fixed.count_spec() == old(fixed).count_spec(),
           self.fixed_closes@ == old(self).fixed_closes@,
           fixed.free_spec().len() + self.fixed_unused@.len()
             == old(fixed).free_spec().len() + old(self).fixed_unused@.len(),
           fixed.pending_closes_spec() == old(fixed).pending_closes_spec(),
+          fixed.pending_close_set() == old(fixed).pending_close_set(),
+          Self::queue_valid_for(self.fixed_unused@, fixed),
+          Self::queue_valid_for(self.fixed_closes@, fixed),
+          self.queues_disjoint(),
         decreases self.fixed_unused@.len(),
       )
     )]
@@ -145,11 +182,15 @@ impl DeferredReturns {
       verus_keep_ghost,
       verus_spec(
         invariant
+          fixed.wf(),
+          fixed.base_spec() == old(fixed).base_spec(),
+          fixed.count_spec() == old(fixed).count_spec(),
           self.fixed_unused@.len() == 0,
           fixed.free_spec().len()
             == old(fixed).free_spec().len() + old(self).fixed_unused@.len(),
           fixed.pending_closes_spec().len() + self.fixed_closes@.len()
             == old(fixed).pending_closes_spec().len() + old(self).fixed_closes@.len(),
+          Self::queue_valid_for(self.fixed_closes@, fixed),
         decreases self.fixed_closes@.len(),
       )
     )]

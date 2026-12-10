@@ -96,12 +96,26 @@ impl SlabKey {
   }
 
   /// Returns the slot index.
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == self.slot_spec(),
+    )
+  )]
   #[inline]
   pub fn slot(self) -> u32 {
     self.slot
   }
 
   /// Returns the generation.
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == self.generation_spec(),
+    )
+  )]
   #[inline]
   pub fn generation(self) -> u32 {
     self.generation
@@ -115,13 +129,21 @@ struct SlotHeader {
   status: Status,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl SlotHeader {
   const FREE: Self =
     Self { generation: 0, next_free: u32::MAX, status: Status::Free };
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == (self.status == Status::Occupied),
+    )
+  )]
   #[inline]
   fn occupied(self) -> bool {
-    self.status == Status::Occupied
+    matches!(self.status, Status::Occupied)
   }
 }
 
@@ -157,31 +179,124 @@ pub struct SlotPool<T> {
   capacity: u32,
   /// Number of retired slots
   retired: u32,
+  #[cfg(verus_keep_ghost)]
+  free_list: Ghost<Seq<u32>>,
+  #[cfg(verus_keep_ghost)]
+  model: Ghost<Map<SlabKey, T>>,
 }
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn empty_ghost_seq() -> (r: Ghost<Seq<u32>>)
+  ensures
+    r@ == Seq::<u32>::empty(),
+{
+  Ghost(Seq::empty())
+}
+
+fn empty_ghost_map<T>() -> (r: Ghost<Map<SlabKey, T>>)
+  ensures
+    r@ == Map::<SlabKey, T>::empty(),
+{
+  Ghost(Map::empty())
+}
+
 impl<T> SlotPool<T> {
   pub closed spec fn slot_count_spec(&self) -> nat {
     self.headers@.len()
   }
 
+  pub closed spec fn slot_value_spec(&self, idx: int) -> T {
+    if idx < self.states@.len() {
+      self.states@[idx]
+    } else {
+      self.spares@[idx - self.states@.len()]@
+    }
+  }
+
+  pub closed spec fn header_status_spec(&self, idx: int) -> Status {
+    self.headers@[idx].status
+  }
+
+  pub closed spec fn header_generation_spec(&self, idx: int) -> u32 {
+    self.headers@[idx].generation
+  }
+
+  pub closed spec fn peek_free_spec(&self) -> Option<u32> {
+    if self.free_head != u32::MAX {
+      Some(self.free_head)
+    } else if self.next_slot < self.capacity {
+      Some(self.next_slot)
+    } else {
+      None
+    }
+  }
+
   pub closed spec fn wf(&self) -> bool {
     self.headers@.len() == self.states@.len() + self.spares@.len()
+      && self.headers@.len() <= u32::MAX as usize
       && self.capacity as usize == self.states@.len()
       && self.next_slot <= self.capacity
       && (self.free_head == u32::MAX
         || (self.free_head as usize) < self.headers@.len())
-      && forall|i: int| #![auto] 0 <= i < self.headers@.len() ==> (
+      && (forall|i: int| #![auto] 0 <= i < self.headers@.len() ==> (
         self.headers@[i].next_free == u32::MAX
           || (self.headers@[i].next_free as usize) < self.headers@.len()
-      )
+      ))
+      && (forall|i: int| #![auto] self.next_slot as int <= i < self.capacity as int ==> (
+        self.headers@[i].status == Status::Free
+          && self.headers@[i].next_free == u32::MAX
+      ))
+      && self.free_list@.no_duplicates()
+      && (self.free_list@.len() == 0 ==> self.free_head == u32::MAX)
+      && (self.free_list@.len() > 0 ==> self.free_head == self.free_list@[0])
+      && (forall|k: int| 0 <= k < self.free_list@.len() ==> (
+        (#[trigger] self.free_list@[k] as int) < self.headers@.len()
+          && self.headers@[self.free_list@[k] as int].status == Status::Free
+          && !(self.next_slot <= self.free_list@[k]
+            && self.free_list@[k] < self.capacity)
+          && (if k + 1 < self.free_list@.len() {
+            self.headers@[self.free_list@[k] as int].next_free
+              == self.free_list@[k + 1]
+          } else {
+            self.headers@[self.free_list@[k] as int].next_free == u32::MAX
+          })
+      ))
+      && (forall|k: SlabKey| #[trigger] self.model@.dom().contains(k) ==> (
+        (k.slot_spec() as int) < self.headers@.len()
+          && self.headers@[k.slot_spec() as int].status == Status::Occupied
+          && self.headers@[k.slot_spec() as int].generation == k.generation_spec()
+          && self.model@[k] == self.slot_value_spec(k.slot_spec() as int)
+      ))
+      && (forall|i: int| #![auto] 0 <= i < self.headers@.len()
+        && self.headers@[i].status == Status::Occupied
+        ==> self.model@.dom().contains(SlabKey {
+          slot: i as u32,
+          generation: self.headers@[i].generation,
+        }))
+  }
+}
+
+impl<T> View for SlotPool<T> {
+  type V = Map<SlabKey, T>;
+
+  closed spec fn view(&self) -> Map<SlabKey, T> {
+    self.model@
   }
 }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<T> SlotPool<T> {
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        (index as int) < self.headers@.len()
+          ==> ret == Some(self.headers@[index as int]),
+        (index as int) >= self.headers@.len() ==> ret.is_none(),
+    )
+  )]
   #[inline]
   fn header_ref(&self, index: u32) -> Option<SlotHeader> {
     let index = index as usize;
@@ -192,6 +307,16 @@ impl<T> SlotPool<T> {
     }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        self.wf(),
+      ensures
+        ret.is_some() <==> (index as int) < self.headers@.len(),
+        ret matches Some(v) ==> *v == self.slot_value_spec(index as int),
+    )
+  )]
   #[inline]
   fn state_ref(&self, index: u32) -> Option<&T> {
     let index = index as usize;
@@ -208,6 +333,16 @@ impl<T> SlotPool<T> {
     }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        self.wf(),
+      ensures
+        ret.is_some() <==> self@.dom().contains(key),
+        ret matches Some(v) ==> *v == self@[key],
+    )
+  )]
   #[inline]
   pub(crate) fn get(&self, key: SlabKey) -> Option<&T> {
     let hdr = self.header_ref(key.slot())?;
@@ -218,6 +353,19 @@ impl<T> SlotPool<T> {
     }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        self.wf(),
+      ensures
+        match ret {
+          Some(k) => k.slot_spec() == index && self@.dom().contains(k),
+          None => forall|k: SlabKey| #![auto]
+            self@.dom().contains(k) ==> k.slot_spec() != index,
+        },
+    )
+  )]
   #[inline]
   pub(crate) fn active_key(&self, index: u32) -> Option<SlabKey> {
     let hdr = self.header_ref(index)?;
@@ -239,8 +387,10 @@ impl<T> SlotPool<T> {
       requires
         self.wf(),
       ensures
+        ret == self.peek_free_spec(),
         match ret {
-          Some(idx) => (idx as nat) < self.slot_count_spec(),
+          Some(idx) => (idx as nat) < self.slot_count_spec()
+            && self.header_status_spec(idx as int) == Status::Free,
           None => true,
         },
     )
@@ -323,7 +473,8 @@ impl<T> SlotPool<T> {
           headers@.len() == (cap_u32 - rem) as int,
           states@.len() == (cap_u32 - rem) as int,
           forall|i: int| #![auto] 0 <= i < headers@.len() ==>
-            headers@[i].next_free == u32::MAX,
+            headers@[i].status == Status::Free
+              && headers@[i].next_free == u32::MAX,
         decreases rem,
       )
     )]
@@ -347,6 +498,10 @@ impl<T> SlotPool<T> {
       next_slot: 0,
       capacity: cap_u32,
       retired: 0,
+      #[cfg(verus_keep_ghost)]
+      free_list: empty_ghost_seq(),
+      #[cfg(verus_keep_ghost)]
+      model: empty_ghost_map(),
     })
   }
 
@@ -358,8 +513,16 @@ impl<T> SlotPool<T> {
         old(self).wf(),
       ensures
         final(self).wf(),
+        final(self)@ =~= old(self)@,
+        forall|j: int| #![auto] 0 <= j < old(self).headers@.len()
+          ==> final(self).headers@[j] == old(self).headers@[j],
         match ret {
-          Some(idx) => (idx as usize) < final(self).headers@.len(),
+          Some(idx) => (idx as usize) == old(self).headers@.len()
+            && (idx as usize) < final(self).headers@.len()
+            && idx < u32::MAX
+            && idx >= final(self).capacity
+            && final(self).headers@[idx as int].status == Status::Free
+            && !final(self).free_list@.contains(idx),
           None => true,
         },
     )
@@ -377,7 +540,91 @@ impl<T> SlotPool<T> {
     };
     self.headers.push(SlotHeader::FREE);
     self.spares.push(boxed);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      assert(!self.free_list@.contains(index_u32)) by {
+        if self.free_list@.contains(index_u32) {
+          let k = choose|k: int| 0 <= k < self.free_list@.len() && self.free_list@[k] == index_u32;
+          assert((self.free_list@[k] as int) < old(self).headers@.len());
+        }
+      };
+    }
     Some(index_u32)
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+        (slot_idx as int) < old(self).headers@.len(),
+        slot_idx < u32::MAX,
+        old(self).headers@[slot_idx as int].status == Status::Free,
+        !old(self).free_list@.contains(slot_idx),
+        !(old(self).next_slot <= slot_idx && slot_idx < old(self).capacity),
+      ensures
+        final(self).wf(),
+        final(self)@ =~= old(self)@,
+        final(self).headers@.len() == old(self).headers@.len(),
+        final(self).peek_free_spec() == Some(slot_idx),
+        forall|j: int| #![auto] 0 <= j < old(self).headers@.len() && j != slot_idx as int
+          ==> final(self).headers@[j] == old(self).headers@[j],
+        final(self).header_generation_spec(slot_idx as int)
+          == old(self).header_generation_spec(slot_idx as int),
+        final(self).header_status_spec(slot_idx as int) == Status::Free,
+    )
+  )]
+  #[inline]
+  fn push_free_head(&mut self, slot_idx: u32) {
+    let idx = slot_idx as usize;
+    let mut hdr = *self.headers.at(idx);
+    hdr.next_free = self.free_head;
+    self.headers.set(idx, hdr);
+    self.free_head = slot_idx;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      let old_fl = self.free_list@;
+      self.free_list = Ghost(seq![slot_idx].add(old_fl));
+      assert(self.free_list@.no_duplicates()) by {
+        assert forall|a: int, b: int|
+          0 <= a < self.free_list@.len() && 0 <= b < self.free_list@.len() && a != b
+          implies self.free_list@[a] != self.free_list@[b] by {
+          if a == 0 {
+            assert(old_fl[b - 1] != slot_idx);
+          } else if b == 0 {
+            assert(old_fl[a - 1] != slot_idx);
+          } else {
+            assert(old_fl[a - 1] != old_fl[b - 1]);
+          }
+        };
+      };
+    }
+  }
+
+  #[allow(clippy::manual_let_else, clippy::question_mark)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        final(self)@ =~= old(self)@,
+        forall|j: int| #![auto] 0 <= j < old(self).headers@.len()
+          ==> final(self).headers@[j] == old(self).headers@[j],
+        match ret {
+          Some(idx) => final(self).peek_free_spec() == Some(idx),
+          None => true,
+        },
+    )
+  )]
+  fn push_spare_to_free(&mut self, state: T) -> Option<u32> {
+    let idx = match self.add_spare(state) {
+      Some(i) => i,
+      None => return None,
+    };
+    self.push_free_head(idx);
+    Some(idx)
   }
 
   #[inline]
@@ -397,24 +644,21 @@ impl<T> SlotPool<T> {
 
   #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
+    verus_spec(ret =>
       requires
         old(self).wf(),
-        (slot_idx as nat) < old(self).slot_count_spec(),
+        old(self).peek_free_spec() == Some(slot_idx),
       ensures
         final(self).wf(),
+        ret.slot_spec() == slot_idx,
+        !old(self)@.dom().contains(ret),
+        final(self)@ =~= old(self)@.insert(ret, old(self).slot_value_spec(slot_idx as int)),
     )
   )]
   #[inline]
   pub(crate) fn commit(&mut self, slot_idx: u32) -> SlabKey {
     let is_free_head = self.free_head == slot_idx;
     let idx = slot_idx as usize;
-    if idx >= self.headers.len() {
-      #[cfg(not(verus_keep_ghost))]
-      unreachable!("slot pool: no slot at index {slot_idx}");
-      #[cfg(verus_keep_ghost)]
-      return SlabKey { slot: slot_idx, generation: 0 };
-    }
     let mut hdr = *self.headers.at(idx);
     #[cfg(not(verus_keep_ghost))]
     assert_eq!(
@@ -424,17 +668,31 @@ impl<T> SlotPool<T> {
     );
     let next_free = hdr.next_free;
     let generation = hdr.generation;
-    if matches!(hdr.status, Status::Free) {
-      let next = transition_allocate(SlotMeta {
-        generation: hdr.generation,
-        status: Status::Free,
-      });
-      hdr.generation = next.generation;
-      hdr.status = next.status;
-      self.headers.set(idx, hdr);
-    }
+    let next = transition_allocate(SlotMeta {
+      generation: hdr.generation,
+      status: Status::Free,
+    });
+    hdr.generation = next.generation;
+    hdr.status = next.status;
+    self.headers.set(idx, hdr);
     if is_free_head {
       self.free_head = next_free;
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        let old_fl = self.free_list@;
+        self.free_list = Ghost(old_fl.subrange(1, old_fl.len() as int));
+        assert(self.free_list@.no_duplicates()) by {
+          assert forall|a: int, b: int|
+            0 <= a < self.free_list@.len() && 0 <= b < self.free_list@.len() && a != b
+            implies self.free_list@[a] != self.free_list@[b] by {
+            assert(old_fl[a + 1] != old_fl[b + 1]);
+          };
+        };
+        assert forall|k: int| #![auto] 0 <= k < self.free_list@.len()
+          implies self.free_list@[k] != slot_idx by {
+          assert(old_fl[k + 1] != old_fl[0]);
+        };
+      }
     } else {
       #[cfg(not(verus_keep_ghost))]
       {
@@ -445,13 +703,16 @@ impl<T> SlotPool<T> {
         assert_eq!(self.free_head, u32::MAX);
         assert!(self.next_slot < self.capacity);
       }
-      if self.next_slot < self.capacity {
-        self.next_slot += 1;
-      }
+      self.next_slot += 1;
     }
     #[cfg(not(verus_keep_ghost))]
     assert_ne!(self.free_head, slot_idx, "slot pool: the free list loops");
-    SlabKey { slot: slot_idx, generation }
+    let key = SlabKey { slot: slot_idx, generation };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      self.model = Ghost(self.model@.insert(key, old(self).slot_value_spec(slot_idx as int)));
+    }
+    key
   }
 
   #[inline]
@@ -492,11 +753,17 @@ impl<T> SlotPool<T> {
     verus_spec(
       requires
         old(self).wf(),
+        (index as int) < old(self).headers@.len(),
+        old(self).headers@[index as int].status != Status::Occupied,
       ensures
         final(self).wf(),
         final(self).headers@ == old(self).headers@,
         final(self).free_head == old(self).free_head,
+        final(self).free_list@ == old(self).free_list@,
+        final(self).next_slot == old(self).next_slot,
+        final(self).capacity == old(self).capacity,
         final(self).retired == old(self).retired,
+        final(self)@ =~= old(self)@,
     )
   )]
   #[inline]
@@ -517,17 +784,12 @@ impl<T> SlotPool<T> {
         (slot_idx as nat) < old(self).slot_count_spec(),
       ensures
         final(self).wf(),
+        final(self)@ =~= old(self)@,
     )
   )]
   #[inline]
   pub(crate) fn release(&mut self, slot_idx: u32) {
     let idx = slot_idx as usize;
-    if idx >= self.headers.len() {
-      #[cfg(not(verus_keep_ghost))]
-      unreachable!("slot pool: no slot at index {slot_idx}");
-      #[cfg(verus_keep_ghost)]
-      return;
-    }
     let mut hdr = *self.headers.at(idx);
     let valid = matches!(hdr.status, Status::Retired | Status::Exhausted);
     if !valid {
@@ -546,8 +808,27 @@ impl<T> SlotPool<T> {
     hdr.generation = next.generation;
     hdr.status = next.status;
     self.headers.set(idx, hdr);
-    let free = match action {
-      ReleaseAction::PushFree => Some(slot_idx),
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      assert(!self.free_list@.contains(slot_idx)) by {
+        if self.free_list@.contains(slot_idx) {
+          let k = choose|k: int| 0 <= k < self.free_list@.len() && self.free_list@[k] == slot_idx;
+          assert(old(self).headers@[self.free_list@[k] as int].status == Status::Free);
+        }
+      };
+      assert(!(self.next_slot <= slot_idx && slot_idx < self.capacity));
+    }
+    #[cfg(not(verus_keep_ghost))]
+    assert!(self.retired > 0, "slot pool: released more slots than retired");
+    if self.retired > 0 {
+      self.retired -= 1;
+    }
+    match action {
+      ReleaseAction::PushFree => {
+        if slot_idx < u32::MAX {
+          self.push_free_head(slot_idx);
+        }
+      }
       ReleaseAction::ReplaceSpare => {
         let replacement = match self.init_slot.call(&self.alloc) {
           Ok(state) => state,
@@ -559,23 +840,84 @@ impl<T> SlotPool<T> {
           }
         };
         let state = self.replace_state(slot_idx, replacement);
-        self.add_spare(state)
+        let _ = self.push_spare_to_free(state);
       }
-    };
-    #[cfg(not(verus_keep_ghost))]
-    assert!(self.retired > 0, "slot pool: released more slots than retired");
-    if self.retired > 0 {
-      self.retired -= 1;
     }
-    if let Some(free) = free {
-      let free_idx = free as usize;
-      if free_idx < self.headers.len() {
-        let mut free_hdr = *self.headers.at(free_idx);
-        #[cfg(not(verus_keep_ghost))]
-        assert_eq!(free_hdr.status, Status::Free);
-        free_hdr.next_free = self.free_head;
-        self.headers.set(free_idx, free_hdr);
-        self.free_head = free;
+  }
+
+  #[allow(clippy::manual_let_else, clippy::option_if_let_else)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+        old(self)@.dom().contains(key),
+      ensures
+        final(self).wf(),
+        !final(self)@.dom().contains(key),
+        final(self)@ =~= old(self)@.remove(key),
+        final(self).header_generation_spec(key.slot_spec() as int) > key.generation_spec()
+          || final(self).header_status_spec(key.slot_spec() as int) == Status::Exhausted
+          || final(self).header_status_spec(key.slot_spec() as int) == Status::Spent,
+    )
+  )]
+  #[inline]
+  fn apply_remove(&mut self, key: SlabKey, retire: bool) {
+    let slot_idx = key.slot();
+    let idx = slot_idx as usize;
+    let mut hdr = *self.headers.at(idx);
+    let (next, action) = transition_remove(
+      SlotMeta { generation: hdr.generation, status: hdr.status },
+      retire,
+    );
+    hdr.generation = next.generation;
+    hdr.status = next.status;
+    self.headers.set(idx, hdr);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      self.model = Ghost(self.model@.remove(key));
+      assert(!self.free_list@.contains(slot_idx)) by {
+        if self.free_list@.contains(slot_idx) {
+          let k = choose|k: int| 0 <= k < self.free_list@.len() && self.free_list@[k] == slot_idx;
+          assert(old(self).headers@[self.free_list@[k] as int].status == Status::Free);
+        }
+      };
+      assert(!(self.next_slot <= slot_idx && slot_idx < self.capacity));
+      assert(self.wf()) by {
+        assert forall|i: int| #![auto]
+          0 <= i < self.headers@.len() && self.headers@[i].status == Status::Occupied
+          implies self.model@.dom().contains(SlabKey {
+            slot: i as u32,
+            generation: self.headers@[i].generation,
+          }) by {
+          assert(i != idx as int);
+          let k = SlabKey { slot: i as u32, generation: self.headers@[i].generation };
+          assert(old(self).model@.dom().contains(k));
+          assert(k.slot_spec() != key.slot_spec());
+        };
+      };
+    }
+    match action {
+      RemoveAction::Retired => {
+        self.retired = self.retired.saturating_add(1);
+      }
+      RemoveAction::PushFree => {
+        if slot_idx < u32::MAX {
+          self.push_free_head(slot_idx);
+        }
+      }
+      RemoveAction::ReplaceSpare => {
+        let replacement = match self.init_slot.call(&self.alloc) {
+          Ok(state) => state,
+          Err(_) => {
+            #[cfg(not(verus_keep_ghost))]
+            oom(Layout::new::<T>());
+            #[cfg(verus_keep_ghost)]
+            return;
+          }
+        };
+        let state = self.replace_state(slot_idx, replacement);
+        let _ = self.push_spare_to_free(state);
       }
     }
   }
@@ -635,13 +977,9 @@ impl<T> SlotPool<T> {
     &mut self,
   ) -> Result<Option<(SlabKey, &mut T)>, AllocError> {
     let state = (self.init_slot.0)(&self.alloc)?;
-    let Some(idx) = self.add_spare(state) else {
+    if self.push_spare_to_free(state).is_none() {
       return Ok(None);
-    };
-    let mut hdr = *self.headers.at(idx as usize);
-    hdr.next_free = self.free_head;
-    self.headers.set(idx as usize, hdr);
-    self.free_head = idx;
+    }
     Ok(self.allocate())
   }
 
@@ -690,46 +1028,14 @@ impl<T> SlotPool<T> {
     on_remove: impl FnOnce(&mut T, bool) -> R,
   ) -> Option<(R, bool)> {
     let slot_idx = key.slot();
-    let init_slot = self.init_slot.0;
-    let free_head = self.free_head;
-    let mut hdr = self.header_ref(slot_idx)?;
+    let hdr = self.header_ref(slot_idx)?;
     if hdr.generation != key.generation() || !hdr.occupied() {
       return None;
     }
     let state_ref = self.state_mut(slot_idx);
     let retire = should_retire(state_ref);
     let removed = on_remove(state_ref, retire);
-    let (next, action) = transition_remove(
-      SlotMeta { generation: hdr.generation, status: hdr.status },
-      retire,
-    );
-    hdr.generation = next.generation;
-    hdr.status = next.status;
-    match action {
-      RemoveAction::Retired => {
-        self.headers.set(slot_idx as usize, hdr);
-        self.retired += 1;
-      }
-      RemoveAction::PushFree => {
-        hdr.next_free = free_head;
-        self.headers.set(slot_idx as usize, hdr);
-        self.free_head = slot_idx;
-      }
-      RemoveAction::ReplaceSpare => {
-        self.headers.set(slot_idx as usize, hdr);
-        let replacement = match init_slot(&self.alloc) {
-          Ok(state) => state,
-          Err(AllocError) => oom(Layout::new::<T>()),
-        };
-        let state = core::mem::replace(self.state_mut(slot_idx), replacement);
-        if let Some(free) = self.add_spare(state) {
-          let mut free_hdr = *self.headers.at(free as usize);
-          free_hdr.next_free = free_head;
-          self.headers.set(free as usize, free_hdr);
-          self.free_head = free;
-        }
-      }
-    }
+    self.apply_remove(key, retire);
     if retire {
       assert!(
         self.retired as usize <= self.next_slot as usize + self.spares.len()
