@@ -1,6 +1,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use crate::backend::sys::Link;
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum ChainMode {
@@ -29,22 +31,22 @@ pub const fn decide_chain_mode(can_native: bool, native_ok: bool) -> ChainMode {
 #[cfg_attr(
   verus_keep_ghost,
   verus_spec(res =>
-    requires
-      !(is_soft && is_hard),
     ensures
-      is_hard ==> !res,
+      matches!(edge, Link::Hard) ==> !res,
       (!prev_aborted && step_ok) ==> !res,
-      (!prev_aborted && !step_ok && is_soft) ==> res,
-      (prev_aborted && !is_hard) ==> res,
-      (!is_soft && !is_hard) ==> res == prev_aborted,
+      (!prev_aborted && !step_ok && matches!(edge, Link::Soft)) ==> res,
+      (prev_aborted && !matches!(edge, Link::Hard)) ==> res,
+      matches!(edge, Link::None) ==> res == prev_aborted,
   )
 )]
-#[allow(clippy::fn_params_excessive_bools)]
 pub const fn next_sequential_aborted(
   prev_aborted: bool,
   step_ok: bool,
-  is_soft: bool,
-  is_hard: bool,
+  edge: Link,
 ) -> bool {
-  if prev_aborted { !is_hard } else { !step_ok && is_soft }
+  if prev_aborted {
+    !matches!(edge, Link::Hard)
+  } else {
+    !step_ok && matches!(edge, Link::Soft)
+  }
 }

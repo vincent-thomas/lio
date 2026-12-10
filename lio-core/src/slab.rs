@@ -855,8 +855,7 @@ impl<T> SlotPool<T> {
   )]
   #[inline]
   pub(crate) fn total_slots(&self) -> u32 {
-    let total = self.headers.len();
-    if total > u32::MAX as usize { u32::MAX } else { total as u32 }
+    self.headers.len() as u32
   }
 
   #[allow(clippy::question_mark)]

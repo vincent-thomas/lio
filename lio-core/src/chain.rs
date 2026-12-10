@@ -388,8 +388,7 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
     *aborted = crate::chain_state::next_sequential_aborted(
       *aborted,
       (self.check_ok)(&out),
-      self.edge == Link::Soft,
-      self.edge == Link::Hard,
+      self.edge,
     );
     self.inner = StepRunInner::Done(Some(out));
     true
@@ -408,10 +407,7 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
           unreachable!("cancelled idle leaf finishes immediately")
         };
         *aborted = crate::chain_state::next_sequential_aborted(
-          *aborted,
-          false,
-          self.edge == Link::Soft,
-          self.edge == Link::Hard,
+          *aborted, false, self.edge,
         );
         self.inner = StepRunInner::Done(Some(out));
         return true;
