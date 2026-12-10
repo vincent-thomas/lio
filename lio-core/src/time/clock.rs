@@ -178,6 +178,20 @@ fn snapshot_timers(clock: &Clock) -> (r: Ghost<Seq<TimerSlot>>)
   Ghost(clock.timers@)
 }
 
+fn ghost_u64(x: u64) -> (r: Ghost<u64>)
+  ensures
+    r@ == x,
+{
+  Ghost(x)
+}
+
+fn ghost_int(x: usize) -> (r: Ghost<int>)
+  ensures
+    r@ == x as int,
+{
+  Ghost(x as int)
+}
+
 fn ghost_singleton_set(x: u32) -> (r: Ghost<Set<u32>>)
   ensures
     r@ == Set::<u32>::empty().insert(x),
@@ -1009,6 +1023,15 @@ proof fn lemma_fire_preserves_slot_lists(
   };
 }
 
+spec fn timer_placed_for_tick(timer: TimerSlot, tick: u64) -> bool {
+  timer.slot as usize
+    == super::wheel_math::slot_for_level_spec(timer.entry.deadline_ticks, timer.level as int)
+    && timer.entry.deadline_ticks >= tick
+    && (tick < u64::MAX ==>
+      super::wheel_math::pos_for_level_spec(timer.entry.deadline_ticks, timer.level as int)
+        > super::wheel_math::pos_for_level_spec(tick, timer.level as int))
+}
+
 impl Clock {
   pub closed spec fn current_tick_spec(&self) -> u64 {
     self.current_tick
@@ -1018,7 +1041,12 @@ impl Clock {
     slot_list_get(self.slot_lists@, l, s)
   }
 
-  pub closed spec fn wf_except(&self, unlinked: Set<u32>) -> bool {
+  pub closed spec fn wf_at(
+    &self,
+    unlinked: Set<u32>,
+    placed_tick: u64,
+    processed_levels: int,
+  ) -> bool {
     self.timers@.len() < u32::MAX as usize
       && self.pending_index <= self.pending_fire@.len()
       && self.timer_count as nat == self.model@.dom().len()
@@ -1050,8 +1078,17 @@ impl Clock {
           && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER ==> (
             (self.timers@[i].level as int) < LEVELS
               && (self.timers@[i].slot as int) < LEVEL_SIZE
-              && (!unlinked.contains(i as u32) ==>
-                self.slot_list_at(self.timers@[i].level as int, self.timers@[i].slot as int).contains(i as u32))
+              && (!unlinked.contains(i as u32) ==> (
+                self.slot_list_at(self.timers@[i].level as int, self.timers@[i].slot as int).contains(i as u32)
+                  && timer_placed_for_tick(
+                    self.timers@[i],
+                    if (self.timers@[i].level as int) < processed_levels {
+                      self.current_tick
+                    } else {
+                      placed_tick
+                    },
+                  )
+              ))
           ))
       && (forall|i: int|
         0 <= i < self.timers@.len()
@@ -1065,6 +1102,10 @@ impl Clock {
           && self.timers@[(id as u32) as int].id == id
           && self.model@[id] == self.timers@[(id as u32) as int].entry.deadline_ticks
       ))
+  }
+
+  pub closed spec fn wf_except(&self, unlinked: Set<u32>) -> bool {
+    self.wf_at(unlinked, self.current_tick, LEVELS as int)
   }
 
   pub closed spec fn wf(&self) -> bool {
@@ -1185,6 +1226,15 @@ impl Clock {
     self.current_tick
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        self.wf(),
+      ensures
+        ret == (self@.dom().len() == 0),
+    )
+  )]
   #[inline]
   pub const fn is_empty(&self) -> bool {
     self.timer_count == 0
@@ -1220,6 +1270,17 @@ impl Clock {
     }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        final(self)@ == old(self)@,
+        final(self).current_tick == old(self).current_tick,
+    )
+  )]
   #[inline]
   fn pop_expired(&mut self) -> Option<TimerId> {
     let mut index = self.pending_index;
@@ -1228,8 +1289,12 @@ impl Clock {
       verus_keep_ghost,
       verus_spec(
         invariant
+          self.wf(),
+          self@ == old(self)@,
+          self.current_tick == old(self).current_tick,
           len == self.pending_fire@.len(),
-        decreases if index <= len { len - index } else { 0 },
+          index <= len,
+        decreases len - index,
       )
     )]
     while index < len {
@@ -1262,6 +1327,11 @@ impl Clock {
       ensures
         res.0 < LEVELS,
         res.1 < LEVEL_SIZE,
+        res.1 == super::wheel_math::slot_for_level_spec(deadline_ticks, res.0 as int),
+        deadline_ticks > self.current_tick
+          ==> super::wheel_math::pos_for_level_spec(deadline_ticks, res.0 as int)
+            > super::wheel_math::pos_for_level_spec(self.current_tick, res.0 as int),
+        deadline_ticks == self.current_tick ==> res.0 == 0,
     )
   )]
   #[inline]
@@ -1275,7 +1345,7 @@ impl Clock {
     super::wheel_math::place_slot(self.current_tick, deadline_ticks)
   }
 
-  #[allow(clippy::option_if_let_else)]
+  #[allow(clippy::option_if_let_else, clippy::too_many_lines)]
   pub(crate) fn earliest_active_deadline(&self) -> Option<u64> {
     let mut earliest: Option<u64> = None;
     let mut level = 0usize;
@@ -1405,7 +1475,8 @@ impl Clock {
     clippy::manual_let_else,
     clippy::question_mark,
     clippy::option_if_let_else,
-    clippy::manual_unwrap_or
+    clippy::manual_unwrap_or,
+    clippy::too_many_lines
   )]
   #[cfg_attr(
     verus_keep_ghost,
@@ -1415,8 +1486,20 @@ impl Clock {
         self.current_tick < u64::MAX,
       ensures
         match ret {
-          Some((slot, at)) => slot < LEVEL_SIZE && at > self.current_tick,
-          None => true,
+          Some((slot, at)) => slot < LEVEL_SIZE
+            && at > self.current_tick
+            && self.levels[level as int].is_marked_spec(slot)
+            && (forall|deadline: u64, target: u64|
+              super::wheel_math::pos_for_level_spec(deadline, level as int)
+                > super::wheel_math::pos_for_level_spec(self.current_tick, level as int)
+                && self.levels[level as int].is_marked_spec(
+                  super::wheel_math::slot_for_level_spec(deadline, level as int)
+                )
+                && target < at
+              ==> #[trigger] super::wheel_math::pos_for_level_spec(target, level as int)
+                < #[trigger] super::wheel_math::pos_for_level_spec(deadline, level as int)),
+          None => forall|s: usize| s < LEVEL_SIZE
+            ==> !#[trigger] self.levels[level as int].is_marked_spec(s),
         },
     )
   )]
@@ -1449,10 +1532,69 @@ impl Clock {
       },
       None => u64::MAX,
     };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      assert(position < u64::MAX) by {
+        let t = self.current_tick;
+        if level == 0 {
+          assert(t < u64::MAX ==> (t >> 0u32) < u64::MAX) by (bit_vector);
+        } else if level == 1 {
+          assert(t < u64::MAX ==> (t >> 8u32) < u64::MAX) by (bit_vector);
+        } else if level == 2 {
+          assert(t < u64::MAX ==> (t >> 16u32) < u64::MAX) by (bit_vector);
+        } else {
+          assert(t < u64::MAX ==> (t >> 24u32) < u64::MAX) by (bit_vector);
+        }
+      };
+      assert(next_pos as int == position as int + 1);
+      assert(ahead as int == ((slot as int - start as int + 256) % 256)) by {
+        let sl = slot as u64;
+        let np = next_pos;
+        let st = (np % 256u64) as u64;
+        assert(sl < 256u64 && st == np % 256u64
+          ==> (sub(sl, np) % 256u64) as int == ((sl as int - st as int + 256) % 256)
+        ) by (bit_vector);
+      };
+      assert forall|deadline: u64, target: u64|
+        super::wheel_math::pos_for_level_spec(deadline, level as int)
+          > super::wheel_math::pos_for_level_spec(self.current_tick, level as int)
+          && self.levels[level as int].is_marked_spec(
+            super::wheel_math::slot_for_level_spec(deadline, level as int)
+          )
+          && target < at
+        implies #[trigger] super::wheel_math::pos_for_level_spec(target, level as int)
+          < #[trigger] super::wheel_math::pos_for_level_spec(deadline, level as int)
+      by {
+        let sd = super::wheel_math::slot_for_level_spec(deadline, level as int);
+        assert(sd < LEVEL_SIZE) by {
+          let pd = super::wheel_math::pos_for_level_spec(deadline, level as int);
+          super::wheel_math::lemma_mask_lt_256(pd);
+        };
+        assert(ahead as int <= ((sd as int - start as int + 256) % 256));
+        assert((1u64 << shift) >= 1u64) by (bit_vector)
+          requires shift == 0u32 || shift == 8u32 || shift == 16u32 || shift == 24u32;
+        assert((target as int) < (position as int + 1 + ahead as int) * ((1u64 << shift) as int)) by (nonlinear_arith)
+          requires
+            (target as int) < (at as int),
+            (at as int) <= u64::MAX as int,
+            (1u64 << shift) as int >= 1,
+            (at as int) == (position as int + 1 + ahead as int) * ((1u64 << shift) as int)
+              || (position as int + 1 + ahead as int) > u64::MAX as int
+              || (position as int + 1 + ahead as int) * ((1u64 << shift) as int) > u64::MAX as int;
+        super::wheel_math::lemma_next_slot_le_deadline_bucket(
+          self.current_tick,
+          deadline,
+          level as int,
+          slot,
+          ahead,
+          target,
+        );
+      };
+    }
     Some((slot, at))
   }
 
-  #[allow(clippy::option_if_let_else)]
+  #[allow(clippy::option_if_let_else, clippy::too_many_lines)]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
@@ -1460,8 +1602,19 @@ impl Clock {
         self.current_tick < u64::MAX,
       ensures
         match ret {
-          Some(t) => t > self.current_tick,
-          None => true,
+          Some(t) => t > self.current_tick
+            && (forall|l: int, deadline: u64, target: u64|
+              0 <= l < LEVELS
+                && super::wheel_math::pos_for_level_spec(deadline, l)
+                  > super::wheel_math::pos_for_level_spec(self.current_tick, l)
+                && self.levels[l].is_marked_spec(
+                  super::wheel_math::slot_for_level_spec(deadline, l)
+                )
+                && target < t
+              ==> #[trigger] super::wheel_math::pos_for_level_spec(target, l)
+                < #[trigger] super::wheel_math::pos_for_level_spec(deadline, l)),
+          None => forall|l: int, s: usize| 0 <= l < LEVELS && s < LEVEL_SIZE
+            ==> !#[trigger] self.levels[l].is_marked_spec(s),
         },
     )
   )]
@@ -1475,18 +1628,75 @@ impl Clock {
           level <= LEVELS,
           self.current_tick < u64::MAX,
           match best {
-            Some(b) => b > self.current_tick,
-            None => true,
+            Some(b) => b > self.current_tick
+              && (forall|l: int, deadline: u64, target: u64|
+                0 <= l < level as int
+                  && super::wheel_math::pos_for_level_spec(deadline, l)
+                    > super::wheel_math::pos_for_level_spec(self.current_tick, l)
+                  && self.levels[l].is_marked_spec(
+                    super::wheel_math::slot_for_level_spec(deadline, l)
+                  )
+                  && target < b
+                ==> #[trigger] super::wheel_math::pos_for_level_spec(target, l)
+                  < #[trigger] super::wheel_math::pos_for_level_spec(deadline, l)),
+            None => forall|l: int, s: usize| 0 <= l < level as int && s < LEVEL_SIZE
+              ==> !#[trigger] self.levels[l].is_marked_spec(s),
           },
         decreases LEVELS - level,
       )
     )]
     while level < LEVELS {
-      if let Some((_, at)) = self.next_slot(level) {
+      #[cfg(verus_keep_ghost)]
+      let prev_best = best;
+      let cand = self.next_slot(level);
+      if let Some((_, at)) = cand {
         best = match best {
           Some(b) if b <= at => Some(b),
           _ => Some(at),
         };
+      }
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        match best {
+          Some(b) => {
+            assert forall|l: int, deadline: u64, target: u64|
+              0 <= l < (level + 1) as int
+                && super::wheel_math::pos_for_level_spec(deadline, l)
+                  > super::wheel_math::pos_for_level_spec(self.current_tick, l)
+                && self.levels[l].is_marked_spec(
+                  super::wheel_math::slot_for_level_spec(deadline, l)
+                )
+                && target < b
+              implies #[trigger] super::wheel_math::pos_for_level_spec(target, l)
+                < #[trigger] super::wheel_math::pos_for_level_spec(deadline, l)
+            by {
+              let sd = super::wheel_math::slot_for_level_spec(deadline, l);
+              super::wheel_math::lemma_mask_lt_256(super::wheel_math::pos_for_level_spec(deadline, l));
+              if l < level as int {
+                match prev_best {
+                  Some(pb) => {
+                    assert(b <= pb);
+                    assert(target < pb);
+                  }
+                  None => {
+                    assert(!self.levels[l].is_marked_spec(sd));
+                  }
+                }
+              } else {
+                match cand {
+                  Some((_, at)) => {
+                    assert(b <= at);
+                    assert(target < at);
+                  }
+                  None => {
+                    assert(!self.levels[level as int].is_marked_spec(sd));
+                  }
+                }
+              }
+            };
+          }
+          None => {}
+        }
       }
       level += 1;
     }
@@ -1581,16 +1791,24 @@ impl Clock {
     self.advance_to(self.current_tick.saturating_add(ticks));
   }
 
-  #[cfg_attr(verus_keep_ghost, verifier::rlimit(20))]
+  #[allow(clippy::too_many_lines)]
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(40))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
       requires
-        old(self).wf(),
+        old(self).wf_at(Set::empty(), placed_tick@, level as int),
         level < LEVELS,
         slot < LEVEL_SIZE,
+        slot == super::wheel_math::slot_for_level_spec(old(self).current_tick, level as int),
+        placed_tick@ == old(self).current_tick
+          || (placed_tick@ < u64::MAX && old(self).current_tick == (placed_tick@ + 1) as u64),
       ensures
-        final(self).wf_except(old(self).slot_list_at(level as int, slot as int).to_set()),
+        final(self).wf_at(
+          old(self).slot_list_at(level as int, slot as int).to_set(),
+          placed_tick@,
+          (level + 1) as int,
+        ),
         final(self)@ == old(self)@,
         final(self).current_tick == old(self).current_tick,
         final(self).timers@ == old(self).timers@,
@@ -1609,7 +1827,12 @@ impl Clock {
         ret == NIL || (ret as int) < final(self).timers@.len(),
     )
   )]
-  fn take_slot(&mut self, level: usize, slot: usize) -> u32 {
+  fn take_slot(
+    &mut self,
+    level: usize,
+    slot: usize,
+    #[cfg(verus_keep_ghost)] placed_tick: Ghost<u64>,
+  ) -> u32 {
     let head = self.levels[level].heads[slot];
     self.levels[level].heads[slot] = NIL;
     #[cfg(not(verus_keep_ghost))]
@@ -1673,6 +1896,38 @@ impl Clock {
           );
         }
       };
+      assert forall|i: int|
+        0 <= i < self.timers@.len()
+          && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+          && !old_set.contains(i as u32)
+        implies timer_placed_for_tick(
+          self.timers@[i],
+          if (self.timers@[i].level as int) < (level + 1) as int {
+            self.current_tick
+          } else {
+            placed_tick@
+          },
+        )
+      by {
+        let tm = self.timers@[i];
+        if (tm.level as int) == (level as int) && placed_tick@ < u64::MAX && self.current_tick == (placed_tick@ + 1) as u64 {
+          assert(tm.slot as usize != slot) by {
+            if tm.slot as usize == slot {
+              assert(old_list.contains(i as u32));
+            }
+          };
+          super::wheel_math::lemma_tick_pos_step(placed_tick@, level as int);
+          let pd = super::wheel_math::pos_for_level_spec(tm.entry.deadline_ticks, level as int);
+          let pt = super::wheel_math::pos_for_level_spec(self.current_tick, level as int);
+          assert(pd != pt) by {
+            if pd == pt {
+              assert(super::wheel_math::slot_for_level_spec(tm.entry.deadline_ticks, level as int) == slot);
+            }
+          };
+          assert(pd > pt);
+          super::wheel_math::lemma_pos_gt_implies_deadline_gt(tm.entry.deadline_ticks, self.current_tick, level as int);
+        }
+      };
     }
     head
   }
@@ -1712,18 +1967,22 @@ impl Clock {
     }
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(40))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
       requires
-        old(self).wf_except(unlinked@),
+        old(self).wf_at(unlinked@, placed_tick@, processed_levels@),
         index < old(self).timers@.len(),
         old(self).timers@[index as int].entry.pending_index == ACTIVE_TIMER,
         old(self).timers@[index as int].entry.deadline_ticks == deadline_ticks,
         deadline_ticks >= old(self).current_tick,
+        old(self).current_tick < u64::MAX ==> deadline_ticks > old(self).current_tick,
+        placed_tick@ <= old(self).current_tick,
+        placed_tick@ < old(self).current_tick ==> processed_levels@ >= 1,
         unlinked@.contains(index as u32),
       ensures
-        final(self).wf_except(unlinked@.remove(index as u32)),
+        final(self).wf_at(unlinked@.remove(index as u32), placed_tick@, processed_levels@),
         final(self)@ == old(self)@,
         final(self).timers@.len() == old(self).timers@.len(),
         final(self).current_tick == old(self).current_tick,
@@ -1738,6 +1997,8 @@ impl Clock {
     index: usize,
     deadline_ticks: u64,
     #[cfg(verus_keep_ghost)] unlinked: Ghost<Set<u32>>,
+    #[cfg(verus_keep_ghost)] placed_tick: Ghost<u64>,
+    #[cfg(verus_keep_ghost)] processed_levels: Ghost<int>,
   ) {
     let (level, slot) = self.place(deadline_ticks);
     #[cfg(not(verus_keep_ghost))]
@@ -1846,9 +2107,33 @@ impl Clock {
           && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
           && !next_unlinked.contains(i as u32)
         implies self.slot_list_at(self.timers@[i].level as int, self.timers@[i].slot as int).contains(i as u32)
+          && timer_placed_for_tick(
+            self.timers@[i],
+            if (self.timers@[i].level as int) < processed_levels@ {
+              self.current_tick
+            } else {
+              placed_tick@
+            },
+          )
       by {
         if i == index as int {
           assert(new_list[old_list.len() as int] == this);
+          if placed_tick@ < self.current_tick {
+            let pt = placed_tick@;
+            let ct = self.current_tick;
+            assert(super::wheel_math::pos_for_level_spec(pt, level as int)
+              <= super::wheel_math::pos_for_level_spec(ct, level as int)) by {
+              if level == 0 {
+                assert(pt <= ct ==> (pt >> 0u32) <= (ct >> 0u32)) by (bit_vector);
+              } else if level == 1 {
+                assert(pt <= ct ==> (pt >> 8u32) <= (ct >> 8u32)) by (bit_vector);
+              } else if level == 2 {
+                assert(pt <= ct ==> (pt >> 16u32) <= (ct >> 16u32)) by (bit_vector);
+              } else {
+                assert(pt <= ct ==> (pt >> 24u32) <= (ct >> 24u32)) by (bit_vector);
+              }
+            };
+          }
         } else {
           assert(!unlinked@.contains(i as u32));
           let il = self.timers@[i].level as int;
@@ -2217,11 +2502,19 @@ impl Clock {
         assert(!prev_u.contains(i as u32));
       };
     }
+    #[cfg(verus_keep_ghost)]
+    let cur_tick_g = ghost_u64(self.current_tick);
+    #[cfg(verus_keep_ghost)]
+    let all_levels_g = ghost_int(LEVELS);
     self.link(
       index,
       deadline_ticks,
       #[cfg(verus_keep_ghost)]
       unlinked_one,
+      #[cfg(verus_keep_ghost)]
+      cur_tick_g,
+      #[cfg(verus_keep_ghost)]
+      all_levels_g,
     );
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -2304,20 +2597,33 @@ impl Clock {
     verus_keep_ghost,
     verus_spec(
       requires
-        old(self).wf(),
+        old(self).wf_at(Set::empty(), placed_tick@, level as int),
         level < LEVELS,
         slot < LEVEL_SIZE,
+        slot == super::wheel_math::slot_for_level_spec(old(self).current_tick, level as int),
+        placed_tick@ == old(self).current_tick
+          || (placed_tick@ < u64::MAX && old(self).current_tick == (placed_tick@ + 1) as u64),
       ensures
-        final(self).wf(),
+        final(self).wf_at(Set::empty(), placed_tick@, (level + 1) as int),
         final(self)@ == old(self)@,
         final(self).current_tick == old(self).current_tick,
     )
   )]
   #[allow(clippy::too_many_lines)]
-  fn process_slot(&mut self, level: usize, slot: usize) {
+  fn process_slot(
+    &mut self,
+    level: usize,
+    slot: usize,
+    #[cfg(verus_keep_ghost)] placed_tick: Ghost<u64>,
+  ) {
     #[cfg(verus_keep_ghost)]
     let old_list_g = snapshot_slot_list(self, level, slot);
-    let head = self.take_slot(level, slot);
+    let head = self.take_slot(
+      level,
+      slot,
+      #[cfg(verus_keep_ghost)]
+      placed_tick,
+    );
     if head == NIL {
       #[cfg(verus_keep_ghost)]
       proof! {
@@ -2327,6 +2633,8 @@ impl Clock {
     }
     #[cfg(verus_keep_ghost)]
     let after_take_timers = snapshot_timers(self);
+    #[cfg(verus_keep_ghost)]
+    let next_level_g = ghost_int(level + 1);
     #[cfg(verus_keep_ghost)]
     proof! {
       lemma_no_dup_bounded_len(old_list_g@, self.timers@.len() as nat);
@@ -2341,6 +2649,9 @@ impl Clock {
       verus_keep_ghost,
       verus_spec(
         invariant
+          level < LEVELS,
+          next_level_g@ == (level + 1) as int,
+          placed_tick@ <= self.current_tick,
           seq_unique(old_list_g@),
           old_list_g@.len() > 0,
           old_list_g@.len() <= self.timers@.len(),
@@ -2353,7 +2664,11 @@ impl Clock {
             (self.timers@.len() - remaining) < old_list_g@.len()
               && (at as int) < self.timers@.len()
               && at == old_list_g@[(self.timers@.len() - remaining) as int]
-              && self.wf_except(old_list_g@.subrange((self.timers@.len() - remaining) as int, old_list_g@.len() as int).to_set())
+              && self.wf_at(
+                old_list_g@.subrange((self.timers@.len() - remaining) as int, old_list_g@.len() as int).to_set(),
+                placed_tick@,
+                (level + 1) as int,
+              )
               && (forall|j: int|
                 (self.timers@.len() - remaining) <= j < old_list_g@.len()
                   ==> (#[trigger] old_list_g@[j] as int) < self.timers@.len()
@@ -2361,7 +2676,7 @@ impl Clock {
                     && self.timers@[old_list_g@[j] as int].entry.pending_index == ACTIVE_TIMER
                     && self.timers@[old_list_g@[j] as int].next == old_list_g@[circ_next(j, old_list_g@.len() as int)])
           ),
-          done ==> self.wf(),
+          done ==> self.wf_at(Set::empty(), placed_tick@, (level + 1) as int),
         decreases remaining,
       )
     )]
@@ -2407,6 +2722,14 @@ impl Clock {
                 && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
                 && !tail.contains(i as u32)
               implies self.slot_list_at(self.timers@[i].level as int, self.timers@[i].slot as int).contains(i as u32)
+                && timer_placed_for_tick(
+                  self.timers@[i],
+                  if (self.timers@[i].level as int) < (level + 1) as int {
+                    self.current_tick
+                  } else {
+                    placed_tick@
+                  },
+                )
             by {
               assert(i != idx as int);
               assert(!prev_u.contains(i as u32));
@@ -2431,6 +2754,10 @@ impl Clock {
             deadline,
             #[cfg(verus_keep_ghost)]
             rem_unlinked,
+            #[cfg(verus_keep_ghost)]
+            placed_tick,
+            #[cfg(verus_keep_ghost)]
+            next_level_g,
           );
           #[cfg(verus_keep_ghost)]
           proof! {
@@ -2478,6 +2805,7 @@ impl Clock {
     assert!(done, "clock: a wheel slot lists more timers than exist");
   }
 
+  #[allow(clippy::too_many_lines)]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
@@ -2493,29 +2821,76 @@ impl Clock {
   fn tick(&mut self) {
     #[cfg(not(verus_keep_ghost))]
     assert!(self.current_tick < u64::MAX, "clock: ticked past the last tick");
+    #[cfg(verus_keep_ghost)]
+    let old_tick_g = ghost_u64(self.current_tick);
     self.current_tick += 1;
 
     let slot0 = (self.current_tick % (LEVEL_SIZE as u64)) as usize;
-    self.process_slot(0, slot0);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+      let ct = self.current_tick;
+      assert((ct % 256u64) == ((ct >> 0u32) & 0xFFu64)) by (bit_vector);
+    }
+    self.process_slot(
+      0,
+      slot0,
+      #[cfg(verus_keep_ghost)]
+      old_tick_g,
+    );
     let mut level = 1usize;
     #[cfg_attr(
       verus_keep_ghost,
       verus_spec(
         invariant
-          self.wf(),
+          self.wf_at(Set::empty(), old_tick_g@, level as int),
           self@ == old(self)@,
           1 <= level <= LEVELS,
-          self.current_tick == old(self).current_tick + 1,
+          old_tick_g@ == old(self).current_tick,
+          old_tick_g@ < u64::MAX,
+          self.current_tick == (old_tick_g@ + 1) as u64,
         decreases LEVELS - level,
       )
     )]
     while level < LEVELS {
       let lower = (self.position(level - 1) % (LEVEL_SIZE as u64)) as usize;
       if lower != 0 {
-        break;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          let p_lo = super::wheel_math::pos_for_level_spec(self.current_tick, (level - 1) as int);
+          assert((p_lo % 256u64) == (p_lo & 0xFFu64)) by (bit_vector);
+          assert(super::wheel_math::slot_for_level_spec(self.current_tick, (level - 1) as int) != 0);
+          assert forall|i: int|
+            0 <= i < self.timers@.len()
+              && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+            implies timer_placed_for_tick(self.timers@[i], self.current_tick)
+          by {
+            let tm = self.timers@[i];
+            if (tm.level as int) >= (level as int) {
+              super::wheel_math::lemma_tick_pos_step(old_tick_g@, tm.level as int);
+              assert(super::wheel_math::pos_for_level_spec(self.current_tick, tm.level as int)
+                == super::wheel_math::pos_for_level_spec(old_tick_g@, tm.level as int));
+              super::wheel_math::lemma_pos_gt_implies_deadline_gt(
+                tm.entry.deadline_ticks,
+                self.current_tick,
+                tm.level as int,
+              );
+            }
+          };
+        }
+        return;
       }
       let slot = (self.position(level) % (LEVEL_SIZE as u64)) as usize;
-      self.process_slot(level, slot);
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        let p_lv = super::wheel_math::pos_for_level_spec(self.current_tick, level as int);
+        assert((p_lv % 256u64) == (p_lv & 0xFFu64)) by (bit_vector);
+      }
+      self.process_slot(
+        level,
+        slot,
+        #[cfg(verus_keep_ghost)]
+        old_tick_g,
+      );
       level += 1;
     }
   }
@@ -2523,7 +2898,8 @@ impl Clock {
   #[allow(
     clippy::manual_let_else,
     clippy::single_match_else,
-    clippy::manual_assert
+    clippy::manual_assert,
+    clippy::too_many_lines
   )]
   #[cfg_attr(
     verus_keep_ghost,
@@ -2566,13 +2942,73 @@ impl Clock {
       let next = match self.next_busy_tick() {
         Some(t) => t,
         None => {
+          #[cfg(verus_keep_ghost)]
+          proof! {
+            assert forall|i: int|
+              0 <= i < self.timers@.len()
+                && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+              implies false
+            by {
+              let tm = self.timers@[i];
+              let l = tm.level as int;
+              let s = tm.slot as usize;
+              assert(self.slot_list_at(l, s as int).contains(i as u32));
+              assert(slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s as int, Set::empty()));
+              reveal(slot_list_wf);
+              assert(self.levels[l].heads[s as int] != NIL);
+              assert(self.levels[l].is_marked_spec(s));
+            };
+          }
           self.current_tick = now_ticks;
           return;
         }
       };
       if next > now_ticks {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          assert forall|i: int|
+            0 <= i < self.timers@.len()
+              && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+            implies timer_placed_for_tick(self.timers@[i], now_ticks)
+          by {
+            let tm = self.timers@[i];
+            let l = tm.level as int;
+            let s = tm.slot as usize;
+            assert(self.slot_list_at(l, s as int).contains(i as u32));
+            assert(slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s as int, Set::empty()));
+            assert(self.levels[l].heads[s as int] != NIL) by {
+              reveal(slot_list_wf);
+            };
+            assert(self.levels[l].is_marked_spec(s));
+            assert(super::wheel_math::pos_for_level_spec(now_ticks, l)
+              < super::wheel_math::pos_for_level_spec(tm.entry.deadline_ticks, l));
+            super::wheel_math::lemma_pos_gt_implies_deadline_gt(tm.entry.deadline_ticks, now_ticks, l);
+          };
+        }
         self.current_tick = now_ticks;
         return;
+      }
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        let target = (next - 1) as u64;
+        assert forall|i: int|
+          0 <= i < self.timers@.len()
+            && #[trigger] self.timers@[i].entry.pending_index == ACTIVE_TIMER
+          implies timer_placed_for_tick(self.timers@[i], target)
+        by {
+          let tm = self.timers@[i];
+          let l = tm.level as int;
+          let s = tm.slot as usize;
+          assert(self.slot_list_at(l, s as int).contains(i as u32));
+          assert(slot_list_wf(self.levels, self.timers@, self.slot_lists@, l, s as int, Set::empty()));
+          assert(self.levels[l].heads[s as int] != NIL) by {
+            reveal(slot_list_wf);
+          };
+          assert(self.levels[l].is_marked_spec(s));
+          assert(super::wheel_math::pos_for_level_spec(target, l)
+            < super::wheel_math::pos_for_level_spec(tm.entry.deadline_ticks, l));
+          super::wheel_math::lemma_pos_gt_implies_deadline_gt(tm.entry.deadline_ticks, target, l);
+        };
       }
       self.current_tick = next - 1;
       self.tick();

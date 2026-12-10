@@ -125,7 +125,7 @@ impl<T> core::ops::IndexMut<usize> for AllocVec<T> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<T: Clone> AllocVec<T> {
+impl<T: Copy> AllocVec<T> {
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
   #[cfg_attr(
     verus_keep_ghost,
@@ -147,7 +147,7 @@ impl<T: Clone> AllocVec<T> {
     new_len: usize,
     value: T,
   ) -> Result<(), AllocError> {
-    try_vec_resize_with(&mut self.inner, new_len, || Ok(value.clone()))
+    try_vec_resize_with(&mut self.inner, new_len, || Ok(value))
   }
 }
 

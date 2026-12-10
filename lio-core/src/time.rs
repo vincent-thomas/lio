@@ -51,11 +51,16 @@ pub fn advance(lio: &crate::Lio, duration: Duration) {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+  pub uninterp spec fn dur_secs(d: core::time::Duration) -> u64;
+  pub uninterp spec fn dur_subsec_nanos(d: core::time::Duration) -> u32;
+
   pub assume_specification [core::time::Duration::from_nanos] (_0: u64) -> core::time::Duration;
   pub assume_specification [core::time::Duration::from_millis] (_0: u64) -> core::time::Duration;
   pub assume_specification [core::time::Duration::as_nanos] (_0: &core::time::Duration) -> u128;
-  pub assume_specification [core::time::Duration::as_secs] (_0: &core::time::Duration) -> u64;
-  pub assume_specification [core::time::Duration::subsec_nanos] (_0: &core::time::Duration) -> u32;
+  pub assume_specification [core::time::Duration::as_secs] (_0: &core::time::Duration) -> (r: u64)
+    ensures r == dur_secs(*_0);
+  pub assume_specification [core::time::Duration::subsec_nanos] (_0: &core::time::Duration) -> (r: u32)
+    ensures r == dur_subsec_nanos(*_0);
 }
 
 const NANOS_PER_MS: u64 = 1_000_000;
@@ -180,6 +185,14 @@ impl TimeManager {
   pub closed spec fn timers_view(&self) -> Map<TimerId, u64> {
     self.clock@
   }
+
+  pub closed spec fn is_paused_spec(&self) -> bool {
+    matches!(self.state, TimeState::Paused { .. })
+  }
+
+  pub closed spec fn is_empty_spec(&self) -> bool {
+    self.clock@.dom().len() == 0
+  }
 }
 }
 
@@ -281,6 +294,15 @@ impl TimeManager {
     assert!(self.clock.contains(id), "time: timer {id} was not scheduled");
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        self.wf(),
+      ensures
+        ret == self.is_empty_spec(),
+    )
+  )]
   #[inline]
   pub(crate) fn is_empty(&self) -> bool {
     self.clock.is_empty()
@@ -314,12 +336,20 @@ impl TimeManager {
 
   #[cfg_attr(
     verus_keep_ghost,
-    verus_spec(
+    verus_spec(ret =>
       requires
         old(self).wf(),
       ensures
         final(self).wf(),
         final(self).timers_view() == old(self).timers_view(),
+        old(self).is_empty_spec() ==> ret == timeout,
+        match (timeout, ret) {
+          (Some(user), Some(res)) =>
+            dur_secs(res) < dur_secs(user)
+              || (dur_secs(res) == dur_secs(user) && dur_subsec_nanos(res) <= dur_subsec_nanos(user)),
+          (Some(_), None) => false,
+          _ => true,
+        },
     )
   )]
   pub(crate) fn wait_timeout(
@@ -382,6 +412,7 @@ impl TimeManager {
       ensures
         final(self).wf(),
         final(self).timers_view() == old(self).timers_view(),
+        final(self).is_paused_spec(),
     )
   )]
   pub(crate) fn pause(&mut self, raw_now: Instant) {
@@ -397,12 +428,20 @@ impl TimeManager {
       ensures
         final(self).wf(),
         final(self).timers_view() == old(self).timers_view(),
+        !final(self).is_paused_spec(),
     )
   )]
   pub(crate) fn resume(&mut self, raw_now: Instant) {
     self.state = resume_state(self.state, raw_now.as_nanos());
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == self.is_paused_spec(),
+    )
+  )]
   #[inline]
   pub(crate) fn is_paused(&self) -> bool {
     matches!(self.state, TimeState::Paused { .. })

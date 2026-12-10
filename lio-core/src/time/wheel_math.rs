@@ -45,7 +45,7 @@ pub const LEVEL2_RANGE: u64 = 16_777_216;
 
 #[cfg(verus_keep_ghost)]
 verus! {
-proof fn lemma_mask_lt_256(x: u64)
+pub proof fn lemma_mask_lt_256(x: u64)
   ensures (x & 255u64) < 256u64
 {
   assert((x & 255u64) < 256u64) by (bit_vector);
@@ -134,6 +134,161 @@ pub proof fn lemma_zero_word_clears_all(word: u64)
   };
 }
 
+pub open spec fn slot_for_level_spec(tick: u64, level: int) -> usize {
+  ((tick >> (LEVEL_BITS * (level as u32))) & LEVEL_MASK) as usize
+}
+
+pub open spec fn pos_for_level_spec(tick: u64, level: int) -> u64 {
+  tick >> (LEVEL_BITS * (level as u32))
+}
+
+pub proof fn lemma_place_slot_gt(current_tick: u64, deadline_ticks: u64, level: int)
+  requires
+    deadline_ticks > current_tick,
+    0 <= level < LEVELS,
+    level == 0 ==> true,
+    level == 1 ==> deadline_ticks - current_tick >= LEVEL0_RANGE,
+    level == 2 ==> deadline_ticks - current_tick >= LEVEL1_RANGE,
+    level == 3 ==> deadline_ticks - current_tick >= LEVEL2_RANGE,
+  ensures
+    pos_for_level_spec(deadline_ticks, level) > pos_for_level_spec(current_tick, level),
+{
+  if level == 0 {
+    assert(deadline_ticks > current_tick ==> (deadline_ticks >> 0u32) > (current_tick >> 0u32)) by (bit_vector);
+  } else if level == 1 {
+    assert(deadline_ticks > current_tick && deadline_ticks - current_tick >= 256u64
+      ==> (deadline_ticks >> 8u32) > (current_tick >> 8u32)) by (bit_vector);
+  } else if level == 2 {
+    assert(deadline_ticks > current_tick && deadline_ticks - current_tick >= 65536u64
+      ==> (deadline_ticks >> 16u32) > (current_tick >> 16u32)) by (bit_vector);
+  } else {
+    assert(deadline_ticks > current_tick && deadline_ticks - current_tick >= 16777216u64
+      ==> (deadline_ticks >> 24u32) > (current_tick >> 24u32)) by (bit_vector);
+  }
+}
+
+pub proof fn lemma_tick_pos_step(t: u64, level: int)
+  requires
+    t < u64::MAX,
+    0 <= level < LEVELS,
+  ensures
+    pos_for_level_spec((t + 1) as u64, level) == pos_for_level_spec(t, level)
+      || (pos_for_level_spec((t + 1) as u64, level) == pos_for_level_spec(t, level) + 1
+        && (level == 0 || (forall|lo: int| 0 <= lo < level ==> #[trigger] slot_for_level_spec((t + 1) as u64, lo) == 0))),
+{
+  let t1 = (t + 1) as u64;
+  if level == 0 {
+    assert(t < u64::MAX && t1 == add(t, 1u64) ==> (t1 >> 0u32) == add(t >> 0u32, 1u64) && (t >> 0u32) < u64::MAX) by (bit_vector);
+  } else if level == 1 {
+    assert(t < u64::MAX && t1 == add(t, 1u64) ==>
+      (t >> 8u32) < u64::MAX && (
+        (t1 >> 8u32) == (t >> 8u32)
+          || ((t1 >> 8u32) == add(t >> 8u32, 1u64) && ((t1 >> 0u32) & 0xFFu64) == 0u64)
+      )
+    ) by (bit_vector);
+  } else if level == 2 {
+    assert(t < u64::MAX && t1 == add(t, 1u64) ==>
+      (t >> 16u32) < u64::MAX && (
+        (t1 >> 16u32) == (t >> 16u32)
+          || ((t1 >> 16u32) == add(t >> 16u32, 1u64)
+            && ((t1 >> 0u32) & 0xFFu64) == 0u64
+            && ((t1 >> 8u32) & 0xFFu64) == 0u64)
+      )
+    ) by (bit_vector);
+  } else {
+    assert(t < u64::MAX && t1 == add(t, 1u64) ==>
+      (t >> 24u32) < u64::MAX && (
+        (t1 >> 24u32) == (t >> 24u32)
+          || ((t1 >> 24u32) == add(t >> 24u32, 1u64)
+            && ((t1 >> 0u32) & 0xFFu64) == 0u64
+            && ((t1 >> 8u32) & 0xFFu64) == 0u64
+            && ((t1 >> 16u32) & 0xFFu64) == 0u64)
+      )
+    ) by (bit_vector);
+  }
+}
+
+pub proof fn lemma_pos_gt_implies_deadline_gt(deadline: u64, tick: u64, level: int)
+  requires
+    0 <= level < LEVELS,
+    pos_for_level_spec(deadline, level) > pos_for_level_spec(tick, level),
+  ensures
+    deadline > tick,
+{
+  if level == 0 {
+    assert((deadline >> 0u32) > (tick >> 0u32) ==> deadline > tick) by (bit_vector);
+  } else if level == 1 {
+    assert((deadline >> 8u32) > (tick >> 8u32) ==> deadline > tick) by (bit_vector);
+  } else if level == 2 {
+    assert((deadline >> 16u32) > (tick >> 16u32) ==> deadline > tick) by (bit_vector);
+  } else {
+    assert((deadline >> 24u32) > (tick >> 24u32) ==> deadline > tick) by (bit_vector);
+  }
+}
+
+pub proof fn lemma_next_slot_le_deadline_bucket(
+  tick: u64,
+  deadline: u64,
+  level: int,
+  first_slot: usize,
+  ahead: u64,
+  target: u64,
+)
+  requires
+    tick < u64::MAX,
+    0 <= level < LEVELS,
+    pos_for_level_spec(deadline, level) > pos_for_level_spec(tick, level),
+    first_slot < LEVEL_SIZE,
+    ahead as int == ((first_slot as int - (((pos_for_level_spec(tick, level) as int + 1) % 256)) + 256) % 256),
+    ahead as int <= (((slot_for_level_spec(deadline, level) as int - (((pos_for_level_spec(tick, level) as int + 1) % 256)) + 256) % 256)),
+    (target as int) < ((pos_for_level_spec(tick, level) as int + 1 + ahead as int) * ((1u64 << (LEVEL_BITS * (level as u32))) as int)),
+  ensures
+    pos_for_level_spec(target, level) < pos_for_level_spec(deadline, level),
+{
+  let shift = LEVEL_BITS * (level as u32);
+  let p_tick = pos_for_level_spec(tick, level) as int;
+  let p_dead = pos_for_level_spec(deadline, level) as int;
+  let start = (p_tick + 1) % 256;
+  let s_dead = slot_for_level_spec(deadline, level) as int;
+  assert(s_dead == p_dead % 256) by {
+    let pd = pos_for_level_spec(deadline, level);
+    assert((pd & 0xFFu64) == (pd % 256u64)) by (bit_vector);
+  };
+  let dist_dead = (s_dead - start + 256) % 256;
+  let diff = p_dead - (p_tick + 1);
+  assert(diff >= 0);
+  assert((diff % 256) == dist_dead);
+  assert(diff >= dist_dead);
+  assert(p_dead >= p_tick + 1 + ahead as int);
+  let step: int = (1u64 << shift) as int;
+  assert(step == if level == 0 { 1int } else if level == 1 { 256int } else if level == 2 { 65536int } else { 16777216int }) by {
+    if level == 0 {
+      assert((1u64 << 0u32) == 1u64) by (bit_vector);
+    } else if level == 1 {
+      assert((1u64 << 8u32) == 256u64) by (bit_vector);
+    } else if level == 2 {
+      assert((1u64 << 16u32) == 65536u64) by (bit_vector);
+    } else {
+      assert((1u64 << 24u32) == 16777216u64) by (bit_vector);
+    }
+  };
+  assert(pos_for_level_spec(target, level) as int == (target as int) / step) by {
+    if level == 0 {
+      assert((target >> 0u32) == target / 1u64) by (bit_vector);
+    } else if level == 1 {
+      assert((target >> 8u32) == target / 256u64) by (bit_vector);
+    } else if level == 2 {
+      assert((target >> 16u32) == target / 65536u64) by (bit_vector);
+    } else {
+      assert((target >> 24u32) == target / 16777216u64) by (bit_vector);
+    }
+  };
+  assert((target as int) / step < p_tick + 1 + ahead as int) by (nonlinear_arith)
+    requires
+      (target as int) < (p_tick + 1 + ahead as int) * step,
+      step >= 1;
+}
+
 pub proof fn lemma_shifted_step_gt_tick(tick: u64, shift: u32, ahead: u64, slots: u64, at: u64)
   requires
     shift == 0u32 || shift == 8u32 || shift == 16u32 || shift == 24u32,
@@ -170,6 +325,7 @@ pub proof fn lemma_shifted_step_gt_tick(tick: u64, shift: u32, ahead: u64, slots
       level < LEVELS,
     ensures
       res < LEVEL_SIZE,
+      res == slot_for_level_spec(tick, level as int),
   )
 )]
 pub const fn slot_for_level(tick: u64, level: usize) -> usize {
@@ -188,6 +344,11 @@ pub const fn slot_for_level(tick: u64, level: usize) -> usize {
     ensures
       res.0 < LEVELS,
       res.1 < LEVEL_SIZE,
+      res.1 == slot_for_level_spec(deadline_ticks, res.0 as int),
+      deadline_ticks > current_tick
+        ==> pos_for_level_spec(deadline_ticks, res.0 as int)
+          > pos_for_level_spec(current_tick, res.0 as int),
+      deadline_ticks == current_tick ==> res.0 == 0,
   )
 )]
 pub const fn place_slot(
@@ -208,6 +369,12 @@ pub const fn place_slot(
   #[cfg(kani)]
   let level: usize = if delta < LEVEL0_RANGE { 0 } else { 1 };
   let slot = slot_for_level(deadline_ticks, level);
+  #[cfg(verus_keep_ghost)]
+  proof! {
+    if deadline_ticks > current_tick {
+      lemma_place_slot_gt(current_tick, deadline_ticks, level as int);
+    }
+  }
   (level, slot)
 }
 
