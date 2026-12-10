@@ -48,11 +48,11 @@ impl<M> Group<M> {
   }
 
   fn push_local_ready(&mut self, d: &mut crate::driver::DriverInner, idx: u32) {
+    let prev_tail = self.ready_tail;
     if self.ready_head == NO_IDX {
       self.ready_head = idx;
       self.ready_tail = idx;
     } else {
-      let prev_tail = self.ready_tail;
       self.ready_tail = idx;
       if let Some(tk) = d.tasks.slots.active_key(prev_tail)
         && let Some(ts) = d.tasks.slots.get_mut(tk)
@@ -61,22 +61,43 @@ impl<M> Group<M> {
         *dirty_next = idx;
       }
     }
+    if let Some(ck) = d.tasks.slots.active_key(idx)
+      && let Some(cs) = d.tasks.slots.get_mut(ck)
+      && let TaskFlavor::GroupChild {
+        dirty_prev, dirty_next, dirty_list, ..
+      } = &mut cs.flavor
+    {
+      *dirty_prev = prev_tail;
+      *dirty_next = NO_IDX;
+      *dirty_list = crate::driver::tasks::DirtyList::LocalReady;
+    }
   }
 
   fn unlink_child(&mut self, d: &mut crate::driver::DriverInner, idx: u32) {
-    let (prev, next, parent, in_dirty) = {
+    let (prev, next, parent, dirty_prev, dirty_next, dirty_list) = {
       let Some(k) = d.tasks.slots.active_key(idx) else {
         return;
       };
-      let Some(slot) = d.tasks.slots.get(k) else {
+      let Some(slot) = d.tasks.slots.get_mut(k) else {
         return;
       };
-      let TaskFlavor::GroupChild { prev, next, parent, in_dirty, .. } =
-        slot.flavor
+      let TaskFlavor::GroupChild {
+        prev,
+        next,
+        parent,
+        dirty_prev,
+        dirty_next,
+        dirty_list,
+        ..
+      } = &mut slot.flavor
       else {
         return;
       };
-      (prev, next, parent, in_dirty)
+      let res = (*prev, *next, *parent, *dirty_prev, *dirty_next, *dirty_list);
+      *dirty_prev = NO_IDX;
+      *dirty_next = NO_IDX;
+      *dirty_list = crate::driver::tasks::DirtyList::None;
+      res
     };
     if prev == NO_IDX {
       self.head = next;
@@ -94,64 +115,60 @@ impl<M> Group<M> {
     {
       *nprev = prev;
     }
-    if in_dirty
-      && !remove_from_dirty_list(
-        &mut d.tasks.slots,
-        &mut self.ready_head,
-        &mut self.ready_tail,
-        idx,
-      )
-      && let Some(ps) = d.tasks.slots.get(parent)
-    {
-      let (mut ph, mut pt) = (ps.child_dirty_head, ps.child_dirty_tail);
-      if remove_from_dirty_list(&mut d.tasks.slots, &mut ph, &mut pt, idx)
-        && let Some(pm) = d.tasks.slots.get_mut(parent)
-      {
-        pm.child_dirty_head = ph;
-        pm.child_dirty_tail = pt;
+    match dirty_list {
+      crate::driver::tasks::DirtyList::None => {}
+      crate::driver::tasks::DirtyList::LocalReady => {
+        unlink_dirty_node(
+          &mut d.tasks.slots,
+          &mut self.ready_head,
+          &mut self.ready_tail,
+          dirty_prev,
+          dirty_next,
+        );
+      }
+      crate::driver::tasks::DirtyList::ParentDirty => {
+        if let Some(ps) = d.tasks.slots.get(parent) {
+          let (mut ph, mut pt) = (ps.child_dirty_head, ps.child_dirty_tail);
+          unlink_dirty_node(
+            &mut d.tasks.slots,
+            &mut ph,
+            &mut pt,
+            dirty_prev,
+            dirty_next,
+          );
+          if let Some(pm) = d.tasks.slots.get_mut(parent) {
+            pm.child_dirty_head = ph;
+            pm.child_dirty_tail = pt;
+          }
+        }
       }
     }
   }
 }
 
-fn remove_from_dirty_list(
+fn unlink_dirty_node(
   slots: &mut crate::slab::SlotPool<crate::driver::tasks::TaskSlot>,
   head: &mut u32,
   tail: &mut u32,
-  target: u32,
-) -> bool {
-  let mut prev = NO_IDX;
-  let mut cur = *head;
-  for _ in 0..slots.total_slots() {
-    if cur == NO_IDX {
-      break;
-    }
-    let next = slots
-      .active_key(cur)
-      .and_then(|k| slots.get(k))
-      .and_then(|s| match s.flavor {
-        TaskFlavor::GroupChild { dirty_next, .. } => Some(dirty_next),
-        _ => None,
-      })
-      .unwrap_or(NO_IDX);
-    if cur == target {
-      if prev == NO_IDX {
-        *head = next;
-      } else if let Some(pk) = slots.active_key(prev)
-        && let Some(ps) = slots.get_mut(pk)
-        && let TaskFlavor::GroupChild { dirty_next, .. } = &mut ps.flavor
-      {
-        *dirty_next = next;
-      }
-      if next == NO_IDX {
-        *tail = prev;
-      }
-      return true;
-    }
-    prev = cur;
-    cur = next;
+  prev: u32,
+  next: u32,
+) {
+  if prev == NO_IDX {
+    *head = next;
+  } else if let Some(pk) = slots.active_key(prev)
+    && let Some(ps) = slots.get_mut(pk)
+    && let TaskFlavor::GroupChild { dirty_next, .. } = &mut ps.flavor
+  {
+    *dirty_next = next;
   }
-  false
+  if next == NO_IDX {
+    *tail = prev;
+  } else if let Some(nk) = slots.active_key(next)
+    && let Some(ns) = slots.get_mut(nk)
+    && let TaskFlavor::GroupChild { dirty_prev, .. } = &mut ns.flavor
+  {
+    *dirty_prev = prev;
+  }
 }
 
 impl<M: OpModel + 'static> Group<M> {
@@ -166,6 +183,11 @@ impl<M: OpModel + 'static> Group<M> {
       self.group_id = d.next_group_id;
       d.next_group_id = d.next_group_id.wrapping_add(1).max(1);
       self.driver = WeakDriver::from_rc(cx.driver());
+    } else {
+      assert!(
+        self.driver.is_same(cx.driver()),
+        "Group used with a different Lio driver"
+      );
     }
     let alloc = d.alloc.clone();
     let Some((key, _)) = d.tasks.try_alloc() else {
@@ -187,8 +209,9 @@ impl<M: OpModel + 'static> Group<M> {
       group_id: self.group_id,
       prev,
       next: NO_IDX,
+      dirty_prev: NO_IDX,
       dirty_next: NO_IDX,
-      in_dirty: true,
+      dirty_list: crate::driver::tasks::DirtyList::LocalReady,
     };
     if prev == NO_IDX {
       self.head = idx;
@@ -236,6 +259,10 @@ impl<M: OpModel + 'static> Group<M> {
   }
 
   fn absorb_parent_dirty(&mut self, cx: &Cx<'_>) {
+    assert!(
+      self.driver.is_same(cx.driver()),
+      "Group polled on a different Lio driver"
+    );
     let mut d = cx.driver().borrow_mut();
     let parent_key = cx.task_key_in(&mut d);
     let Some(pslot) = d.tasks.slots.get_mut(parent_key) else {
@@ -254,13 +281,19 @@ impl<M: OpModel + 'static> Group<M> {
         let Some(cs) = d.tasks.slots.get_mut(ck) else {
           break;
         };
-        let TaskFlavor::GroupChild { group_id, dirty_next, parent, .. } =
-          &mut cs.flavor
+        let TaskFlavor::GroupChild {
+          group_id,
+          dirty_prev,
+          dirty_next,
+          parent,
+          ..
+        } = &mut cs.flavor
         else {
           break;
         };
         *parent = parent_key;
         let next = *dirty_next;
+        *dirty_prev = NO_IDX;
         *dirty_next = NO_IDX;
         (*group_id, next)
       };
@@ -270,11 +303,17 @@ impl<M: OpModel + 'static> Group<M> {
         foreign_head = cur;
         foreign_tail = cur;
       } else {
-        if let Some(fk) = d.tasks.slots.active_key(foreign_tail)
+        let prev_foreign = foreign_tail;
+        if let Some(fk) = d.tasks.slots.active_key(prev_foreign)
           && let Some(fs) = d.tasks.slots.get_mut(fk)
           && let TaskFlavor::GroupChild { dirty_next, .. } = &mut fs.flavor
         {
           *dirty_next = cur;
+        }
+        if let Some(cs) = d.tasks.slots.get_mut(ck)
+          && let TaskFlavor::GroupChild { dirty_prev, .. } = &mut cs.flavor
+        {
+          *dirty_prev = prev_foreign;
         }
         foreign_tail = cur;
       }
@@ -287,6 +326,10 @@ impl<M: OpModel + 'static> Group<M> {
   }
 
   fn pop_ready_child(&mut self, cx: &Cx<'_>) -> Option<(SlabKey, *mut M)> {
+    assert!(
+      self.driver.is_same(cx.driver()),
+      "Group polled on a different Lio driver"
+    );
     let mut d = cx.driver().borrow_mut();
     let parent_key = cx.task_key_in(&mut d);
     while self.ready_head != NO_IDX {
@@ -303,7 +346,12 @@ impl<M: OpModel + 'static> Group<M> {
         return None;
       };
       let TaskFlavor::GroupChild {
-        group_id, dirty_next, in_dirty, parent, ..
+        group_id,
+        dirty_prev,
+        dirty_next,
+        dirty_list,
+        parent,
+        ..
       } = &mut slot.flavor
       else {
         self.ready_head = NO_IDX;
@@ -311,19 +359,34 @@ impl<M: OpModel + 'static> Group<M> {
         return None;
       };
       let next = *dirty_next;
+      *dirty_prev = NO_IDX;
       *dirty_next = NO_IDX;
-      *in_dirty = false;
+      *dirty_list = crate::driver::tasks::DirtyList::None;
       *parent = parent_key;
       self.ready_head = next;
-      if *group_id != self.group_id {
-        continue;
+      if next == NO_IDX {
+        self.ready_tail = NO_IDX;
       }
-      slot.polling = true;
+      let gid = *group_id;
       let ptr = if size_of::<M>() == 0 {
         core::ptr::NonNull::<M>::dangling().as_ptr()
       } else {
         slot.storage.data_ptr(block).cast::<M>()
       };
+      let matched = gid == self.group_id;
+      if matched {
+        slot.polling = true;
+      }
+      if next != NO_IDX
+        && let Some(nk) = d.tasks.slots.active_key(next)
+        && let Some(ns) = d.tasks.slots.get_mut(nk)
+        && let TaskFlavor::GroupChild { dirty_prev, .. } = &mut ns.flavor
+      {
+        *dirty_prev = NO_IDX;
+      }
+      if !matched {
+        continue;
+      }
       return Some((key, ptr));
     }
     None

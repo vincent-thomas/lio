@@ -426,41 +426,42 @@ mod imp {
       state
     }
 
-    pub(crate) fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, (Cqe, S)> {
+    pub(crate) fn poll_in(
+      &mut self,
+      d: &mut DriverInner,
+      task: SlabKey,
+    ) -> Option<(Cqe, S)> {
       assert!(!self.harvested, "Ticket polled after completion");
-      let taken = {
+      let block = d.ops.inline_block(self.key.slot());
+      let slot = d.ops.slots.get_mut(self.key)?;
+      slot.parent_task = task;
+      let ready_cqe = match &mut slot.kind {
+        OpKind::Single { cqe, .. } => cqe.take(),
+        _ => None,
+      };
+      let cqe = ready_cqe?;
+      // SAFETY: `Ticket<S>` was created from `store::<S>`.
+      let state = unsafe { slot.state.take::<S>(block, &d.alloc) };
+      slot.kind = OpKind::Empty;
+      slot.batch_remaining = 0;
+      let _ = d.ops.slots.try_remove(self.key);
+      d.notify_op_freed();
+      self.harvested = true;
+      Some((cqe, state))
+    }
+
+    pub(crate) fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, (Cqe, S)> {
+      let (taken, has_wakers) = {
         let mut d = cx.driver().borrow_mut();
-        let mut ready_cqe = None;
         let task = cx.task_key_in(&mut d);
-        if let Some(slot) = d.ops.slots.get_mut(self.key) {
-          slot.parent_task = task;
-          if let OpKind::Single { cqe, .. } = &mut slot.kind {
-            ready_cqe = cqe.take();
-          }
-        }
-        if let Some(cqe) = ready_cqe {
-          let alloc = d.alloc.clone();
-          let block = d.ops.inline_block(self.key.slot());
-          let slot = d
-            .ops
-            .slots
-            .get_mut(self.key)
-            .unwrap_or_else(|| unreachable!("slot verified occupied above"));
-          // SAFETY: `Ticket<S>` was created from `store::<S>`.
-          let state = unsafe { slot.state.take::<S>(block, &alloc) };
-          slot.kind = OpKind::Empty;
-          slot.batch_remaining = 0;
-          let _ = d.ops.slots.try_remove(self.key);
-          d.notify_op_freed();
-          Some((cqe, state))
-        } else {
-          None
-        }
+        let taken = self.poll_in(&mut d, task);
+        (taken, !d.tasks.pending_wakers.is_empty())
       };
       match taken {
         Some((cqe, state)) => {
-          self.harvested = true;
-          let _ = drain_pending_wakers(cx.driver());
+          if has_wakers {
+            let _ = drain_pending_wakers(cx.driver());
+          }
           Step::Done((cqe, state), cx)
         }
         None => Step::Pending(cx.park()),
@@ -824,11 +825,11 @@ mod imp {
     handle_mode: HandleMode,
     d: &mut DriverInner,
   ) -> (Option<FixedSlot>, Option<Handle>, RacedCleanup) {
-    d.drain_deferred();
     match handle_mode {
       HandleMode::None => (None, None, RacedCleanup::None),
       HandleMode::CreateOs => (None, None, RacedCleanup::CloseRawHandle),
       HandleMode::CreateAutoFixed => {
+        d.drain_deferred();
         if d.caps.flags.contains(CapFlags::FIXED_FILES)
           && let Some(slot) = d.fixed.alloc()
         {
@@ -1118,7 +1119,7 @@ mod imp {
         core::slice::from_ref(&sub),
         &mut Completions::new(&mut d.completions),
       ) {
-        d.completions.clear();
+        let _ = d.process_completions();
         let slot = d.ops.slots.state_mut(key.slot());
         // SAFETY: `store::<S>` wrote `S` into `slot.state`.
         let recovered = unsafe { slot.state.take::<S>(block, &alloc) };
@@ -1271,7 +1272,9 @@ mod imp {
       duration: Duration,
       timed: &mut TimedDriverState,
     ) -> Step<'a, Out> {
-      if cx.caps().flags.contains(CapFlags::LINKED_SQES) {
+      let can_link = cx.caps().flags.contains(CapFlags::LINKED_SQES)
+        && cx.driver().borrow().ops.slots.max_capacity() >= 2;
+      if can_link {
         self.poll_timed_linked(cx, duration, timed)
       } else {
         self.poll_timed_wheel(cx, duration, timed)
@@ -1450,14 +1453,12 @@ mod imp {
           SubmitStart::Parked => return Step::Pending(cx.park()),
           SubmitStart::EarlyErr(mut err, s) => {
             *timer = None;
-            if matches!(
-              super::timed_state::resolve_cancelled_primary(
-                err.kind() == ErrorKind::Cancelled,
-                *explicit_cancel,
-                *expired,
-              ),
-              super::timed_state::TimedResolution::TimedOut
-            ) {
+            if super::timed_state::resolve_cancelled_primary(
+              err.kind() == ErrorKind::Cancelled,
+              *explicit_cancel,
+              *expired,
+            ) == super::timed_state::TimedResolution::TimedOut
+            {
               err = Error::timed_out();
             }
             let fctx = cx.finish_ctx();
@@ -1488,10 +1489,8 @@ mod imp {
     explicit_cancel: bool,
     timer_expired: bool,
   ) {
-    let primary_cancelled =
-      matches!(ocqe.result, Err(e) if e.kind() == ErrorKind::Cancelled);
     if super::timed_state::resolve_cancelled_primary(
-      primary_cancelled,
+      matches!(ocqe.result, Err(e) if e.kind() == ErrorKind::Cancelled),
       explicit_cancel,
       timer_expired,
     ) == super::timed_state::TimedResolution::TimedOut

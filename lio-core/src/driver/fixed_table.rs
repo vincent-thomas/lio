@@ -106,6 +106,18 @@ impl FixedTable {
     self.free.len()
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == self.pending_closes_spec().len(),
+    )
+  )]
+  #[inline]
+  pub(crate) fn pending_close_count(&self) -> usize {
+    self.pending_closes.len()
+  }
+
   #[allow(clippy::option_if_let_else, clippy::manual_map)]
   #[cfg_attr(
     verus_keep_ghost,

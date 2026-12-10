@@ -36,9 +36,7 @@ struct AllocVTable {
   allocate: AllocateFn,
   deallocate: DeallocateFn,
   grow: GrowFn,
-  clone_rc: RefCountFn,
-  drop_rc: RefCountFn,
-  is_static: bool,
+  drop_box: RefCountFn,
 }
 
 #[repr(C)]
@@ -82,7 +80,7 @@ unsafe fn static_grow<A: Allocator>(
   unsafe { alloc.grow(block, old_layout, new_layout) }
 }
 
-unsafe fn static_noop_rc(_ptr: *const ()) {}
+unsafe fn static_noop_drop(_ptr: *const ()) {}
 
 impl<A: Allocator + Sync> StaticAlloc<A> {
   pub const fn new(alloc: A) -> Self {
@@ -91,9 +89,7 @@ impl<A: Allocator + Sync> StaticAlloc<A> {
         allocate: static_allocate::<A>,
         deallocate: static_deallocate::<A>,
         grow: static_grow::<A>,
-        clone_rc: static_noop_rc,
-        drop_rc: static_noop_rc,
-        is_static: true,
+        drop_box: static_noop_drop,
       },
       alloc,
     }
@@ -101,13 +97,22 @@ impl<A: Allocator + Sync> StaticAlloc<A> {
 
   #[inline]
   pub const fn handle(&'static self) -> AllocHandle {
-    AllocHandle(NonNull::from_ref(self).cast::<&'static AllocVTable>())
+    // SAFETY: `StaticAlloc` has alignment >= align_of::<&AllocVTable>() >= 2,
+    // so adding 1 byte sets the low tag bit within the object's allocation.
+    let tagged = unsafe { NonNull::from_ref(self).cast::<u8>().byte_add(1) };
+    AllocHandle(tagged)
   }
 
   #[inline]
   pub const fn allocator(&self) -> &A {
     &self.alloc
   }
+}
+
+#[repr(C)]
+struct RcHeader {
+  vtable: &'static AllocVTable,
+  rc: Cell<usize>,
 }
 
 #[repr(C)]
@@ -153,37 +158,16 @@ unsafe fn rc_grow<A: Allocator>(
   unsafe { alloc.grow(block, old_layout, new_layout) }
 }
 
-unsafe fn rc_clone<A>(ptr: *const ()) {
-  let box_ptr = ptr.cast::<ErasedAllocBox<A>>();
-  // SAFETY: `ptr` points to a live `ErasedAllocBox<A>`; only `rc` is accessed.
-  unsafe {
-    let rc = &(*box_ptr).rc;
-    let Some(next) = rc.get().checked_add(1) else {
-      panic!("AllocHandle reference count overflow");
-    };
-    rc.set(next);
-  }
-}
-
-unsafe fn rc_drop<A: Allocator>(ptr: *const ()) {
+unsafe fn rc_drop_box<A: Allocator>(ptr: *const ()) {
   let box_ptr = ptr.cast::<ErasedAllocBox<A>>().cast_mut();
-  // SAFETY: `ptr` points to a live `ErasedAllocBox<A>`.
-  let remaining = unsafe {
-    let rc = &(*box_ptr).rc;
-    let next = rc.get() - 1;
-    rc.set(next);
-    next
-  };
-  if remaining == 0 {
-    // SAFETY: `remaining == 0` guarantees exclusive ownership of `ErasedAllocBox<A>`.
-    let alloc = unsafe { ptr::read(&raw const (*box_ptr).alloc) };
-    // SAFETY: `box_ptr` was allocated from `alloc` with `Layout::new::<ErasedAllocBox<A>>()`.
-    unsafe {
-      let raw = NonNull::new_unchecked(box_ptr.cast::<u8>());
-      alloc.deallocate(raw, Layout::new::<ErasedAllocBox<A>>());
-    }
-    drop(alloc);
+  // SAFETY: `rc == 0` guarantees exclusive ownership of `ErasedAllocBox<A>`.
+  let alloc = unsafe { ptr::read(&raw const (*box_ptr).alloc) };
+  // SAFETY: `box_ptr` was allocated from `alloc` with `Layout::new::<ErasedAllocBox<A>>()`.
+  unsafe {
+    let raw = NonNull::new_unchecked(box_ptr.cast::<u8>());
+    alloc.deallocate(raw, Layout::new::<ErasedAllocBox<A>>());
   }
+  drop(alloc);
 }
 
 fn rc_vtable_for<A: Allocator>() -> &'static AllocVTable {
@@ -191,13 +175,11 @@ fn rc_vtable_for<A: Allocator>() -> &'static AllocVTable {
     allocate: rc_allocate::<A>,
     deallocate: rc_deallocate::<A>,
     grow: rc_grow::<A>,
-    clone_rc: rc_clone::<A>,
-    drop_rc: rc_drop::<A>,
-    is_static: false,
+    drop_box: rc_drop_box::<A>,
   }
 }
 
-pub struct AllocHandle(NonNull<&'static AllocVTable>);
+pub struct AllocHandle(NonNull<u8>);
 
 const _: () = assert!(
   size_of::<AllocHandle>() == size_of::<*const ()>(),
@@ -207,6 +189,7 @@ const _: () = assert!(
   size_of::<Option<AllocHandle>>() == size_of::<*const ()>(),
   "Option<AllocHandle> must be pointer-sized"
 );
+const _: () = assert!(align_of::<&'static AllocVTable>() >= 2);
 
 impl AllocHandle {
   pub fn new<A: Allocator + 'static>(alloc: A) -> Result<Self, AllocError> {
@@ -221,7 +204,7 @@ impl AllocHandle {
       ErasedAllocBox { vtable: rc_vtable_for::<A>(), rc: Cell::new(1), alloc };
     // SAFETY: `raw` is freshly allocated and aligned for `ErasedAllocBox<A>`.
     unsafe { raw.as_ptr().write(boxed) };
-    Ok(Self(raw.cast::<&'static AllocVTable>()))
+    Ok(Self(raw.cast::<u8>()))
   }
 
   #[inline]
@@ -230,10 +213,39 @@ impl AllocHandle {
   }
 
   #[inline]
+  fn is_static(&self) -> bool {
+    (self.0.addr().get() & 1) != 0
+  }
+
+  #[inline]
+  fn raw_ptr(&self) -> *const () {
+    if self.is_static() {
+      // SAFETY: tagged static pointer was created via `byte_add(1)`.
+      unsafe { self.0.as_ptr().byte_sub(1).cast() }
+    } else {
+      self.0.as_ptr().cast()
+    }
+  }
+
+  #[inline]
   fn vtable(&self) -> &'static AllocVTable {
-    // SAFETY: `self.0` points to the leading `vtable` field of a live `StaticAlloc`
-    // or `ErasedAllocBox`.
-    unsafe { *self.0.as_ptr() }
+    // SAFETY: `raw_ptr()` points to the leading `vtable` field of a live
+    // `StaticAlloc` or `ErasedAllocBox`.
+    unsafe { *self.raw_ptr().cast::<&'static AllocVTable>() }
+  }
+
+  #[inline]
+  #[allow(clippy::cast_ptr_alignment)]
+  fn rc_header(&self) -> *const RcHeader {
+    self.0.as_ptr().cast::<RcHeader>()
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn rc_drop_slow(&self) {
+    let func = self.vtable().drop_box;
+    // SAFETY: `rc == 0` and `self.0` is an untagged `ErasedAllocBox` pointer.
+    unsafe { func(self.0.as_ptr().cast()) };
   }
 }
 
@@ -242,16 +254,20 @@ impl AllocHandle {
 unsafe impl Allocator for AllocHandle {
   #[inline]
   fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-    let func = self.vtable().allocate;
-    // SAFETY: `self.0` is valid for `func`.
-    unsafe { func(self.0.as_ptr().cast(), layout) }
+    let ptr = self.raw_ptr();
+    // SAFETY: `ptr` points to a live `StaticAlloc` or `ErasedAllocBox`.
+    let func = unsafe { (*ptr.cast::<&'static AllocVTable>()).allocate };
+    // SAFETY: `ptr` is valid for `func`.
+    unsafe { func(ptr, layout) }
   }
 
   #[inline]
   unsafe fn deallocate(&self, block: NonNull<u8>, layout: Layout) {
-    let func = self.vtable().deallocate;
-    // SAFETY: `self.0` is valid for `func` and caller upholds `Allocator::deallocate`.
-    unsafe { func(self.0.as_ptr().cast(), block, layout) };
+    let ptr = self.raw_ptr();
+    // SAFETY: `ptr` points to a live `StaticAlloc` or `ErasedAllocBox`.
+    let func = unsafe { (*ptr.cast::<&'static AllocVTable>()).deallocate };
+    // SAFETY: `ptr` is valid for `func` and caller upholds `Allocator::deallocate`.
+    unsafe { func(ptr, block, layout) };
   }
 
   #[inline]
@@ -261,18 +277,28 @@ unsafe impl Allocator for AllocHandle {
     old_layout: Layout,
     new_layout: Layout,
   ) -> Result<NonNull<[u8]>, AllocError> {
-    let func = self.vtable().grow;
-    // SAFETY: `self.0` is valid for `func` and caller upholds `Allocator::grow`.
-    unsafe { func(self.0.as_ptr().cast(), block, old_layout, new_layout) }
+    let ptr = self.raw_ptr();
+    // SAFETY: `ptr` points to a live `StaticAlloc` or `ErasedAllocBox`.
+    let func = unsafe { (*ptr.cast::<&'static AllocVTable>()).grow };
+    // SAFETY: `ptr` is valid for `func` and caller upholds `Allocator::grow`.
+    unsafe { func(ptr, block, old_layout, new_layout) }
   }
 }
 
 impl Clone for AllocHandle {
   #[inline]
   fn clone(&self) -> Self {
-    let func = self.vtable().clone_rc;
-    // SAFETY: `self.0` is valid for `func`.
-    unsafe { func(self.0.as_ptr().cast()) };
+    if !self.is_static() {
+      // SAFETY: untagged `self.0` points to a live `ErasedAllocBox` whose
+      // `#[repr(C)]` prefix matches `RcHeader`.
+      unsafe {
+        let rc = &(*self.rc_header()).rc;
+        let Some(next) = rc.get().checked_add(1) else {
+          panic!("AllocHandle reference count overflow");
+        };
+        rc.set(next);
+      }
+    }
     Self(self.0)
   }
 }
@@ -280,15 +306,25 @@ impl Clone for AllocHandle {
 impl Drop for AllocHandle {
   #[inline]
   fn drop(&mut self) {
-    let func = self.vtable().drop_rc;
-    // SAFETY: `self.0` is valid for `func`.
-    unsafe { func(self.0.as_ptr().cast()) };
+    if !self.is_static() {
+      // SAFETY: untagged `self.0` points to a live `ErasedAllocBox` whose
+      // `#[repr(C)]` prefix matches `RcHeader`.
+      let remaining = unsafe {
+        let rc = &(*self.rc_header()).rc;
+        let next = rc.get() - 1;
+        rc.set(next);
+        next
+      };
+      if remaining == 0 {
+        self.rc_drop_slow();
+      }
+    }
   }
 }
 
 impl fmt::Debug for AllocHandle {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    if self.vtable().is_static {
+    if self.is_static() {
       f.write_str("AllocHandle(Static)")
     } else {
       f.write_str("AllocHandle(Custom)")

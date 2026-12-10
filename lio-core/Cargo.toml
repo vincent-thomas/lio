@@ -18,5 +18,9 @@ readme = "../README.md"
 [dev-dependencies]
 proptest = { version = "1.4", default-features = false, features = ["std"] }
 
+[[bench]]
+name = "core_bench"
+harness = false
+
 [lints]
 workspace = true

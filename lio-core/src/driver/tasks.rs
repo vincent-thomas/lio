@@ -103,14 +103,24 @@ pub struct DetachedTaskDrop {
 
 impl Drop for DetachedTaskDrop {
   fn drop(&mut self) {
+    struct HeapDeallocGuard<'a> {
+      heap: Option<(NonNull<u8>, Layout)>,
+      alloc: &'a AllocHandle,
+    }
+    impl Drop for HeapDeallocGuard<'_> {
+      fn drop(&mut self) {
+        if let Some((heap_ptr, layout)) = self.heap.take() {
+          // SAFETY: `heap_ptr` was allocated in `self.alloc` with `layout`.
+          unsafe { self.alloc.deallocate(heap_ptr, layout) };
+        }
+      }
+    }
+    let _guard =
+      HeapDeallocGuard { heap: self.heap.take(), alloc: &self.alloc };
     if let Some(drop_fn) = self.drop_fn.take() {
       // SAFETY: `ptr` owns the initialized `T` matching `drop_fn`, and the task
       // slot was either copied to heap or kept retired until this guard drops.
       unsafe { drop_fn(self.ptr) };
-    }
-    if let Some((heap_ptr, layout)) = self.heap.take() {
-      // SAFETY: `heap_ptr` was allocated in `self.alloc` with `layout`.
-      unsafe { self.alloc.deallocate(heap_ptr, layout) };
     }
   }
 }
@@ -123,6 +133,13 @@ unsafe fn drop_task_erased<T>(ptr: *mut u8) {
   };
   // SAFETY: `typed` points to a live `T` (or dangling for ZST).
   unsafe { core::ptr::drop_in_place(typed) };
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum DirtyList {
+  None,
+  LocalReady,
+  ParentDirty,
 }
 
 pub enum TaskFlavor {
@@ -138,8 +155,9 @@ pub enum TaskFlavor {
     group_id: u32,
     prev: u32,
     next: u32,
+    dirty_prev: u32,
     dirty_next: u32,
-    in_dirty: bool,
+    dirty_list: DirtyList,
   },
 }
 
@@ -152,6 +170,7 @@ pub struct TaskSlot {
   pub(crate) woke_during_poll: bool,
   pub(crate) cancel_after_poll: bool,
   pub(crate) in_op_waiters: bool,
+  pub(crate) op_waiter_prev: u32,
   pub(crate) op_waiter_next: u32,
   pub(crate) child_dirty_head: u32,
   pub(crate) child_dirty_tail: u32,
@@ -167,6 +186,7 @@ impl TaskSlot {
       woke_during_poll: false,
       cancel_after_poll: false,
       in_op_waiters: false,
+      op_waiter_prev: NO_IDX,
       op_waiter_next: NO_IDX,
       child_dirty_head: NO_IDX,
       child_dirty_tail: NO_IDX,
@@ -180,6 +200,7 @@ impl TaskSlot {
     self.woke_during_poll = false;
     self.cancel_after_poll = false;
     self.in_op_waiters = false;
+    self.op_waiter_prev = NO_IDX;
     self.op_waiter_next = NO_IDX;
     self.child_dirty_head = NO_IDX;
     self.child_dirty_tail = NO_IDX;
@@ -306,10 +327,45 @@ impl TaskPool {
     self.slots.grow_and_allocate().ok().flatten()
   }
 
+  pub(crate) fn unlink_op_waiter(&mut self, key: SlabKey) {
+    let (in_list, prev, next) = {
+      let Some(slot) = self.slots.get_mut(key) else {
+        return;
+      };
+      if !slot.in_op_waiters {
+        return;
+      }
+      let prev = slot.op_waiter_prev;
+      let next = slot.op_waiter_next;
+      slot.in_op_waiters = false;
+      slot.op_waiter_prev = NO_IDX;
+      slot.op_waiter_next = NO_IDX;
+      (true, prev, next)
+    };
+    if !in_list {
+      return;
+    }
+    if prev == NO_IDX {
+      self.op_waiter_head = next;
+    } else if let Some(pk) = self.slots.active_key(prev)
+      && let Some(ps) = self.slots.get_mut(pk)
+    {
+      ps.op_waiter_next = next;
+    }
+    if next == NO_IDX {
+      self.op_waiter_tail = prev;
+    } else if let Some(nk) = self.slots.active_key(next)
+      && let Some(ns) = self.slots.get_mut(nk)
+    {
+      ns.op_waiter_prev = prev;
+    }
+  }
+
   pub(crate) fn prepare_release(
     &mut self,
     key: SlabKey,
   ) -> Option<(u32, DetachedTaskDrop)> {
+    self.unlink_op_waiter(key);
     let block = self.inline_block(key.slot());
     let alloc = self.alloc.clone();
     let slot = self.slots.get_mut(key)?;
@@ -328,6 +384,7 @@ impl TaskPool {
   }
 
   pub(crate) fn release_empty(&mut self, key: SlabKey) {
+    self.unlink_op_waiter(key);
     if let Some(slot) = self.slots.get_mut(key) {
       assert!(!slot.polling, "cannot release task slot while polling");
       slot.reset_flags();
@@ -340,6 +397,7 @@ impl TaskPool {
 
   pub(crate) fn push_op_waiter(&mut self, key: SlabKey) {
     let idx = key.slot();
+    let tail = self.op_waiter_tail;
     let Some(slot) = self.slots.get_mut(key) else {
       return;
     };
@@ -347,16 +405,14 @@ impl TaskPool {
       return;
     }
     slot.in_op_waiters = true;
+    slot.op_waiter_prev = tail;
     slot.op_waiter_next = NO_IDX;
-    if self.op_waiter_tail == NO_IDX {
+    if tail == NO_IDX {
       self.op_waiter_head = idx;
-    } else {
-      let tail = self.op_waiter_tail;
-      if let Some(tail_key) = self.slots.active_key(tail)
-        && let Some(tail_slot) = self.slots.get_mut(tail_key)
-      {
-        tail_slot.op_waiter_next = idx;
-      }
+    } else if let Some(tail_key) = self.slots.active_key(tail)
+      && let Some(tail_slot) = self.slots.get_mut(tail_key)
+    {
+      tail_slot.op_waiter_next = idx;
     }
     self.op_waiter_tail = idx;
   }
@@ -378,10 +434,15 @@ impl TaskPool {
     };
     let next = slot.op_waiter_next;
     slot.in_op_waiters = false;
+    slot.op_waiter_prev = NO_IDX;
     slot.op_waiter_next = NO_IDX;
     self.op_waiter_head = next;
     if next == NO_IDX {
       self.op_waiter_tail = NO_IDX;
+    } else if let Some(nk) = self.slots.active_key(next)
+      && let Some(ns) = self.slots.get_mut(nk)
+    {
+      ns.op_waiter_prev = NO_IDX;
     }
     Some(key)
   }

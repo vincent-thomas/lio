@@ -192,9 +192,9 @@ mod state {
   }
 
   pub struct SpawnState {
-    pub(super) spec: Result<SpawnSpec>,
     pub(super) args_ptrs: Option<Vec<&'static CStr, AllocHandle>>,
     pub(super) env_ptrs: Option<Vec<&'static CStr, AllocHandle>>,
+    pub(super) spec: Result<SpawnSpec>,
   }
 
   type MakeStateFn<Init, S> = fn(Init, AllocHandle) -> S;

@@ -3,7 +3,6 @@
 mod clock;
 mod instant_math;
 mod time_state;
-mod wheel_math;
 
 use time_state::{
   TimeState, advance_state, pause_state, resume_state, sample_ns,
@@ -607,6 +606,19 @@ impl TimeManager {
     }
   }
 
+  #[cfg_attr(verus_keep_ghost, verifier::external)]
+  pub(crate) fn drain_expired_into(
+    &mut self,
+    raw_now: Instant,
+    out: &mut alloc_crate::vec::Vec<TimerId, AllocHandle>,
+  ) {
+    if !self.is_empty() {
+      self.sample(raw_now);
+    }
+    self.clock.drain_expired_into(out);
+  }
+
+  #[cfg(test)]
   #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub(crate) fn poll_expired(
     &mut self,
