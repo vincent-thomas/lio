@@ -21,10 +21,12 @@ impl FixedTable {
     verus_keep_ghost,
     verus_spec(ret =>
       ensures
+        (base as int + count as int > u32::MAX as int) ==> ret.is_err(),
         match ret {
           Ok(t) => t.wf()
             && t.base_spec() == base
             && t.count_spec() == count
+            && t.free_spec().len() == count as nat
             && forall|x: u32| t.free_set().contains(x)
               <==> (base <= x && (x - base) < count)
             && t.pending_close_set() =~= Set::empty(),

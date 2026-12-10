@@ -139,6 +139,15 @@ impl DeferredReturns {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl DeferredReturns {
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret.fixed_unused@.len() == 0,
+        ret.fixed_closes@.len() == 0,
+        ret.queues_disjoint(),
+    )
+  )]
   fn new_in(alloc: AllocHandle) -> Self {
     Self {
       fixed_closes: AllocVec::new_in(alloc.clone()),

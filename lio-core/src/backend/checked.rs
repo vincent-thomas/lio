@@ -143,6 +143,10 @@ impl<B> Checked<B> {
     self.active_count
   }
 
+  pub closed spec fn poisoned_spec(&self) -> bool {
+    self.poisoned
+  }
+
   pub closed spec fn wf(&self) -> bool {
     match (self.cap, &self.in_flight) {
       (None, None) => self.active_count == 0
@@ -239,6 +243,19 @@ impl<B> Checked<B> {
     &mut self.inner
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        final(self).cap_spec() == old(self).cap_spec(),
+        final(self).in_flight_view() == old(self).in_flight_view(),
+        final(self).active_count_spec() == old(self).active_count_spec(),
+        final(self).poisoned_spec(),
+    )
+  )]
   #[inline]
   pub fn poison(&mut self) {
     self.poisoned = true;

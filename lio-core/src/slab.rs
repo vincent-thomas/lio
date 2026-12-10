@@ -510,6 +510,15 @@ impl<T> SlotPool<T> {
     }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        self.wf(),
+      ensures
+        ret as nat <= self.slot_count_spec(),
+    )
+  )]
   #[inline]
   pub(crate) fn max_capacity(&self) -> usize {
     self.capacity as usize
@@ -570,6 +579,15 @@ impl<T> SlotPool<T> {
     self.retired as usize
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        self.wf(),
+      ensures
+        ret as nat == self.slot_count_spec(),
+    )
+  )]
   #[inline]
   pub(crate) fn total_slots(&self) -> u32 {
     let total = self.headers.len();
@@ -582,7 +600,13 @@ impl<T> SlotPool<T> {
     verus_spec(ret =>
       ensures
         match ret {
-          Ok(pool) => pool.wf(),
+          Ok(pool) => pool.wf()
+            && pool@ =~= Map::empty()
+            && pool.retired_spec() == 0
+            && pool.slot_count_spec()
+              == (if capacity > u32::MAX as usize { u32::MAX as nat } else { capacity as nat })
+            && pool.free_count_spec()
+              == (if capacity > u32::MAX as usize { u32::MAX as nat } else { capacity as nat }),
           Err(_) => true,
         },
     )
@@ -712,6 +736,7 @@ impl<T> SlotPool<T> {
         final(self).wf(),
         final(self)@ =~= old(self)@,
         final(self).retired_spec() == old(self).retired_spec(),
+        final(self).free_count_spec() == old(self).free_count_spec() + 1,
         final(self).headers@.len() == old(self).headers@.len(),
         final(self).peek_free_spec() == Some(slot_idx),
         forall|j: int| #![auto] 0 <= j < old(self).headers@.len() && j != slot_idx as int
@@ -991,7 +1016,9 @@ impl<T> SlotPool<T> {
         final(self)@ =~= old(self)@,
         final(self).retired_spec() == old(self).retired_spec() - 1,
         old(self).header_status_spec(slot_idx as int) == Status::Retired
-          ==> final(self).header_status_spec(slot_idx as int) == Status::Free,
+          ==> final(self).header_status_spec(slot_idx as int) == Status::Free
+            && final(self).free_count_spec() == old(self).free_count_spec() + 1
+            && final(self).peek_free_spec() == Some(slot_idx),
         old(self).header_status_spec(slot_idx as int) == Status::Exhausted
           ==> final(self).header_status_spec(slot_idx as int) == Status::Spent,
     )
@@ -1070,6 +1097,15 @@ impl<T> SlotPool<T> {
         final(self).header_generation_spec(key.slot_spec() as int) > key.generation_spec()
           || final(self).header_status_spec(key.slot_spec() as int) == Status::Exhausted
           || final(self).header_status_spec(key.slot_spec() as int) == Status::Spent,
+        retire ==> final(self).retired_spec() == old(self).retired_spec() + 1
+          && (final(self).header_status_spec(key.slot_spec() as int) == Status::Retired
+            || final(self).header_status_spec(key.slot_spec() as int) == Status::Exhausted),
+        !retire ==> final(self).retired_spec() == old(self).retired_spec()
+          && (key.generation_spec() < u32::MAX ==> (
+            final(self).header_status_spec(key.slot_spec() as int) == Status::Free
+              && final(self).free_count_spec() == old(self).free_count_spec() + 1
+              && final(self).peek_free_spec() == Some(key.slot_spec())
+          )),
     )
   )]
   #[inline]
