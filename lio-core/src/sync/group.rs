@@ -195,12 +195,10 @@ impl<M: OpModel + 'static> Group<M> {
       );
     }
     let alloc = d.alloc.clone();
-    let Some((key, _)) = d.tasks.try_alloc() else {
+    let Some((key, block, slot)) = d.tasks.try_alloc_with_block() else {
       return Err(Full(model));
     };
     let idx = key.slot();
-    let block = d.tasks.inline_block(idx);
-    let slot = d.tasks.slots.state_mut(idx);
     // SAFETY: `key` exclusively owns `block`.
     let init_res = unsafe { slot.storage.init(model, block, &alloc) };
     let Ok(_) = init_res else {
@@ -484,7 +482,7 @@ impl<M: OpModel + 'static> OpStream for Group<M> {
         ChildPollGuard { driver: cx.driver(), key: child_key, armed: true };
       let child_slot = core::cell::Cell::new(Some(child_key));
       let child_cx =
-        Cx::new_bound(cx.driver(), &child_slot, cx.now(), cx.alloc());
+        Cx::new_bound(cx.driver(), &child_slot, cx.now(), cx.alloc_ref());
       // SAFETY: `slot.polling` grants exclusive access to `model_ptr` while
       // `DriverInner` is unborrowed.
       let step = unsafe { (*model_ptr).poll(child_cx) };
@@ -611,20 +609,28 @@ impl<M> Drop for Group<M> {
     self.ready_tail = NO_IDX;
     self.len = 0;
 
-    let mut has_wakers = false;
+    let mut prev_sidx: Option<u32> = None;
     while cur != NO_IDX && remaining > 0 {
       remaining -= 1;
       let detached = {
         let mut d = rc.borrow_mut();
+        if let Some(sidx) = prev_sidx.take() {
+          d.tasks.finish_release(sidx);
+        }
         detach_next_for_drop(&mut d, &mut cur)
       };
       if let Some((slot_idx, guard)) = detached {
         drop(guard);
-        let mut d = rc.borrow_mut();
-        d.tasks.finish_release(slot_idx);
-        has_wakers = !d.tasks.pending_wakers.is_empty();
+        prev_sidx = Some(slot_idx);
       }
     }
+    let has_wakers = {
+      let mut d = rc.borrow_mut();
+      if let Some(sidx) = prev_sidx {
+        d.tasks.finish_release(sidx);
+      }
+      !d.tasks.pending_wakers.is_empty()
+    };
     if has_wakers {
       let _ = drain_pending_wakers(&rc);
     }

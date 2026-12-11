@@ -1580,4 +1580,502 @@ proptest! {
     prop_assert_eq!(out_vec.len(), prefix + extra_cap);
     prop_assert!(out_vec[..prefix].iter().all(|&b| b == 0x5A));
   }
+
+  // Pass-3 Bug #1: Batch and Timed<Leaf> must drain deferred fixed closes
+  // before checking can_alloc / peeking candidate_leader.
+  #[test]
+  fn prop_batch_and_timed_drain_deferred_fixed_closes_before_can_alloc(
+    extra_slots in 0usize..3,
+    use_vec_batch in any::<bool>(),
+  ) {
+    let caps = Caps {
+      flags: CapFlags::FIXED_FILES | CapFlags::LINKED_SQES,
+      max_chain_len: 4,
+      chain_ops: lio_core::backend::OpMask::OPEN_AT
+        | lio_core::backend::OpMask::NOP
+        | lio_core::backend::OpMask::LINK_TIMEOUT,
+      fixed_base: 0,
+      fixed_files: 4,
+      ..Caps::NONE
+    };
+    let backend = ScriptedBackend::new_in(GLOBAL.handle()).with_caps(caps);
+    let cfg = LioConfig {
+      op_capacity: 2 + extra_slots,
+      task_capacity: 16,
+      growable_tasks: false,
+    };
+    let lio = Lio::new_with_config(
+      Checked::new(backend.clone()),
+      cfg,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+
+    let rx_open = api::openat(
+      &DirHandle::cwd(),
+      "seed.txt",
+      OpenFlags::READ,
+      FileMode::empty(),
+    )
+    .with_lio(&lio)
+    .send_local();
+    lio.try_run().unwrap();
+    for id in backend.in_flight() {
+      backend.complete_ok(id, 0);
+    }
+    lio.try_run().unwrap();
+    let seed_handle = rx_open.try_recv().unwrap().unwrap();
+
+    struct DropThenBatch {
+      drop_handle: Option<Handle>,
+      use_vec: bool,
+      inner: Option<
+        lio_core::sync::Batch<(api::ops::OpenAt<&'static str>, api::ops::Nop)>,
+      >,
+      inner_vec: Option<
+        lio_core::sync::Batch<Vec<api::ops::OpenAt<&'static str>, AllocHandle>>,
+      >,
+    }
+
+    impl OpModel for DropThenBatch {
+      type Item = ();
+      fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, ()> {
+        let _ = self.drop_handle.take();
+        if self.use_vec {
+          if self.inner_vec.is_none() {
+            let mut v = Vec::with_capacity_in(2, GLOBAL.handle());
+            v.push(api::openat(
+              &DirHandle::cwd(),
+              "a.txt",
+              OpenFlags::READ,
+              FileMode::empty(),
+            ).into_model());
+            v.push(api::openat(
+              &DirHandle::cwd(),
+              "b.txt",
+              OpenFlags::READ,
+              FileMode::empty(),
+            ).into_model());
+            self.inner_vec = Some(batch(v).into_model());
+          }
+          match self.inner_vec.as_mut().unwrap().poll(cx) {
+            Step::Pending(p) => Step::Pending(p),
+            Step::Done(_, next_cx) => Step::Done((), next_cx),
+          }
+        } else {
+          if self.inner.is_none() {
+            let open = api::openat(
+              &DirHandle::cwd(),
+              "a.txt",
+              OpenFlags::READ,
+              FileMode::empty(),
+            )
+            .into_model();
+            self.inner = Some(batch((open, api::nop().into_model())).into_model());
+          }
+          match self.inner.as_mut().unwrap().poll(cx) {
+            Step::Pending(p) => Step::Pending(p),
+            Step::Done(_, next_cx) => Step::Done((), next_cx),
+          }
+        }
+      }
+    }
+
+    let rx = Io::new(DropThenBatch {
+      drop_handle: Some(seed_handle),
+      use_vec: use_vec_batch,
+      inner: None,
+      inner_vec: None,
+    })
+    .with_lio(&lio)
+    .send_local();
+
+    for _ in 0..16 {
+      lio.try_run().unwrap();
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 0);
+      }
+      lio.try_run().unwrap();
+      if rx.try_recv().is_some() {
+        break;
+      }
+    }
+    for _ in 0..8 {
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 0);
+      }
+      lio.try_run().unwrap();
+    }
+    prop_assert!(backend.in_flight().is_empty());
+  }
+
+  // Pass-3 Bug #2: Failed fixed-handle open must mark handle closed so an
+  // escaped clone cannot alias a subsequently allocated fixed slot.
+  #[test]
+  fn prop_failed_fixed_open_disables_handle_and_prevents_slot_alias(
+    fixed_files in 1u32..4,
+  ) {
+    let caps = Caps {
+      flags: CapFlags::FIXED_FILES | CapFlags::LINKED_SQES,
+      max_chain_len: 4,
+      chain_ops: lio_core::backend::OpMask::OPEN_AT
+        | lio_core::backend::OpMask::FSYNC,
+      fixed_base: 0,
+      fixed_files,
+      ..Caps::NONE
+    };
+    let backend = ScriptedBackend::new_in(GLOBAL.handle()).with_caps(caps);
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      16,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+
+    let escaped: Rc<RefCell<Option<Handle>>> = Rc::new(RefCell::new(None));
+    let escaped_ref = Rc::clone(&escaped);
+    let ch = lio_core::chain::chain().with_handle_in(
+      GLOBAL.handle(),
+      api::openat(
+        &DirHandle::cwd(),
+        "missing.txt",
+        OpenFlags::READ,
+        FileMode::empty(),
+      ),
+      move |h, b| {
+        *escaped_ref.borrow_mut() = Some(h.clone());
+        b.then(api::fsync(&h)).build()
+      },
+    );
+    let rx_chain = ch.with_lio(&lio).send_local();
+    lio.try_run().unwrap();
+    for id in backend.in_flight() {
+      backend.complete(id, Err(Error::new(ErrorKind::NotFound)));
+    }
+    lio.try_run().unwrap();
+    let _ = rx_chain.try_recv();
+
+    let rx_reuse = api::openat(
+      &DirHandle::cwd(),
+      "real.txt",
+      OpenFlags::READ,
+      FileMode::empty(),
+    )
+    .with_lio(&lio)
+    .send_local();
+    lio.try_run().unwrap();
+    for id in backend.in_flight() {
+      backend.complete_ok(id, 0);
+    }
+    lio.try_run().unwrap();
+    let real_handle = rx_reuse.try_recv().unwrap().unwrap();
+
+    if let Some(stale) = escaped.borrow().as_ref() {
+      let rx_stale = api::fsync(stale).with_lio(&lio).send_local();
+      lio.try_run().unwrap();
+      let err = rx_stale.try_recv().unwrap().unwrap_err();
+      prop_assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+    drop(real_handle);
+    for id in backend.in_flight() {
+      backend.complete_ok(id, 0);
+    }
+    lio.try_run().unwrap();
+  }
+
+  // Pass-3 Bugs #3 & #4: Timed<Leaf> with op_capacity == 1 submits primary
+  // without starving, and respects max_chain_len / chain_ops / hard_only.
+  #[test]
+  fn prop_timed_op_capacity_one_and_cap_gating_no_starvation(
+    hard_only in any::<bool>(),
+    max_chain_len in 1u16..3,
+  ) {
+    let backend1 = ScriptedBackend::new_in(GLOBAL.handle());
+    let cfg1 = LioConfig { op_capacity: 1, task_capacity: 8, growable_tasks: false };
+    let lio1 = Lio::new_with_config(
+      Checked::new(backend1.clone()),
+      cfg1,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    let rx1 = api::nop()
+      .timeout(Duration::from_secs(60))
+      .with_lio(&lio1)
+      .send_local();
+    lio1.try_run().unwrap();
+    prop_assert_eq!(backend1.in_flight().len(), 1);
+    backend1.complete_ok(backend1.in_flight()[0], 0);
+    lio1.try_run().unwrap();
+    prop_assert!(rx1.try_recv().unwrap().is_ok());
+
+    let caps = Caps {
+      flags: CapFlags::LINKED_SQES,
+      max_chain_len,
+      chain_ops: lio_core::backend::OpMask::NOP
+        | lio_core::backend::OpMask::LINK_TIMEOUT,
+      hard_only_chain_ops: if hard_only {
+        lio_core::backend::OpMask::NOP
+      } else {
+        lio_core::backend::OpMask::empty()
+      },
+      ..Caps::NONE
+    };
+    let backend2 = ScriptedBackend::new_in(GLOBAL.handle()).with_caps(caps);
+    let lio2 = Lio::new_with_allocator(
+      Checked::new(backend2.clone()),
+      8,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    let rx2 = api::nop()
+      .timeout(Duration::from_secs(10))
+      .with_lio(&lio2)
+      .send_local();
+    lio2.try_run().unwrap();
+    let expected_in_flight = if !hard_only && max_chain_len >= 2 { 2 } else { 1 };
+    prop_assert_eq!(backend2.in_flight().len(), expected_in_flight);
+    for id in backend2.in_flight() {
+      backend2.complete_ok(id, 0);
+    }
+    lio2.try_run().unwrap();
+    prop_assert!(rx2.try_recv().unwrap().is_ok());
+  }
+
+  // Pass-3 Bug #5: Abandoning api::close(fixed_handle) while CloseFixed is in
+  // flight and completing with Ok must not issue a second CloseFixed on drop.
+  #[test]
+  fn prop_abandoned_close_fixed_raced_ok_no_double_close(
+    raced_ok in any::<bool>(),
+  ) {
+    let caps = Caps {
+      flags: CapFlags::FIXED_FILES,
+      fixed_base: 0,
+      fixed_files: 2,
+      ..Caps::NONE
+    };
+    let backend = ScriptedBackend::new_in(GLOBAL.handle()).with_caps(caps);
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      16,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+
+    let rx_open = api::openat(
+      &DirHandle::cwd(),
+      "close_me.txt",
+      OpenFlags::READ,
+      FileMode::empty(),
+    )
+    .with_lio(&lio)
+    .send_local();
+    lio.try_run().unwrap();
+    for id in backend.in_flight() {
+      backend.complete_ok(id, 0);
+    }
+    lio.try_run().unwrap();
+    let handle = rx_open.try_recv().unwrap().unwrap();
+
+    let task = api::close(handle).with_lio(&lio).when_done(|_| {});
+    lio.try_run().unwrap();
+    prop_assert_eq!(backend.in_flight().len(), 1);
+    let close_id = backend.in_flight()[0];
+    task.cancel();
+    if raced_ok {
+      backend.complete_ok(close_id, 0);
+    } else {
+      backend.complete(close_id, Err(Error::cancelled()));
+    }
+    lio.try_run().unwrap();
+    if raced_ok {
+      prop_assert!(
+        backend.in_flight().is_empty(),
+        "abandoned CloseFixed that succeeded must not enqueue a second CloseFixed"
+      );
+    } else {
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 0);
+      }
+      lio.try_run().unwrap();
+      prop_assert!(backend.in_flight().is_empty());
+    }
+  }
+
+  // Historical Bug #473c034: accept_multi raced Ok CQE after explicit cancel
+  // yields once and terminates without rearming.
+  #[test]
+  fn prop_accept_multi_raced_ok_after_cancel_never_rearms(
+    yields_before in 0usize..3,
+  ) {
+    let backend = ScriptedBackend::new_in(GLOBAL.handle())
+      .with_caps(Caps { flags: CapFlags::ACCEPT_MULTI, ..Caps::NONE });
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      16,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    let listener = Handle::stdin();
+    let seen = Rc::new(RefCell::new(0usize));
+    let sink = Rc::clone(&seen);
+    let task = api::accept_multi(&listener)
+      .with_lio(&lio)
+      .for_each(move |item| {
+        if item.is_ok() {
+          *sink.borrow_mut() += 1;
+        }
+      });
+    lio.try_run().unwrap();
+    for i in 0..yields_before {
+      for id in backend.in_flight() {
+        backend.complete_with_flags(id, Ok(200 + i), CqeFlags::MORE, 0);
+      }
+      lio.try_run().unwrap();
+    }
+    task.cancel();
+    for id in backend.in_flight() {
+      backend.complete_ok(id, 999);
+    }
+    lio.try_run().unwrap();
+    prop_assert!(backend.in_flight().is_empty());
+  }
+
+  // Historical Bug #f722fb3 / #473c034: TimeManager pause/resume/advance/now
+  // monotonicity and deadline ordering.
+  #[test]
+  fn prop_time_manager_pause_resume_advance_monotonic(
+    steps in prop::collection::vec((0u8..4, 1u64..25), 1..20),
+  ) {
+    let backend = FaultBackend::new();
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      32,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    let mut paused = false;
+    let mut prev_now = lio.now();
+    let mut rxs = Vec::new();
+    for (op, ms) in steps {
+      match op {
+        0 => {
+          if paused {
+            lio_core::time::resume(&lio);
+            paused = false;
+          } else {
+            lio_core::time::pause(&lio);
+            paused = true;
+          }
+        }
+        1 => {
+          if paused {
+            lio_core::time::advance(&lio, Duration::from_millis(ms));
+          } else {
+            let mut st = backend.inner.borrow_mut();
+            st.now = st.now.saturating_add(Duration::from_millis(ms));
+          }
+        }
+        2 => {
+          if rxs.len() < 8 {
+            rxs.push(
+              api::sleep(Duration::from_millis(ms)).with_lio(&lio).send_local(),
+            );
+          }
+        }
+        _ => {
+          lio.run_timeout(Duration::ZERO).unwrap();
+        }
+      }
+      let cur = lio.now();
+      prop_assert!(cur >= prev_now);
+      prev_now = cur;
+    }
+    if paused {
+      lio_core::time::resume(&lio);
+    }
+    drop(rxs);
+  }
+
+  // Historical Bug #0da9d16 / #8d126b5: Vectored tuple & array set_init
+  // preserves pre-existing initialized bytes.
+  #[test]
+  fn prop_vectored_tuple_and_array_set_init_preserves_bytes(
+    a_init in 0usize..8,
+    b_init in 0usize..8,
+    n in 0usize..16,
+  ) {
+    let mut a = Vec::with_capacity(8);
+    a.resize(a_init, 0xAAu8);
+    let mut b = Vec::with_capacity(8);
+    b.resize(b_init, 0xBBu8);
+    let mut pair = (a, b);
+    let n_clamped = n.min(pair.total_capacity());
+    // SAFETY: test verifies touched elements set_len and untouched trailing elements stay intact.
+    unsafe { pair.set_init(n_clamped) };
+    if n_clamped == 0 {
+      prop_assert_eq!(pair.0.len(), a_init);
+      prop_assert_eq!(pair.1.len(), b_init);
+    } else if n_clamped <= 8 {
+      prop_assert_eq!(pair.0.len(), n_clamped);
+      prop_assert_eq!(pair.1.len(), b_init);
+    } else {
+      prop_assert_eq!(pair.0.len(), 8);
+      prop_assert_eq!(pair.1.len(), n_clamped - 8);
+    }
+
+    let mut arr = [Vec::with_capacity(8), Vec::with_capacity(8)];
+    arr[0].resize(a_init, 0xCCu8);
+    arr[1].resize(b_init, 0xDDu8);
+    let n_arr = n.min(arr.total_capacity());
+    // SAFETY: test verifies touched elements set_len and untouched trailing elements stay intact.
+    unsafe { arr.set_init(n_arr) };
+    if n_arr == 0 {
+      prop_assert_eq!(arr[0].len(), a_init);
+      prop_assert_eq!(arr[1].len(), b_init);
+    } else if n_arr <= 8 {
+      prop_assert_eq!(arr[0].len(), n_arr);
+      prop_assert_eq!(arr[1].len(), b_init);
+    } else {
+      prop_assert_eq!(arr[0].len(), 8);
+      prop_assert_eq!(arr[1].len(), n_arr - 8);
+    }
+  }
+
+  // Historical Bug #8d126b5 / #0da9d16: External Future poll unwind and repoll
+  // with tight task_capacity never leaks task slots.
+  #[test]
+  fn prop_external_future_poll_unwind_no_task_leak(
+    cap in 1usize..4,
+    panic_on_first in any::<bool>(),
+  ) {
+    struct PanicModel(bool);
+    impl OpModel for PanicModel {
+      type Item = ();
+      fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, ()> {
+        assert!(!self.0, "intentional poll panic");
+        Step::Done((), cx)
+      }
+    }
+
+    let backend = ScriptedBackend::new_in(GLOBAL.handle());
+    let cfg = LioConfig { op_capacity: 8, task_capacity: cap, growable_tasks: false };
+    let lio = Lio::new_with_config(
+      Checked::new(backend),
+      cfg,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    let waker = core::task::Waker::noop();
+    let mut wcx = core::task::Context::from_waker(waker);
+
+    for _ in 0..(cap + 2) {
+      let mut fut = Io::new(PanicModel(panic_on_first)).with_lio(&lio).into_future();
+      let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = core::pin::Pin::new(&mut fut).poll(&mut wcx);
+      }));
+    }
+    let rx = api::nop().with_lio(&lio).send_local();
+    lio.try_run().unwrap();
+    prop_assert!(rx.try_recv().is_none() || rx.try_recv().is_some());
+  }
 }

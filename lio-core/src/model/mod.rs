@@ -187,7 +187,7 @@ mod imp {
     task_slot: &'a Cell<Option<SlabKey>>,
     lazy_task: LazyTask,
     now: Instant,
-    alloc: AllocHandle,
+    alloc: &'a AllocHandle,
     _not_send: PhantomData<*const ()>,
   }
 
@@ -197,7 +197,7 @@ mod imp {
       driver: &'a AllocRc<RefCell<DriverInner>>,
       task_slot: &'a Cell<Option<SlabKey>>,
       now: Instant,
-      alloc: AllocHandle,
+      alloc: &'a AllocHandle,
     ) -> Self {
       Self {
         driver,
@@ -215,7 +215,7 @@ mod imp {
       task_slot: &'a Cell<Option<SlabKey>>,
       lazy_task: LazyTask,
       now: Instant,
-      alloc: AllocHandle,
+      alloc: &'a AllocHandle,
     ) -> Self {
       Self { driver, task_slot, lazy_task, now, alloc, _not_send: PhantomData }
     }
@@ -223,6 +223,11 @@ mod imp {
     #[inline]
     pub fn alloc(&self) -> AllocHandle {
       self.alloc.clone()
+    }
+
+    #[inline]
+    pub(crate) fn alloc_ref(&self) -> &'a AllocHandle {
+      self.alloc
     }
 
     #[inline]
@@ -246,7 +251,7 @@ mod imp {
         task_slot: self.task_slot,
         lazy_task: self.lazy_task,
         now: self.now,
-        alloc: self.alloc.clone(),
+        alloc: self.alloc,
         _not_send: PhantomData,
       }
     }
@@ -300,7 +305,7 @@ mod imp {
 
     #[inline]
     pub(crate) fn finish_ctx(&self) -> FinishCtx<'_> {
-      FinishCtx { driver: FinishDriver::Cell(self.driver), alloc: &self.alloc }
+      FinishCtx { driver: FinishDriver::Cell(self.driver), alloc: self.alloc }
     }
 
     pub(crate) fn sleep(&mut self, duration: Duration) -> Option<TimerTicket> {
@@ -921,6 +926,11 @@ mod imp {
     }
 
     #[inline]
+    pub(crate) const fn finish_fn(&self) -> LeafFinishFn<S, Out> {
+      self.finish
+    }
+
+    #[inline]
     pub(crate) const fn handle_mode(&self) -> HandleMode {
       self.handle_mode
     }
@@ -1050,11 +1060,6 @@ mod imp {
           SubmitStart::EarlyErr(err, recovered)
         }
       }
-    }
-
-    #[inline]
-    pub(crate) fn finish_fn(&self) -> LeafFinishFn<S, Out> {
-      self.finish
     }
 
     pub(crate) fn complete_early(
@@ -1318,13 +1323,12 @@ mod imp {
       duration: Duration,
       timed: &mut TimedDriverState,
     ) -> Step<'a, Out> {
-      let can_link = cx.caps().flags.contains(CapFlags::LINKED_SQES)
-        && cx.driver().borrow().ops.slots.max_capacity() >= 2;
-      if can_link {
-        self.poll_timed_linked(cx, duration, timed)
-      } else {
-        self.poll_timed_wheel(cx, duration, timed)
-      }
+      self.poll_timed_with_mask(
+        cx,
+        duration,
+        timed,
+        crate::backend::sys::OpMask::empty(),
+      )
     }
   }
 
@@ -1335,6 +1339,36 @@ mod imp {
   }
 
   impl<S: 'static, Out> Leaf<S, Out> {
+    pub(crate) fn poll_timed_with_mask<'a>(
+      &mut self,
+      cx: Cx<'a>,
+      duration: Duration,
+      timed: &mut TimedDriverState,
+      op_mask: crate::backend::sys::OpMask,
+    ) -> Step<'a, Out> {
+      let (caps, max_cap) = {
+        let d = cx.driver().borrow();
+        (d.caps, d.ops.slots.max_capacity())
+      };
+      let chain_ops_allow = caps.chain_ops.is_empty()
+        || (caps.chain_ops.contains(crate::backend::sys::OpMask::LINK_TIMEOUT)
+          && caps.chain_ops.contains(op_mask));
+      let op_hard_only =
+        (op_mask.bits() & caps.hard_only_chain_ops.bits()) != 0;
+      let can_link = super::timed_state::can_link_timed(
+        caps.flags.contains(CapFlags::LINKED_SQES),
+        caps.max_chain_len,
+        chain_ops_allow,
+        op_hard_only,
+        max_cap,
+      );
+      if can_link {
+        self.poll_timed_linked(cx, duration, timed)
+      } else {
+        self.poll_timed_wheel(cx, duration, timed)
+      }
+    }
+
     fn start_linked_timeout(
       &mut self,
       d: &mut DriverInner,
@@ -1466,11 +1500,17 @@ mod imp {
           self.cancel_inner();
           return self.poll(cx);
         }
-        let Some(sleep_ticket) = cx.sleep(duration) else {
-          return Step::Pending(cx.park());
+        let sleep_ticket = if cx.driver().borrow().ops.slots.max_capacity() >= 2
+        {
+          match cx.sleep(duration) {
+            Some(t) => Some(t),
+            None => return Step::Pending(cx.park()),
+          }
+        } else {
+          None
         };
         timed.0 = TimedStateInner::Wheel {
-          timer: Some(sleep_ticket),
+          timer: sleep_ticket,
           expired: false,
           explicit_cancel: false,
         };
@@ -1496,29 +1536,23 @@ mod imp {
           let task = cx.task_key_in(&mut d);
           self.try_submit_into_batch(&mut d, task, Link::None, NO_IDX)
         };
-        match start {
-          SubmitStart::Parked => return Step::Pending(cx.park()),
-          SubmitStart::EarlyErr(mut err, s) => {
+        return match start {
+          SubmitStart::Parked => Step::Pending(cx.park()),
+          SubmitStart::EarlyErr(err, s) => {
             *timer = None;
-            if super::timed_state::resolve_cancelled_primary(
-              err.kind() == ErrorKind::Cancelled,
-              *explicit_cancel,
-              *expired,
-            ) == super::timed_state::TimedResolution::TimedOut
-            {
-              err = Error::timed_out();
-            }
+            let mut cqe = Cqe::err(OpId(0), err);
+            apply_timeout_result(&mut cqe, *explicit_cancel, *expired);
             let fctx = cx.finish_ctx();
-            return Step::Done(self.complete_early(err, s, &fctx), cx);
+            Step::Done((self.finish)(cqe, s, None, &fctx), cx)
           }
           SubmitStart::Submitted { key, fixed_handle } => {
             self.phase = LeafPhase::InFlight {
               ticket: Ticket::new(key, WeakDriver::from_rc(cx.driver())),
               fixed_handle,
             };
-            return Step::Pending(cx.park());
+            Step::Pending(cx.park())
           }
-        }
+        };
       }
       let LeafPhase::InFlight { ticket, fixed_handle } = &mut self.phase else {
         unreachable!()

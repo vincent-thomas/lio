@@ -142,15 +142,12 @@ fn step_accept_multi<'a>(
       (MultiPoll::Yield(Next::Item(item, next_cx)), None)
     }
     MultiStep::Done(cqe, _slot, next_cx) => {
+      use crate::api::recv_multi_state::{RecvDoneOutcome, resolve_recv_done};
       let is_ok = cqe.result.is_ok();
       let is_cancelled_err =
         matches!(cqe.result, Err(e) if e.kind() == ErrorKind::Cancelled);
-      match crate::api::accept_multi_state::resolve_multi_done(
-        is_ok,
-        is_cancelled_err,
-        cancelled,
-      ) {
-        crate::api::accept_multi_state::MultiDoneOutcome::YieldOkAndEnd => {
+      match resolve_recv_done(is_ok, false, is_cancelled_err, cancelled) {
+        RecvDoneOutcome::YieldAndEnd | RecvDoneOutcome::YieldAndRearm => {
           let Ok(val) = cqe.result else { unreachable!() };
           let fctx = next_cx.finish_ctx();
           let h = if is_fixed {
@@ -158,31 +155,20 @@ fn step_accept_multi<'a>(
           } else {
             fctx.adopt_raw_handle(val)
           };
-          (
-            MultiPoll::Yield(Next::Item(Ok(h), next_cx)),
-            Some(AcceptMultiMode::Ended),
-          )
-        }
-        crate::api::accept_multi_state::MultiDoneOutcome::YieldOkAndRearm => {
-          let Ok(val) = cqe.result else { unreachable!() };
-          let fctx = next_cx.finish_ctx();
-          let h = if is_fixed {
-            fctx.adopt_allocated_fixed(val)
+          let next_mode = if cancelled {
+            AcceptMultiMode::Ended
           } else {
-            fctx.adopt_raw_handle(val)
+            AcceptMultiMode::Idle
           };
-          (
-            MultiPoll::Yield(Next::Item(Ok(h), next_cx)),
-            Some(AcceptMultiMode::Idle),
-          )
+          (MultiPoll::Yield(Next::Item(Ok(h), next_cx)), Some(next_mode))
         }
-        crate::api::accept_multi_state::MultiDoneOutcome::EndStream => {
+        RecvDoneOutcome::CancelledEnd | RecvDoneOutcome::EofEnd => {
           (MultiPoll::Yield(Next::End(next_cx)), Some(AcceptMultiMode::Ended))
         }
-        crate::api::accept_multi_state::MultiDoneOutcome::RearmSilently => {
+        RecvDoneOutcome::Rearm => {
           (MultiPoll::Rearm(next_cx), Some(AcceptMultiMode::Idle))
         }
-        crate::api::accept_multi_state::MultiDoneOutcome::YieldErrAndEnd => {
+        RecvDoneOutcome::YieldErrAndEnd => {
           let Err(err) = cqe.result else { unreachable!() };
           (
             MultiPoll::Yield(Next::Item(Err(err), next_cx)),

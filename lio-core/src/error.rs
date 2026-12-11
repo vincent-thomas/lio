@@ -163,10 +163,14 @@ impl ErrorKind {
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use crate::error_source::{
-  ErrorSource, SourceTag, raw_os_code, raw_reason_code, source_from_os,
-  source_from_reason, source_none,
-};
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum SourceTag {
+  None = 0,
+  Os = 1,
+  Reason = 2,
+}
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub struct Error {
@@ -240,8 +244,7 @@ impl Error {
     )
   )]
   pub const fn new(kind: ErrorKind) -> Self {
-    let s = source_none();
-    Self { kind, tag: s.tag, reason: s.reason, os_code: s.os_code }
+    Self { kind, tag: SourceTag::None, reason: 0, os_code: 0 }
   }
 
   #[inline]
@@ -257,8 +260,7 @@ impl Error {
     )
   )]
   pub const fn with_reason(kind: ErrorKind, reason: Reason) -> Self {
-    let s = source_from_reason(reason as u8);
-    Self { kind, tag: s.tag, reason: s.reason, os_code: s.os_code }
+    Self { kind, tag: SourceTag::Reason, reason: reason as u8, os_code: 0 }
   }
 
   #[inline]
@@ -274,8 +276,11 @@ impl Error {
     )
   )]
   pub const fn from_os(kind: ErrorKind, code: i32) -> Self {
-    let s = source_from_os(code);
-    Self { kind, tag: s.tag, reason: s.reason, os_code: s.os_code }
+    if code != 0 {
+      Self { kind, tag: SourceTag::Os, reason: 0, os_code: code }
+    } else {
+      Self::new(kind)
+    }
   }
 
   #[inline]
@@ -375,26 +380,12 @@ impl Error {
     verus_keep_ghost,
     verus_spec(res =>
       ensures
-        res.tag == self.tag_spec(),
-        res.reason == self.reason_code_spec(),
-        res.os_code == self.os_code_spec(),
-    )
-  )]
-  const fn source(self) -> ErrorSource {
-    ErrorSource { tag: self.tag, reason: self.reason, os_code: self.os_code }
-  }
-
-  #[inline]
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(res =>
-      ensures
         (self.tag_spec() == SourceTag::Os) ==> res == Some(self.os_code_spec()),
         (self.tag_spec() != SourceTag::Os) ==> res.is_none(),
     )
   )]
   pub const fn raw_os_error(self) -> Option<i32> {
-    raw_os_code(self.source())
+    if matches!(self.tag, SourceTag::Os) { Some(self.os_code) } else { None }
   }
 
   #[inline]
@@ -409,9 +400,10 @@ impl Error {
     )
   )]
   pub const fn reason(self) -> Option<Reason> {
-    match raw_reason_code(self.source()) {
-      Some(r) => Reason::from_u8(r),
-      None => None,
+    if matches!(self.tag, SourceTag::Reason) {
+      Reason::from_u8(self.reason)
+    } else {
+      None
     }
   }
 

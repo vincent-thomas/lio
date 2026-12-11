@@ -80,3 +80,46 @@ pub const fn can_run_native_fds(
     }
   }
 }
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    ensures
+      res ==> (
+        !force_seq
+        && has_linked_sqes
+        && (req_mask_bits & !chain_ops_bits) == 0
+        && (soft_mask_bits & hard_only_bits) == 0
+        && req_sqes <= max_chain_len
+        && (req_sqes as usize) <= op_cap
+      ),
+      (req_fds > 0 && res) ==> (
+        has_fixed_files
+        && (req_fds as int) + (auto_fds as int) <= (free_fds as int)
+      ),
+  )
+)]
+pub const fn can_run_native_chain(
+  force_seq: bool,
+  has_linked_sqes: bool,
+  req_mask_bits: u32,
+  chain_ops_bits: u32,
+  soft_mask_bits: u32,
+  hard_only_bits: u32,
+  req_sqes: u16,
+  max_chain_len: u16,
+  op_cap: usize,
+  req_fds: u32,
+  auto_fds: u32,
+  has_fixed_files: bool,
+  free_fds: usize,
+) -> bool {
+  !force_seq
+    && has_linked_sqes
+    && (req_mask_bits & !chain_ops_bits) == 0
+    && (soft_mask_bits & hard_only_bits) == 0
+    && req_sqes <= max_chain_len
+    && (req_sqes as usize) <= op_cap
+    && can_run_native_fds(has_fixed_files, req_fds, auto_fds, free_fds)
+}

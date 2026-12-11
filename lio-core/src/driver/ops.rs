@@ -186,6 +186,17 @@ pub enum OpKind {
   },
 }
 
+impl OpKind {
+  #[inline]
+  pub(crate) const fn is_in_backend(&self) -> bool {
+    matches!(
+      self,
+      Self::Single { in_backend: true, .. }
+        | Self::Multi { in_backend: true, .. }
+    )
+  }
+}
+
 pub struct OpSlot {
   pub(crate) state: PinnedState,
   pub(crate) kind: OpKind,

@@ -313,7 +313,33 @@ impl<T> AllocVec<T> {
   pub(crate) fn replace(&mut self, index: usize, value: T) -> T {
     core::mem::replace(&mut self.inner[index], value)
   }
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<T> AllocVec<AllocBox<T>> {
+  #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        index < old(self)@.len(),
+      ensures
+        ret == old(self)@[index as int]@,
+        final(self)@.len() == old(self)@.len(),
+        final(self)@[index as int]@ == value,
+        forall|j: int| #![auto] 0 <= j < old(self)@.len() && j != index as int
+          ==> final(self)@[j] == old(self)@[j],
+    )
+  )]
+  #[inline]
+  pub(crate) fn replace_boxed(&mut self, index: usize, value: T) -> T {
+    core::mem::replace(self.inner[index].get_mut(), value)
+  }
+}
+
+#[allow(dead_code)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<T> AllocVec<T> {
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
   #[cfg_attr(
     verus_keep_ghost,

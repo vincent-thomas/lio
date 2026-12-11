@@ -374,48 +374,56 @@ impl<T> Drop for AllocWeak<T> {
 }
 
 pub struct AllocDeque<T> {
-  front: Vec<T, AllocHandle>,
-  back: Vec<T, AllocHandle>,
+  buf: Vec<Option<T>, AllocHandle>,
+  head: usize,
 }
 
 impl<T> AllocDeque<T> {
   #[inline]
   pub(crate) fn new_in(alloc: AllocHandle) -> Self {
-    Self { front: Vec::new_in(alloc.clone()), back: Vec::new_in(alloc) }
+    Self { buf: Vec::new_in(alloc), head: 0 }
   }
 
   pub(crate) fn try_with_capacity_in(
     cap: usize,
     alloc: AllocHandle,
   ) -> Result<Self, AllocError> {
-    let back = try_vec_with_capacity_in(cap, alloc.clone())?;
-    Ok(Self { front: Vec::new_in(alloc), back })
+    let alloc_cap = if size_of::<T>() == 0 { 0 } else { cap };
+    let buf = try_vec_with_capacity_in(alloc_cap, alloc)?;
+    Ok(Self { buf, head: 0 })
   }
 
   #[inline]
   pub(crate) fn is_empty(&self) -> bool {
-    self.front.is_empty() && self.back.is_empty()
+    self.head == self.buf.len()
   }
 
   #[inline]
   pub(crate) fn push_back(&mut self, value: T) {
-    self.back.push(value);
+    if self.head == self.buf.len() {
+      self.buf.clear();
+      self.head = 0;
+    } else if self.buf.len() == self.buf.capacity() && self.head > 0 {
+      let remaining = self.buf.len() - self.head;
+      self.buf.rotate_left(self.head);
+      self.buf.truncate(remaining);
+      self.head = 0;
+    }
+    self.buf.push(Some(value));
   }
 
   #[inline]
   pub(crate) fn pop_front(&mut self) -> Option<T> {
-    if let Some(v) = self.front.pop() {
-      return Some(v);
+    if self.head == self.buf.len() {
+      return None;
     }
-    match self.back.len() {
-      0 => None,
-      1 => self.back.pop(),
-      _ => {
-        core::mem::swap(&mut self.front, &mut self.back);
-        self.front.reverse();
-        self.front.pop()
-      }
+    let v = self.buf[self.head].take();
+    self.head += 1;
+    if self.head == self.buf.len() {
+      self.buf.clear();
+      self.head = 0;
     }
+    v
   }
 }
 

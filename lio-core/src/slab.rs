@@ -1255,7 +1255,6 @@ impl<T> SlotPool<T> {
     total >= count
   }
 
-  #[cfg_attr(verus_keep_ghost, verifier::external_body)]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
@@ -1281,7 +1280,38 @@ impl<T> SlotPool<T> {
   )]
   #[inline]
   fn replace_state(&mut self, index: u32, replacement: T) -> T {
-    core::mem::replace(self.state_mut(index), replacement)
+    let idx = index as usize;
+    let inline_len = self.states.len();
+    if idx < inline_len {
+      self.states.replace(idx, replacement)
+    } else {
+      self.spares.replace_boxed(idx - inline_len, replacement)
+    }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        old(self).wf(),
+      ensures
+        final(self).wf(),
+        ret == old(self)@.contains_key(key),
+        ret ==> final(self)@ =~= old(self)@.remove(key),
+        !ret ==> final(self)@ =~= old(self)@,
+    )
+  )]
+  #[inline]
+  pub(crate) fn try_remove(&mut self, key: SlabKey) -> bool {
+    let slot_idx = key.slot();
+    let Some(hdr) = self.header_ref(slot_idx) else {
+      return false;
+    };
+    if hdr.generation != key.generation() || !hdr.occupied() {
+      return false;
+    }
+    self.apply_remove(key, false);
+    true
   }
 
   #[allow(
@@ -1594,19 +1624,6 @@ impl<T> SlotPool<T> {
   }
 
   #[inline]
-  pub(crate) fn try_remove(&mut self, key: SlabKey) -> bool {
-    let slot_idx = key.slot();
-    let Some(hdr) = self.header_ref(slot_idx) else {
-      return false;
-    };
-    if hdr.generation != key.generation() || !hdr.occupied() {
-      return false;
-    }
-    self.apply_remove(key, false);
-    true
-  }
-
-  #[inline]
   pub(crate) fn retire_with<R>(
     &mut self,
     key: SlabKey,
@@ -1707,6 +1724,23 @@ impl<T> SlotPool<T> {
     for (i, spare) in self.spares.as_mut_slice().iter_mut().enumerate() {
       if headers[base + i].occupied() {
         f(spare.get_mut());
+      }
+    }
+  }
+
+  pub(crate) fn for_each_occupied_key(&self, mut f: impl FnMut(SlabKey)) {
+    assert!(self.next_slot <= self.capacity);
+    let headers = self.headers.as_slice();
+    for (i, &hdr) in headers.iter().enumerate().take(self.next_slot as usize) {
+      if hdr.occupied() {
+        f(SlabKey { slot: i as u32, generation: hdr.generation });
+      }
+    }
+    let base = self.states.len();
+    for (i, &hdr) in headers[base..].iter().enumerate().take(self.spares.len())
+    {
+      if hdr.occupied() {
+        f(SlabKey { slot: (base + i) as u32, generation: hdr.generation });
       }
     }
   }

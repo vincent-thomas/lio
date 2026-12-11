@@ -69,6 +69,33 @@ pub const fn decide_timed_cancel(phase: TimedPhase) -> TimedCancelDecision {
   }
 }
 
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    ensures
+      res == (
+        has_linked_sqes
+        && (max_chain_len == 0 || max_chain_len >= 2)
+        && chain_ops_allow
+        && !op_hard_only
+        && op_capacity >= 2
+      ),
+  )
+)]
+pub const fn can_link_timed(
+  has_linked_sqes: bool,
+  max_chain_len: u16,
+  chain_ops_allow: bool,
+  op_hard_only: bool,
+  op_capacity: usize,
+) -> bool {
+  has_linked_sqes
+    && (max_chain_len == 0 || max_chain_len >= 2)
+    && chain_ops_allow
+    && !op_hard_only
+    && op_capacity >= 2
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 fn verify_explicit_cancel_beats_timer_expiry(timer_expired: bool) {
@@ -79,5 +106,28 @@ fn verify_explicit_cancel_beats_timer_expiry(timer_expired: bool) {
 fn verify_nested_timed_cancel_always_cancels_inner(phase: TimedPhase) {
   let d = decide_timed_cancel(phase);
   assert(d.cancel_inner);
+}
+
+fn verify_can_link_timed_requires_all_caps(
+  has_linked_sqes: bool,
+  max_chain_len: u16,
+  chain_ops_allow: bool,
+  op_hard_only: bool,
+  op_capacity: usize,
+) {
+  let ok = can_link_timed(
+    has_linked_sqes,
+    max_chain_len,
+    chain_ops_allow,
+    op_hard_only,
+    op_capacity,
+  );
+  if ok {
+    assert(has_linked_sqes);
+    assert(max_chain_len == 0 || max_chain_len >= 2);
+    assert(chain_ops_allow);
+    assert(!op_hard_only);
+    assert(op_capacity >= 2);
+  }
 }
 }

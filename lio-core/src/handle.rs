@@ -99,6 +99,130 @@ pub enum OpTarget {
   Fixed(FixedSlot),
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FixedDropAction {
+  None,
+  ReleaseUnused,
+  CloseAndRelease,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FixedHandleState {
+  pub opened: bool,
+  pub handled: bool,
+  pub closed_in_ring: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl FixedHandleState {
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret.opened == opened,
+        !ret.handled,
+        !ret.closed_in_ring,
+    )
+  )]
+  #[inline]
+  pub(crate) const fn new(opened: bool) -> Self {
+    Self { opened, handled: false, closed_in_ring: false }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        !ok ==> (!ret.opened && ret.handled && ret.closed_in_ring),
+        (ok && !self.closed_in_ring) ==> (ret.opened && !ret.closed_in_ring && ret.handled == self.handled),
+        (ok && self.closed_in_ring) ==> (ret == self),
+    )
+  )]
+  #[inline]
+  pub(crate) const fn mark_opened(self, ok: bool) -> Self {
+    if ok {
+      if self.closed_in_ring { self } else { Self { opened: true, ..self } }
+    } else {
+      Self { opened: false, handled: true, closed_in_ring: true }
+    }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        !ret.opened,
+        ret.closed_in_ring,
+        ret.handled == self.handled,
+    )
+  )]
+  #[inline]
+  pub(crate) const fn mark_closed_in_ring(self) -> Self {
+    Self { opened: false, closed_in_ring: true, ..self }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == !self.closed_in_ring,
+    )
+  )]
+  #[inline]
+  pub(crate) const fn can_submit(self) -> bool {
+    !self.closed_in_ring
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        self.handled ==> ret == FixedDropAction::None,
+        (!self.handled && self.opened) ==> ret == FixedDropAction::CloseAndRelease,
+        (!self.handled && !self.opened) ==> ret == FixedDropAction::ReleaseUnused,
+    )
+  )]
+  #[inline]
+  pub(crate) const fn drop_action(self) -> FixedDropAction {
+    if self.handled {
+      FixedDropAction::None
+    } else if self.opened {
+      FixedDropAction::CloseAndRelease
+    } else {
+      FixedDropAction::ReleaseUnused
+    }
+  }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn verify_fixed_handle_failed_open_terminal(initial_opened: bool) {
+  let s = FixedHandleState::new(initial_opened).mark_opened(false);
+  let can = s.can_submit();
+  let act = s.drop_action();
+  assert(!can);
+  assert(act == FixedDropAction::None);
+  let after_ok = s.mark_opened(true);
+  let can_after = after_ok.can_submit();
+  assert(!can_after);
+}
+
+fn verify_fixed_handle_closed_in_ring_never_recloses(initial_opened: bool) {
+  let s = FixedHandleState::new(initial_opened).mark_closed_in_ring();
+  let can = s.can_submit();
+  let act = s.drop_action();
+  assert(!can);
+  assert(act != FixedDropAction::CloseAndRelease);
+  let after_ok = s.mark_opened(true);
+  let can_after = after_ok.can_submit();
+  let act_after = after_ok.drop_action();
+  assert(!can_after);
+  assert(act_after != FixedDropAction::CloseAndRelease);
+}
+}
+
 #[allow(clippy::redundant_pub_crate, clippy::wildcard_imports)]
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 mod imp {
@@ -206,18 +330,17 @@ mod imp {
 
   pub struct FixedInner {
     slot: FixedSlot,
-    opened: Cell<bool>,
-    handled: Cell<bool>,
-    closed_in_ring: Cell<bool>,
+    state: Cell<FixedHandleState>,
     owned_by_table: bool,
     lease: AllocRc<DriverLease>,
   }
 
   impl Drop for FixedInner {
     fn drop(&mut self) {
+      let s = self.state.get();
       let opened = match crate::driver::fixed_table::decide_fixed_drop(
-        self.opened.get(),
-        self.handled.get(),
+        s.opened,
+        s.handled,
         self.owned_by_table,
       ) {
         crate::driver::fixed_table::FixedDropAction::None => return,
@@ -340,9 +463,7 @@ mod imp {
         repr: HandleRepr::Fixed(AllocRc::new_in(
           FixedInner {
             slot,
-            opened: Cell::new(opened),
-            handled: Cell::new(false),
-            closed_in_ring: Cell::new(false),
+            state: Cell::new(FixedHandleState::new(opened)),
             owned_by_table,
             lease,
           },
@@ -355,13 +476,7 @@ mod imp {
     #[inline]
     pub(crate) fn mark_fixed_opened(&self, ok: bool) {
       if let HandleRepr::Fixed(inner) = &self.repr {
-        if ok {
-          if !inner.closed_in_ring.get() {
-            inner.opened.set(true);
-          }
-        } else {
-          inner.handled.set(true);
-        }
+        inner.state.set(inner.state.get().mark_opened(ok));
       }
     }
 
@@ -369,8 +484,7 @@ mod imp {
     pub(crate) fn mark_closed_in_ring(&self) {
       match &self.repr {
         HandleRepr::Fixed(inner) => {
-          inner.closed_in_ring.set(true);
-          inner.opened.set(false);
+          inner.state.set(inner.state.get().mark_closed_in_ring());
         }
         HandleRepr::Deferred(slot) => {
           if let Some(inner) = slot.borrow().as_ref() {
@@ -414,7 +528,7 @@ mod imp {
         HandleRepr::Static(raw) => Ok(OpTarget::Os(*raw)),
         HandleRepr::Os(inner) => Ok(OpTarget::Os(inner.raw)),
         HandleRepr::Fixed(inner) => {
-          if inner.closed_in_ring.get() {
+          if !inner.state.get().can_submit() {
             Err(Error::with_reason(ErrorKind::InvalidInput, Reason::Closed))
           } else if inner.lease.matches(driver_ptr) {
             Ok(OpTarget::Fixed(inner.slot))
@@ -485,8 +599,7 @@ mod imp {
           inner.close.is_some() && AllocRc::strong_count(inner) == 1
         }
         HandleRepr::Fixed(inner) => {
-          !inner.handled.get()
-            && inner.opened.get()
+          inner.state.get().drop_action() == FixedDropAction::CloseAndRelease
             && AllocRc::strong_count(inner) == 1
         }
         HandleRepr::Deferred(s) => {

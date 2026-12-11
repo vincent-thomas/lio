@@ -255,13 +255,16 @@ impl ScriptedBackend {
         panic!("ScriptedBackend: unknown buf group {group}");
       };
       let Some(buf_id) = ring.available.pop() else {
-        let mut flags = CqeFlags::empty();
         let _ = more;
         s.in_flight.retain(|r| r.meta.id != id);
         let err =
           Error::with_reason(ErrorKind::ResourceBusy, Reason::NoProvidedBuf);
-        s.ready.push_back(Cqe { id, result: Err(err), flags, aux: 0 });
-        flags |= CqeFlags::empty();
+        s.ready.push_back(Cqe {
+          id,
+          result: Err(err),
+          flags: CqeFlags::empty(),
+          aux: 0,
+        });
         return;
       };
       assert!(payload.len() <= ring.buf_size as usize);

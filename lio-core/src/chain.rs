@@ -468,18 +468,21 @@ fn can_run_native(
   free_fds: usize,
   op_cap: usize,
 ) -> bool {
-  !reqs.force_seq
-    && caps.flags.contains(CapFlags::LINKED_SQES)
-    && (reqs.mask.bits() & !caps.chain_ops.bits()) == 0
-    && (reqs.soft_mask.bits() & caps.hard_only_chain_ops.bits()) == 0
-    && reqs.sqes <= caps.max_chain_len
-    && (reqs.sqes as usize) <= op_cap
-    && crate::chain_state::can_run_native_fds(
-      caps.flags.contains(CapFlags::FIXED_FILES),
-      reqs.fds,
-      reqs.auto_fds,
-      free_fds,
-    )
+  crate::chain_state::can_run_native_chain(
+    reqs.force_seq,
+    caps.flags.contains(CapFlags::LINKED_SQES),
+    reqs.mask.bits(),
+    caps.chain_ops.bits(),
+    reqs.soft_mask.bits(),
+    caps.hard_only_chain_ops.bits(),
+    reqs.sqes,
+    caps.max_chain_len,
+    op_cap,
+    reqs.fds,
+    reqs.auto_fds,
+    caps.flags.contains(CapFlags::FIXED_FILES),
+    free_fds,
+  )
 }
 
 impl ChainHandleOut for crate::Result<Handle> {

@@ -42,7 +42,7 @@ macro_rules! impl_lazy_op {
         duration: Duration,
         timed: &mut TimedDriverState,
       ) -> Step<'a, Self::Out> {
-        self.0.poll_timed(cx, duration, timed)
+        self.0.poll_timed_with_mask(cx, duration, timed, $mask)
       }
     }
 
