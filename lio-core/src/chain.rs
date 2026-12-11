@@ -196,7 +196,11 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
         reqs.soft_mask |= self.mask;
       }
       reqs.sqes += if self.timeout.is_some() { 2 } else { 1 };
-      reqs.fds += u32::from(self.deferred.is_some());
+      if self.deferred.is_some() {
+        reqs.fds += 1;
+      } else if matches!(leaf.handle_mode(), HandleMode::CreateAutoFixed) {
+        reqs.auto_fds += 1;
+      }
       if self.deferred.is_some()
         && matches!(leaf.handle_mode(), HandleMode::CreateOs)
       {
@@ -228,6 +232,7 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
       let fixed_h = Handle::from_fixed_in(
         fixed_slot,
         false,
+        true,
         d.lease.clone(),
         d.alloc.clone(),
       );
@@ -452,6 +457,7 @@ struct ChainReqs {
   soft_mask: OpMask,
   sqes: u16,
   fds: u32,
+  auto_fds: u32,
   force_seq: bool,
 }
 
@@ -468,9 +474,12 @@ fn can_run_native(
     && (reqs.soft_mask.bits() & caps.hard_only_chain_ops.bits()) == 0
     && reqs.sqes <= caps.max_chain_len
     && (reqs.sqes as usize) <= op_cap
-    && (reqs.fds == 0
-      || (caps.flags.contains(CapFlags::FIXED_FILES)
-        && free_fds >= reqs.fds as usize))
+    && crate::chain_state::can_run_native_fds(
+      caps.flags.contains(CapFlags::FIXED_FILES),
+      reqs.fds,
+      reqs.auto_fds,
+      free_fds,
+    )
 }
 
 impl ChainHandleOut for crate::Result<Handle> {

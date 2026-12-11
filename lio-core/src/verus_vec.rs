@@ -326,28 +326,6 @@ impl<T> AllocVec<T> {
   pub(crate) fn clear(&mut self) {
     self.inner.clear();
   }
-
-  #[cfg_attr(verus_keep_ghost, verifier::external_body)]
-  #[cfg_attr(
-    verus_keep_ghost,
-    verus_spec(ret =>
-      ensures
-        match ret {
-          Ok(()) => final(self)@.len() == new_len
-            && forall|i: int| #![auto] 0 <= i < old(self)@.len() && i < new_len as int
-              ==> final(self)@[i] == old(self)@[i],
-          Err(_) => final(self)@ == old(self)@,
-        },
-    )
-  )]
-  #[inline]
-  pub(crate) fn try_resize_with(
-    &mut self,
-    new_len: usize,
-    mut f: impl FnMut() -> T,
-  ) -> Result<(), AllocError> {
-    try_vec_resize_with(&mut self.inner, new_len, || Ok(f()))
-  }
 }
 
 #[cfg(test)]
@@ -377,10 +355,7 @@ mod tests {
     v.try_resize(4, 99).unwrap();
     assert_eq!(v.as_slice(), &[10, 40, 99, 99]);
 
-    v.try_resize_with(6, || 5).unwrap();
-    assert_eq!(v.as_slice(), &[10, 40, 99, 99, 5, 5]);
-
-    assert_eq!(v.pop(), Some(5));
+    assert_eq!(v.pop(), Some(99));
     v.clear();
     assert!(v.is_empty());
   }

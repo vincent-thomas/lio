@@ -201,16 +201,7 @@ mod state {
 
   pub enum TargetInit<P> {
     Fd(Handle),
-    Path {
-      dir: Result<DirHandle>,
-      path: P,
-      follow_symlinks: bool,
-    },
-    ResolvedPath {
-      dir: Result<DirHandle>,
-      path: Result<CPath>,
-      follow_symlinks: bool,
-    },
+    Path { dir: Result<DirHandle>, path: P, follow_symlinks: bool },
   }
 
   pub struct LazyChainState<Init, S, Out> {
@@ -528,7 +519,12 @@ fn build_close<'a>(
     return Ok(SysOp::Nop);
   };
   match bctx.check_target(h)? {
-    OpTarget::Fixed(slot) => Ok(SysOp::CloseFixed { slot }),
+    OpTarget::Fixed(slot) => {
+      bctx.set_raced_cleanup(
+        crate::driver::ops::RacedCleanup::MarkClosedInRing(h.clone()),
+      );
+      Ok(SysOp::CloseFixed { slot })
+    }
     OpTarget::Os(_) => Ok(SysOp::Nop),
   }
 }

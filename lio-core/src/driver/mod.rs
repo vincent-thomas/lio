@@ -4,7 +4,7 @@
 //! registered buffer groups, and a monotonic timer wheel. Progress happens
 //! only inside [`Lio::try_run`], [`Lio::run`], or [`Lio::run_timeout`].
 
-mod fixed_table;
+pub mod fixed_table;
 mod op_flags;
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod ops;
@@ -475,7 +475,7 @@ mod runtime {
       self.tasks.cap_waiter = Some(waker);
     }
 
-    pub(crate) fn drain_deferred(&mut self) {
+    pub(crate) fn drain_deferred_queues(&mut self) {
       if self.deferred.dirty.replace(false) {
         let mut d = self.deferred.queues.borrow_mut();
         d.drain_fixed_into(&mut self.fixed);
@@ -489,6 +489,10 @@ mod runtime {
           d.buf_returns.clear();
         }
       }
+    }
+
+    pub(crate) fn drain_deferred(&mut self) {
+      self.drain_deferred_queues();
       self.stage_pending_fixed_closes();
     }
 
@@ -605,23 +609,18 @@ mod runtime {
       self.turn_batch.push(sub);
     }
 
-    pub(crate) fn truncate_turn_batch(&mut self, new_len: usize) {
-      for i in new_len..self.turn_batch.len() {
+    fn clear_turn_batch_from(&mut self, start: usize) {
+      for i in start..self.turn_batch.len() {
         let id = self.turn_batch[i].id.0;
         if let Some((_, slot)) = self.ops.slots.get_mut_by_slot(id) {
           slot.turn_batch_idx = NO_IDX;
         }
       }
-      self.turn_batch.truncate(new_len);
     }
 
-    fn clear_turn_batch_indices(&mut self) {
-      for i in 0..self.turn_batch.len() {
-        let id = self.turn_batch[i].id.0;
-        if let Some((_, slot)) = self.ops.slots.get_mut_by_slot(id) {
-          slot.turn_batch_idx = NO_IDX;
-        }
-      }
+    pub(crate) fn truncate_turn_batch(&mut self, new_len: usize) {
+      self.clear_turn_batch_from(new_len);
+      self.turn_batch.truncate(new_len);
     }
 
     pub(crate) fn flush_turn_batch(&mut self) -> Result<usize> {
@@ -629,7 +628,7 @@ mod runtime {
       if self.turn_batch.is_empty() {
         return Ok(0);
       }
-      self.clear_turn_batch_indices();
+      self.clear_turn_batch_from(0);
       let res = self
         .backend
         .submit(&self.turn_batch, &mut Completions::new(&mut self.completions));
@@ -953,18 +952,31 @@ mod runtime {
           && self.turn_batch[idx - 1].link != crate::backend::Link::None)
     }
 
-    fn remove_from_turn_batch(&mut self, pos: usize) {
+    fn remove_from_turn_batch(
+      &mut self,
+      pos: usize,
+      end: usize,
+      cancelled: &mut Vec<OpId, AllocHandle>,
+    ) {
       let last = self.turn_batch.len() - 1;
-      let preserve_order = self.is_turn_batch_linked(pos)
+      if pos > 0 && self.turn_batch[pos - 1].link != crate::backend::Link::None
+      {
+        self.turn_batch[pos - 1].link = crate::backend::Link::None;
+      }
+      for sub in &self.turn_batch[pos..end] {
+        cancelled.push(sub.id);
+        if let Some((_, slot)) = self.ops.slots.get_mut_by_slot(sub.id.0) {
+          slot.turn_batch_idx = NO_IDX;
+        }
+      }
+      let preserve_order = end > pos + 1
+        || self.is_turn_batch_linked(pos)
         || (last != pos && self.is_turn_batch_linked(last));
       if preserve_order {
-        if pos > 0
-          && self.turn_batch[pos].link == crate::backend::Link::None
-          && self.turn_batch[pos - 1].link != crate::backend::Link::None
-        {
-          self.turn_batch[pos - 1].link = crate::backend::Link::None;
-        }
-        self.turn_batch.remove(pos);
+        let count = end - pos;
+        self.turn_batch[pos..].rotate_left(count);
+        let new_len = self.turn_batch.len() - count;
+        self.turn_batch.truncate(new_len);
         for i in pos..self.turn_batch.len() {
           let shifted_id = self.turn_batch[i].id.0;
           if let Some((_, shifted)) = self.ops.slots.get_mut_by_slot(shifted_id)
@@ -990,12 +1002,21 @@ mod runtime {
         && slot.turn_batch_idx != NO_IDX
       {
         let pos = slot.turn_batch_idx as usize;
-        slot.turn_batch_idx = NO_IDX;
         if pos < self.turn_batch.len() && self.turn_batch[pos].id == id {
-          self.remove_from_turn_batch(pos);
-          self.handle_cqe(Cqe::err(id, Error::cancelled()));
+          let mut end = pos + 1;
+          while end < self.turn_batch.len()
+            && self.turn_batch[end - 1].link == crate::backend::Link::Soft
+          {
+            end += 1;
+          }
+          let mut cancelled = Vec::new_in(self.alloc.clone());
+          self.remove_from_turn_batch(pos, end, &mut cancelled);
+          for cid in cancelled {
+            self.handle_cqe(Cqe::err(cid, Error::cancelled()));
+          }
           return;
         }
+        slot.turn_batch_idx = NO_IDX;
       }
       self.backend.cancel(id, &mut Completions::new(&mut self.completions));
       let _ = self.process_completions();
@@ -1190,7 +1211,7 @@ mod runtime {
         drop(guard);
         self.tasks.finish_release(sidx);
       }
-      self.clear_turn_batch_indices();
+      self.clear_turn_batch_from(0);
       let mut queued = Vec::new_in(self.alloc.clone());
       core::mem::swap(&mut queued, &mut self.turn_batch);
       for sub in queued {
@@ -1207,6 +1228,19 @@ mod runtime {
       }
       self.turn_batch.clear();
     }
+    fn has_in_flight_ops(&mut self) -> bool {
+      let mut pending = false;
+      self.ops.slots.for_each_occupied(|slot| {
+        if matches!(
+          &slot.kind,
+          OpKind::Single { in_backend: true, .. }
+            | OpKind::Multi { in_backend: true, .. }
+        ) {
+          pending = true;
+        }
+      });
+      pending
+    }
   }
 
   impl Drop for DriverInner {
@@ -1216,17 +1250,7 @@ mod runtime {
       let mut guard = DriverDropPanicGuard { driver: self, armed: true };
       guard.driver.drop_tasks_and_cancel_ops();
       for _ in 0..8 {
-        let mut pending = false;
-        guard.driver.ops.slots.for_each_occupied(|slot| {
-          if matches!(
-            &slot.kind,
-            OpKind::Single { in_backend: true, .. }
-              | OpKind::Multi { in_backend: true, .. }
-          ) {
-            pending = true;
-          }
-        });
-        if !pending {
+        if !guard.driver.has_in_flight_ops() {
           break;
         }
         let _ = guard.driver.backend.wait(
@@ -1398,7 +1422,9 @@ mod runtime {
       let completions =
         try_vec_with_capacity_in(config.op_capacity, handle.clone())
           .map_err(oom)?;
-      let scratch_cqes = Vec::new_in(handle.clone());
+      let scratch_cqes =
+        try_vec_with_capacity_in(config.op_capacity.min(64), handle.clone())
+          .map_err(oom)?;
       let fired_timers = Vec::new_in(handle.clone());
       let (deferred, lease) = SharedDeferred::new_pair(&handle)?;
       let deferred_bind = deferred.clone();
@@ -1571,25 +1597,39 @@ mod runtime {
     }
 
     fn flush_and_drain(&self) -> Result<usize> {
-      let count = self.inner.borrow_mut().flush_turn_batch()?;
-      Ok(count + drain_pending_wakers(&self.inner))
+      let (count, has_wakers) = {
+        let mut d = self.inner.borrow_mut();
+        let count = d.flush_turn_batch()?;
+        (count, !d.tasks.pending_wakers.is_empty())
+      };
+      if has_wakers {
+        Ok(count + drain_pending_wakers(&self.inner))
+      } else {
+        Ok(count)
+      }
     }
 
     pub(crate) fn step_ready_and_wakers(&self) -> usize {
-      let max_turns = {
+      let (max_turns, mut has_wakers) = {
         let d = self.inner.borrow();
-        if d.tasks.ready.is_empty() && d.tasks.pending_wakers.is_empty() {
+        let w = !d.tasks.pending_wakers.is_empty();
+        if d.tasks.ready.is_empty() && !w {
           return 0;
         }
-        (d.tasks.slots.total_slots().max(1) as usize) * 4 + 4
+        ((d.tasks.slots.total_slots().max(1) as usize) * 4 + 4, w)
       };
       let mut count = 0usize;
       for _ in 0..max_turns {
-        let woken = drain_pending_wakers(&self.inner);
-        count += woken;
+        if has_wakers {
+          count += drain_pending_wakers(&self.inner);
+        }
         let next = {
           let mut d = self.inner.borrow_mut();
+          has_wakers = !d.tasks.pending_wakers.is_empty();
           let Some(key) = d.tasks.ready.pop_front() else {
+            if has_wakers {
+              continue;
+            }
             break;
           };
           let block = d.tasks.inline_block(key.slot());
@@ -1620,17 +1660,24 @@ mod runtime {
         let step = unsafe { poll_fn(ptr, cx) };
         guard.disarm();
         self.finish_managed_poll(key, step);
+        has_wakers = true;
       }
       count
     }
 
     pub(crate) fn release_task_safe(&self, key: SlabKey) {
       let detached = self.inner.borrow_mut().tasks.prepare_release(key);
-      if let Some((slot_idx, guard)) = detached {
+      let has_wakers = if let Some((slot_idx, guard)) = detached {
         drop(guard);
-        self.inner.borrow_mut().tasks.finish_release(slot_idx);
+        let mut d = self.inner.borrow_mut();
+        d.tasks.finish_release(slot_idx);
+        !d.tasks.pending_wakers.is_empty()
+      } else {
+        false
+      };
+      if has_wakers {
+        let _ = drain_pending_wakers(&self.inner);
       }
-      let _ = drain_pending_wakers(&self.inner);
     }
 
     pub(crate) fn finish_managed_poll(&self, key: SlabKey, step: TaskStep) {

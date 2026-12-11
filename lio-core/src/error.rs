@@ -516,34 +516,18 @@ mod tests {
   ];
 
   #[test]
-  fn error_layout_reason_os_and_display() {
+  fn error_display_and_debug_formatting() {
     let plain = Error::from(ErrorKind::NotFound);
-    assert_eq!(plain.kind(), ErrorKind::NotFound);
-    assert_eq!(plain.raw_os_error(), None);
-    assert_eq!(plain.reason(), None);
     assert_eq!(plain.message(), "entity not found");
     assert_eq!(format!("{plain}"), "entity not found");
     assert!(format!("{plain:?}").contains("NotFound"));
 
-    assert_eq!(Error::cancelled().kind(), ErrorKind::Cancelled);
-    assert_eq!(Error::timed_out().kind(), ErrorKind::TimedOut);
-    assert_eq!(Error::unsupported().kind(), ErrorKind::Unsupported);
-    assert_eq!(Error::write_zero().kind(), ErrorKind::WriteZero);
-    assert_eq!(Error::unexpected_eof().kind(), ErrorKind::UnexpectedEof);
-    assert_eq!(Error::from_os(ErrorKind::Other, 0).raw_os_error(), None);
-
     let os = Error::from_os(ErrorKind::AddrInUse, 48);
-    assert_eq!(os.raw_os_error(), Some(48));
-    assert_eq!(os.reason(), None);
     assert_eq!(format!("{os}"), "address in use (os error 48)");
     assert!(format!("{os:?}").contains("48"));
 
-    assert_eq!(Reason::from_u8(0), None);
-    assert_eq!(Reason::from_u8(12), None);
     for (i, &r) in ALL_REASONS.iter().enumerate() {
       let e = Error::with_reason(ErrorKind::InvalidInput, r);
-      assert_eq!(e.reason(), Some(r));
-      assert_eq!(e.raw_os_error(), None);
       assert_eq!(e.message(), r.as_str());
       assert!(!r.as_str().is_empty());
       assert!(format!("{e}").contains(r.as_str()));

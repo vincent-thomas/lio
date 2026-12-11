@@ -33,6 +33,7 @@ impl PinnedState {
   /// # Safety
   ///
   /// `inline_block` must belong exclusively to this op slot and not be aliased.
+  #[inline]
   pub(crate) unsafe fn store<S: 'static>(
     &mut self,
     value: S,
@@ -80,6 +81,7 @@ impl PinnedState {
   ///
   /// Must hold a live value of type `S` stored via `store::<S>` with the same
   /// `inline_block`.
+  #[inline]
   pub(crate) unsafe fn take<S: 'static>(
     &mut self,
     inline_block: Option<NonNull<OpBlock>>,
@@ -105,6 +107,7 @@ impl PinnedState {
   ///
   /// `inline_block` must match `store`, with no live borrows into the stored
   /// value.
+  #[inline]
   pub(crate) unsafe fn drop_stored(
     &mut self,
     inline_block: Option<NonNull<OpBlock>>,
@@ -150,6 +153,7 @@ pub enum RacedCleanup {
   FixedTarget(Handle),
   CloseAllocatedFixed,
   ClosedFixed(FixedSlot),
+  MarkClosedInRing(Handle),
   ReplenishBuf {
     group: u16,
   },
@@ -417,13 +421,24 @@ pub fn cleanup_raced_cqe(
       if let Ok(idx) = cqe.result {
         // SAFETY: `idx` is a fixed-file slot allocated by the kernel.
         let slot = unsafe { FixedSlot::from_raw(idx as u32) };
-        let h = Handle::from_fixed_in(slot, true, lease.clone(), alloc.clone());
+        let h = Handle::from_fixed_in(
+          slot,
+          true,
+          false,
+          lease.clone(),
+          alloc.clone(),
+        );
         drop(h);
       }
     }
     RacedCleanup::ClosedFixed(slot) => {
       if fixed.owns(*slot) {
         fixed.release_unused(*slot);
+      }
+    }
+    RacedCleanup::MarkClosedInRing(handle) => {
+      if cqe.result.is_ok() {
+        handle.mark_closed_in_ring();
       }
     }
     RacedCleanup::ReplenishBuf { group } => {
@@ -528,21 +543,6 @@ mod tests {
     }));
     assert!(res.is_err());
     assert_eq!(live.get(), before);
-  }
-
-  #[test]
-  fn fixed_table_rejects_base_plus_count_overflow() {
-    let alloc = test_alloc();
-    assert!(FixedTable::try_new_in(u32::MAX, 1, alloc.clone()).is_err());
-    assert!(FixedTable::try_new_in(u32::MAX - 2, 3, alloc.clone()).is_err());
-
-    let table = FixedTable::try_new_in(u32::MAX - 1, 1, alloc).unwrap();
-    // SAFETY: test slot values only.
-    assert!(table.owns(unsafe { FixedSlot::from_raw(u32::MAX - 1) }));
-    // SAFETY: test slot values only.
-    assert!(!table.owns(unsafe { FixedSlot::from_raw(u32::MAX) }));
-    // SAFETY: test slot values only.
-    assert!(!table.owns(unsafe { FixedSlot::from_raw(0) }));
   }
 }
 

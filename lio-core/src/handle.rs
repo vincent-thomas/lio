@@ -209,19 +209,26 @@ mod imp {
     opened: Cell<bool>,
     handled: Cell<bool>,
     closed_in_ring: Cell<bool>,
+    owned_by_table: bool,
     lease: AllocRc<DriverLease>,
   }
 
   impl Drop for FixedInner {
     fn drop(&mut self) {
-      if self.handled.get() {
-        return;
-      }
+      let opened = match crate::driver::fixed_table::decide_fixed_drop(
+        self.opened.get(),
+        self.handled.get(),
+        self.owned_by_table,
+      ) {
+        crate::driver::fixed_table::FixedDropAction::None => return,
+        crate::driver::fixed_table::FixedDropAction::QueueClose => true,
+        crate::driver::fixed_table::FixedDropAction::ReturnUnused => false,
+      };
       let ptr = self.lease.driver_ptr.get();
       if !ptr.is_null() {
         // SAFETY: `ptr` points to the live owning driver until `detach` clears it.
         unsafe {
-          (self.lease.release_fixed)(ptr, self.slot, self.opened.get());
+          (self.lease.release_fixed)(ptr, self.slot, opened);
         };
       }
     }
@@ -325,6 +332,7 @@ mod imp {
     pub(crate) fn from_fixed_in(
       slot: FixedSlot,
       opened: bool,
+      owned_by_table: bool,
       lease: AllocRc<DriverLease>,
       alloc: AllocHandle,
     ) -> Self {
@@ -335,6 +343,7 @@ mod imp {
             opened: Cell::new(opened),
             handled: Cell::new(false),
             closed_in_ring: Cell::new(false),
+            owned_by_table,
             lease,
           },
           alloc,
@@ -865,7 +874,8 @@ mod tests {
 
     // SAFETY: test slot index 3.
     let slot3 = unsafe { FixedSlot::from_raw(3) };
-    let fh = Handle::from_fixed_in(slot3, false, lease.clone(), alloc.clone());
+    let fh =
+      Handle::from_fixed_in(slot3, false, true, lease.clone(), alloc.clone());
     assert!(fh.is_fixed());
     assert_eq!(fh.raw(), None);
     assert_eq!(fh.fixed_slot(), Some(slot3));
@@ -901,7 +911,7 @@ mod tests {
       def.checked_target(ptr).unwrap_err().reason(),
       Some(Reason::Closed)
     );
-    let inner = Handle::from_fixed_in(slot4, true, lease.clone(), alloc);
+    let inner = Handle::from_fixed_in(slot4, true, true, lease.clone(), alloc);
     *def_slot.borrow_mut() = Some(inner);
     drop(def_slot);
     assert!(def.is_fixed());
@@ -936,7 +946,7 @@ mod tests {
     assert_eq!(def.count(), 2);
     assert!(!def.will_close());
 
-    let inner = Handle::from_fixed_in(slot5, true, lease, alloc);
+    let inner = Handle::from_fixed_in(slot5, true, true, lease, alloc);
     *def_slot.borrow_mut() = Some(inner);
     assert_eq!(def.count(), 2);
     assert!(!def.will_close());

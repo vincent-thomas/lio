@@ -324,6 +324,7 @@ mod imp {
   pub(crate) struct BuildCtx<'a> {
     lease_id: *const (),
     alloc: &'a AllocHandle,
+    raced_cleanup: Cell<Option<RacedCleanup>>,
   }
 
   impl BuildCtx<'_> {
@@ -335,6 +336,11 @@ mod imp {
     #[inline]
     pub(crate) fn alloc(&self) -> AllocHandle {
       self.alloc.clone()
+    }
+
+    #[inline]
+    pub(crate) fn set_raced_cleanup(&self, cleanup: RacedCleanup) {
+      self.raced_cleanup.set(Some(cleanup));
     }
   }
 
@@ -386,7 +392,7 @@ mod imp {
       };
       // SAFETY: `idx` is a fixed slot allocated by the kernel on this ring.
       let slot = unsafe { FixedSlot::from_raw(idx as u32) };
-      Handle::from_fixed_in(slot, true, lease, self.alloc.clone())
+      Handle::from_fixed_in(slot, true, false, lease, self.alloc.clone())
     }
 
     #[inline]
@@ -485,29 +491,39 @@ mod imp {
       state
     }
 
-    pub(crate) fn poll_in(
-      &mut self,
+    #[inline]
+    pub(crate) fn poll_key_in(
+      key: SlabKey,
       d: &mut DriverInner,
       task: SlabKey,
     ) -> Option<(Cqe, S)> {
-      assert!(!self.0.harvested, "Ticket polled after completion");
-      let block = d.ops.inline_block(self.0.key.slot());
-      let slot = d.ops.slots.get_mut(self.0.key)?;
+      let block = d.ops.inline_block(key.slot());
+      let slot = d.ops.slots.get_mut(key)?;
       slot.parent_task = task;
       let ready_cqe = match &mut slot.kind {
         OpKind::Single { cqe, .. } => cqe.take(),
         _ => None,
       };
       let cqe = ready_cqe?;
-      // SAFETY: `Ticket<S>` was created from `store::<S>`.
+      // SAFETY: `key` was created from `store::<S>`.
       let state = unsafe { slot.state.take::<S>(block, &d.alloc) };
       slot.kind = OpKind::Empty;
       slot.batch_remaining = 0;
       slot.turn_batch_idx = NO_IDX;
-      let _ = d.ops.slots.try_remove(self.0.key);
+      let _ = d.ops.slots.try_remove(key);
       d.notify_op_freed();
-      self.0.harvested = true;
       Some((cqe, state))
+    }
+
+    pub(crate) fn poll_in(
+      &mut self,
+      d: &mut DriverInner,
+      task: SlabKey,
+    ) -> Option<(Cqe, S)> {
+      assert!(!self.0.harvested, "Ticket polled after completion");
+      let res = Self::poll_key_in(self.0.key, d, task)?;
+      self.0.harvested = true;
+      Some(res)
     }
 
     pub(crate) fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, (Cqe, S)> {
@@ -829,19 +845,37 @@ mod imp {
     lease_id: *const (),
     alloc: &AllocHandle,
     build: LeafBuildFn<S>,
+    cleanup: &mut RacedCleanup,
   ) -> Result<SysOp<'static>> {
     let state_ptr = if size_of::<S>() == 0 {
       core::ptr::NonNull::<S>::dangling().as_ptr()
     } else {
       ptr.cast::<S>()
     };
-    let bctx = BuildCtx { lease_id, alloc };
+    let bctx = BuildCtx { lease_id, alloc, raced_cleanup: Cell::new(None) };
     // SAFETY: `state_ptr` points to the `S` pinned in `OpSlot` until terminal CQE,
     // so borrows returned in `SysOp` remain valid while the op is in flight.
     let op: SysOp<'_> = build(unsafe { &mut *state_ptr }, &bctx)?;
+    if let Some(c) = bctx.raced_cleanup.take() {
+      *cleanup = c;
+    }
     // SAFETY: `S` stays pinned in `OpSlot` without mutation until CQE arrival,
     // outliving `backend.submit` and any asynchronous kernel access.
     Ok(unsafe { core::mem::transmute::<SysOp<'_>, SysOp<'static>>(op) })
+  }
+
+  #[inline]
+  fn release_target_slot(
+    d: &mut DriverInner,
+    target_slot: Option<FixedSlot>,
+    fixed_handle: Option<&Handle>,
+  ) {
+    if let Some(fslot) = target_slot {
+      if let Some(fh) = fixed_handle {
+        fh.mark_fixed_opened(false);
+      }
+      d.fixed.release_unused(fslot);
+    }
   }
 
   fn prepare_leaf_target(
@@ -852,13 +886,14 @@ mod imp {
       HandleMode::None => (None, None, RacedCleanup::None),
       HandleMode::CreateOs => (None, None, RacedCleanup::CloseRawHandle),
       HandleMode::CreateAutoFixed => {
-        d.drain_deferred();
+        d.drain_deferred_queues();
         if d.caps.flags.contains(CapFlags::FIXED_FILES)
           && let Some(slot) = d.fixed.alloc()
         {
           let h = Handle::from_fixed_in(
             slot,
             false,
+            true,
             d.lease.clone(),
             d.alloc.clone(),
           );
@@ -966,19 +1001,15 @@ mod imp {
       batch_leader: u32,
       s: S,
       build_fn: LeafBuildFn<S>,
-      (target_slot, fixed_handle, cleanup): (
+      (target_slot, fixed_handle, mut cleanup): (
         Option<FixedSlot>,
         Option<Handle>,
         RacedCleanup,
       ),
     ) -> SubmitStart<S> {
       let lease_id = d.lease_id();
-      let alloc = d.alloc.clone();
       let Some((key, block, slot)) = d.ops.alloc_slot() else {
-        if let (Some(fslot), Some(fh)) = (target_slot, &fixed_handle) {
-          fh.mark_fixed_opened(false);
-          d.fixed.release_unused(fslot);
-        }
+        release_target_slot(d, target_slot, fixed_handle.as_ref());
         if let LeafPhase::Idle { state, .. } = &mut self.phase {
           *state = Some(s);
         }
@@ -986,13 +1017,15 @@ mod imp {
         return SubmitStart::Parked;
       };
       // SAFETY: `key` exclusively owns `block`.
-      let s_ptr = unsafe { slot.state.store(s, block, &alloc) }.cast::<u8>();
+      let s_ptr = unsafe { slot.state.store(s, block, &d.alloc) }.cast::<u8>();
       // SAFETY: `s_ptr` points to `S` pinned in `slot.state`.
-      let built =
-        unsafe { erased_leaf_build(s_ptr, lease_id, &alloc, build_fn) };
+      let built = unsafe {
+        erased_leaf_build(s_ptr, lease_id, &d.alloc, build_fn, &mut cleanup)
+      };
       match built {
         Ok(sys_op) => {
           slot.parent_task = parent_task;
+          slot.turn_batch_idx = d.turn_batch.len() as u32;
           slot.kind = OpKind::Single {
             cqe: None,
             cleanup,
@@ -1001,7 +1034,7 @@ mod imp {
             abandoned: false,
             batch_leader,
           };
-          d.push_turn_batch(Submission {
+          d.turn_batch.push(Submission {
             id: OpId(key.slot()),
             op: sys_op,
             link,
@@ -1010,16 +1043,18 @@ mod imp {
           SubmitStart::Submitted { key, fixed_handle }
         }
         Err(err) => {
-          if let (Some(fslot), Some(fh)) = (target_slot, &fixed_handle) {
-            fh.mark_fixed_opened(false);
-            d.fixed.release_unused(fslot);
-          }
           // SAFETY: `store::<S>` wrote `S` into `slot.state`.
-          let recovered = unsafe { slot.state.take::<S>(block, &alloc) };
+          let recovered = unsafe { slot.state.take::<S>(block, &d.alloc) };
           let _ = d.ops.slots.try_remove(key);
+          release_target_slot(d, target_slot, fixed_handle.as_ref());
           SubmitStart::EarlyErr(err, recovered)
         }
       }
+    }
+
+    #[inline]
+    pub(crate) fn finish_fn(&self) -> LeafFinishFn<S, Out> {
+      self.finish
     }
 
     pub(crate) fn complete_early(
@@ -1049,7 +1084,7 @@ mod imp {
   }
 
   enum ImmediateStart<S> {
-    Done(Cqe, S, Option<Handle>),
+    Done(Cqe, S, Option<Handle>, bool),
     Parked,
     Submitted { key: SlabKey, fixed_handle: Option<Handle> },
     EarlyErr(Error, S),
@@ -1095,21 +1130,15 @@ mod imp {
       d: &mut DriverInner,
       s: S,
       build_fn: LeafBuildFn<S>,
-      (target_slot, fixed_handle, cleanup): (
+      (target_slot, fixed_handle, mut cleanup): (
         Option<FixedSlot>,
         Option<Handle>,
         RacedCleanup,
       ),
     ) -> ImmediateStart<S> {
       let lease_id = d.lease_id();
-      let alloc = d.alloc.clone();
       let Some((key, block, slot)) = d.ops.alloc_slot() else {
-        if let Some(fslot) = target_slot {
-          if let Some(fh) = &fixed_handle {
-            fh.mark_fixed_opened(false);
-          }
-          d.fixed.release_unused(fslot);
-        }
+        release_target_slot(d, target_slot, fixed_handle.as_ref());
         if let LeafPhase::Idle { state, .. } = &mut self.phase {
           *state = Some(s);
         }
@@ -1118,24 +1147,20 @@ mod imp {
         return ImmediateStart::Parked;
       };
       // SAFETY: `key` exclusively owns `block`.
-      let s_ptr = unsafe { slot.state.store(s, block, &alloc) }.cast::<u8>();
+      let s_ptr = unsafe { slot.state.store(s, block, &d.alloc) }.cast::<u8>();
       // SAFETY: `s_ptr` points to `S` pinned in `slot.state`.
-      let sys_op =
-        match unsafe { erased_leaf_build(s_ptr, lease_id, &alloc, build_fn) } {
-          Ok(op) => op,
-          Err(err) => {
-            // SAFETY: `store::<S>` wrote `S` into `slot.state`.
-            let recovered = unsafe { slot.state.take::<S>(block, &alloc) };
-            let _ = d.ops.slots.try_remove(key);
-            if let Some(fslot) = target_slot {
-              if let Some(fh) = &fixed_handle {
-                fh.mark_fixed_opened(false);
-              }
-              d.fixed.release_unused(fslot);
-            }
-            return ImmediateStart::EarlyErr(err, recovered);
-          }
-        };
+      let sys_op = match unsafe {
+        erased_leaf_build(s_ptr, lease_id, &d.alloc, build_fn, &mut cleanup)
+      } {
+        Ok(op) => op,
+        Err(err) => {
+          // SAFETY: `store::<S>` wrote `S` into `slot.state`.
+          let recovered = unsafe { slot.state.take::<S>(block, &d.alloc) };
+          let _ = d.ops.slots.try_remove(key);
+          release_target_slot(d, target_slot, fixed_handle.as_ref());
+          return ImmediateStart::EarlyErr(err, recovered);
+        }
+      };
       let id = OpId(key.slot());
       let sub = Submission { id, op: sys_op, link: Link::None, target_slot };
       if let Err(err) = d.backend.submit(
@@ -1145,25 +1170,12 @@ mod imp {
         let _ = d.process_completions();
         let slot = d.ops.slots.state_mut(key.slot());
         // SAFETY: `store::<S>` wrote `S` into `slot.state`.
-        let recovered = unsafe { slot.state.take::<S>(block, &alloc) };
+        let recovered = unsafe { slot.state.take::<S>(block, &d.alloc) };
         let _ = d.ops.slots.try_remove(key);
-        if let Some(fslot) = target_slot {
-          if let Some(fh) = &fixed_handle {
-            fh.mark_fixed_opened(false);
-          }
-          d.fixed.release_unused(fslot);
-        }
+        release_target_slot(d, target_slot, fixed_handle.as_ref());
         return ImmediateStart::EarlyErr(err, recovered);
       }
-      Self::resolve_direct_outcome(
-        cx,
-        d,
-        key,
-        block,
-        &alloc,
-        fixed_handle,
-        cleanup,
-      )
+      Self::resolve_direct_outcome(cx, d, key, block, fixed_handle, cleanup)
     }
 
     fn resolve_direct_outcome(
@@ -1171,7 +1183,6 @@ mod imp {
       d: &mut DriverInner,
       key: SlabKey,
       block: Option<core::ptr::NonNull<crate::driver::ops::OpBlock>>,
-      alloc: &AllocHandle,
       fixed_handle: Option<Handle>,
       cleanup: RacedCleanup,
     ) -> ImmediateStart<S> {
@@ -1192,9 +1203,14 @@ mod imp {
         }
         let slot = d.ops.slots.state_mut(key.slot());
         // SAFETY: `store::<S>` wrote `S` into `slot.state`.
-        let state = unsafe { slot.state.take::<S>(block, alloc) };
+        let state = unsafe { slot.state.take::<S>(block, &d.alloc) };
         let _ = d.ops.slots.try_remove(key);
-        return ImmediateStart::Done(cqe, state, fixed_handle);
+        return ImmediateStart::Done(
+          cqe,
+          state,
+          fixed_handle,
+          !d.tasks.pending_wakers.is_empty(),
+        );
       }
       let task = cx.task_key_in(d);
       let slot = d.ops.slots.state_mut(key.slot());
@@ -1218,11 +1234,16 @@ mod imp {
       if let Some(cqe) = ready {
         let slot = d.ops.slots.state_mut(key.slot());
         // SAFETY: `store::<S>` wrote `S` into `slot.state`.
-        let state = unsafe { slot.state.take::<S>(block, alloc) };
+        let state = unsafe { slot.state.take::<S>(block, &d.alloc) };
         slot.kind = OpKind::Empty;
         let _ = d.ops.slots.try_remove(key);
         d.notify_op_freed();
-        return ImmediateStart::Done(cqe, state, fixed_handle);
+        return ImmediateStart::Done(
+          cqe,
+          state,
+          fixed_handle,
+          !d.tasks.pending_wakers.is_empty(),
+        );
       }
       ImmediateStart::Submitted { key, fixed_handle }
     }
@@ -1238,8 +1259,10 @@ mod imp {
           self.try_submit_direct(&cx, &mut d)
         };
         return match start {
-          ImmediateStart::Done(cqe, s, fh) => {
-            let _ = drain_pending_wakers(cx.driver());
+          ImmediateStart::Done(cqe, s, fh, has_wakers) => {
+            if has_wakers {
+              let _ = drain_pending_wakers(cx.driver());
+            }
             let fctx = cx.finish_ctx();
             Step::Done((self.finish)(cqe, s, fh, &fctx), cx)
           }
@@ -1318,6 +1341,7 @@ mod imp {
       task: SlabKey,
       duration: Duration,
     ) -> LinkedStart<S> {
+      d.drain_deferred();
       if !d.ops.can_alloc(2) {
         d.tasks.push_op_waiter(task);
         return LinkedStart::Parked;

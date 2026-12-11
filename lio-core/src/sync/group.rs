@@ -200,7 +200,7 @@ impl<M: OpModel + 'static> Group<M> {
     };
     let idx = key.slot();
     let block = d.tasks.inline_block(idx);
-    let Some(slot) = d.tasks.slots.get_mut(key) else { unreachable!() };
+    let slot = d.tasks.slots.state_mut(idx);
     // SAFETY: `key` exclusively owns `block`.
     let init_res = unsafe { slot.storage.init(model, block, &alloc) };
     let Ok(_) = init_res else {
@@ -209,26 +209,33 @@ impl<M: OpModel + 'static> Group<M> {
       return Err(Full(recovered));
     };
     let prev = self.tail;
+    let prev_ready_tail = self.ready_tail;
     slot.flavor = TaskFlavor::GroupChild {
       parent: parent_key,
       group_id: self.group_id,
       prev,
       next: NO_IDX,
-      dirty_prev: NO_IDX,
+      dirty_prev: prev_ready_tail,
       dirty_next: NO_IDX,
       dirty_list: crate::driver::tasks::DirtyList::LocalReady,
     };
     if prev == NO_IDX {
       self.head = idx;
-    } else if let Some(pk) = d.tasks.slots.active_key(prev)
-      && let Some(ps) = d.tasks.slots.get_mut(pk)
+    } else if let Some((_, ps)) = d.tasks.slots.get_mut_by_slot(prev)
       && let TaskFlavor::GroupChild { next: pnext, .. } = &mut ps.flavor
     {
       *pnext = idx;
     }
     self.tail = idx;
+    if prev_ready_tail == NO_IDX {
+      self.ready_head = idx;
+    } else if let Some((_, ts)) = d.tasks.slots.get_mut_by_slot(prev_ready_tail)
+      && let TaskFlavor::GroupChild { dirty_next, .. } = &mut ts.flavor
+    {
+      *dirty_next = idx;
+    }
+    self.ready_tail = idx;
     self.len = crate::sync_state::inc_group_len(self.len);
-    self.push_local_ready(&mut d, idx);
     Ok(key)
   }
 
@@ -257,8 +264,14 @@ impl<M: OpModel + 'static> Group<M> {
     };
     if let Some((slot_idx, guard)) = detached {
       drop(guard);
-      rc.borrow_mut().tasks.finish_release(slot_idx);
-      let _ = drain_pending_wakers(&rc);
+      let has_wakers = {
+        let mut d = rc.borrow_mut();
+        d.tasks.finish_release(slot_idx);
+        !d.tasks.pending_wakers.is_empty()
+      };
+      if has_wakers {
+        let _ = drain_pending_wakers(&rc);
+      }
     }
     true
   }
@@ -467,28 +480,39 @@ impl<M: OpModel + 'static> OpStream for Group<M> {
       let Some((child_key, model_ptr)) = self.pop_ready_child(&cx) else {
         break;
       };
-      let reset = ChildPollGuard { driver: cx.driver(), key: child_key };
+      let reset =
+        ChildPollGuard { driver: cx.driver(), key: child_key, armed: true };
       let child_slot = core::cell::Cell::new(Some(child_key));
       let child_cx =
         Cx::new_bound(cx.driver(), &child_slot, cx.now(), cx.alloc());
       // SAFETY: `slot.polling` grants exclusive access to `model_ptr` while
       // `DriverInner` is unborrowed.
       let step = unsafe { (*model_ptr).poll(child_cx) };
-      drop(reset);
       if let Step::Done(item, _) = step {
+        reset.disarm();
         let detached = {
           let mut d = cx.driver().borrow_mut();
+          if let Some(slot) = d.tasks.slots.get_mut(child_key) {
+            slot.polling = false;
+          }
           self.unlink_child(&mut d, child_key.slot());
           self.len = crate::sync_state::dec_group_len(self.len);
           d.tasks.prepare_release(child_key)
         };
         if let Some((sidx, guard)) = detached {
           drop(guard);
-          cx.driver().borrow_mut().tasks.finish_release(sidx);
-          let _ = drain_pending_wakers(cx.driver());
+          let has_wakers = {
+            let mut d = cx.driver().borrow_mut();
+            d.tasks.finish_release(sidx);
+            !d.tasks.pending_wakers.is_empty()
+          };
+          if has_wakers {
+            let _ = drain_pending_wakers(cx.driver());
+          }
         }
         return Next::Item(item, cx);
       }
+      drop(reset);
     }
     if self.len == 0 { Next::End(cx) } else { Next::Pending(cx.park()) }
   }
@@ -497,11 +521,20 @@ impl<M: OpModel + 'static> OpStream for Group<M> {
 struct ChildPollGuard<'a> {
   driver: &'a AllocRc<RefCell<DriverInner>>,
   key: SlabKey,
+  armed: bool,
+}
+
+impl ChildPollGuard<'_> {
+  #[inline]
+  fn disarm(mut self) {
+    self.armed = false;
+  }
 }
 
 impl Drop for ChildPollGuard<'_> {
   fn drop(&mut self) {
-    if let Ok(mut d) = self.driver.try_borrow_mut()
+    if self.armed
+      && let Ok(mut d) = self.driver.try_borrow_mut()
       && let Some(slot) = d.tasks.slots.get_mut(self.key)
     {
       slot.polling = false;
@@ -524,6 +557,44 @@ impl<M: OpModel + 'static> SelectArm for &mut Group<M> {
   }
 }
 
+fn detach_next_for_drop(
+  d: &mut crate::driver::DriverInner,
+  cur: &mut u32,
+) -> Option<(u32, crate::driver::tasks::DetachedTaskDrop)> {
+  let idx = *cur;
+  let Some((key, slot)) = d.tasks.slots.get_mut_by_slot(idx) else {
+    *cur = NO_IDX;
+    return None;
+  };
+  let TaskFlavor::GroupChild {
+    next,
+    parent,
+    dirty_prev,
+    dirty_next,
+    dirty_list,
+    ..
+  } = &mut slot.flavor
+  else {
+    *cur = NO_IDX;
+    return None;
+  };
+  let next = *next;
+  let parent_unlink =
+    if *dirty_list == crate::driver::tasks::DirtyList::ParentDirty {
+      Some((*parent, *dirty_prev, *dirty_next))
+    } else {
+      None
+    };
+  *dirty_prev = NO_IDX;
+  *dirty_next = NO_IDX;
+  *dirty_list = crate::driver::tasks::DirtyList::None;
+  *cur = next;
+  if let Some((parent, dprev, dnext)) = parent_unlink {
+    unlink_parent_dirty(&mut d.tasks.slots, parent, dprev, dnext);
+  }
+  d.tasks.prepare_release(key)
+}
+
 impl<M> Drop for Group<M> {
   fn drop(&mut self) {
     if self.len == 0 {
@@ -532,26 +603,31 @@ impl<M> Drop for Group<M> {
     let Some(rc) = self.driver.upgrade() else {
       return;
     };
-    for _ in 0..self.len {
+    let mut cur = self.head;
+    let mut remaining = self.len;
+    self.head = NO_IDX;
+    self.tail = NO_IDX;
+    self.ready_head = NO_IDX;
+    self.ready_tail = NO_IDX;
+    self.len = 0;
+
+    let mut has_wakers = false;
+    while cur != NO_IDX && remaining > 0 {
+      remaining -= 1;
       let detached = {
         let mut d = rc.borrow_mut();
-        let idx = self.head;
-        if idx == NO_IDX {
-          break;
-        }
-        self.unlink_child(&mut d, idx);
-        let Some(key) = d.tasks.slots.active_key(idx) else {
-          continue;
-        };
-        d.tasks.prepare_release(key)
+        detach_next_for_drop(&mut d, &mut cur)
       };
       if let Some((slot_idx, guard)) = detached {
         drop(guard);
-        rc.borrow_mut().tasks.finish_release(slot_idx);
+        let mut d = rc.borrow_mut();
+        d.tasks.finish_release(slot_idx);
+        has_wakers = !d.tasks.pending_wakers.is_empty();
       }
     }
-    self.len = 0;
-    let _ = drain_pending_wakers(&rc);
+    if has_wakers {
+      let _ = drain_pending_wakers(&rc);
+    }
   }
 }
 
