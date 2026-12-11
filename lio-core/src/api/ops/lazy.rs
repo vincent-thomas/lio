@@ -50,6 +50,16 @@ impl<Init, S: 'static, Out> LazyLeaf<Init, S, Out> {
     }
     self.active.as_mut().unwrap_or_else(|| unreachable!())
   }
+  pub(super) fn poll_timed_with_mask<'a>(
+    &mut self,
+    cx: Cx<'a>,
+    duration: Duration,
+    timed: &mut TimedDriverState,
+    op_mask: OpMask,
+  ) -> Step<'a, Out> {
+    let alloc = cx.alloc();
+    self.materialize(alloc).poll_timed_with_mask(cx, duration, timed, op_mask)
+  }
 }
 
 impl<Init, S: 'static, Out> OpModel for LazyLeaf<Init, S, Out> {

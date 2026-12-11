@@ -525,7 +525,7 @@ where
     LazySpawnGuard { driver: &lio.inner, task_slot: &task_slot, armed: true };
   let lazy = LazyTask::Managed(poll_managed_cell::<M, S>);
   for attempt in 0..MAX_INLINE_POLLS {
-    let cx = Cx::new_lazy(&lio.inner, &task_slot, lazy, now, alloc.clone());
+    let cx = Cx::new_lazy(&lio.inner, &task_slot, lazy, now, &alloc);
     let m_ref = cell.model.as_mut().unwrap_or_else(|| unreachable!());
     match m_ref.poll(cx) {
       Step::Done(item, _) => {
@@ -625,16 +625,25 @@ where
 
 #[inline]
 fn finish_unmaterialized_poll(lio: &Lio) {
-  let has_wakers = {
-    let mut d = lio.inner.borrow_mut();
+  let (needs_flush, has_wakers) = {
+    let d = lio.inner.borrow();
     d.tasks.unreserve();
-    if !d.turn_batch.is_empty()
-      || d.deferred.dirty.get()
-      || d.fixed.pending_close_count() != 0
-    {
-      let _ = d.flush_turn_batch();
-    }
+    (
+      !d.turn_batch.is_empty()
+        || d.deferred.dirty.get()
+        || d.fixed.pending_close_count() != 0,
+      !d.tasks.pending_wakers.is_empty(),
+    )
+  };
+  if !needs_flush && !has_wakers {
+    return;
+  }
+  let has_wakers = if needs_flush {
+    let mut d = lio.inner.borrow_mut();
+    let _ = d.flush_turn_batch();
     !d.tasks.pending_wakers.is_empty()
+  } else {
+    has_wakers
   };
   if has_wakers {
     let _ = drain_pending_wakers(&lio.inner);
@@ -717,7 +726,7 @@ where
   let _poll_scope = PollScope::enter(&lio.inner);
   let guard = ManagedPollGuard::new(&lio.inner, key);
   let bound = Cell::new(Some(key));
-  let cx = Cx::new_bound(&lio.inner, &bound, now, alloc);
+  let cx = Cx::new_bound(&lio.inner, &bound, now, &alloc);
   // SAFETY: `slot.polling` holds exclusive access to `ptr` while unborrowed.
   let step = unsafe { poll_managed_cell::<M, S>(ptr, cx) };
   guard.disarm();
@@ -947,13 +956,8 @@ fn poll_external<T>(
   let mut reset =
     ExternalPollGuard::enter(&lio.inner, &task_slot, init_key.is_some());
   for attempt in 0..MAX_INLINE_POLLS {
-    let lcx = Cx::new_lazy(
-      &lio.inner,
-      &task_slot,
-      LazyTask::External,
-      now,
-      alloc.clone(),
-    );
+    let lcx =
+      Cx::new_lazy(&lio.inner, &task_slot, LazyTask::External, now, &alloc);
     match step_fn(lcx) {
       ExternalStep::Pending => {
         let key = ensure_lazy_key(lio, &task_slot, LazyTask::External);

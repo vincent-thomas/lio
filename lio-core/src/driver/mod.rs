@@ -476,7 +476,8 @@ mod runtime {
     }
 
     pub(crate) fn drain_deferred_queues(&mut self) {
-      if self.deferred.dirty.replace(false) {
+      if self.deferred.dirty.get() {
+        self.deferred.dirty.set(false);
         let mut d = self.deferred.queues.borrow_mut();
         d.drain_fixed_into(&mut self.fixed);
         if !d.buf_returns.is_empty() {
@@ -628,7 +629,6 @@ mod runtime {
       if self.turn_batch.is_empty() {
         return Ok(0);
       }
-      self.clear_turn_batch_from(0);
       let res = self
         .backend
         .submit(&self.turn_batch, &mut Completions::new(&mut self.completions));
@@ -1199,30 +1199,23 @@ mod runtime {
     }
 
     fn drop_tasks_and_cancel_ops(&mut self) {
-      let mut task_drops = Vec::new_in(self.alloc.clone());
-      for idx in 0..self.tasks.slots.total_slots() {
-        if let Some(key) = self.tasks.slots.active_key(idx)
-          && let Some((sidx, guard)) = self.tasks.prepare_release(key)
-        {
-          task_drops.push((sidx, guard));
+      let mut task_keys = Vec::new_in(self.alloc.clone());
+      self.tasks.slots.for_each_occupied_key(|key| task_keys.push(key));
+      let mut task_drops =
+        Vec::with_capacity_in(task_keys.len(), self.alloc.clone());
+      for key in task_keys {
+        if let Some((_sidx, guard)) = self.tasks.prepare_release(key) {
+          task_drops.push(guard);
         }
       }
-      for (sidx, guard) in task_drops {
-        drop(guard);
-        self.tasks.finish_release(sidx);
-      }
-      self.clear_turn_batch_from(0);
+      drop(task_drops);
       let mut queued = Vec::new_in(self.alloc.clone());
       core::mem::swap(&mut queued, &mut self.turn_batch);
       for sub in queued {
         self.handle_cqe(Cqe::err(sub.id, Error::cancelled()));
       }
       let mut to_cancel = Vec::new_in(self.alloc.clone());
-      for idx in 0..self.ops.slots.total_slots() {
-        if let Some(key) = self.ops.slots.active_key(idx) {
-          to_cancel.push(key);
-        }
-      }
+      self.ops.slots.for_each_occupied_key(|key| to_cancel.push(key));
       for key in to_cancel {
         self.abandon_op(key);
       }
@@ -1231,11 +1224,7 @@ mod runtime {
     fn has_in_flight_ops(&mut self) -> bool {
       let mut pending = false;
       self.ops.slots.for_each_occupied(|slot| {
-        if matches!(
-          &slot.kind,
-          OpKind::Single { in_backend: true, .. }
-            | OpKind::Multi { in_backend: true, .. }
-        ) {
+        if slot.kind.is_in_backend() {
           pending = true;
         }
       });
@@ -1249,27 +1238,22 @@ mod runtime {
       self.buf_groups.detach_only();
       let mut guard = DriverDropPanicGuard { driver: self, armed: true };
       guard.driver.drop_tasks_and_cancel_ops();
+      let mut any_stuck = false;
       for _ in 0..8 {
         if !guard.driver.has_in_flight_ops() {
+          any_stuck = false;
           break;
         }
+        any_stuck = true;
         let _ = guard.driver.backend.wait(
           Some(Duration::from_millis(5)),
           &mut Completions::new(&mut guard.driver.completions),
         );
         let _ = guard.driver.process_completions();
       }
-      let mut any_stuck = false;
-      guard.driver.ops.slots.for_each_occupied(|slot| {
-        let in_flight = match &slot.kind {
-          OpKind::Single { in_backend, .. }
-          | OpKind::Multi { in_backend, .. } => *in_backend,
-          OpKind::Empty | OpKind::Timer { .. } => false,
-        };
-        if in_flight {
-          any_stuck = true;
-        }
-      });
+      if any_stuck {
+        any_stuck = guard.driver.has_in_flight_ops();
+      }
       guard.armed = false;
       drop(guard);
       if any_stuck {
@@ -1654,7 +1638,7 @@ mod runtime {
         count += 1;
         let guard = ManagedPollGuard::new(&self.inner, key);
         let bound_task = Cell::new(Some(key));
-        let cx = Cx::new_bound(&self.inner, &bound_task, now, alloc);
+        let cx = Cx::new_bound(&self.inner, &bound_task, now, &alloc);
         // SAFETY: `slot.polling` holds exclusive access to `ptr` while
         // `DriverInner` is unborrowed.
         let step = unsafe { poll_fn(ptr, cx) };

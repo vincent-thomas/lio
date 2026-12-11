@@ -325,8 +325,24 @@ impl TaskPool {
     self.slots.grow_and_allocate().ok().flatten()
   }
 
+  pub(crate) fn try_alloc_with_block(
+    &mut self,
+  ) -> Option<(SlabKey, Option<NonNull<TaskBlock>>, &mut TaskSlot)> {
+    let blocks_ptr = self.blocks_ptr;
+    let blocks_cap = self.blocks_cap;
+    let (key, slot) = self.try_alloc()?;
+    let idx = key.slot() as usize;
+    let block = if idx < blocks_cap {
+      // SAFETY: `idx < blocks_cap` is within the allocated `TaskBlock` array.
+      Some(unsafe { NonNull::new_unchecked(blocks_ptr.as_ptr().add(idx)) })
+    } else {
+      None
+    };
+    Some((key, block, slot))
+  }
+
   pub(crate) fn unlink_op_waiter(&mut self, key: SlabKey) {
-    let (in_list, prev, next) = {
+    let (prev, next) = {
       let Some(slot) = self.slots.get_mut(key) else {
         return;
       };
@@ -338,11 +354,8 @@ impl TaskPool {
       slot.in_op_waiters = false;
       slot.op_waiter_prev = NO_IDX;
       slot.op_waiter_next = NO_IDX;
-      (true, prev, next)
+      (prev, next)
     };
-    if !in_list {
-      return;
-    }
     if prev == NO_IDX {
       self.op_waiter_head = next;
     } else if let Some(pk) = self.slots.active_key(prev)

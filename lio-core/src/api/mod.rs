@@ -6,7 +6,6 @@
 //! move into the operation and return on completion inside
 //! [`BufResult`](crate::BufResult).
 
-mod accept_multi_state;
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod ops;
 mod pid;

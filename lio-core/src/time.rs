@@ -1,7 +1,6 @@
 //! Monotonic driver [`Instant`] and hierarchical timer wheel.
 
 mod clock;
-mod instant_math;
 mod time_state;
 
 use time_state::{
@@ -152,9 +151,10 @@ impl Instant {
   )]
   #[inline]
   pub const fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
-    match instant_math::checked_duration_since_ns(self.0, earlier.0) {
-      Some(ns) => Some(Duration::from_nanos(ns)),
-      None => None,
+    if self.0 >= earlier.0 {
+      Some(Duration::from_nanos(self.0 - earlier.0))
+    } else {
+      None
     }
   }
 
@@ -169,11 +169,14 @@ impl Instant {
         }),
     )
   )]
+  #[allow(clippy::implicit_saturating_sub)]
   #[inline]
   pub const fn saturating_duration_since(self, earlier: Self) -> Duration {
-    Duration::from_nanos(instant_math::saturating_duration_since_ns(
-      self.0, earlier.0,
-    ))
+    Duration::from_nanos(if self.0 >= earlier.0 {
+      self.0 - earlier.0
+    } else {
+      0
+    })
   }
 
   #[cfg_attr(
@@ -190,10 +193,8 @@ impl Instant {
     if add_ns > u64::MAX as u128 {
       return None;
     }
-    match instant_math::checked_add_ns(self.0, add_ns as u64) {
-      Some(ns) => Some(Self(ns)),
-      None => None,
-    }
+    let add_ns = add_ns as u64;
+    if add_ns <= u64::MAX - self.0 { Some(Self(self.0 + add_ns)) } else { None }
   }
 
   #[cfg_attr(
@@ -213,7 +214,8 @@ impl Instant {
     if add_ns > u64::MAX as u128 {
       return Self(u64::MAX);
     }
-    Self(instant_math::saturating_add_ns(self.0, add_ns as u64))
+    let add_ns = add_ns as u64;
+    Self(if add_ns <= u64::MAX - self.0 { self.0 + add_ns } else { u64::MAX })
   }
 
   #[cfg_attr(
@@ -480,7 +482,6 @@ impl TimeManager {
         if ceil_ticks >= min_ticks { ceil_ticks } else { min_ticks }
       };
     self.clock.schedule_at(id, target_ticks);
-    assert!(self.clock.contains(id), "time: timer {id} was not scheduled");
   }
 
   #[cfg_attr(

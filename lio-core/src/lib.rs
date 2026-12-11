@@ -41,7 +41,6 @@ pub mod chain;
 mod chain_state;
 mod driver;
 mod error;
-mod error_source;
 mod handle;
 pub mod model;
 pub(crate) mod slab;

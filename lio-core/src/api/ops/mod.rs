@@ -253,7 +253,7 @@ macro_rules! impl_leaf_op {
         duration: Duration,
         timed: &mut TimedDriverState,
       ) -> Step<'a, Self::Out> {
-        self.0.poll_timed(cx, duration, timed)
+        self.0.poll_timed_with_mask(cx, duration, timed, $mask)
       }
     }
 
@@ -276,7 +276,7 @@ macro_rules! impl_leaf_op {
 macro_rules! impl_leaf_op_generic {
   ($name:ident < $B:ident : $bound:ident >, $state:ty, $out:ty, $mask:expr) => {
     impl_leaf_op_generic!(
-      @base $name < $B : $bound >, $state, $out
+      @base $name < $B : $bound >, $state, $out, $mask
     );
 
     impl<$B: $bound + 'static> ChainOp for $name<$B> {
@@ -291,7 +291,7 @@ macro_rules! impl_leaf_op_generic {
     $check_ok:expr
   ) => {
     impl_leaf_op_generic!(
-      @base $name < $B : $bound >, $state, $out
+      @base $name < $B : $bound >, $state, $out, $mask
     );
 
     impl<$B: $bound + 'static> ChainOp for $name<$B> {
@@ -303,7 +303,7 @@ macro_rules! impl_leaf_op_generic {
       }
     }
   };
-  (@base $name:ident < $B:ident : $bound:ident >, $state:ty, $out:ty) => {
+  (@base $name:ident < $B:ident : $bound:ident >, $state:ty, $out:ty, $mask:expr) => {
     #[must_use = "an operation does nothing until it is run or polled"]
     pub struct $name<$B: $bound + 'static>(Leaf<$state, $out>);
 
@@ -331,7 +331,7 @@ macro_rules! impl_leaf_op_generic {
         duration: Duration,
         timed: &mut TimedDriverState,
       ) -> Step<'a, Self::Out> {
-        self.0.poll_timed(cx, duration, timed)
+        self.0.poll_timed_with_mask(cx, duration, timed, $mask)
       }
     }
 
