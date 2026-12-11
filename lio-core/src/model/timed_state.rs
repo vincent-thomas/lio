@@ -35,10 +35,49 @@ pub const fn resolve_cancelled_primary(
   }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimedPhase {
+  Init,
+  Linked,
+  Wheel,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimedCancelDecision {
+  pub cancel_inner: bool,
+  pub cancel_timer: bool,
+}
+
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    ensures
+      res.cancel_inner,
+      res.cancel_timer == !matches!(phase, TimedPhase::Init),
+  )
+)]
+pub const fn decide_timed_cancel(phase: TimedPhase) -> TimedCancelDecision {
+  match phase {
+    TimedPhase::Init => {
+      TimedCancelDecision { cancel_inner: true, cancel_timer: false }
+    }
+    TimedPhase::Linked | TimedPhase::Wheel => {
+      TimedCancelDecision { cancel_inner: true, cancel_timer: true }
+    }
+  }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 fn verify_explicit_cancel_beats_timer_expiry(timer_expired: bool) {
   let res = resolve_cancelled_primary(true, true, timer_expired);
   assert(res == TimedResolution::Cancelled);
+}
+
+fn verify_nested_timed_cancel_always_cancels_inner(phase: TimedPhase) {
+  let d = decide_timed_cancel(phase);
+  assert(d.cancel_inner);
 }
 }

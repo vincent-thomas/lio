@@ -6,6 +6,7 @@ pub use crate::slab::SlabKey as ChildId;
 #[allow(clippy::struct_field_names)]
 pub struct Group<M> {
   driver: WeakDriver,
+  last_parent: Option<SlabKey>,
   group_id: u32,
   head: u32,
   tail: u32,
@@ -27,6 +28,7 @@ impl<M> Group<M> {
   pub const fn new() -> Self {
     Self {
       driver: WeakDriver::empty(),
+      last_parent: None,
       group_id: 0,
       head: NO_IDX,
       tail: NO_IDX,
@@ -127,21 +129,24 @@ impl<M> Group<M> {
         );
       }
       crate::driver::tasks::DirtyList::ParentDirty => {
-        if let Some(ps) = d.tasks.slots.get(parent) {
-          let (mut ph, mut pt) = (ps.child_dirty_head, ps.child_dirty_tail);
-          unlink_dirty_node(
-            &mut d.tasks.slots,
-            &mut ph,
-            &mut pt,
-            dirty_prev,
-            dirty_next,
-          );
-          if let Some(pm) = d.tasks.slots.get_mut(parent) {
-            pm.child_dirty_head = ph;
-            pm.child_dirty_tail = pt;
-          }
-        }
+        unlink_parent_dirty(&mut d.tasks.slots, parent, dirty_prev, dirty_next);
       }
+    }
+  }
+}
+
+fn unlink_parent_dirty(
+  slots: &mut crate::slab::SlotPool<crate::driver::tasks::TaskSlot>,
+  parent: SlabKey,
+  prev: u32,
+  next: u32,
+) {
+  if let Some(ps) = slots.get(parent) {
+    let (mut ph, mut pt) = (ps.child_dirty_head, ps.child_dirty_tail);
+    unlink_dirty_node(slots, &mut ph, &mut pt, prev, next);
+    if let Some(pm) = slots.get_mut(parent) {
+      pm.child_dirty_head = ph;
+      pm.child_dirty_tail = pt;
     }
   }
 }
@@ -258,6 +263,61 @@ impl<M: OpModel + 'static> Group<M> {
     true
   }
 
+  fn rebind_parent_if_needed(
+    &mut self,
+    d: &mut crate::driver::DriverInner,
+    parent_key: SlabKey,
+  ) {
+    if self.last_parent == Some(parent_key) {
+      return;
+    }
+    self.last_parent = Some(parent_key);
+    let mut cur = self.head;
+    while cur != NO_IDX {
+      let Some(ck) = d.tasks.slots.active_key(cur) else {
+        break;
+      };
+      let (next, old_dirty) = {
+        let Some(cs) = d.tasks.slots.get_mut(ck) else {
+          break;
+        };
+        let TaskFlavor::GroupChild {
+          parent,
+          next,
+          dirty_prev,
+          dirty_next,
+          dirty_list,
+          ..
+        } = &mut cs.flavor
+        else {
+          break;
+        };
+        let old_parent = *parent;
+        *parent = parent_key;
+        let old_dirty = if crate::sync_state::should_rescue_parent_dirty(
+          matches!(*dirty_list, crate::driver::tasks::DirtyList::ParentDirty),
+          old_parent.as_u64(),
+          parent_key.as_u64(),
+        ) {
+          let dp = *dirty_prev;
+          let dn = *dirty_next;
+          *dirty_prev = NO_IDX;
+          *dirty_next = NO_IDX;
+          *dirty_list = crate::driver::tasks::DirtyList::None;
+          Some((old_parent, dp, dn))
+        } else {
+          None
+        };
+        (*next, old_dirty)
+      };
+      if let Some((old_parent, dp, dn)) = old_dirty {
+        unlink_parent_dirty(&mut d.tasks.slots, old_parent, dp, dn);
+        self.push_local_ready(d, cur);
+      }
+      cur = next;
+    }
+  }
+
   fn absorb_parent_dirty(&mut self, cx: &Cx<'_>) {
     assert!(
       self.driver.is_same(cx.driver()),
@@ -265,6 +325,7 @@ impl<M: OpModel + 'static> Group<M> {
     );
     let mut d = cx.driver().borrow_mut();
     let parent_key = cx.task_key_in(&mut d);
+    self.rebind_parent_if_needed(&mut d, parent_key);
     let Some(pslot) = d.tasks.slots.get_mut(parent_key) else {
       return;
     };

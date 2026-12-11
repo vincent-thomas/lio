@@ -287,24 +287,10 @@ impl<B: IoBufMut + 'static> Recv<B> {
     Self(Leaf::new(
       RecvState { socket, buf, scratch: None, flags },
       build_recv,
-      finish_recv,
+      |cqe, s, _, _| finish_buf_mut(cqe, s.buf),
       HandleMode::None,
     ))
   }
-}
-
-fn finish_recv<B: IoBufMut>(
-  cqe: Cqe,
-  mut s: RecvState<B>,
-  _fh: Option<Handle>,
-  _fctx: &FinishCtx<'_>,
-) -> BufResult<usize, B> {
-  if let Ok(n) = cqe.result {
-    let init = n.min(s.buf.total_capacity());
-    // SAFETY: backend reported `n` sequential bytes initialized in `s.buf`.
-    unsafe { s.buf.set_init(init) };
-  }
-  (cqe.result, s.buf)
 }
 
 fn build_recv_from<'a, B: IoBufMut>(
@@ -340,21 +326,14 @@ impl<B: IoBufMut + 'static> RecvFrom<B> {
 
 fn finish_recv_from<B: IoBufMut>(
   cqe: Cqe,
-  mut s: RecvFromState<B>,
+  s: RecvFromState<B>,
   _fh: Option<Handle>,
   _fctx: &FinishCtx<'_>,
 ) -> (Result<usize>, B, Option<SocketAddr>) {
-  if let Ok(n) = cqe.result {
-    let init = n.min(s.buf.total_capacity());
-    // SAFETY: backend reported `n` sequential bytes initialized in `s.buf`.
-    unsafe { s.buf.set_init(init) };
-  }
-  let from = if cqe.result.is_ok() {
-    s.from.and_then(NetAddr::to_socket_addr)
-  } else {
-    None
-  };
-  (cqe.result, s.buf, from)
+  let (res, buf) = finish_buf_mut(cqe, s.buf);
+  let from =
+    if res.is_ok() { s.from.and_then(NetAddr::to_socket_addr) } else { None };
+  (res, buf, from)
 }
 
 impl_leaf_op_generic!(
@@ -435,7 +414,7 @@ impl<B: IoBufMut + 'static> Read<B> {
     Self(Leaf::new(
       ReadState { file, buf, scratch: None, offset, flags: ReadFlags::empty() },
       build_read,
-      finish_read,
+      |cqe, s, _, _| finish_buf_mut(cqe, s.buf),
       HandleMode::None,
     ))
   }
@@ -456,20 +435,6 @@ fn build_read<'a, B: IoBufMut>(
   let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
   let bufs = s.buf.fill_slices_mut(scratch);
   Ok(SysOp::Read { fd, bufs, offset: s.offset, flags: s.flags })
-}
-
-fn finish_read<B: IoBufMut>(
-  cqe: Cqe,
-  mut s: ReadState<B>,
-  _fh: Option<Handle>,
-  _fctx: &FinishCtx<'_>,
-) -> BufResult<usize, B> {
-  if let Ok(n) = cqe.result {
-    let init = n.min(s.buf.total_capacity());
-    // SAFETY: backend reported `n` sequential bytes initialized in `s.buf`.
-    unsafe { s.buf.set_init(init) };
-  }
-  (cqe.result, s.buf)
 }
 
 impl_leaf_op_generic!(

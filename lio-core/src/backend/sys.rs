@@ -515,89 +515,42 @@ mod descriptors {
     fn into_unix_net_addr(self) -> Result<NetAddr>;
   }
 
-  impl IntoPath for CPath {
-    #[inline]
-    fn into_cpath_in(self, _alloc: AllocHandle) -> Result<CPath> {
-      Ok(self)
-    }
-
-    #[inline]
-    fn into_unix_net_addr(self) -> Result<NetAddr> {
-      NetAddr::unix(self.as_bytes())
-    }
+  macro_rules! impl_into_path {
+    ($ty:ty, |$s:ident, $a:ident| $cpath:expr, |$u:ident| $unix:expr) => {
+      impl IntoPath for $ty {
+        #[inline]
+        fn into_cpath_in($s, $a: AllocHandle) -> Result<CPath> { $cpath }
+        #[inline]
+        fn into_unix_net_addr($u) -> Result<NetAddr> { $unix }
+      }
+    };
   }
 
-  impl IntoPath for &CPath {
-    #[inline]
-    fn into_cpath_in(self, _alloc: AllocHandle) -> Result<CPath> {
-      Ok(self.clone())
-    }
-
-    #[inline]
-    fn into_unix_net_addr(self) -> Result<NetAddr> {
-      NetAddr::unix(self.as_bytes())
-    }
-  }
-
-  impl IntoPath for &CStr {
-    #[inline]
-    fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath> {
-      Ok(CPath::from_cstr_in(self, alloc))
-    }
-
-    #[inline]
-    fn into_unix_net_addr(self) -> Result<NetAddr> {
-      NetAddr::unix(self.to_bytes())
-    }
-  }
-
-  impl IntoPath for &str {
-    #[inline]
-    fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath> {
-      CPath::new_in(self.as_bytes(), alloc)
-    }
-
-    #[inline]
-    fn into_unix_net_addr(self) -> Result<NetAddr> {
-      NetAddr::unix_checked(self.as_bytes())
-    }
-  }
-
-  impl IntoPath for &[u8] {
-    #[inline]
-    fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath> {
-      CPath::new_in(self, alloc)
-    }
-
-    #[inline]
-    fn into_unix_net_addr(self) -> Result<NetAddr> {
-      NetAddr::unix_checked(self)
-    }
-  }
-
-  impl IntoPath for &alloc_crate::string::String {
-    #[inline]
-    fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath> {
-      CPath::new_in(self.as_bytes(), alloc)
-    }
-
-    #[inline]
-    fn into_unix_net_addr(self) -> Result<NetAddr> {
-      NetAddr::unix_checked(self.as_bytes())
-    }
-  }
-
-  impl IntoPath for &alloc_crate::ffi::CString {
-    #[inline]
-    fn into_cpath_in(self, alloc: AllocHandle) -> Result<CPath> {
-      Ok(CPath::from_cstr_in(self.as_c_str(), alloc))
-    }
-
-    #[inline]
-    fn into_unix_net_addr(self) -> Result<NetAddr> {
-      NetAddr::unix(self.as_bytes())
-    }
-  }
+  impl_into_path!(CPath, |self, _a| Ok(self), |self| NetAddr::unix(
+    self.as_bytes()
+  ));
+  impl_into_path!(&CPath, |self, _a| Ok(self.clone()), |self| NetAddr::unix(
+    self.as_bytes()
+  ));
+  impl_into_path!(&CStr, |self, a| Ok(CPath::from_cstr_in(self, a)), |self| {
+    NetAddr::unix(self.to_bytes())
+  });
+  impl_into_path!(&str, |self, a| CPath::new_in(self.as_bytes(), a), |self| {
+    NetAddr::unix_checked(self.as_bytes())
+  });
+  impl_into_path!(&[u8], |self, a| CPath::new_in(self, a), |self| {
+    NetAddr::unix_checked(self)
+  });
+  impl_into_path!(
+    &alloc_crate::string::String,
+    |self, a| CPath::new_in(self.as_bytes(), a),
+    |self| NetAddr::unix_checked(self.as_bytes())
+  );
+  impl_into_path!(
+    &alloc_crate::ffi::CString,
+    |self, a| Ok(CPath::from_cstr_in(self.as_c_str(), a)),
+    |self| NetAddr::unix(self.as_bytes())
+  );
 
   #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
   pub struct SockDomain(u8);
@@ -738,21 +691,15 @@ mod descriptors {
 
   pub const UNIX_PATH_MAX: usize = 107;
 
-  #[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq, Hash))]
+  #[cfg_attr(
+    not(verus_keep_ghost),
+    derive(Copy, Clone, Debug, Eq, PartialEq, Hash)
+  )]
+  #[cfg_attr(verus_keep_ghost, derive(Copy, Clone))]
   pub enum NetAddr {
     V4(SocketAddrV4),
     V6(SocketAddrV6),
     Unix { path: [u8; 108], len: u8 },
-  }
-
-  impl Copy for NetAddr {}
-
-  #[allow(clippy::expl_impl_clone_on_copy)]
-  impl Clone for NetAddr {
-    #[inline]
-    fn clone(&self) -> Self {
-      *self
-    }
   }
 
   impl NetAddr {
@@ -805,7 +752,9 @@ mod descriptors {
     #[inline]
     pub fn unix_bytes(&self) -> Option<&[u8]> {
       match self {
-        Self::Unix { path, len } => Some(&path[..usize::from(*len)]),
+        Self::Unix { path, len } => {
+          Some(&path[..crate::backend::sys_valid::clamp_unix_path_len(*len)])
+        }
         Self::V4(_) | Self::V6(_) => None,
       }
     }
@@ -859,24 +808,12 @@ mod descriptors {
     Socket,
   }
 
-  #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+  #[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, PartialOrd, Ord, Hash,
+  )]
   pub struct FileTime {
     pub secs: i64,
     pub nanos: u32,
-  }
-
-  impl PartialOrd for FileTime {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-      Some(self.cmp(other))
-    }
-  }
-
-  impl Ord for FileTime {
-    #[inline]
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-      (self.secs, self.nanos).cmp(&(other.secs, other.nanos))
-    }
   }
 
   impl FileTime {
@@ -1009,13 +946,6 @@ mod descriptors {
     opaque: *mut (),
     opaque_drop: Option<OpaqueDropFn>,
   }
-
-  #[allow(clippy::non_send_fields_in_send_ty)]
-  // SAFETY: `opaque` is an inert backend continuation token unless interpreted by
-  // the backend that created it.
-  unsafe impl Send for ReadDirBuf {}
-  // SAFETY: shared references do not mutate or dereference `opaque`.
-  unsafe impl Sync for ReadDirBuf {}
 
   impl Drop for ReadDirBuf {
     fn drop(&mut self) {

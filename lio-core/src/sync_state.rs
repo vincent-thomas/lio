@@ -45,6 +45,25 @@ pub const fn dec_batch_remaining(rem: u32) -> (u32, bool) {
   (next, next == 0)
 }
 
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    ensures
+      res == (is_parent_dirty && old_parent != new_parent),
+      res ==> is_parent_dirty,
+      res ==> old_parent != new_parent,
+      !is_parent_dirty ==> !res,
+      old_parent == new_parent ==> !res,
+  )
+)]
+pub const fn should_rescue_parent_dirty(
+  is_parent_dirty: bool,
+  old_parent: u64,
+  new_parent: u64,
+) -> bool {
+  is_parent_dirty && old_parent != new_parent
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 fn verify_group_push_remove_round_trip(len: u32)

@@ -649,6 +649,7 @@ impl<B: IoBytesMut> SliceMut<B> {
   pub fn uninit_tail(buf: B) -> Self {
     let start = buf.as_slice().len();
     let end = buf.capacity();
+    assert!(start <= end, "IoBytesMut initialized length exceeds capacity");
     Self { buf, start, end }
   }
 }
@@ -819,6 +820,33 @@ impl_io_buf_tuple!(6, 0: B0, 1: B1, 2: B2, 3: B3, 4: B4, 5: B5);
 impl_io_buf_tuple!(7, 0: B0, 1: B1, 2: B2, 3: B3, 4: B4, 5: B5, 6: B6);
 impl_io_buf_tuple!(8, 0: B0, 1: B1, 2: B2, 3: B3, 4: B4, 5: B5, 6: B6, 7: B7);
 
+fn total_len_slice<B: IoBytes>(items: &[B]) -> usize {
+  items.iter().fold(0usize, |sum, b| sum.saturating_add(b.as_slice().len()))
+}
+
+fn total_cap_slice<B: IoBytesMut>(items: &[B]) -> usize {
+  items
+    .iter()
+    .fold(0usize, |sum, b| sum.saturating_add(IoBytesMut::capacity(b)))
+}
+
+unsafe fn set_init_slice<B: IoBytesMut>(
+  items: &mut [B],
+  mut bytes: usize,
+  label: &str,
+) {
+  for item in items {
+    if bytes == 0 {
+      break;
+    }
+    let take = bytes.min(IoBytesMut::capacity(item));
+    // SAFETY: caller initialized `bytes` sequential bytes across elements.
+    unsafe { IoBytesMut::set_init(item, take) };
+    bytes -= take;
+  }
+  assert_eq!(bytes, 0, "set_init exceeds {label} capacity");
+}
+
 // SAFETY: array elements are `IoBytes` whose slices stay stable while pinned.
 unsafe impl<B: IoBytes, const N: usize> IoBuf for [B; N] {
   type Scratch = InlineScratch<N>;
@@ -838,11 +866,7 @@ unsafe impl<B: IoBytes, const N: usize> IoBuf for [B; N] {
   }
 
   fn total_len(&self) -> usize {
-    let mut sum = 0usize;
-    for item in self {
-      sum = sum.saturating_add(item.as_slice().len());
-    }
-    sum
+    total_len_slice(self)
   }
 }
 
@@ -865,25 +889,12 @@ unsafe impl<B: IoBytesMut, const N: usize> IoBufMut for [B; N] {
   }
 
   fn total_capacity(&self) -> usize {
-    let mut sum = 0usize;
-    for item in self {
-      sum = sum.saturating_add(IoBytesMut::capacity(item));
-    }
-    sum
+    total_cap_slice(self)
   }
 
-  unsafe fn set_init(&mut self, mut bytes: usize) {
-    for item in self {
-      if bytes == 0 {
-        break;
-      }
-      let cap = IoBytesMut::capacity(item);
-      let take = bytes.min(cap);
-      // SAFETY: caller initialized `bytes` sequential bytes across array elements.
-      unsafe { IoBytesMut::set_init(item, take) };
-      bytes -= take;
-    }
-    assert_eq!(bytes, 0, "set_init exceeds array capacity");
+  unsafe fn set_init(&mut self, bytes: usize) {
+    // SAFETY: caller initialized `bytes` sequential bytes across array elements.
+    unsafe { set_init_slice(self, bytes, "array") };
   }
 }
 
@@ -906,11 +917,7 @@ unsafe impl<B: IoBytes, A: Allocator> IoBuf for Vec<B, A> {
   }
 
   fn total_len(&self) -> usize {
-    let mut sum = 0usize;
-    for item in self {
-      sum = sum.saturating_add(item.as_slice().len());
-    }
-    sum
+    total_len_slice(self)
   }
 }
 
@@ -933,25 +940,12 @@ unsafe impl<B: IoBytesMut, A: Allocator> IoBufMut for Vec<B, A> {
   }
 
   fn total_capacity(&self) -> usize {
-    let mut sum = 0usize;
-    for item in self {
-      sum = sum.saturating_add(IoBytesMut::capacity(item));
-    }
-    sum
+    total_cap_slice(self)
   }
 
-  unsafe fn set_init(&mut self, mut bytes: usize) {
-    for item in self {
-      if bytes == 0 {
-        break;
-      }
-      let cap = IoBytesMut::capacity(item);
-      let take = bytes.min(cap);
-      // SAFETY: caller initialized `bytes` sequential bytes across `Vec` elements.
-      unsafe { IoBytesMut::set_init(item, take) };
-      bytes -= take;
-    }
-    assert_eq!(bytes, 0, "set_init exceeds Vec<B> capacity");
+  unsafe fn set_init(&mut self, bytes: usize) {
+    // SAFETY: caller initialized `bytes` sequential bytes across `Vec` elements.
+    unsafe { set_init_slice(self, bytes, "Vec<B>") };
   }
 }
 

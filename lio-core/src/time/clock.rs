@@ -109,7 +109,7 @@ verus! {
 
   proof fn lemma_count_expired_pos_iff(slots: Seq<SlotMeta>)
     ensures
-      count_expired(slots) > 0 <==> exists|i: int| 0 <= i < slots.len() && slots[i].state == STATE_EXPIRED,
+      count_expired(slots) > 0 <==> exists|i: int| #![auto] 0 <= i < slots.len() && slots[i].state == STATE_EXPIRED,
     decreases slots.len(),
   {
     if slots.len() > 0 {
@@ -118,12 +118,12 @@ verus! {
         if slots.last().state == STATE_EXPIRED {
           assert(slots[slots.len() - 1].state == STATE_EXPIRED);
         } else {
-          let i = choose|i: int| 0 <= i < slots.drop_last().len() && slots.drop_last()[i].state == STATE_EXPIRED;
+          let i = choose|i: int| #![auto] 0 <= i < slots.drop_last().len() && slots.drop_last()[i].state == STATE_EXPIRED;
           assert(slots[i].state == STATE_EXPIRED);
         }
       }
-      if exists|i: int| 0 <= i < slots.len() && slots[i].state == STATE_EXPIRED {
-        let i = choose|i: int| 0 <= i < slots.len() && slots[i].state == STATE_EXPIRED;
+      if exists|i: int| #![auto] 0 <= i < slots.len() && slots[i].state == STATE_EXPIRED {
+        let i = choose|i: int| #![auto] 0 <= i < slots.len() && slots[i].state == STATE_EXPIRED;
         if i < slots.len() - 1 {
           assert(slots.drop_last()[i].state == STATE_EXPIRED);
         }
@@ -133,7 +133,7 @@ verus! {
 
   proof fn lemma_count_expired_zero_all_empty(slots: Seq<SlotMeta>)
     requires
-      forall|i: int| 0 <= i < slots.len() ==> slots[i].state != STATE_EXPIRED,
+      forall|i: int| #![auto] 0 <= i < slots.len() ==> slots[i].state != STATE_EXPIRED,
     ensures
       count_expired(slots) == 0,
     decreases slots.len(),
@@ -540,7 +540,7 @@ impl Clock {
   {
     lemma_count_expired_pos_iff(self.slots@);
     if self.expired_count > 0 {
-      let i = choose|i: int| 0 <= i < self.slots@.len() && self.slots@[i].state == STATE_EXPIRED;
+      let i = choose|i: int| #![auto] 0 <= i < self.slots@.len() && self.slots@[i].state == STATE_EXPIRED;
       let id = self.slots@[i].id;
       assert(self.is_undelivered_spec(id));
     }
@@ -780,7 +780,7 @@ impl Clock {
       final(self).pending_index == old(self).pending_index,
       final(self).pending_has_stale == old(self).pending_has_stale,
       final(self).model@ == old(self).model@,
-      forall|i: int| 0 <= i < final(self).slots@.len() ==> (
+      forall|i: int| #![auto] 0 <= i < final(self).slots@.len() ==> (
         final(self).slots@[i].state == old(self).slots@[i].state
           && final(self).slots@[i].id == old(self).slots@[i].id
           && final(self).slots@[i].deadline == old(self).slots@[i].deadline
@@ -834,7 +834,7 @@ impl Clock {
       final(self).current_tick == old(self).current_tick,
       final(self).next_seq == old(self).next_seq,
       final(self).expired_count == old(self).expired_count,
-      forall|i: int| 0 <= i < final(self).slots@.len() ==> (
+      forall|i: int| #![auto] 0 <= i < final(self).slots@.len() ==> (
         final(self).slots@[i].state == old(self).slots@[i].state
           && final(self).slots@[i].id == old(self).slots@[i].id
           && final(self).slots@[i].deadline == old(self).slots@[i].deadline
@@ -862,7 +862,7 @@ impl Clock {
         self.model@ == old(self).model@,
         forall|id: TimerId| #![trigger self.model@.dom().contains(id)] #![trigger self.contains_spec(id)] self.model@.dom().contains(id) <==> self.contains_spec(id),
         forall|id: TimerId| #![trigger self.model@.dom().contains(id)] #![trigger self.contains_spec(id)] self.model@.dom().contains(id) ==> self.model@[id] == self.slots@[(id as u32) as int].deadline,
-        forall|i: int| 0 <= i < self.slots@.len() ==> (
+        forall|i: int| #![auto] 0 <= i < self.slots@.len() ==> (
           self.slots@[i].state == old(self).slots@[i].state
             && self.slots@[i].id == old(self).slots@[i].id
             && self.slots@[i].deadline == old(self).slots@[i].deadline
@@ -926,7 +926,7 @@ impl Clock {
       final(self).current_tick == old(self).current_tick,
       final(self).next_seq == old(self).next_seq,
       final(self).expired_count == old(self).expired_count,
-      forall|i: int| 0 <= i < final(self).slots@.len() ==> (
+      forall|i: int| #![auto] 0 <= i < final(self).slots@.len() ==> (
         final(self).slots@[i].state == old(self).slots@[i].state
           && final(self).slots@[i].id == old(self).slots@[i].id
           && final(self).slots@[i].deadline == old(self).slots@[i].deadline
@@ -961,7 +961,7 @@ impl Clock {
         self.model@ == old(self).model@,
         forall|id: TimerId| #![trigger self.model@.dom().contains(id)] #![trigger self.contains_spec(id)] self.model@.dom().contains(id) <==> self.contains_spec(id),
         forall|id: TimerId| #![trigger self.model@.dom().contains(id)] #![trigger self.contains_spec(id)] self.model@.dom().contains(id) ==> self.model@[id] == self.slots@[(id as u32) as int].deadline,
-        forall|i: int| 0 <= i < self.slots@.len() ==> (
+        forall|i: int| #![auto] 0 <= i < self.slots@.len() ==> (
           self.slots@[i].state == old(self).slots@[i].state
             && self.slots@[i].id == old(self).slots@[i].id
             && self.slots@[i].deadline == old(self).slots@[i].deadline
@@ -1025,7 +1025,7 @@ impl Clock {
       final(self).next_seq == old(self).next_seq,
       final(self).expired_count == old(self).expired_count,
       final(self).slots@[(ret.id as u32) as int].state == STATE_EMPTY,
-      forall|i: int| 0 <= i < final(self).slots@.len() && i != (ret.id as u32) as int ==> (
+      forall|i: int| #![auto] 0 <= i < final(self).slots@.len() && i != (ret.id as u32) as int ==> (
         final(self).slots@[i].state == old(self).slots@[i].state
           && final(self).slots@[i].id == old(self).slots@[i].id
           && final(self).slots@[i].deadline == old(self).slots@[i].deadline
@@ -1508,6 +1508,21 @@ impl Iterator for ExpiredIterator<'_> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
+    if !self.clock.pending_has_stale {
+      if self.clock.pending_index < self.clock.pending_fire.len() {
+        let (id, _) = *self.clock.pending_fire.at(self.clock.pending_index);
+        self.clock.pending_index += 1;
+        let idx = slot_index(id);
+        self.clock.slots.set(idx, SlotMeta::empty());
+        self.clock.expired_count -= 1;
+        if self.clock.pending_index == self.clock.pending_fire.len() {
+          self.clock.pending_fire.clear();
+          self.clock.pending_index = 0;
+        }
+        return Some(id);
+      }
+      return None;
+    }
     self.clock.pop_expired()
   }
 

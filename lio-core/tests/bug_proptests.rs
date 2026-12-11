@@ -558,3 +558,261 @@ fn detached_task_drop_unwind_does_not_leak_heap() {
   drop(handle);
   assert_eq!(live.get(), 0, "heap block leaked after task drop unwind");
 }
+
+struct BufRingAuditState {
+  fail_unregister: bool,
+  registered: Vec<(u16, *mut u8)>,
+  replenished: Vec<(u16, u16, *mut u8)>,
+  backend_dropped: bool,
+}
+
+#[derive(Clone)]
+struct BufRingAuditBackend {
+  state: Rc<RefCell<BufRingAuditState>>,
+}
+
+impl BufRingAuditBackend {
+  fn new() -> Self {
+    Self {
+      state: Rc::new(RefCell::new(BufRingAuditState {
+        fail_unregister: false,
+        registered: Vec::new(),
+        replenished: Vec::new(),
+        backend_dropped: false,
+      })),
+    }
+  }
+}
+
+impl Drop for BufRingAuditBackend {
+  fn drop(&mut self) {
+    self.state.borrow_mut().backend_dropped = true;
+  }
+}
+
+impl lio_core::backend::BufRings for BufRingAuditBackend {
+  unsafe fn register_buf_ring(
+    &mut self,
+    group: u16,
+    base_ptr: *mut u8,
+    _buf_size: u32,
+    _count: u16,
+  ) -> Result<()> {
+    self.state.borrow_mut().registered.push((group, base_ptr));
+    Ok(())
+  }
+
+  fn unregister_buf_ring(&mut self, group: u16) -> Result<()> {
+    let mut s = self.state.borrow_mut();
+    if s.fail_unregister {
+      return Err(Error::new(ErrorKind::ResourceBusy));
+    }
+    s.registered.retain(|(g, _)| *g != group);
+    Ok(())
+  }
+
+  unsafe fn replenish_buf(
+    &mut self,
+    group: u16,
+    buf_id: u16,
+    ptr: *mut u8,
+    _len: u32,
+  ) {
+    let mut s = self.state.borrow_mut();
+    assert!(
+      s.registered.iter().any(|(g, _)| *g == group),
+      "replenish_buf called on unregistered group {group}"
+    );
+    s.replenished.push((group, buf_id, ptr));
+  }
+}
+
+impl IoBackend for BufRingAuditBackend {
+  fn init(&mut self, _cap: usize, _alloc: AllocHandle) -> Result<()> {
+    Ok(())
+  }
+
+  fn now(&self) -> Instant {
+    Instant::ZERO
+  }
+
+  fn raw_close(&self) -> RawCloseFn {
+    RawCloseFn::noop()
+  }
+
+  fn buf_rings(&mut self) -> Option<&mut dyn lio_core::backend::BufRings> {
+    Some(self)
+  }
+
+  fn submit(
+    &mut self,
+    batch: &[Submission<'_>],
+    done: &mut Completions<'_>,
+  ) -> Result<()> {
+    for sub in batch {
+      done.push(Cqe::ok(sub.id, 0));
+    }
+    Ok(())
+  }
+
+  fn wait(
+    &mut self,
+    _timeout: Option<Duration>,
+    _done: &mut Completions<'_>,
+  ) -> Result<()> {
+    Ok(())
+  }
+
+  fn cancel(&mut self, _id: OpId, _done: &mut Completions<'_>) {}
+}
+
+proptest! {
+  #![proptest_config(ProptestConfig::with_cases(64))]
+
+  // New Bug #5: batch(...) with handle-creating ops must not panic with
+  // RefCell already mutably borrowed.
+  #[test]
+  fn prop_batch_handle_creating_ops_no_refcell_panic(
+    n in 1usize..6,
+    use_fixed in any::<bool>(),
+  ) {
+    let caps = if use_fixed {
+      Caps {
+        flags: CapFlags::FIXED_FILES,
+        fixed_base: 4,
+        fixed_files: 16,
+        ..Caps::NONE
+      }
+    } else {
+      Caps::NONE
+    };
+    let backend = ScriptedBackend::new_in(GLOBAL.handle()).with_caps(caps);
+    let lio =
+      Lio::new_with_allocator(Checked::new(backend.clone()), 16, GLOBAL.handle())
+        .unwrap();
+
+    let mut ops_vec = Vec::with_capacity_in(n, GLOBAL.handle());
+    for _ in 0..n {
+      ops_vec.push(api::openat(
+        &DirHandle::cwd(),
+        "a.txt",
+        OpenFlags::READ,
+        FileMode::empty(),
+      ));
+    }
+    let rx_vec = batch(ops_vec).with_lio(&lio).send_local();
+    let rx_tuple = batch((
+      api::openat(&DirHandle::cwd(), "b.txt", OpenFlags::READ, FileMode::empty()),
+      api::nop(),
+    ))
+    .with_lio(&lio)
+    .send_local();
+
+    for _ in 0..8 {
+      lio.try_run().unwrap();
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 7);
+      }
+      lio.try_run().unwrap();
+    }
+    let vec_res = rx_vec.try_recv().unwrap();
+    prop_assert_eq!(vec_res.len(), n);
+    for r in vec_res {
+      prop_assert!(r.is_ok());
+    }
+    let (h_res, nop_res) = rx_tuple.try_recv().unwrap();
+    prop_assert!(h_res.is_ok());
+    prop_assert!(nop_res.is_ok());
+  }
+
+  // New Bug #6: Group driven via IoStream::next() (new SlabKey per item) must
+  // rebind remaining children and never deadlock.
+  #[test]
+  fn prop_group_io_stream_next_rebind_never_loses_wakeups(
+    n in 2usize..8,
+    reverse in any::<bool>(),
+  ) {
+    struct PreloadedGroup {
+      n: usize,
+      started: bool,
+      group: Group<api::ops::Nop>,
+    }
+    impl OpStream for PreloadedGroup {
+      type Item = Result<()>;
+      fn poll_next<'a>(&mut self, mut cx: Cx<'a>) -> Next<'a, Self::Item> {
+        if !self.started {
+          self.started = true;
+          for _ in 0..self.n {
+            let _ = self.group.push(&mut cx, api::nop().into_model());
+          }
+        }
+        self.group.poll_next(cx)
+      }
+    }
+
+    let backend = ScriptedBackend::new_in(GLOBAL.handle());
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      n + 8,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    let mut stream = lio_core::IoStream::on(
+      PreloadedGroup { n, started: false, group: Group::new() },
+      lio.clone(),
+    );
+    let mut waker_cx = core::task::Context::from_waker(core::task::Waker::noop());
+    let mut got = 0usize;
+    for _ in 0..n {
+      let mut fut = core::pin::pin!(stream.next());
+      let mut resolved = false;
+      for _ in 0..8 {
+        if let core::task::Poll::Ready(Some(res)) = fut.as_mut().poll(&mut waker_cx) {
+          prop_assert!(res.is_ok());
+          got += 1;
+          resolved = true;
+          break;
+        }
+        let mut inflight = backend.in_flight();
+        if reverse {
+          inflight.reverse();
+        }
+        if let Some(&id) = inflight.first() {
+          backend.complete_ok(id, 0);
+        }
+        lio.try_run().unwrap();
+      }
+      prop_assert!(resolved, "IoStream::next deadlocked at item {got}/{n}");
+    }
+    prop_assert_eq!(got, n);
+  }
+
+  // New Bugs #2 & #3: unregister_buf_group preserves pool on error, purges stale
+  // buf_returns, and DriverInner::drop drops backend before freeing buf_groups.
+  #[test]
+  fn prop_buf_group_unregister_and_drop_ordering(
+    group in 1u16..16,
+    fail_first in any::<bool>(),
+  ) {
+    let (alloc, live) = CountingAlloc::new();
+    let handle = AllocHandle::new(alloc).unwrap();
+    let backend = BufRingAuditBackend::new();
+    let audit = Rc::clone(&backend.state);
+    {
+      let lio =
+        Lio::new_with_allocator(backend, 8, handle.clone()).unwrap();
+      lio.register_buf_group(group, 64, 4).unwrap();
+      if fail_first {
+        audit.borrow_mut().fail_unregister = true;
+        prop_assert!(lio.unregister_buf_group(group).is_err());
+        audit.borrow_mut().fail_unregister = false;
+      }
+      lio.unregister_buf_group(group).unwrap();
+      lio.try_run().unwrap();
+      lio.register_buf_group(group, 64, 4).unwrap();
+    }
+    prop_assert!(audit.borrow().backend_dropped);
+    drop(handle);
+    prop_assert_eq!(live.get(), 0);
+  }
+}

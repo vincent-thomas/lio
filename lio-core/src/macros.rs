@@ -99,102 +99,34 @@ macro_rules! try_ok {
 #[macro_export]
 macro_rules! op_states {
   (
-    $(#[$meta:meta])*
-    $vis:vis struct $name:ident ($state_enum:ident) -> $item:ty {
-      fields {
-        $($fvis:vis $field:ident : $fty:ty),* $(,)?
-      }
-      states($self_id:ident, $cx_id:ident) {
-        $(
-          $variant:ident ($op_id:ident : $op_ty:ty) => $body:block
-        )+
-      }
-    }
+    @emit
+    [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [ $($generics:tt)* ]
+    [$state_enum:ident] [ $($args:tt)* ] [$item:ty]
+    [ $($fvis:vis $field:ident : $fty:ty),* ]
+    [$self_id:ident, $cx_id:ident]
+    { $( $variant:ident ($op_id:ident : $op_ty:ty) => $body:block )+ }
   ) => {
     #[allow(clippy::large_enum_variant)]
-    enum $state_enum {
+    enum $state_enum < $($generics)* > {
       $( $variant($op_ty), )+
     }
 
     $(#[$meta])*
-    $vis struct $name {
-      state: $state_enum,
+    $vis struct $name < $($generics)* > {
+      state: $state_enum < $($args)* >,
       $( $fvis $field : $fty, )*
     }
 
-    impl $name {
-      #[allow(clippy::too_many_arguments)]
-      fn from_parts(state: $state_enum $(, $field : $fty)*) -> Self {
-        Self { state $(, $field)* }
-      }
-    }
-
-    impl $crate::model::OpModel for $name {
-      type Item = $item;
-
-      fn poll<'__cx>(
-        &mut self,
-        mut $cx_id: $crate::model::Cx<'__cx>,
-      ) -> $crate::model::Step<'__cx, Self::Item> {
-        let $self_id = self;
-        loop {
-          let __tr: $crate::model::Transition<$state_enum, Self::Item> =
-            match &mut $self_id.state {
-              $(
-                $state_enum::$variant($op_id) => {
-                  #[allow(unused_mut)]
-                  let mut $op_id = $op_id;
-                  $body
-                }
-              )+
-            };
-          match __tr {
-            $crate::model::Transition::Next(__next) => $self_id.state = __next,
-            $crate::model::Transition::Done(__val) => {
-              return $crate::model::Step::Done(__val, $cx_id);
-            }
-          }
-        }
-      }
-    }
-  };
-
-  (
-    $(#[$meta:meta])*
-    $vis:vis struct $name:ident [ $($generics:tt)+ ] (
-      $state_enum:ident [ $($args:tt)+ ]
-    ) -> $item:ty {
-      fields {
-        $($fvis:vis $field:ident : $fty:ty),* $(,)?
-      }
-      states($self_id:ident, $cx_id:ident) {
-        $(
-          $variant:ident ($op_id:ident : $op_ty:ty) => $body:block
-        )+
-      }
-    }
-  ) => {
-    #[allow(clippy::large_enum_variant)]
-    enum $state_enum < $($generics)+ > {
-      $( $variant($op_ty), )+
-    }
-
-    $(#[$meta])*
-    $vis struct $name < $($generics)+ > {
-      state: $state_enum < $($args)+ >,
-      $( $fvis $field : $fty, )*
-    }
-
-    impl < $($generics)+ > $name < $($args)+ > {
+    impl < $($generics)* > $name < $($args)* > {
       #[allow(clippy::too_many_arguments)]
       fn from_parts(
-        state: $state_enum < $($args)+ > $(, $field : $fty)*
+        state: $state_enum < $($args)* > $(, $field : $fty)*
       ) -> Self {
         Self { state $(, $field)* }
       }
     }
 
-    impl < $($generics)+ > $crate::model::OpModel for $name < $($args)+ > {
+    impl < $($generics)* > $crate::model::OpModel for $name < $($args)* > {
       type Item = $item;
 
       fn poll<'__cx>(
@@ -203,7 +135,7 @@ macro_rules! op_states {
       ) -> $crate::model::Step<'__cx, Self::Item> {
         let $self_id = self;
         loop {
-          let __tr: $crate::model::Transition<$state_enum<$($args)+>, Self::Item> =
+          let __tr: $crate::model::Transition<$state_enum<$($args)*>, Self::Item> =
             match &mut $self_id.state {
               $(
                 $state_enum::$variant($op_id) => {
@@ -225,8 +157,9 @@ macro_rules! op_states {
   };
 
   (
-    @steps_struct
-    [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [$state_enum:ident] [$item:ty]
+    @steps
+    [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [ $($generics:tt)* ]
+    [$state_enum:ident] [ $($args:tt)* ] [$item:ty]
     [ $($fvis:vis $field:ident : $fty:ty),* ]
     [$self_id:ident, $cx_id:ident]
     [ $( $acc:tt )* ]
@@ -234,8 +167,9 @@ macro_rules! op_states {
     $( $rest:tt )+
   ) => {
     $crate::op_states!(
-      @steps_struct
-      [ $(#[$meta])* ] [$vis] [$name] [$state_enum] [$item]
+      @steps
+      [ $(#[$meta])* ] [$vis] [$name] [ $($generics)* ]
+      [$state_enum] [ $($args)* ] [$item]
       [ $($fvis $field : $fty),* ]
       [$self_id, $cx_id]
       [
@@ -250,119 +184,64 @@ macro_rules! op_states {
   };
 
   (
-    @steps_struct
-    [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [$state_enum:ident] [$item:ty]
+    @steps
+    [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [ $($generics:tt)* ]
+    [$state_enum:ident] [ $($args:tt)* ] [$item:ty]
     [ $($fvis:vis $field:ident : $fty:ty),* ]
     [$self_id:ident, $cx_id:ident]
     [ $( $acc:tt )* ]
     $last_var:ident ($last_op:ident : $last_ty:ty) => $last_body:block
   ) => {
-    $crate::op_states! {
-      $(#[$meta])*
-      $vis struct $name ($state_enum) -> $item {
-        fields { $($fvis $field : $fty),* }
-        states($self_id, $cx_id) {
-          $( $acc )*
-          $last_var ($last_op : $last_ty) => {
-            let __out = $last_body;
-            $crate::model::Transition::Done(__out)
-          }
-        }
-      }
-    }
-  };
-
-  (
-    @steps_gen
-    [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [ $($generics:tt)+ ]
-    [$state_enum:ident] [ $($args:tt)+ ] [$item:ty]
-    [ $($fvis:vis $field:ident : $fty:ty),* ]
-    [$self_id:ident, $cx_id:ident]
-    [ $( $acc:tt )* ]
-    $variant:ident ($op_id:ident : $op_ty:ty) -> $next_var:ident => $step_body:block
-    $( $rest:tt )+
-  ) => {
     $crate::op_states!(
-      @steps_gen
-      [ $(#[$meta])* ] [$vis] [$name] [ $($generics)+ ]
-      [$state_enum] [ $($args)+ ] [$item]
+      @emit
+      [ $(#[$meta])* ] [$vis] [$name] [ $($generics)* ]
+      [$state_enum] [ $($args)* ] [$item]
       [ $($fvis $field : $fty),* ]
       [$self_id, $cx_id]
-      [
+      {
         $( $acc )*
-        $variant ($op_id : $op_ty) => {
-          let __next_op = $step_body;
-          $crate::model::Transition::Next($state_enum::$next_var(__next_op))
-        }
-      ]
-      $( $rest )+
-    );
-  };
-
-  (
-    @steps_gen
-    [ $(#[$meta:meta])* ] [$vis:vis] [$name:ident] [ $($generics:tt)+ ]
-    [$state_enum:ident] [ $($args:tt)+ ] [$item:ty]
-    [ $($fvis:vis $field:ident : $fty:ty),* ]
-    [$self_id:ident, $cx_id:ident]
-    [ $( $acc:tt )* ]
-    $last_var:ident ($last_op:ident : $last_ty:ty) => $last_body:block
-  ) => {
-    $crate::op_states! {
-      $(#[$meta])*
-      $vis struct $name [ $($generics)+ ] (
-        $state_enum [ $($args)+ ]
-      ) -> $item {
-        fields { $($fvis $field : $fty),* }
-        states($self_id, $cx_id) {
-          $( $acc )*
-          $last_var ($last_op : $last_ty) => {
-            let __out = $last_body;
-            $crate::model::Transition::Done(__out)
-          }
+        $last_var ($last_op : $last_ty) => {
+          let __out = $last_body;
+          $crate::model::Transition::Done(__out)
         }
       }
-    }
-  };
-
-  (
-    $(#[$meta:meta])*
-    $vis:vis struct $name:ident ($state_enum:ident) -> $item:ty {
-      fields {
-        $($fvis:vis $field:ident : $fty:ty),* $(,)?
-      }
-      steps($self_id:ident, $cx_id:ident) {
-        $( $steps_tt:tt )+
-      }
-    }
-  ) => {
-    $crate::op_states!(
-      @steps_struct
-      [ $(#[$meta])* ] [$vis] [$name] [$state_enum] [$item]
-      [ $($fvis $field : $fty),* ]
-      [$self_id, $cx_id]
-      []
-      $( $steps_tt )+
     );
   };
 
   (
     $(#[$meta:meta])*
-    $vis:vis struct $name:ident [ $($generics:tt)+ ] (
-      $state_enum:ident [ $($args:tt)+ ]
+    $vis:vis struct $name:ident $( [ $($generics:tt)+ ] )? (
+      $state_enum:ident $( [ $($args:tt)+ ] )?
     ) -> $item:ty {
-      fields {
-        $($fvis:vis $field:ident : $fty:ty),* $(,)?
-      }
-      steps($self_id:ident, $cx_id:ident) {
-        $( $steps_tt:tt )+
+      fields { $($fvis:vis $field:ident : $fty:ty),* $(,)? }
+      states($self_id:ident, $cx_id:ident) {
+        $( $variant:ident ($op_id:ident : $op_ty:ty) => $body:block )+
       }
     }
   ) => {
     $crate::op_states!(
-      @steps_gen
-      [ $(#[$meta])* ] [$vis] [$name] [ $($generics)+ ]
-      [$state_enum] [ $($args)+ ] [$item]
+      @emit
+      [ $(#[$meta])* ] [$vis] [$name] [ $($($generics)+)? ]
+      [$state_enum] [ $($($args)+)? ] [$item]
+      [ $($fvis $field : $fty),* ]
+      [$self_id, $cx_id]
+      { $( $variant ($op_id : $op_ty) => $body )+ }
+    );
+  };
+
+  (
+    $(#[$meta:meta])*
+    $vis:vis struct $name:ident $( [ $($generics:tt)+ ] )? (
+      $state_enum:ident $( [ $($args:tt)+ ] )?
+    ) -> $item:ty {
+      fields { $($fvis:vis $field:ident : $fty:ty),* $(,)? }
+      steps($self_id:ident, $cx_id:ident) { $( $steps_tt:tt )+ }
+    }
+  ) => {
+    $crate::op_states!(
+      @steps
+      [ $(#[$meta])* ] [$vis] [$name] [ $($($generics)+)? ]
+      [$state_enum] [ $($($args)+)? ] [$item]
       [ $($fvis $field : $fty),* ]
       [$self_id, $cx_id]
       []

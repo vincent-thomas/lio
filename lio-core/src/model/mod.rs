@@ -300,7 +300,7 @@ mod imp {
 
     #[inline]
     pub(crate) fn finish_ctx(&self) -> FinishCtx<'_> {
-      FinishCtx { driver: self.driver, alloc: &self.alloc }
+      FinishCtx { driver: FinishDriver::Cell(self.driver), alloc: &self.alloc }
     }
 
     pub(crate) fn sleep(&mut self, duration: Duration) -> Option<TimerTicket> {
@@ -317,11 +317,7 @@ mod imp {
       let tid = u64::from(key.slot());
       d.time.schedule(tid, raw_now, duration);
       drop(d);
-      Some(TimerTicket {
-        key,
-        driver: WeakDriver::from_rc(self.driver),
-        harvested: false,
-      })
+      Some(TimerTicket(OpTicket::new(key, WeakDriver::from_rc(self.driver))))
     }
   }
 
@@ -342,12 +338,25 @@ mod imp {
     }
   }
 
+  enum FinishDriver<'a> {
+    Cell(&'a AllocRc<RefCell<DriverInner>>),
+    Ref(&'a DriverInner),
+  }
+
   pub(crate) struct FinishCtx<'a> {
-    driver: &'a AllocRc<RefCell<DriverInner>>,
+    driver: FinishDriver<'a>,
     alloc: &'a AllocHandle,
   }
 
-  impl FinishCtx<'_> {
+  impl<'a> FinishCtx<'a> {
+    #[inline]
+    pub(crate) fn from_ref(
+      driver: &'a DriverInner,
+      alloc: &'a AllocHandle,
+    ) -> Self {
+      Self { driver: FinishDriver::Ref(driver), alloc }
+    }
+
     #[inline]
     pub(crate) fn alloc(&self) -> AllocHandle {
       self.alloc.clone()
@@ -355,7 +364,10 @@ mod imp {
 
     #[inline]
     pub(crate) fn adopt_raw_handle(&self, raw: usize) -> Handle {
-      let raw_close = self.driver.borrow().raw_close;
+      let raw_close = match self.driver {
+        FinishDriver::Cell(rc) => rc.borrow().raw_close,
+        FinishDriver::Ref(d) => d.raw_close,
+      };
       // SAFETY: `raw` is a fresh descriptor produced by this driver's backend.
       unsafe {
         Handle::from_raw_in(
@@ -368,7 +380,10 @@ mod imp {
 
     #[inline]
     pub(crate) fn adopt_allocated_fixed(&self, idx: usize) -> Handle {
-      let lease = self.driver.borrow().lease.clone();
+      let lease = match self.driver {
+        FinishDriver::Cell(rc) => rc.borrow().lease.clone(),
+        FinishDriver::Ref(d) => d.lease.clone(),
+      };
       // SAFETY: `idx` is a fixed slot allocated by the kernel on this ring.
       let slot = unsafe { FixedSlot::from_raw(idx as u32) };
       Handle::from_fixed_in(slot, true, lease, self.alloc.clone())
@@ -380,21 +395,64 @@ mod imp {
       group: u16,
       cqe: Cqe,
     ) -> Result<crate::buf::RecvBuf> {
-      crate::driver::resolve_recv_buf(self.driver, group, cqe)
+      match self.driver {
+        FinishDriver::Cell(rc) => rc.borrow().buf_groups.resolve(group, cqe),
+        FinishDriver::Ref(d) => d.buf_groups.resolve(group, cqe),
+      }
     }
   }
 
-  pub(crate) struct Ticket<S: 'static> {
+  struct OpTicket {
     key: SlabKey,
     driver: WeakDriver,
     harvested: bool,
-    _ty: PhantomData<S>,
   }
+
+  impl OpTicket {
+    #[inline]
+    fn new(key: SlabKey, driver: WeakDriver) -> Self {
+      Self { key, driver, harvested: false }
+    }
+
+    fn cancel(&mut self) {
+      if !self.harvested
+        && let Some(rc) = self.driver.upgrade()
+      {
+        let has_wakers = {
+          let mut d = rc.borrow_mut();
+          d.cancel_op_soft(self.key);
+          !d.tasks.pending_wakers.is_empty()
+        };
+        if has_wakers {
+          let _ = drain_pending_wakers(&rc);
+        }
+      }
+    }
+  }
+
+  impl Drop for OpTicket {
+    fn drop(&mut self) {
+      if !self.harvested
+        && let Some(rc) = self.driver.upgrade()
+      {
+        let has_wakers = {
+          let mut d = rc.borrow_mut();
+          d.abandon_op(self.key);
+          !d.tasks.pending_wakers.is_empty()
+        };
+        if has_wakers {
+          let _ = drain_pending_wakers(&rc);
+        }
+      }
+    }
+  }
+
+  pub(crate) struct Ticket<S: 'static>(OpTicket, PhantomData<S>);
 
   impl<S: 'static> Ticket<S> {
     #[inline]
     pub(crate) fn new(key: SlabKey, driver: WeakDriver) -> Self {
-      Self { key, driver, harvested: false, _ty: PhantomData }
+      Self(OpTicket::new(key, driver), PhantomData)
     }
 
     #[inline]
@@ -403,26 +461,27 @@ mod imp {
       driver: &AllocRc<RefCell<DriverInner>>,
       task: SlabKey,
     ) {
-      if let Some(slot) = driver.borrow_mut().ops.slots.get_mut(self.key) {
+      if let Some(slot) = driver.borrow_mut().ops.slots.get_mut(self.0.key) {
         slot.parent_task = task;
       }
     }
 
     pub(crate) fn rollback_unsubmitted(&mut self, d: &mut DriverInner) -> S {
-      assert!(!self.harvested, "Ticket rolled back after completion");
-      self.harvested = true;
+      assert!(!self.0.harvested, "Ticket rolled back after completion");
+      self.0.harvested = true;
       let alloc = d.alloc.clone();
-      let block = d.ops.inline_block(self.key.slot());
+      let block = d.ops.inline_block(self.0.key.slot());
       let slot = d
         .ops
         .slots
-        .get_mut(self.key)
+        .get_mut(self.0.key)
         .unwrap_or_else(|| unreachable!("unsubmitted Ticket slot missing"));
       // SAFETY: `Ticket<S>` was created from `store::<S>`.
       let state = unsafe { slot.state.take::<S>(block, &alloc) };
       slot.kind = OpKind::Empty;
       slot.batch_remaining = 0;
-      let _ = d.ops.slots.try_remove(self.key);
+      slot.turn_batch_idx = NO_IDX;
+      let _ = d.ops.slots.try_remove(self.0.key);
       state
     }
 
@@ -431,9 +490,9 @@ mod imp {
       d: &mut DriverInner,
       task: SlabKey,
     ) -> Option<(Cqe, S)> {
-      assert!(!self.harvested, "Ticket polled after completion");
-      let block = d.ops.inline_block(self.key.slot());
-      let slot = d.ops.slots.get_mut(self.key)?;
+      assert!(!self.0.harvested, "Ticket polled after completion");
+      let block = d.ops.inline_block(self.0.key.slot());
+      let slot = d.ops.slots.get_mut(self.0.key)?;
       slot.parent_task = task;
       let ready_cqe = match &mut slot.kind {
         OpKind::Single { cqe, .. } => cqe.take(),
@@ -444,9 +503,10 @@ mod imp {
       let state = unsafe { slot.state.take::<S>(block, &d.alloc) };
       slot.kind = OpKind::Empty;
       slot.batch_remaining = 0;
-      let _ = d.ops.slots.try_remove(self.key);
+      slot.turn_batch_idx = NO_IDX;
+      let _ = d.ops.slots.try_remove(self.0.key);
       d.notify_op_freed();
-      self.harvested = true;
+      self.0.harvested = true;
       Some((cqe, state))
     }
 
@@ -468,24 +528,9 @@ mod imp {
       }
     }
 
+    #[inline]
     pub(crate) fn cancel(&mut self) {
-      if !self.harvested
-        && let Some(rc) = self.driver.upgrade()
-      {
-        rc.borrow_mut().cancel_op_soft(self.key);
-        let _ = drain_pending_wakers(&rc);
-      }
-    }
-  }
-
-  impl<S: 'static> Drop for Ticket<S> {
-    fn drop(&mut self) {
-      if !self.harvested
-        && let Some(rc) = self.driver.upgrade()
-      {
-        rc.borrow_mut().abandon_op(self.key);
-        let _ = drain_pending_wakers(&rc);
-      }
+      self.0.cancel();
     }
   }
 
@@ -495,17 +540,12 @@ mod imp {
     Done(Cqe, S, Cx<'a>),
   }
 
-  pub(crate) struct MultiTicket<S: 'static> {
-    key: SlabKey,
-    driver: WeakDriver,
-    harvested: bool,
-    _ty: PhantomData<S>,
-  }
+  pub(crate) struct MultiTicket<S: 'static>(OpTicket, PhantomData<S>);
 
   impl<S: 'static> MultiTicket<S> {
     #[inline]
     pub(crate) fn new(key: SlabKey, driver: WeakDriver) -> Self {
-      Self { key, driver, harvested: false, _ty: PhantomData }
+      Self(OpTicket::new(key, driver), PhantomData)
     }
 
     pub(crate) fn poll_next<'a>(&mut self, cx: Cx<'a>) -> MultiStep<'a, S> {
@@ -514,13 +554,16 @@ mod imp {
         More(Cqe),
         Done(Cqe, S),
       }
-      assert!(!self.harvested, "MultiTicket polled after terminal completion");
-      let action = {
+      assert!(
+        !self.0.harvested,
+        "MultiTicket polled after terminal completion"
+      );
+      let (action, has_wakers) = {
         let mut d = cx.driver().borrow_mut();
         let mut more_cqe = None;
         let mut term_cqe = None;
         let task = cx.task_key_in(&mut d);
-        if let Some(slot) = d.ops.slots.get_mut(self.key) {
+        if let Some(slot) = d.ops.slots.get_mut(self.0.key) {
           slot.parent_task = task;
           if let OpKind::Multi { cqes, terminal, .. } = &mut slot.kind {
             more_cqe = cqes.pop_front();
@@ -529,72 +572,57 @@ mod imp {
             }
           }
         }
-        if let Some(cqe) = more_cqe {
+        let action = if let Some(cqe) = more_cqe {
           Action::More(cqe)
         } else if let Some(cqe) = term_cqe {
           let alloc = d.alloc.clone();
-          let block = d.ops.inline_block(self.key.slot());
+          let block = d.ops.inline_block(self.0.key.slot());
           let slot = d
             .ops
             .slots
-            .get_mut(self.key)
+            .get_mut(self.0.key)
             .unwrap_or_else(|| unreachable!("slot verified occupied above"));
           // SAFETY: `MultiTicket<S>` was created from `store::<S>`.
           let state = unsafe { slot.state.take::<S>(block, &alloc) };
           slot.kind = OpKind::Empty;
-          let _ = d.ops.slots.try_remove(self.key);
+          slot.turn_batch_idx = NO_IDX;
+          let _ = d.ops.slots.try_remove(self.0.key);
           d.notify_op_freed();
           Action::Done(cqe, state)
         } else {
           Action::Wait
-        }
+        };
+        (action, !d.tasks.pending_wakers.is_empty())
       };
       match action {
         Action::Wait => MultiStep::Pending(cx.park()),
         Action::More(cqe) => MultiStep::More(cqe, cx),
         Action::Done(cqe, state) => {
-          self.harvested = true;
-          let _ = drain_pending_wakers(cx.driver());
+          self.0.harvested = true;
+          if has_wakers {
+            let _ = drain_pending_wakers(cx.driver());
+          }
           MultiStep::Done(cqe, state, cx)
         }
       }
     }
 
+    #[inline]
     pub(crate) fn cancel(&mut self) {
-      if !self.harvested
-        && let Some(rc) = self.driver.upgrade()
-      {
-        rc.borrow_mut().cancel_op_soft(self.key);
-        let _ = drain_pending_wakers(&rc);
-      }
+      self.0.cancel();
     }
   }
 
-  impl<S: 'static> Drop for MultiTicket<S> {
-    fn drop(&mut self) {
-      if !self.harvested
-        && let Some(rc) = self.driver.upgrade()
-      {
-        rc.borrow_mut().abandon_op(self.key);
-        let _ = drain_pending_wakers(&rc);
-      }
-    }
-  }
-
-  pub(crate) struct TimerTicket {
-    key: SlabKey,
-    driver: WeakDriver,
-    harvested: bool,
-  }
+  pub(crate) struct TimerTicket(OpTicket);
 
   impl TimerTicket {
     pub(crate) fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Result<()>> {
-      assert!(!self.harvested, "TimerTicket polled after completion");
-      let res = {
+      assert!(!self.0.harvested, "TimerTicket polled after completion");
+      let (res, has_wakers) = {
         let mut d = cx.driver().borrow_mut();
         let mut out = None;
         let task = cx.task_key_in(&mut d);
-        if let Some(slot) = d.ops.slots.get_mut(self.key) {
+        if let Some(slot) = d.ops.slots.get_mut(self.0.key) {
           slot.parent_task = task;
           if let OpKind::Timer { fired, cancelled, .. } = &slot.kind {
             if *fired {
@@ -604,42 +632,30 @@ mod imp {
             }
           }
         }
-        if let Some(r) = out {
-          d.ops.release_slot(self.key);
+        let res = if let Some(r) = out {
+          d.ops.release_slot(self.0.key);
           d.notify_op_freed();
           Some(r)
         } else {
           None
-        }
+        };
+        (res, !d.tasks.pending_wakers.is_empty())
       };
       match res {
         Some(r) => {
-          self.harvested = true;
-          let _ = drain_pending_wakers(cx.driver());
+          self.0.harvested = true;
+          if has_wakers {
+            let _ = drain_pending_wakers(cx.driver());
+          }
           Step::Done(r, cx)
         }
         None => Step::Pending(cx.park()),
       }
     }
 
+    #[inline]
     pub(crate) fn cancel(&mut self) {
-      if !self.harvested
-        && let Some(rc) = self.driver.upgrade()
-      {
-        rc.borrow_mut().cancel_op_soft(self.key);
-        let _ = drain_pending_wakers(&rc);
-      }
-    }
-  }
-
-  impl Drop for TimerTicket {
-    fn drop(&mut self) {
-      if !self.harvested
-        && let Some(rc) = self.driver.upgrade()
-      {
-        rc.borrow_mut().abandon_op(self.key);
-        let _ = drain_pending_wakers(&rc);
-      }
+      self.0.cancel();
     }
   }
 
@@ -755,20 +771,27 @@ mod imp {
     type Out = A::Item;
 
     fn cancel_inner(&mut self) {
-      match &mut self.state.0 {
-        TimedStateInner::Init { cancel_requested } => *cancel_requested = true,
+      use crate::model::timed_state::{TimedPhase, decide_timed_cancel};
+      let phase = match &mut self.state.0 {
+        TimedStateInner::Init { cancel_requested } => {
+          *cancel_requested = true;
+          TimedPhase::Init
+        }
         TimedStateInner::Linked { timeout_ticket, explicit_cancel, .. } => {
           *explicit_cancel = true;
-          self.op.cancel_inner();
           timeout_ticket.cancel();
+          TimedPhase::Linked
         }
         TimedStateInner::Wheel { timer, explicit_cancel, .. } => {
           *explicit_cancel = true;
-          self.op.cancel_inner();
           if let Some(t) = timer {
             t.cancel();
           }
+          TimedPhase::Wheel
         }
+      };
+      if decide_timed_cancel(phase).cancel_inner {
+        self.op.cancel_inner();
       }
     }
 
@@ -978,7 +1001,7 @@ mod imp {
             abandoned: false,
             batch_leader,
           };
-          d.turn_batch.push(Submission {
+          d.push_turn_batch(Submission {
             id: OpId(key.slot()),
             op: sys_op,
             link,
@@ -1318,7 +1341,7 @@ mod imp {
           };
           // SAFETY: `tkey` exclusively owns `tblock`.
           let _ = unsafe { tslot.state.store((), tblock, &d.alloc.clone()) };
-          d.turn_batch.push(Submission::new(
+          d.push_turn_batch(Submission::new(
             OpId(tkey.slot()),
             SysOp::LinkTimeout { duration },
           ));

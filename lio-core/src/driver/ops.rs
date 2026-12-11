@@ -187,6 +187,7 @@ pub struct OpSlot {
   pub(crate) kind: OpKind,
   pub(crate) parent_task: SlabKey,
   pub(crate) batch_remaining: u32,
+  pub(crate) turn_batch_idx: u32,
 }
 
 impl OpSlot {
@@ -196,6 +197,7 @@ impl OpSlot {
       kind: OpKind::Empty,
       parent_task: SlabKey::from_u64(u64::MAX),
       batch_remaining: 0,
+      turn_batch_idx: NO_IDX,
     }
   }
 }
@@ -260,6 +262,7 @@ impl OpPool {
     let blocks_ptr = self.blocks_ptr;
     let blocks_cap = self.blocks_cap;
     let (key, slot) = self.slots.allocate()?;
+    slot.turn_batch_idx = NO_IDX;
     let idx = key.slot() as usize;
     let block = if idx < blocks_cap {
       // SAFETY: `idx < blocks_cap` lies within the `blocks_ptr` allocation.
@@ -277,6 +280,7 @@ impl OpPool {
       unsafe { slot.state.drop_stored(block, &self.alloc) };
       slot.kind = OpKind::Empty;
       slot.batch_remaining = 0;
+      slot.turn_batch_idx = NO_IDX;
     }
     let _ = self.slots.try_remove(key);
   }
@@ -340,11 +344,21 @@ impl BufGroupTable {
     Ok(pool)
   }
 
+  pub(crate) fn contains(&self, group: u16) -> bool {
+    self.groups.iter().any(|(g, _)| *g == group)
+  }
+
   pub(crate) fn remove(&mut self, group: u16) -> Option<AllocRc<BufPoolInner>> {
     let pos = self.groups.iter().position(|(g, _)| *g == group)?;
     let (_, pool) = self.groups.remove(pos);
     pool.detach();
     Some(pool)
+  }
+
+  pub(crate) fn detach_only(&self) {
+    for (_, pool) in &self.groups {
+      pool.detach();
+    }
   }
 
   pub(crate) fn resolve(&self, group: u16, cqe: Cqe) -> Result<RecvBuf> {

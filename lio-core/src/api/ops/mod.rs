@@ -556,6 +556,27 @@ fn finish_created<S>(
   cqe.result.map(|raw| adopt_created_handle(raw, fh, fctx))
 }
 
+fn finish_buf_mut<B: IoBufMut>(cqe: Cqe, mut buf: B) -> BufResult<usize, B> {
+  if let Ok(n) = cqe.result {
+    let init = n.min(buf.total_capacity());
+    // SAFETY: backend reported `n` sequential bytes initialized in `buf`.
+    unsafe { buf.set_init(init) };
+  }
+  (cqe.result, buf)
+}
+
+fn finish_bytes_mut<B: IoBytesMut>(
+  cqe: Cqe,
+  mut buf: B,
+) -> BufResult<usize, B> {
+  if let Ok(n) = cqe.result {
+    let init = n.min(buf.capacity());
+    // SAFETY: backend reported `n` bytes written into `buf`.
+    unsafe { buf.set_init(init) };
+  }
+  (cqe.result, buf)
+}
+
 mod fs;
 mod lazy;
 mod multi;

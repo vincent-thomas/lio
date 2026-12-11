@@ -49,8 +49,9 @@ impl<S: 'static, Out> BatchSlot<S, Out> {
     d: &mut crate::driver::DriverInner,
     parent: SlabKey,
     leader: &mut Option<SlabKey>,
+    submitted: &mut u32,
     weak: &WeakDriver,
-    fctx: &crate::model::FinishCtx<'_>,
+    alloc: &AllocHandle,
   ) {
     let Self::Pending(leaf) = self else {
       return;
@@ -62,14 +63,13 @@ impl<S: 'static, Out> BatchSlot<S, Out> {
     match leaf.try_submit_into_batch(d, parent, Link::None, candidate_leader) {
       SubmitStart::Parked => unreachable!("batch pre-checked op capacity"),
       SubmitStart::EarlyErr(err, s) => {
-        let out = leaf.complete_early(err, s, fctx);
+        let fctx = crate::model::FinishCtx::from_ref(d, alloc);
+        let out = leaf.complete_early(err, s, &fctx);
         *self = Self::Done(Some(out));
       }
       SubmitStart::Submitted { key, fixed_handle } => {
-        let lk = *leader.get_or_insert(key);
-        if let Some(lslot) = d.ops.slots.get_mut(lk) {
-          lslot.batch_remaining += 1;
-        }
+        let _ = leader.get_or_insert(key);
+        *submitted += 1;
         let Self::Pending(moved_leaf) =
           core::mem::replace(self, Self::Done(None))
         else {
@@ -89,14 +89,15 @@ impl<S: 'static, Out> BatchSlot<S, Out> {
     d: &mut crate::driver::DriverInner,
     task: SlabKey,
     weak: &WeakDriver,
-    fctx: &crate::model::FinishCtx<'_>,
+    alloc: &AllocHandle,
   ) -> bool {
     match self {
       Self::Pending(leaf) => {
         match leaf.try_submit_into_batch(d, task, Link::None, NO_IDX) {
           SubmitStart::Parked => false,
           SubmitStart::EarlyErr(err, s) => {
-            let out = leaf.complete_early(err, s, fctx);
+            let fctx = crate::model::FinishCtx::from_ref(d, alloc);
+            let out = leaf.complete_early(err, s, &fctx);
             *self = Self::Done(Some(out));
             true
           }
@@ -120,7 +121,8 @@ impl<S: 'static, Out> BatchSlot<S, Out> {
         match ticket.poll_in(d, task) {
           None => false,
           Some((cqe, s)) => {
-            let out = leaf.complete_cqe(cqe, s, fixed_handle.take(), fctx);
+            let fctx = crate::model::FinishCtx::from_ref(d, alloc);
+            let out = leaf.complete_cqe(cqe, s, fixed_handle.take(), &fctx);
             *self = Self::Done(Some(out));
             true
           }
@@ -160,7 +162,7 @@ macro_rules! impl_batch_tuple {
       type Output = ($($O,)+);
 
       fn poll_batch<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output> {
-        let fctx = cx.finish_ctx();
+        let alloc = cx.alloc();
         let weak = WeakDriver::from_rc(cx.driver());
         let (all_done, has_wakers) = {
           let mut d = cx.driver().borrow_mut();
@@ -172,27 +174,36 @@ macro_rules! impl_batch_tuple {
                 drop(d);
                 return Step::Pending(cx.park());
               }
+              let mut submitted = 0u32;
               $(
                 self.slots.$idx.submit_in_group(
                   &mut d,
                   task,
                   &mut self.leader,
+                  &mut submitted,
                   &weak,
-                  &fctx,
+                  &alloc,
                 );
               )+
+              if let Some(lk) = self.leader
+                && let Some(lslot) = d.ops.slots.get_mut(lk)
+              {
+                lslot.batch_remaining += submitted;
+              }
             }
             self.started = true;
           }
           if let Some(lk) = self.leader
-            && d.ops.slots.get(lk).is_some_and(|s| s.batch_remaining > 0)
+            && let Some(lslot) = d.ops.slots.get_mut(lk)
+            && lslot.batch_remaining > 0
           {
+            lslot.parent_task = task;
             drop(d);
             return Step::Pending(cx.park());
           }
           let mut all_done = true;
           $(
-            all_done &= self.slots.$idx.poll_slot_in(&mut d, task, &weak, &fctx);
+            all_done &= self.slots.$idx.poll_slot_in(&mut d, task, &weak, &alloc);
           )+
           (all_done, !d.tasks.pending_wakers.is_empty())
         };
@@ -297,7 +308,6 @@ impl<L: IntoLeaf, A: Allocator> BatchPoll for BatchVecState<L, A> {
       self.pending = None;
       return Step::Done(Vec::new_in(alloc), cx);
     }
-    let fctx = cx.finish_ctx();
     let weak = WeakDriver::from_rc(cx.driver());
     let (all_done, has_wakers) = {
       let mut d = cx.driver().borrow_mut();
@@ -311,21 +321,36 @@ impl<L: IntoLeaf, A: Allocator> BatchPoll for BatchVecState<L, A> {
             drop(d);
             return Step::Pending(cx.park());
           }
+          let mut submitted = 0u32;
           for slot in slots.iter_mut() {
-            slot.submit_in_group(&mut d, task, &mut self.leader, &weak, &fctx);
+            slot.submit_in_group(
+              &mut d,
+              task,
+              &mut self.leader,
+              &mut submitted,
+              &weak,
+              &alloc,
+            );
+          }
+          if let Some(lk) = self.leader
+            && let Some(lslot) = d.ops.slots.get_mut(lk)
+          {
+            lslot.batch_remaining += submitted;
           }
         }
         self.started = true;
       }
       if let Some(lk) = self.leader
-        && d.ops.slots.get(lk).is_some_and(|s| s.batch_remaining > 0)
+        && let Some(lslot) = d.ops.slots.get_mut(lk)
+        && lslot.batch_remaining > 0
       {
+        lslot.parent_task = task;
         drop(d);
         return Step::Pending(cx.park());
       }
       let mut all_done = true;
       for slot in slots.iter_mut() {
-        if !slot.poll_slot_in(&mut d, task, &weak, &fctx) {
+        if !slot.poll_slot_in(&mut d, task, &weak, &alloc) {
           all_done = false;
         }
       }
@@ -335,7 +360,7 @@ impl<L: IntoLeaf, A: Allocator> BatchPoll for BatchVecState<L, A> {
       let _ = crate::driver::drain_pending_wakers(cx.driver());
     }
     if all_done {
-      let slots = self.ensure_slots(alloc.clone());
+      let slots = self.slots.as_mut().unwrap_or_else(|| unreachable!());
       let mut out = Vec::with_capacity_in(slots.len(), alloc);
       for slot in slots.iter_mut() {
         out.push(slot.take_out());

@@ -85,38 +85,33 @@ impl TaskStorage {
   pub(crate) fn detach_for_drop(
     &mut self,
     inline_block: Option<NonNull<TaskBlock>>,
-    alloc: AllocHandle,
+    alloc: &AllocHandle,
   ) -> DetachedTaskDrop {
     let ptr = self.data_ptr(inline_block);
     let drop_fn = self.drop_fn.take();
-    let heap = self.heap.take();
-    DetachedTaskDrop { ptr, drop_fn, heap, alloc }
+    let heap = self.heap.take().map(|(p, l)| (p, l, alloc.clone()));
+    DetachedTaskDrop { ptr, drop_fn, heap }
   }
 }
 
 pub struct DetachedTaskDrop {
   ptr: *mut u8,
   drop_fn: Option<TaskDropFn>,
-  heap: Option<(NonNull<u8>, Layout)>,
-  alloc: AllocHandle,
+  heap: Option<(NonNull<u8>, Layout, AllocHandle)>,
 }
 
 impl Drop for DetachedTaskDrop {
   fn drop(&mut self) {
-    struct HeapDeallocGuard<'a> {
-      heap: Option<(NonNull<u8>, Layout)>,
-      alloc: &'a AllocHandle,
-    }
-    impl Drop for HeapDeallocGuard<'_> {
+    struct HeapDeallocGuard(Option<(NonNull<u8>, Layout, AllocHandle)>);
+    impl Drop for HeapDeallocGuard {
       fn drop(&mut self) {
-        if let Some((heap_ptr, layout)) = self.heap.take() {
-          // SAFETY: `heap_ptr` was allocated in `self.alloc` with `layout`.
-          unsafe { self.alloc.deallocate(heap_ptr, layout) };
+        if let Some((heap_ptr, layout, alloc)) = self.0.take() {
+          // SAFETY: `heap_ptr` was allocated in `alloc` with `layout`.
+          unsafe { alloc.deallocate(heap_ptr, layout) };
         }
       }
     }
-    let _guard =
-      HeapDeallocGuard { heap: self.heap.take(), alloc: &self.alloc };
+    let _guard = HeapDeallocGuard(self.heap.take());
     if let Some(drop_fn) = self.drop_fn.take() {
       // SAFETY: `ptr` owns the initialized `T` matching `drop_fn`, and the task
       // slot was either copied to heap or kept retired until this guard drops.
@@ -367,10 +362,9 @@ impl TaskPool {
   ) -> Option<(u32, DetachedTaskDrop)> {
     self.unlink_op_waiter(key);
     let block = self.inline_block(key.slot());
-    let alloc = self.alloc.clone();
     let slot = self.slots.get_mut(key)?;
     assert!(!slot.polling, "cannot release task slot while polling");
-    let guard = slot.storage.detach_for_drop(block, alloc);
+    let guard = slot.storage.detach_for_drop(block, &self.alloc);
     slot.reset_flags();
     let _ = self.slots.retire_with(key, |_| ());
     Some((key.slot(), guard))
@@ -475,7 +469,7 @@ mod kani_proofs {
     let ptr = unsafe { storage.init(val, Some(block_ptr), &alloc) }.unwrap();
     assert!(storage.heap.is_none());
     assert_eq!(unsafe { *ptr }, val);
-    let detached = storage.detach_for_drop(Some(block_ptr), alloc.clone());
+    let detached = storage.detach_for_drop(Some(block_ptr), &alloc);
     drop(detached);
 
     let big_val: u8 = kani::any();
@@ -485,7 +479,7 @@ mod kani_proofs {
       unsafe { big_storage.init(big, Some(block_ptr), &alloc) }.unwrap();
     assert!(big_storage.heap.is_some());
     assert_eq!(unsafe { (*big_ptr)[0] }, big_val);
-    let detached_big = big_storage.detach_for_drop(Some(block_ptr), alloc);
+    let detached_big = big_storage.detach_for_drop(Some(block_ptr), &alloc);
     drop(detached_big);
   }
 }

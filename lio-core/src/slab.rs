@@ -1107,6 +1107,7 @@ impl<T> SlotPool<T> {
     Some(idx)
   }
 
+  #[cfg(any(test, verus_keep_ghost))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
@@ -1507,7 +1508,9 @@ impl<T> SlotPool<T> {
 
   #[inline]
   pub(crate) fn allocate(&mut self) -> Option<(SlabKey, &mut T)> {
-    self.allocate_with(|_| {})
+    let slot_idx = self.peek_free()?;
+    let key = self.commit(slot_idx);
+    Some((key, self.state_mut(slot_idx)))
   }
 
   #[inline]
@@ -1516,18 +1519,6 @@ impl<T> SlotPool<T> {
       unreachable!("slot pool: no slot at index {index}");
     };
     state
-  }
-
-  #[inline]
-  pub(crate) fn allocate_with(
-    &mut self,
-    init: impl FnOnce(&mut T),
-  ) -> Option<(SlabKey, &mut T)> {
-    let slot_idx = self.peek_free()?;
-    self.assert_free(slot_idx);
-    init(self.state_mut(slot_idx));
-    let key = self.commit(slot_idx);
-    Some((key, self.state_mut(slot_idx)))
   }
 
   pub(crate) fn grow_and_allocate(
@@ -1551,6 +1542,35 @@ impl<T> SlotPool<T> {
   }
 
   #[inline]
+  pub(crate) fn get_mut_by_slot(
+    &mut self,
+    index: u32,
+  ) -> Option<(SlabKey, &mut T)> {
+    let hdr = self.header_ref(index)?;
+    if hdr.occupied() {
+      let key =
+        SlabKey::from_u64((u64::from(hdr.generation) << 32) | u64::from(index));
+      self.state_mut_opt(index).map(|state| (key, state))
+    } else {
+      None
+    }
+  }
+
+  #[cfg(test)]
+  #[inline]
+  pub(crate) fn allocate_with(
+    &mut self,
+    init: impl FnOnce(&mut T),
+  ) -> Option<(SlabKey, &mut T)> {
+    let slot_idx = self.peek_free()?;
+    self.assert_free(slot_idx);
+    init(self.state_mut(slot_idx));
+    let key = self.commit(slot_idx);
+    Some((key, self.state_mut(slot_idx)))
+  }
+
+  #[cfg(test)]
+  #[inline]
   pub(crate) fn remove_with<R>(
     &mut self,
     key: SlabKey,
@@ -1563,7 +1583,15 @@ impl<T> SlotPool<T> {
 
   #[inline]
   pub(crate) fn try_remove(&mut self, key: SlabKey) -> bool {
-    self.remove_with(key, |_| ()).is_some()
+    let slot_idx = key.slot();
+    let Some(hdr) = self.header_ref(slot_idx) else {
+      return false;
+    };
+    if hdr.generation != key.generation() || !hdr.occupied() {
+      return false;
+    }
+    self.apply_remove(key, false);
+    true
   }
 
   #[inline]
