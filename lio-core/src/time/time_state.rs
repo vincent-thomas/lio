@@ -167,3 +167,28 @@ pub const fn advance_state(
     }
   }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn verify_pause_advance_resume_monotonic(
+  state: TimeState,
+  t0: u64,
+  t1: u64,
+  t2: u64,
+  delta: u64,
+)
+  requires
+    t0 <= t1 <= t2,
+{
+  let n0 = sample_ns(state, t0);
+  let paused = pause_state(state, t0);
+  let n_paused = sample_ns(paused, t1);
+  assert(n_paused == n0);
+  let advanced = advance_state(paused, t1, delta);
+  let n_adv = sample_ns(advanced, t1);
+  assert(n_adv >= n_paused);
+  let resumed = resume_state(advanced, t1);
+  let n_res = sample_ns(resumed, t2);
+  assert(n_res >= n_adv);
+}
+}

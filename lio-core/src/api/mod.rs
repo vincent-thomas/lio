@@ -27,26 +27,71 @@ use crate::handle::{AsDirHandle, AsHandle, IntoHandle};
 use crate::model::{Io, IoStream};
 pub use pid::Pid;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+use crate::backend::sys_valid::clamp_unix_path_len;
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct UnixAddr {
   bytes: [u8; 108],
   len: u8,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+impl UnixAddr {
+  pub closed spec fn len_spec(&self) -> usize {
+    self.len as usize
+  }
+
+  pub closed spec fn bytes_spec(&self) -> Seq<u8> {
+    self.bytes@
+  }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl UnixAddr {
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.len_spec() == 0,
+    )
+  )]
   pub const fn unnamed() -> Self {
     Self { bytes: [0; 108], len: 0 }
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res == (self.len_spec() == 0),
+    )
+  )]
   pub const fn is_unnamed(&self) -> bool {
     self.len == 0
   }
 
   #[inline]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        (self.len_spec() > 0 && self.len_spec() <= 108) ==> (
+          res matches Some(s)
+          && s@.len() == self.len_spec()
+          && forall|i: int| 0 <= i < self.len_spec() ==> s@[i] == self.bytes_spec()[i]
+        ),
+        !(self.len_spec() > 0 && self.len_spec() <= 108) ==> res.is_none(),
+    )
+  )]
   pub fn as_bytes(&self) -> Option<&[u8]> {
-    let len = usize::from(self.len);
+    let len = self.len as usize;
     if len > 0 && len <= self.bytes.len() {
       Some(&self.bytes[..len])
     } else {
@@ -54,25 +99,82 @@ impl UnixAddr {
     }
   }
 
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res.len_spec() <= (if (len as usize) <= 108 { len as usize } else { 108 }),
+        forall|i: int| 0 <= i < res.len_spec() ==> (
+          res.bytes_spec()[i] == path@[i] && res.bytes_spec()[i] != 0u8
+        ),
+        res.len_spec() < (if (len as usize) <= 108 { len as usize } else { 108 })
+          ==> path@[res.len_spec() as int] == 0u8,
+    )
+  )]
+  pub(crate) fn from_unix_raw(path: [u8; 108], len: u8) -> Self {
+    let limit = clamp_unix_path_len(len);
+    let mut end: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+      invariant
+        limit <= 108,
+        end <= limit,
+        forall|i: int| 0 <= i < end ==> path@[i] != 0u8,
+      decreases limit - end,
+    ))]
+    while end < limit && path[end] != 0 {
+      end += 1;
+    }
+    if end == 0 {
+      return Self::unnamed();
+    }
+    let mut bytes = [0u8; 108];
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+      invariant
+        end <= 108,
+        i <= end,
+        forall|j: int| 0 <= j < i ==> bytes@[j] == path@[j],
+      decreases end - i,
+    ))]
+    while i < end {
+      bytes[i] = path[i];
+      i += 1;
+    }
+    Self { bytes, len: end as u8 }
+  }
+
   #[cfg_attr(verus_keep_ghost, verifier::external)]
   pub fn from_net_addr(addr: Option<NetAddr>) -> Result<Self> {
     match addr {
       None => Ok(Self::unnamed()),
-      Some(NetAddr::Unix { path, len }) => {
-        let slice = &path[..usize::from(len)];
-        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        if end == 0 {
-          return Ok(Self::unnamed());
-        }
-        let mut bytes = [0u8; 108];
-        bytes[..end].copy_from_slice(&slice[..end]);
-        Ok(Self { bytes, len: end as u8 })
-      }
+      Some(NetAddr::Unix { path, len }) => Ok(Self::from_unix_raw(path, len)),
       Some(NetAddr::V4(_) | NetAddr::V6(_)) => {
         Err(Error::with_reason(ErrorKind::Unsupported, Reason::InvalidAddress))
       }
     }
   }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn verify_unix_addr_decoding(path: [u8; 108], len: u8) {
+  let u = UnixAddr::unnamed();
+  let u_unnamed = u.is_unnamed();
+  let u_bytes = u.as_bytes();
+  assert(u_unnamed);
+  assert(u_bytes.is_none());
+
+  let decoded = UnixAddr::from_unix_raw(path, len);
+  let d_unnamed = decoded.is_unnamed();
+  let d_bytes = decoded.as_bytes();
+  if len == 0 || path[0] == 0u8 {
+    assert(d_unnamed);
+    assert(d_bytes.is_none());
+  } else {
+    assert(!d_unnamed);
+    assert(d_bytes.is_some());
+  }
+}
 }
 
 #[allow(clippy::wildcard_imports)]

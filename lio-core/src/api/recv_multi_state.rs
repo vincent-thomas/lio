@@ -59,3 +59,24 @@ pub const fn resolve_recv_done(
     RecvDoneOutcome::YieldErrAndEnd
   }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn verify_multi_cancel_monotonicity_and_spurious_cancel(
+  is_ok: bool,
+  is_eof: bool,
+  is_cancelled_err: bool,
+) {
+  let after_cancel = resolve_recv_done(is_ok, is_eof, is_cancelled_err, true);
+  assert(!after_cancel.rearms_spec());
+
+  let spurious = resolve_recv_done(false, false, true, false);
+  assert(spurious == RecvDoneOutcome::Rearm);
+
+  let explicit = resolve_recv_done(false, false, true, true);
+  assert(explicit == RecvDoneOutcome::CancelledEnd);
+
+  let raced_ok = resolve_recv_done(true, false, false, true);
+  assert(raced_ok == RecvDoneOutcome::YieldAndEnd);
+}
+}

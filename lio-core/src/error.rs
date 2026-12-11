@@ -95,73 +95,111 @@ impl Reason {
       _ => None,
     }
   }
-
-  pub const fn as_str(self) -> &'static str {
-    match self {
-      Self::InteriorNul => "path contains an interior NUL byte",
-      Self::OffsetOverflow => "file offset exceeds i64::MAX",
-      Self::InvalidTimestamp => "timestamp nanoseconds must be < 1_000_000_000",
-      Self::ForeignDriver => "handle belongs to a different driver",
-      Self::CapacityFull => "driver slot capacity reached",
-      Self::NoProvidedBuf => "multishot completion lacked provided buffer id",
-      Self::InvalidUtf8 => "stream did not contain valid UTF-8",
-      Self::EmptyBuffer => "writable buffer has zero capacity",
-      Self::UnalignedBuffer => "buffer does not meet alignment requirement",
-      Self::InvalidAddress => "unsupported or malformed socket address",
-      Self::Closed => "channel or handle is closed",
-    }
-  }
-}
-
-impl ErrorKind {
-  pub const fn as_str(self) -> &'static str {
-    match self {
-      Self::NotFound => "entity not found",
-      Self::PermissionDenied => "permission denied",
-      Self::ConnectionRefused => "connection refused",
-      Self::ConnectionReset => "connection reset",
-      Self::HostUnreachable => "host unreachable",
-      Self::NetworkUnreachable => "network unreachable",
-      Self::ConnectionAborted => "connection aborted",
-      Self::NotConnected => "not connected",
-      Self::AddrInUse => "address in use",
-      Self::AddrNotAvailable => "address not available",
-      Self::NetworkDown => "network down",
-      Self::BrokenPipe => "broken pipe",
-      Self::AlreadyExists => "entity already exists",
-      Self::WouldBlock => "operation would block",
-      Self::NotADirectory => "not a directory",
-      Self::IsADirectory => "is a directory",
-      Self::DirectoryNotEmpty => "directory not empty",
-      Self::ReadOnlyFilesystem => "read-only filesystem",
-      Self::StaleNetworkFileHandle => "stale network file handle",
-      Self::InvalidInput => "invalid input parameter",
-      Self::InvalidData => "invalid data",
-      Self::TimedOut => "timed out",
-      Self::WriteZero => "write zero",
-      Self::StorageFull => "storage full",
-      Self::NotSeekable => "seek on unseekable file",
-      Self::QuotaExceeded => "quota exceeded",
-      Self::FileTooLarge => "file too large",
-      Self::ResourceBusy => "resource busy",
-      Self::ExecutableFileBusy => "executable file busy",
-      Self::Deadlock => "deadlock",
-      Self::CrossesDevices => "cross-device link or rename",
-      Self::TooManyLinks => "too many links",
-      Self::InvalidFilename => "invalid filename",
-      Self::ArgumentListTooLong => "argument list too long",
-      Self::Interrupted => "operation interrupted",
-      Self::Cancelled => "operation cancelled",
-      Self::Unsupported => "unsupported",
-      Self::UnexpectedEof => "unexpected end of file",
-      Self::OutOfMemory => "out of memory",
-      Self::Other => "other error",
-    }
-  }
 }
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+
+macro_rules! impl_as_str {
+  ($ty:ty { $($variant:ident => $msg:literal,)+ }) => {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+      impl $ty {
+        pub open spec fn as_str_spec(self) -> Seq<char> {
+          match self {
+            $(Self::$variant => $msg@,)+
+          }
+        }
+
+        proof fn lemma_as_str_non_empty_and_distinct(self, other: Self)
+          ensures
+            self.as_str_spec().len() > 0,
+            self != other ==> self.as_str_spec() != other.as_str_spec(),
+        {
+          $(reveal_strlit($msg);)+
+        }
+      }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    impl $ty {
+      #[cfg_attr(
+        verus_keep_ghost,
+        verus_spec(res =>
+          ensures
+            res@ == self.as_str_spec(),
+            res@.len() > 0,
+        )
+      )]
+      pub const fn as_str(self) -> &'static str {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          self.lemma_as_str_non_empty_and_distinct(self);
+        }
+        match self {
+          $(Self::$variant => $msg,)+
+        }
+      }
+    }
+  };
+}
+
+impl_as_str!(Reason {
+  InteriorNul => "path contains an interior NUL byte",
+  OffsetOverflow => "file offset exceeds i64::MAX",
+  InvalidTimestamp => "timestamp nanoseconds must be < 1_000_000_000",
+  ForeignDriver => "handle belongs to a different driver",
+  CapacityFull => "driver slot capacity reached",
+  NoProvidedBuf => "multishot completion lacked provided buffer id",
+  InvalidUtf8 => "stream did not contain valid UTF-8",
+  EmptyBuffer => "writable buffer has zero capacity",
+  UnalignedBuffer => "buffer does not meet alignment requirement",
+  InvalidAddress => "unsupported or malformed socket address",
+  Closed => "channel or handle is closed",
+});
+
+impl_as_str!(ErrorKind {
+  NotFound => "entity not found",
+  PermissionDenied => "permission denied",
+  ConnectionRefused => "connection refused",
+  ConnectionReset => "connection reset",
+  HostUnreachable => "host unreachable",
+  NetworkUnreachable => "network unreachable",
+  ConnectionAborted => "connection aborted",
+  NotConnected => "not connected",
+  AddrInUse => "address in use",
+  AddrNotAvailable => "address not available",
+  NetworkDown => "network down",
+  BrokenPipe => "broken pipe",
+  AlreadyExists => "entity already exists",
+  WouldBlock => "operation would block",
+  NotADirectory => "not a directory",
+  IsADirectory => "is a directory",
+  DirectoryNotEmpty => "directory not empty",
+  ReadOnlyFilesystem => "read-only filesystem",
+  StaleNetworkFileHandle => "stale network file handle",
+  InvalidInput => "invalid input parameter",
+  InvalidData => "invalid data",
+  TimedOut => "timed out",
+  WriteZero => "write zero",
+  StorageFull => "storage full",
+  NotSeekable => "seek on unseekable file",
+  QuotaExceeded => "quota exceeded",
+  FileTooLarge => "file too large",
+  ResourceBusy => "resource busy",
+  ExecutableFileBusy => "executable file busy",
+  Deadlock => "deadlock",
+  CrossesDevices => "cross-device link or rename",
+  TooManyLinks => "too many links",
+  InvalidFilename => "invalid filename",
+  ArgumentListTooLong => "argument list too long",
+  Interrupted => "operation interrupted",
+  Cancelled => "operation cancelled",
+  Unsupported => "unsupported",
+  UnexpectedEof => "unexpected end of file",
+  OutOfMemory => "out of memory",
+  Other => "other error",
+});
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -450,49 +488,6 @@ mod tests {
   use super::*;
   use alloc_crate::format;
 
-  const ALL_KINDS: [ErrorKind; 40] = [
-    ErrorKind::NotFound,
-    ErrorKind::PermissionDenied,
-    ErrorKind::ConnectionRefused,
-    ErrorKind::ConnectionReset,
-    ErrorKind::HostUnreachable,
-    ErrorKind::NetworkUnreachable,
-    ErrorKind::ConnectionAborted,
-    ErrorKind::NotConnected,
-    ErrorKind::AddrInUse,
-    ErrorKind::AddrNotAvailable,
-    ErrorKind::NetworkDown,
-    ErrorKind::BrokenPipe,
-    ErrorKind::AlreadyExists,
-    ErrorKind::WouldBlock,
-    ErrorKind::NotADirectory,
-    ErrorKind::IsADirectory,
-    ErrorKind::DirectoryNotEmpty,
-    ErrorKind::ReadOnlyFilesystem,
-    ErrorKind::StaleNetworkFileHandle,
-    ErrorKind::InvalidInput,
-    ErrorKind::InvalidData,
-    ErrorKind::TimedOut,
-    ErrorKind::WriteZero,
-    ErrorKind::StorageFull,
-    ErrorKind::NotSeekable,
-    ErrorKind::QuotaExceeded,
-    ErrorKind::FileTooLarge,
-    ErrorKind::ResourceBusy,
-    ErrorKind::ExecutableFileBusy,
-    ErrorKind::Deadlock,
-    ErrorKind::CrossesDevices,
-    ErrorKind::TooManyLinks,
-    ErrorKind::InvalidFilename,
-    ErrorKind::ArgumentListTooLong,
-    ErrorKind::Interrupted,
-    ErrorKind::Cancelled,
-    ErrorKind::Unsupported,
-    ErrorKind::UnexpectedEof,
-    ErrorKind::OutOfMemory,
-    ErrorKind::Other,
-  ];
-
   const ALL_REASONS: [Reason; 11] = [
     Reason::InteriorNul,
     Reason::OffsetOverflow,
@@ -518,25 +513,11 @@ mod tests {
     assert_eq!(format!("{os}"), "address in use (os error 48)");
     assert!(format!("{os:?}").contains("48"));
 
-    for (i, &r) in ALL_REASONS.iter().enumerate() {
+    for r in ALL_REASONS {
       let e = Error::with_reason(ErrorKind::InvalidInput, r);
       assert_eq!(e.message(), r.as_str());
-      assert!(!r.as_str().is_empty());
       assert!(format!("{e}").contains(r.as_str()));
       assert!(format!("{e:?}").contains("reason"));
-      for &other in &ALL_REASONS[..i] {
-        assert_ne!(r.as_str(), other.as_str());
-      }
-    }
-  }
-
-  #[test]
-  fn all_error_kinds_have_distinct_non_empty_strings() {
-    for (i, &k) in ALL_KINDS.iter().enumerate() {
-      assert!(!k.as_str().is_empty());
-      for &other in &ALL_KINDS[..i] {
-        assert_ne!(k.as_str(), other.as_str());
-      }
     }
   }
 }

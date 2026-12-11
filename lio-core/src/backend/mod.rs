@@ -8,7 +8,7 @@
 
 mod checked;
 pub(crate) mod sys;
-mod sys_valid;
+pub(crate) mod sys_valid;
 #[doc(hidden)]
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod testing;

@@ -142,13 +142,8 @@ fn accept_multi_rearms_on_cancelled_and_falls_back_when_unsupported() {
 }
 
 #[test]
-fn unix_addr_decodes_unnamed_named_and_rejects_ip() {
+fn unix_addr_from_net_addr_dispatches_and_rejects_ip() {
   assert!(UnixAddr::from_net_addr(None).unwrap().is_unnamed());
-  assert!(
-    UnixAddr::from_net_addr(Some(NetAddr::unix(b"\0abstract").unwrap()))
-      .unwrap()
-      .is_unnamed()
-  );
   let named =
     UnixAddr::from_net_addr(Some(NetAddr::unix(b"/tmp/s.sock\0").unwrap()))
       .unwrap();

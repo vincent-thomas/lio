@@ -27,7 +27,7 @@ use lio_core::backend::{
 use lio_core::buf::{IoBufMut, SliceMut};
 use lio_core::model::{Cx, Next, OpModel, OpStream, Step};
 use lio_core::sync::{Group, batch};
-use lio_core::time::{Clock, Instant};
+use lio_core::time::Instant;
 use lio_core::{
   DirHandle, Error, ErrorKind, Handle, Io, Lio, LioConfig, Result,
 };
@@ -151,23 +151,6 @@ impl IoBackend for FaultBackend {
 
 proptest! {
   #![proptest_config(ProptestConfig::with_cases(64))]
-
-  // Bugs #16, #17, #18, #19, #20: Clock saturation at u64::MAX / Duration::MAX,
-  // TimeManager pause/resume/advance/next_deadline invariants.
-  #[test]
-  fn prop_clock_schedule_saturation_never_wraps(
-    base_tick in prop_oneof![0u64..1_000_000, (u64::MAX - 100)..=u64::MAX],
-    secs in prop_oneof![0u64..10_000, (u64::MAX / 1000 - 10)..=u64::MAX],
-    nanos in 0u32..1_000_000_000,
-  ) {
-    let mut clock = Clock::with_capacity_in(4, GLOBAL.handle()).unwrap();
-    clock.advance_to(base_tick);
-    let dur = Duration::new(secs, nanos);
-    clock.schedule(1, dur);
-    prop_assert!(clock.contains(1));
-    prop_assert!(!clock.is_empty());
-    prop_assert!(clock.next_deadline().is_some());
-  }
 
   // Bug #6, #27, New Bug #10: SliceMut & vectored IoBufMut set_init never
   // truncates existing bytes; empty vectored buffers & total_len saturation.

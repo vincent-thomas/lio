@@ -419,14 +419,18 @@ verus! {
     slots: Seq<SlotMeta>,
   ) -> bool {
     !pending_has_stale ==> (
-      forall|j: int| (pending_index as int) <= j < pending_fire.len() ==> {
+      (forall|j: int| (pending_index as int) <= j < pending_fire.len() ==> {
         let pair = #[trigger] pending_fire[j];
         let idx = (pair.0 as u32) as int;
         0 <= idx < slots.len()
           && slots[idx].state == STATE_EXPIRED
           && slots[idx].id == pair.0
           && slots[idx].seq == pair.1
-      }
+      })
+      && (forall|a: int, b: int|
+        (pending_index as int) <= a < b < pending_fire.len() ==> (
+          (#[trigger] pending_fire[a].0 as u32) != (#[trigger] pending_fire[b].0 as u32)
+        ))
     )
   }
 
@@ -534,6 +538,10 @@ impl Clock {
 
   pub closed spec fn active_count_spec(&self) -> nat {
     self.heap@.len()
+  }
+
+  pub closed spec fn pending_has_stale_spec(&self) -> bool {
+    self.pending_has_stale
   }
 
   pub proof fn lemma_active_in_dom(&self)
@@ -1480,6 +1488,77 @@ impl Clock {
     self.pending_has_stale = false;
     None
   }
+
+  #[inline]
+  #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
+    requires
+      old(self).wf(),
+      !old(self).pending_has_stale_spec(),
+    ensures
+      final(self).wf(),
+      !final(self).pending_has_stale_spec(),
+      final(self).current_tick_spec() == old(self).current_tick_spec(),
+      ret matches Some(id) ==> old(self).is_undelivered_spec(id) && final(self)@ =~= old(self)@.remove(id),
+      ret.is_none() ==> final(self)@ =~= old(self)@,
+  ))]
+  pub(crate) fn pop_expired_fast(&mut self) -> Option<TimerId> {
+    if self.pending_index < self.pending_fire.len() {
+      let (id, _seq) = *self.pending_fire.at(self.pending_index);
+      self.pending_index += 1;
+      let idx = slot_index(id);
+      let empty = SlotMeta::empty();
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        let cur = old(self).pending_index;
+        assert((idx as int) < self.slots@.len());
+        assert(self.slots@[idx as int].state == STATE_EXPIRED);
+        assert(self.slots@[idx as int].id == id);
+        lemma_count_expired_update(self.slots@, idx as int, empty);
+        assert(self.expired_count >= 1);
+        assert forall|k: int|
+          self.pending_index <= k < self.pending_fire@.len()
+          implies (#[trigger] self.pending_fire@[k].0 as u32) as int != idx as int
+        by {
+          assert((cur as int) < k);
+          assert(self.pending_fire@[cur as int].0 == id);
+        };
+        self.model = Ghost(self.model@.remove(id));
+      }
+      self.slots.set(idx, empty);
+      self.expired_count -= 1;
+      if self.pending_index == self.pending_fire.len() {
+        self.pending_fire.clear();
+        self.pending_index = 0;
+      }
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        assert forall|tid: TimerId| #[trigger] self.model@.dom().contains(tid) <==> self.contains_spec(tid) by {};
+      }
+      return Some(id);
+    }
+    None
+  }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn verify_clock_schedule_saturation_never_wraps(
+  alloc: AllocHandle,
+  base_tick: u64,
+  duration: Duration,
+) {
+  let Ok(mut clock) = Clock::with_capacity_in(4, alloc) else {
+    return;
+  };
+  clock.advance_to(base_tick);
+  clock.schedule(1, duration);
+  let has_one = clock.contains(1);
+  let empty = clock.is_empty();
+  let next = clock.next_deadline();
+  assert(has_one);
+  assert(!empty);
+  assert(next.is_some());
+}
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -1506,16 +1585,9 @@ impl Clock {
     out: &mut alloc_crate::vec::Vec<TimerId, AllocHandle>,
   ) {
     if !self.pending_has_stale {
-      while self.pending_index < self.pending_fire.len() {
-        let (id, _) = *self.pending_fire.at(self.pending_index);
-        self.pending_index += 1;
-        let idx = slot_index(id);
-        self.slots.set(idx, SlotMeta::empty());
-        self.expired_count -= 1;
+      while let Some(id) = self.pop_expired_fast() {
         out.push(id);
       }
-      self.pending_fire.clear();
-      self.pending_index = 0;
       return;
     }
     while let Some(id) = self.pop_expired() {
@@ -1542,22 +1614,11 @@ impl Iterator for ExpiredIterator<'_> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    if !self.clock.pending_has_stale {
-      if self.clock.pending_index < self.clock.pending_fire.len() {
-        let (id, _) = *self.clock.pending_fire.at(self.clock.pending_index);
-        self.clock.pending_index += 1;
-        let idx = slot_index(id);
-        self.clock.slots.set(idx, SlotMeta::empty());
-        self.clock.expired_count -= 1;
-        if self.clock.pending_index == self.clock.pending_fire.len() {
-          self.clock.pending_fire.clear();
-          self.clock.pending_index = 0;
-        }
-        return Some(id);
-      }
-      return None;
+    if self.clock.pending_has_stale {
+      self.clock.pop_expired()
+    } else {
+      self.clock.pop_expired_fast()
     }
-    self.clock.pop_expired()
   }
 
   fn fold<B, F>(self, mut init: B, mut f: F) -> B
@@ -1570,16 +1631,9 @@ impl Iterator for ExpiredIterator<'_> {
       }
       return init;
     }
-    while self.clock.pending_index < self.clock.pending_fire.len() {
-      let (id, _) = *self.clock.pending_fire.at(self.clock.pending_index);
-      self.clock.pending_index += 1;
-      let idx = slot_index(id);
-      self.clock.slots.set(idx, SlotMeta::empty());
-      self.clock.expired_count -= 1;
+    while let Some(id) = self.clock.pop_expired_fast() {
       init = f(init, id);
     }
-    self.clock.pending_fire.clear();
-    self.clock.pending_index = 0;
     init
   }
 }
@@ -1587,97 +1641,33 @@ impl Iterator for ExpiredIterator<'_> {
 #[cfg(test)]
 mod tests {
   use alloc_crate::vec::Vec;
-  use proptest::prelude::*;
-  use std::collections::HashMap;
 
-  use crate::time::{Clock, TimerId};
+  use crate::alloc::test_alloc;
+  use crate::time::Clock;
 
-  #[derive(Clone, Debug)]
-  enum Op {
-    Schedule { slot: u32, gen_id: u32, delay: u64 },
-    Remove { slot: u32, gen_id: u32 },
-    Advance(u64),
-    Poll(Option<usize>),
-  }
+  #[test]
+  fn expired_iterator_and_drain_handle_clean_and_stale_queues() {
+    let mut clock = Clock::with_capacity(4);
+    clock.schedule_at(1, 5);
+    clock.schedule_at(2, 10);
+    clock.schedule_at(3, 15);
+    clock.advance_by(20);
 
-  fn op_strategy() -> impl Strategy<Value = Op> {
-    prop_oneof![
-      (0u32..16, 0u32..3, 1u64..100_000).prop_map(|(slot, gen_id, delay)| {
-        Op::Schedule { slot, gen_id, delay }
-      }),
-      (0u32..16, 0u32..3)
-        .prop_map(|(slot, gen_id)| Op::Remove { slot, gen_id }),
-      (0u64..50_000).prop_map(Op::Advance),
-      prop_oneof![Just(None), (1usize..8).prop_map(Some)].prop_map(Op::Poll),
-    ]
-  }
+    let first: Vec<_> = clock.poll_expired().take(1).collect();
+    assert_eq!(first, [1]);
+    let rest: Vec<_> = clock.poll_expired().collect();
+    assert_eq!(rest, [2, 3]);
+    assert!(clock.is_empty());
 
-  fn make_id(slot: u32, gen_id: u32) -> TimerId {
-    (u64::from(gen_id) << 32) | u64::from(slot)
-  }
+    clock.schedule_at(10, 25);
+    clock.schedule_at(11, 30);
+    clock.schedule_at(12, 35);
+    clock.advance_by(20);
+    assert!(clock.remove(11));
 
-  proptest! {
-    #[test]
-    fn clock_matches_model(ops in proptest::collection::vec(op_strategy(), 0..200)) {
-      let mut clock = Clock::with_capacity(4);
-      let mut now = 0u64;
-      let mut model: HashMap<u32, (TimerId, u64)> = HashMap::new();
-
-      for op in ops {
-        match op {
-          Op::Schedule { slot, gen_id, delay } => {
-            let id = make_id(slot, gen_id);
-            let deadline = now.saturating_add(delay);
-            clock.schedule_at(id, deadline);
-            model.insert(slot, (id, deadline));
-          }
-          Op::Remove { slot, gen_id } => {
-            let id = make_id(slot, gen_id);
-            let removed = clock.remove(id);
-            let expected = match model.get(&slot) {
-              Some(&(cur_id, _)) if cur_id == id => {
-                model.remove(&slot);
-                true
-              }
-              _ => false,
-            };
-            prop_assert_eq!(removed, expected);
-          }
-          Op::Advance(delta) => {
-            now = now.saturating_add(delta);
-            clock.advance_by(delta);
-          }
-          Op::Poll(limit) => {
-            let got: Vec<TimerId> = match limit {
-              Some(n) => clock.poll_expired().take(n).collect(),
-              None => clock.poll_expired().collect(),
-            };
-            let mut prev_deadline = 0u64;
-            for id in got {
-              let slot = id as u32;
-              let Some(&(cur_id, deadline)) = model.get(&slot) else {
-                prop_assert!(false, "fired unknown timer {id}");
-                unreachable!();
-              };
-              prop_assert_eq!(cur_id, id);
-              prop_assert!(deadline <= now, "fired early");
-              prop_assert!(deadline >= prev_deadline, "out of deadline order");
-              prev_deadline = deadline;
-              model.remove(&slot);
-            }
-            if limit.is_none() {
-              for &(_, deadline) in model.values() {
-                prop_assert!(deadline > now, "missed expired timer");
-              }
-            }
-          }
-        }
-        prop_assert_eq!(clock.is_empty(), model.is_empty());
-        let expected_expired = model.values().any(|&(_, d)| d <= now);
-        prop_assert_eq!(clock.has_expired(), expected_expired);
-        let expected_earliest = model.values().filter(|&&(_, d)| d > now).map(|&(_, d)| d).min();
-        prop_assert_eq!(clock.earliest_active_deadline(), expected_earliest);
-      }
-    }
+    let mut drained = Vec::new_in(test_alloc());
+    clock.drain_expired_into(&mut drained);
+    assert_eq!(drained.as_slice(), &[10, 12]);
+    assert!(clock.is_empty());
   }
 }
