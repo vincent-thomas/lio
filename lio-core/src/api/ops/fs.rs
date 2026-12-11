@@ -331,7 +331,7 @@ impl<B: IoBytesMut + 'static, P: IntoPath> ReadlinkAt<B, P> {
         ReadlinkAtState { dir, path, buf }
       },
       build_readlinkat::<B>,
-      finish_bytes_mut_readlink::<B>,
+      |cqe, s, _, _| finish_bytes_mut(cqe, s.buf),
       HandleMode::None,
     ))
   }
@@ -343,7 +343,7 @@ impl<B: IoBytesMut + 'static> ReadlinkAt<B, CPath> {
       (dir, path, None, buf),
       |(dir, pre, _, buf), _| ReadlinkAtState { dir, path: pre, buf },
       build_readlinkat::<B>,
-      finish_bytes_mut_readlink::<B>,
+      |cqe, s, _, _| finish_bytes_mut(cqe, s.buf),
       HandleMode::None,
     ))
   }
@@ -394,20 +394,6 @@ impl<B: IoBytesMut + 'static, P: 'static> ChainOp for ReadlinkAt<B, P> {
   const MASK: OpMask = OpMask::READLINK_AT;
 }
 
-fn finish_bytes_mut_readlink<B: IoBytesMut>(
-  cqe: Cqe,
-  mut s: ReadlinkAtState<B>,
-  _fh: Option<Handle>,
-  _fctx: &FinishCtx<'_>,
-) -> BufResult<usize, B> {
-  if let Ok(n) = cqe.result {
-    let init = n.min(s.buf.capacity());
-    // SAFETY: backend reported `n` bytes written into `s.buf`.
-    unsafe { s.buf.set_init(init) };
-  }
-  (cqe.result, s.buf)
-}
-
 impl_leaf_op_generic!(
   GetCwd<B: IoBytesMut>,
   GetCwdState<B>,
@@ -423,24 +409,10 @@ impl<B: IoBytesMut + 'static> GetCwd<B> {
         let buf = BufSliceMut::from_uninit(s.buf.as_uninit_mut());
         Ok(SysOp::GetCwd { buf })
       },
-      finish_bytes_mut_getcwd,
+      |cqe, s, _, _| finish_bytes_mut(cqe, s.buf),
       HandleMode::None,
     ))
   }
-}
-
-fn finish_bytes_mut_getcwd<B: IoBytesMut>(
-  cqe: Cqe,
-  mut s: GetCwdState<B>,
-  _fh: Option<Handle>,
-  _fctx: &FinishCtx<'_>,
-) -> BufResult<usize, B> {
-  if let Ok(n) = cqe.result {
-    let init = n.min(s.buf.capacity());
-    // SAFETY: backend reported `n` bytes written into `s.buf`.
-    unsafe { s.buf.set_init(init) };
-  }
-  (cqe.result, s.buf)
 }
 
 type MkdirInit<P> = (Result<DirHandle>, P, FileMode);
@@ -785,25 +757,25 @@ fn build_spawn<'a>(
 ) -> Result<SysOp<'a>> {
   let spec = s.spec.as_ref().map_err(|e| *e)?;
   let args_vec = s.args_ptrs.get_or_insert_with(|| {
-    let mut ptrs = Vec::with_capacity_in(spec.args.len(), bctx.alloc());
-    for arg in &spec.args {
-      // SAFETY: `spec` is pinned in `SpawnState` alongside `args_ptrs` until CQE.
-      let cstr: &'static CStr = unsafe { core::mem::transmute(arg.as_cstr()) };
-      ptrs.push(cstr);
-    }
-    ptrs
+    Vec::with_capacity_in(spec.args.len(), bctx.alloc())
   });
+  args_vec.clear();
+  for arg in &spec.args {
+    // SAFETY: rebuilt from current `s.spec` on every build call and lives until CQE.
+    let cstr: &'static CStr = unsafe { core::mem::transmute(arg.as_cstr()) };
+    args_vec.push(cstr);
+  }
   let env = if let Some(env_list) = &spec.env {
     let env_vec = s.env_ptrs.get_or_insert_with(|| {
-      let mut ptrs = Vec::with_capacity_in(env_list.len(), bctx.alloc());
-      for entry in env_list {
-        // SAFETY: `spec` is pinned in `SpawnState` alongside `env_ptrs` until CQE.
-        let cstr: &'static CStr =
-          unsafe { core::mem::transmute(entry.as_cstr()) };
-        ptrs.push(cstr);
-      }
-      ptrs
+      Vec::with_capacity_in(env_list.len(), bctx.alloc())
     });
+    env_vec.clear();
+    for entry in env_list {
+      // SAFETY: rebuilt from current `s.spec` on every build call and lives until CQE.
+      let cstr: &'static CStr =
+        unsafe { core::mem::transmute(entry.as_cstr()) };
+      env_vec.push(cstr);
+    }
     // SAFETY: `env_vec` lives for `'a` and borrows strings pinned in `s.spec`.
     let slice: &'a [&'a CStr] =
       unsafe { core::mem::transmute(env_vec.as_slice()) };

@@ -29,7 +29,6 @@ use crate::alloc::{
 };
 use crate::backend::IoBackend;
 use crate::backend::sys::{Caps, Completions, Cqe, OpId, Submission, SysOp};
-use crate::buf::RecvBuf;
 use crate::driver::ops::{
   BufGroupTable, ErasedBuildFn, FixedTable, NO_IDX, OpKind, OpPool,
   RacedCleanup, cleanup_raced_cqe,
@@ -165,6 +164,46 @@ impl DeferredReturns {
       fixed_closes: AllocVec::new_in(alloc.clone()),
       fixed_unused: AllocVec::new_in(alloc.clone()),
       buf_returns: AllocVec::new_in(alloc),
+    }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        final(self).fixed_closes@ == old(self).fixed_closes@,
+        final(self).fixed_unused@ == old(self).fixed_unused@,
+        final(self).buf_returns@.len() <= old(self).buf_returns@.len(),
+        forall|i: int| #![auto] 0 <= i < final(self).buf_returns@.len()
+          ==> final(self).buf_returns@[i].0 != group,
+    )
+  )]
+  fn purge_buf_returns(&mut self, group: u16) {
+    let mut i: usize = 0;
+    #[cfg_attr(
+      verus_keep_ghost,
+      verus_spec(
+        invariant
+          i <= self.buf_returns@.len(),
+          self.buf_returns@.len() <= old(self).buf_returns@.len(),
+          self.fixed_closes@ == old(self).fixed_closes@,
+          self.fixed_unused@ == old(self).fixed_unused@,
+          forall|j: int| #![auto] 0 <= j < i ==> self.buf_returns@[j].0 != group,
+        decreases self.buf_returns@.len() - i,
+      )
+    )]
+    while i < self.buf_returns.len() {
+      if self.buf_returns.at(i).0 == group {
+        let last = self.buf_returns.pop();
+        match last {
+          Some(val) if i < self.buf_returns.len() => {
+            self.buf_returns.set(i, val);
+          }
+          _ => {}
+        }
+      } else {
+        i += 1;
+      }
     }
   }
 
@@ -344,7 +383,7 @@ mod runtime {
     }
 
     #[inline]
-    fn enter_deferred(deferred: AllocRc<SharedDeferred>) -> Self {
+    pub(crate) fn enter_deferred(deferred: AllocRc<SharedDeferred>) -> Self {
       deferred.active_polls.set(deferred.active_polls.get() + 1);
       Self(deferred)
     }
@@ -473,9 +512,10 @@ mod runtime {
           abandoned: true,
           batch_leader: NO_IDX,
         };
-        self
-          .turn_batch
-          .push(Submission::new(OpId(key.slot()), SysOp::CloseFixed { slot }));
+        self.push_turn_batch(Submission::new(
+          OpId(key.slot()),
+          SysOp::CloseFixed { slot },
+        ));
       }
     }
 
@@ -556,11 +596,40 @@ mod runtime {
       }
     }
 
+    #[inline]
+    pub(crate) fn push_turn_batch(&mut self, sub: Submission<'static>) {
+      let idx = self.turn_batch.len() as u32;
+      if let Some((_, slot)) = self.ops.slots.get_mut_by_slot(sub.id.0) {
+        slot.turn_batch_idx = idx;
+      }
+      self.turn_batch.push(sub);
+    }
+
+    pub(crate) fn truncate_turn_batch(&mut self, new_len: usize) {
+      for i in new_len..self.turn_batch.len() {
+        let id = self.turn_batch[i].id.0;
+        if let Some((_, slot)) = self.ops.slots.get_mut_by_slot(id) {
+          slot.turn_batch_idx = NO_IDX;
+        }
+      }
+      self.turn_batch.truncate(new_len);
+    }
+
+    fn clear_turn_batch_indices(&mut self) {
+      for i in 0..self.turn_batch.len() {
+        let id = self.turn_batch[i].id.0;
+        if let Some((_, slot)) = self.ops.slots.get_mut_by_slot(id) {
+          slot.turn_batch_idx = NO_IDX;
+        }
+      }
+    }
+
     pub(crate) fn flush_turn_batch(&mut self) -> Result<usize> {
       self.drain_deferred();
       if self.turn_batch.is_empty() {
         return Ok(0);
       }
+      self.clear_turn_batch_indices();
       let res = self
         .backend
         .submit(&self.turn_batch, &mut Completions::new(&mut self.completions));
@@ -569,18 +638,16 @@ mod runtime {
         core::mem::swap(&mut batch, &mut self.turn_batch);
         let _ = self.process_completions();
         for sub in &batch {
-          let still_in_backend = self
-            .ops
-            .slots
-            .active_key(sub.id.0)
-            .and_then(|key| self.ops.slots.get(key))
-            .is_some_and(|slot| {
-              matches!(
-                &slot.kind,
-                OpKind::Single { in_backend: true, .. }
-                  | OpKind::Multi { in_backend: true, .. }
-              )
-            });
+          let still_in_backend =
+            self.ops.slots.get_mut_by_slot(sub.id.0).is_some_and(
+              |(_, slot)| {
+                matches!(
+                  &slot.kind,
+                  OpKind::Single { in_backend: true, .. }
+                    | OpKind::Multi { in_backend: true, .. }
+                )
+              },
+            );
           if still_in_backend {
             self.handle_cqe(Cqe::err(sub.id, err));
           }
@@ -623,25 +690,14 @@ mod runtime {
     }
 
     fn handle_cqe(&mut self, cqe: Cqe) {
-      let Some(key) = self.ops.slots.active_key(cqe.id.0) else {
-        return;
-      };
-      let is_multi = matches!(
-        self.ops.slots.get_mut(key).map(|s| &s.kind),
-        Some(OpKind::Multi { .. })
-      );
-      if is_multi {
-        self.handle_multi_cqe(key, cqe);
-      } else {
-        self.handle_single_cqe(key, cqe);
-      }
-    }
-
-    fn handle_single_cqe(&mut self, key: SlabKey, cqe: Cqe) {
-      let (wake_parent, release_now, dec_leader, return_fixed) = {
-        let Some(slot) = self.ops.slots.get_mut(key) else {
+      let (key, wake_parent, release_now, dec_leader, return_fixed) = {
+        let Some((key, slot)) = self.ops.slots.get_mut_by_slot(cqe.id.0) else {
           return;
         };
+        if matches!(&slot.kind, OpKind::Multi { .. }) {
+          self.handle_multi_cqe(key, cqe);
+          return;
+        }
         let parent = slot.parent_task;
         let OpKind::Single {
           cqe: out_cqe,
@@ -674,7 +730,7 @@ mod runtime {
             &self.lease,
             &self.alloc,
           );
-          (None, out.release_now, NO_IDX, None)
+          (key, None, out.release_now, NO_IDX, None)
         } else {
           let mut ret = None;
           if let RacedCleanup::FixedTarget(h) = cleanup {
@@ -686,7 +742,7 @@ mod runtime {
           if out.store_cqe {
             *out_cqe = Some(cqe);
           }
-          (out.wake_parent.then_some(parent), out.release_now, leader, ret)
+          (key, out.wake_parent.then_some(parent), out.release_now, leader, ret)
         }
       };
       if let Some(slot) = return_fixed {
@@ -704,8 +760,7 @@ mod runtime {
 
     fn dec_batch_leader(&mut self, dec_leader: u32) {
       if dec_leader != NO_IDX
-        && let Some(lkey) = self.ops.slots.active_key(dec_leader)
-        && let Some(lslot) = self.ops.slots.get_mut(lkey)
+        && let Some((_, lslot)) = self.ops.slots.get_mut_by_slot(dec_leader)
       {
         assert!(lslot.batch_remaining > 0);
         let (next, wake) =
@@ -892,10 +947,17 @@ mod runtime {
       }
     }
 
-    fn cancel_in_backend(&mut self, id: OpId) {
-      if !self.turn_batch.is_empty()
-        && let Some(pos) = self.turn_batch.iter().position(|sub| sub.id == id)
-      {
+    fn is_turn_batch_linked(&self, idx: usize) -> bool {
+      self.turn_batch[idx].link != crate::backend::Link::None
+        || (idx > 0
+          && self.turn_batch[idx - 1].link != crate::backend::Link::None)
+    }
+
+    fn remove_from_turn_batch(&mut self, pos: usize) {
+      let last = self.turn_batch.len() - 1;
+      let preserve_order = self.is_turn_batch_linked(pos)
+        || (last != pos && self.is_turn_batch_linked(last));
+      if preserve_order {
         if pos > 0
           && self.turn_batch[pos].link == crate::backend::Link::None
           && self.turn_batch[pos - 1].link != crate::backend::Link::None
@@ -903,8 +965,37 @@ mod runtime {
           self.turn_batch[pos - 1].link = crate::backend::Link::None;
         }
         self.turn_batch.remove(pos);
-        self.handle_cqe(Cqe::err(id, Error::cancelled()));
-        return;
+        for i in pos..self.turn_batch.len() {
+          let shifted_id = self.turn_batch[i].id.0;
+          if let Some((_, shifted)) = self.ops.slots.get_mut_by_slot(shifted_id)
+          {
+            shifted.turn_batch_idx = i as u32;
+          }
+        }
+      } else {
+        self.turn_batch.swap_remove(pos);
+        if pos < self.turn_batch.len() {
+          let swapped_id = self.turn_batch[pos].id.0;
+          if let Some((_, swapped)) = self.ops.slots.get_mut_by_slot(swapped_id)
+          {
+            swapped.turn_batch_idx = pos as u32;
+          }
+        }
+      }
+    }
+
+    fn cancel_in_backend(&mut self, id: OpId) {
+      if !self.turn_batch.is_empty()
+        && let Some((_, slot)) = self.ops.slots.get_mut_by_slot(id.0)
+        && slot.turn_batch_idx != NO_IDX
+      {
+        let pos = slot.turn_batch_idx as usize;
+        slot.turn_batch_idx = NO_IDX;
+        if pos < self.turn_batch.len() && self.turn_batch[pos].id == id {
+          self.remove_from_turn_batch(pos);
+          self.handle_cqe(Cqe::err(id, Error::cancelled()));
+          return;
+        }
       }
       self.backend.cancel(id, &mut Completions::new(&mut self.completions));
       let _ = self.process_completions();
@@ -1047,7 +1138,7 @@ mod runtime {
             cancelled: false,
             abandoned: false,
           };
-          self.turn_batch.push(Submission::new(OpId(key.slot()), sys_op));
+          self.push_turn_batch(Submission::new(OpId(key.slot()), sys_op));
           Ok(key)
         }
         Err(err) => {
@@ -1060,10 +1151,33 @@ mod runtime {
     }
   }
 
-  impl Drop for DriverInner {
+  struct DriverDropPanicGuard<'a> {
+    driver: &'a mut DriverInner,
+    armed: bool,
+  }
+
+  impl Drop for DriverDropPanicGuard<'_> {
     fn drop(&mut self) {
-      self.lease.detach();
-      self.buf_groups.detach_all();
+      if self.armed {
+        self.driver.leak_pinned_dma_state();
+      }
+    }
+  }
+
+  impl DriverInner {
+    fn leak_pinned_dma_state(&mut self) {
+      let empty_ops =
+        OpPool::try_new_in(0, self.alloc.clone()).unwrap_or_else(|_| {
+          unreachable!("zero-capacity OpPool never allocates")
+        });
+      let stuck_ops = core::mem::replace(&mut self.ops, empty_ops);
+      let _ = core::mem::ManuallyDrop::new(stuck_ops);
+      let empty_bufs = BufGroupTable::new_in(self.alloc.clone());
+      let stuck_bufs = core::mem::replace(&mut self.buf_groups, empty_bufs);
+      let _ = core::mem::ManuallyDrop::new(stuck_bufs);
+    }
+
+    fn drop_tasks_and_cancel_ops(&mut self) {
       let mut task_drops = Vec::new_in(self.alloc.clone());
       for idx in 0..self.tasks.slots.total_slots() {
         if let Some(key) = self.tasks.slots.active_key(idx)
@@ -1076,6 +1190,7 @@ mod runtime {
         drop(guard);
         self.tasks.finish_release(sidx);
       }
+      self.clear_turn_batch_indices();
       let mut queued = Vec::new_in(self.alloc.clone());
       core::mem::swap(&mut queued, &mut self.turn_batch);
       for sub in queued {
@@ -1091,9 +1206,18 @@ mod runtime {
         self.abandon_op(key);
       }
       self.turn_batch.clear();
+    }
+  }
+
+  impl Drop for DriverInner {
+    fn drop(&mut self) {
+      self.lease.detach();
+      self.buf_groups.detach_only();
+      let mut guard = DriverDropPanicGuard { driver: self, armed: true };
+      guard.driver.drop_tasks_and_cancel_ops();
       for _ in 0..8 {
         let mut pending = false;
-        self.ops.slots.for_each_occupied(|slot| {
+        guard.driver.ops.slots.for_each_occupied(|slot| {
           if matches!(
             &slot.kind,
             OpKind::Single { in_backend: true, .. }
@@ -1105,14 +1229,14 @@ mod runtime {
         if !pending {
           break;
         }
-        let _ = self.backend.wait(
+        let _ = guard.driver.backend.wait(
           Some(Duration::from_millis(5)),
-          &mut Completions::new(&mut self.completions),
+          &mut Completions::new(&mut guard.driver.completions),
         );
-        let _ = self.process_completions();
+        let _ = guard.driver.process_completions();
       }
       let mut any_stuck = false;
-      self.ops.slots.for_each_occupied(|slot| {
+      guard.driver.ops.slots.for_each_occupied(|slot| {
         let in_flight = match &slot.kind {
           OpKind::Single { in_backend, .. }
           | OpKind::Multi { in_backend, .. } => *in_backend,
@@ -1122,17 +1246,15 @@ mod runtime {
           any_stuck = true;
         }
       });
+      guard.armed = false;
+      drop(guard);
       if any_stuck {
-        let replacement = OpPool::try_new_in(0, self.alloc.clone())
-          .unwrap_or_else(|_| {
-            unreachable!("zero-capacity OpPool never allocates")
-          });
-        let stuck_ops = core::mem::replace(&mut self.ops, replacement);
-        let _ = core::mem::ManuallyDrop::new(stuck_ops);
+        self.leak_pinned_dma_state();
       } else {
         // SAFETY: all in-flight operations retired; drop backend before freeing
-        // pinned state memory.
+        // pinned state and registered buffer-ring memory.
         unsafe { core::mem::ManuallyDrop::drop(&mut self.backend) };
+        self.buf_groups.detach_all();
       }
     }
   }
@@ -1388,12 +1510,14 @@ mod runtime {
 
     pub fn unregister_buf_group(&self, group: u16) -> Result<()> {
       let mut d = self.inner.borrow_mut();
-      let Some(_pool) = d.buf_groups.remove(group) else {
+      if !d.buf_groups.contains(group) {
         return Err(Error::new(ErrorKind::NotFound));
-      };
+      }
       if let Some(rings) = d.backend.buf_rings() {
         rings.unregister_buf_ring(group)?;
       }
+      d.deferred.queues.borrow_mut().purge_buf_returns(group);
+      let _ = d.buf_groups.remove(group);
       Ok(())
     }
 
@@ -1646,11 +1770,12 @@ mod runtime {
     }
   }
 
+  #[cfg(test)]
   pub fn resolve_recv_buf(
     driver: &AllocRc<RefCell<DriverInner>>,
     group: u16,
     cqe: Cqe,
-  ) -> Result<RecvBuf> {
+  ) -> Result<crate::buf::RecvBuf> {
     driver.borrow().buf_groups.resolve(group, cqe)
   }
 

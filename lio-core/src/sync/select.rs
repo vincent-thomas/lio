@@ -1,68 +1,77 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Either<A, B> {
-  Left(A),
-  Right(B),
+macro_rules! define_select_branch {
+  ($Out:ident, $(($idx:tt, $A:ident, $Var:ident)),+) => {
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub enum $Out<$($A),+> { $($Var($A)),+ }
+
+    impl<$($A: SelectArm),+> SelectPoll for ($($A,)+) {
+      type Output = $Out<$($A::Output),+>;
+
+      fn poll_arms<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Output> {
+        let mut active = false;
+        $(
+          match self.$idx.poll_select(&mut cx) {
+            ArmPoll::Ready(v) => return Step::Done($Out::$Var(v), cx),
+            ArmPoll::Pending => active = true,
+            ArmPoll::Disabled => {}
+          }
+        )+
+        assert!(active, "lio::select polled with no active arms");
+        Step::Pending(cx.park())
+      }
+    }
+  };
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Branch3<A, B, C> {
-  B0(A),
-  B1(B),
-  B2(C),
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Branch4<A, B, C, D> {
-  B0(A),
-  B1(B),
-  B2(C),
-  B3(D),
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Branch5<A, B, C, D, E> {
-  B0(A),
-  B1(B),
-  B2(C),
-  B3(D),
-  B4(E),
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Branch6<A, B, C, D, E, F> {
-  B0(A),
-  B1(B),
-  B2(C),
-  B3(D),
-  B4(E),
-  B5(F),
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Branch7<A, B, C, D, E, F, G> {
-  B0(A),
-  B1(B),
-  B2(C),
-  B3(D),
-  B4(E),
-  B5(F),
-  B6(G),
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Branch8<A, B, C, D, E, F, G, H> {
-  B0(A),
-  B1(B),
-  B2(C),
-  B3(D),
-  B4(E),
-  B5(F),
-  B6(G),
-  B7(H),
-}
+define_select_branch!(Either, (0, A, Left), (1, B, Right));
+define_select_branch!(Branch3, (0, A0, B0), (1, A1, B1), (2, A2, B2));
+define_select_branch!(
+  Branch4,
+  (0, A0, B0),
+  (1, A1, B1),
+  (2, A2, B2),
+  (3, A3, B3)
+);
+define_select_branch!(
+  Branch5,
+  (0, A0, B0),
+  (1, A1, B1),
+  (2, A2, B2),
+  (3, A3, B3),
+  (4, A4, B4)
+);
+define_select_branch!(
+  Branch6,
+  (0, A0, B0),
+  (1, A1, B1),
+  (2, A2, B2),
+  (3, A3, B3),
+  (4, A4, B4),
+  (5, A5, B5)
+);
+define_select_branch!(
+  Branch7,
+  (0, A0, B0),
+  (1, A1, B1),
+  (2, A2, B2),
+  (3, A3, B3),
+  (4, A4, B4),
+  (5, A5, B5),
+  (6, A6, B6)
+);
+define_select_branch!(
+  Branch8,
+  (0, A0, B0),
+  (1, A1, B1),
+  (2, A2, B2),
+  (3, A3, B3),
+  (4, A4, B4),
+  (5, A5, B5),
+  (6, A6, B6),
+  (7, A7, B7)
+);
 
 impl<M: OpModel> SelectArm for &mut Option<M> {
   type Output = M::Item;
@@ -119,85 +128,3 @@ impl<T: SelectPoll> OpModel for Select<T> {
     self.arms.poll_arms(cx)
   }
 }
-
-impl<A0: SelectArm, A1: SelectArm> SelectPoll for (A0, A1) {
-  type Output = Either<A0::Output, A1::Output>;
-
-  fn poll_arms<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Output> {
-    let mut active = false;
-    match self.0.poll_select(&mut cx) {
-      ArmPoll::Ready(v) => return Step::Done(Either::Left(v), cx),
-      ArmPoll::Pending => active = true,
-      ArmPoll::Disabled => {}
-    }
-    match self.1.poll_select(&mut cx) {
-      ArmPoll::Ready(v) => return Step::Done(Either::Right(v), cx),
-      ArmPoll::Pending => active = true,
-      ArmPoll::Disabled => {}
-    }
-    assert!(active, "lio::select polled with no active arms");
-    Step::Pending(cx.park())
-  }
-}
-
-macro_rules! impl_select_tuple {
-  ($Out:ident, $(($idx:tt, $A:ident, $Var:ident)),+) => {
-    impl<$($A: SelectArm),+> SelectPoll for ($($A,)+) {
-      type Output = $Out<$($A::Output),+>;
-
-      fn poll_arms<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Output> {
-        let mut active = false;
-        $(
-          match self.$idx.poll_select(&mut cx) {
-            ArmPoll::Ready(v) => return Step::Done($Out::$Var(v), cx),
-            ArmPoll::Pending => active = true,
-            ArmPoll::Disabled => {}
-          }
-        )+
-        assert!(active, "lio::select polled with no active arms");
-        Step::Pending(cx.park())
-      }
-    }
-  };
-}
-
-impl_select_tuple!(Branch3, (0, A0, B0), (1, A1, B1), (2, A2, B2));
-impl_select_tuple!(Branch4, (0, A0, B0), (1, A1, B1), (2, A2, B2), (3, A3, B3));
-impl_select_tuple!(
-  Branch5,
-  (0, A0, B0),
-  (1, A1, B1),
-  (2, A2, B2),
-  (3, A3, B3),
-  (4, A4, B4)
-);
-impl_select_tuple!(
-  Branch6,
-  (0, A0, B0),
-  (1, A1, B1),
-  (2, A2, B2),
-  (3, A3, B3),
-  (4, A4, B4),
-  (5, A5, B5)
-);
-impl_select_tuple!(
-  Branch7,
-  (0, A0, B0),
-  (1, A1, B1),
-  (2, A2, B2),
-  (3, A3, B3),
-  (4, A4, B4),
-  (5, A5, B5),
-  (6, A6, B6)
-);
-impl_select_tuple!(
-  Branch8,
-  (0, A0, B0),
-  (1, A1, B1),
-  (2, A2, B2),
-  (3, A3, B3),
-  (4, A4, B4),
-  (5, A5, B5),
-  (6, A6, B6),
-  (7, A7, B7)
-);

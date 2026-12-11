@@ -40,30 +40,47 @@ impl<T> Sender<T> for LocalSender<T> {
   }
 }
 
+enum LocalReceiverInner<T> {
+  Ready(Cell<Option<T>>),
+  Pending { slot: AllocRc<Cell<Option<T>>>, lio: Lio },
+}
+
 pub struct LocalReceiver<T> {
-  slot: AllocRc<Cell<Option<T>>>,
-  lio: Lio,
+  inner: LocalReceiverInner<T>,
 }
 
 impl<T> LocalReceiver<T> {
   #[inline]
   pub fn try_recv(&self) -> Option<T> {
-    self.slot.take()
+    match &self.inner {
+      LocalReceiverInner::Ready(cell) => cell.take(),
+      LocalReceiverInner::Pending { slot, .. } => slot.take(),
+    }
   }
 
   pub fn recv(self) -> Result<T> {
-    #[cfg(test)]
-    let mut turns = 0u32;
-    loop {
-      if let Some(val) = self.slot.take() {
-        return Ok(val);
+    match self.inner {
+      LocalReceiverInner::Ready(cell) => cell.take().ok_or_else(|| {
+        Error::with_reason(ErrorKind::BrokenPipe, Reason::Closed)
+      }),
+      LocalReceiverInner::Pending { slot, lio } => {
+        #[cfg(test)]
+        let mut turns = 0u32;
+        loop {
+          if let Some(val) = slot.take() {
+            return Ok(val);
+          }
+          if AllocRc::strong_count(&slot) == 1 {
+            return Err(Error::with_reason(
+              ErrorKind::BrokenPipe,
+              Reason::Closed,
+            ));
+          }
+          let _ = lio.run()?;
+          #[cfg(test)]
+          crate::driver::test_budget::step(&mut turns);
+        }
       }
-      if AllocRc::strong_count(&self.slot) == 1 {
-        return Err(Error::with_reason(ErrorKind::BrokenPipe, Reason::Closed));
-      }
-      let _ = self.lio.run()?;
-      #[cfg(test)]
-      crate::driver::test_budget::step(&mut turns);
     }
   }
 }
@@ -340,12 +357,56 @@ impl<M: OpModel + 'static, D: ResolveDriver> Io<M, D> {
 
   pub fn send_local(self) -> LocalReceiver<M::Item> {
     let lio = self.driver.resolve_lio();
+    let fast = {
+      let d = lio.inner.borrow();
+      if d.tasks.try_reserve_inline::<ManagedCell<M, LocalSender<M::Item>>>() {
+        Some((d.time.cached_now(), d.alloc.clone(), d.deferred.clone()))
+      } else {
+        None
+      }
+    };
+    if let Some((now, alloc, deferred)) = fast {
+      let mut slot = None;
+      return match poll_inline_or_park(
+        &lio,
+        now,
+        alloc,
+        deferred,
+        self.model,
+        |a| {
+          let rc = AllocRc::new_in(Cell::new(None), a.clone());
+          slot = Some(rc.clone());
+          LocalSender { slot: rc }
+        },
+      ) {
+        InlineSpawnResult::Done(item, _) => LocalReceiver {
+          inner: LocalReceiverInner::Ready(Cell::new(Some(item))),
+        },
+        InlineSpawnResult::Parked(_) => LocalReceiver {
+          inner: LocalReceiverInner::Pending {
+            slot: slot.unwrap_or_else(|| unreachable!()),
+            lio,
+          },
+        },
+        InlineSpawnResult::Oom(_, _) => {
+          panic!("Lio task capacity full; use try_send_with or growable_tasks");
+        }
+      };
+    }
     let alloc: AllocHandle = lio.alloc();
     let slot = AllocRc::new_in(Cell::new(None), alloc);
     let tx = LocalSender { slot: slot.clone() };
-    let _ = Io::on(self.model, lio.clone()).send_with(tx);
-    LocalReceiver { slot, lio }
+    let _ = spawn_managed_slow(&lio, self.model, tx).unwrap_or_else(|_| {
+      panic!("Lio task capacity full; use try_send_with or growable_tasks")
+    });
+    LocalReceiver { inner: LocalReceiverInner::Pending { slot, lio } }
   }
+}
+
+enum InlineSpawnResult<M: OpModel, S> {
+  Done(M::Item, Option<S>),
+  Parked(SlabKey),
+  Oom(M, S),
 }
 
 fn spawn_managed<M, S>(
@@ -360,13 +421,32 @@ where
   let fast = {
     let d = lio.inner.borrow();
     if d.tasks.try_reserve_inline::<ManagedCell<M, S>>() {
-      Some((d.time.cached_now(), d.alloc.clone()))
+      Some((d.time.cached_now(), d.alloc.clone(), d.deferred.clone()))
     } else {
       None
     }
   };
-  if let Some((now, alloc)) = fast {
-    return spawn_managed_lazy(lio, now, alloc, model, sender);
+  if let Some((now, alloc, deferred)) = fast {
+    let mut sender = Some(sender);
+    return match poll_inline_or_park(lio, now, alloc, deferred, model, |_| {
+      sender.take().unwrap_or_else(|| unreachable!())
+    }) {
+      InlineSpawnResult::Done(item, parked_sender) => {
+        parked_sender
+          .or_else(|| sender.take())
+          .unwrap_or_else(|| unreachable!())
+          .send(item);
+        Ok(Task {
+          key: SlabKey::from_u64(0),
+          driver: WeakDriver::empty(),
+          _not_send: PhantomData,
+        })
+      }
+      InlineSpawnResult::Parked(key) => {
+        Ok(Task { key, driver: lio.downgrade(), _not_send: PhantomData })
+      }
+      InlineSpawnResult::Oom(model, sender) => Err(Full((model, sender))),
+    };
   }
   spawn_managed_slow(lio, model, sender)
 }
@@ -425,19 +505,21 @@ impl Drop for LazySpawnGuard<'_> {
   }
 }
 
-fn spawn_managed_lazy<M, S>(
+fn poll_inline_or_park<M, S>(
   lio: &Lio,
   mut now: crate::time::Instant,
   alloc: AllocHandle,
+  deferred: AllocRc<crate::driver::SharedDeferred>,
   model: M,
-  sender: S,
-) -> core::result::Result<Task, Full<(M, S)>>
+  make_sender: impl FnOnce(&AllocHandle) -> S,
+) -> InlineSpawnResult<M, S>
 where
   M: OpModel + 'static,
   S: Sender<M::Item> + 'static,
 {
-  let mut cell = ManagedCell { model: Some(model), sender: Some(sender) };
-  let poll_scope = PollScope::enter(&lio.inner);
+  let mut cell = ManagedCell { model: Some(model), sender: None };
+  let mut make_sender = Some(make_sender);
+  let poll_scope = PollScope::enter_deferred(deferred);
   let task_slot = Cell::new(None);
   let mut guard =
     LazySpawnGuard { driver: &lio.inner, task_slot: &task_slot, armed: true };
@@ -454,15 +536,14 @@ where
           Some(key) => finish_inline_spawn_done(lio, key),
         }
         drop(poll_scope);
-        cell.sender.take().unwrap_or_else(|| unreachable!()).send(item);
-        return Ok(Task {
-          key: SlabKey::from_u64(0),
-          driver: WeakDriver::empty(),
-          _not_send: PhantomData,
-        });
+        return InlineSpawnResult::Done(item, cell.sender.take());
       }
       Step::Pending(_) => {
         let key = ensure_lazy_key(lio, &task_slot, lazy);
+        if cell.sender.is_none() {
+          let f = make_sender.take().unwrap_or_else(|| unreachable!());
+          cell.sender = Some(f(&alloc));
+        }
         match try_repoll_or_park_inline(
           lio,
           key,
@@ -471,19 +552,9 @@ where
           &mut guard.armed,
           has_repoll_budget(attempt),
         ) {
-          InlineParkOutcome::Repoll(next_now) => {
-            now = next_now;
-          }
-          InlineParkOutcome::Parked => {
-            return Ok(Task {
-              key,
-              driver: lio.downgrade(),
-              _not_send: PhantomData,
-            });
-          }
-          InlineParkOutcome::Oom(model, sender) => {
-            return Err(Full((model, sender)));
-          }
+          InlineParkOutcome::Repoll(next_now) => now = next_now,
+          InlineParkOutcome::Parked => return InlineSpawnResult::Parked(key),
+          InlineParkOutcome::Oom(m, s) => return InlineSpawnResult::Oom(m, s),
         }
       }
     }
@@ -554,12 +625,20 @@ where
 
 #[inline]
 fn finish_unmaterialized_poll(lio: &Lio) {
-  {
+  let has_wakers = {
     let mut d = lio.inner.borrow_mut();
     d.tasks.unreserve();
-    let _ = d.flush_turn_batch();
+    if !d.turn_batch.is_empty()
+      || d.deferred.dirty.get()
+      || d.fixed.pending_close_count() != 0
+    {
+      let _ = d.flush_turn_batch();
+    }
+    !d.tasks.pending_wakers.is_empty()
+  };
+  if has_wakers {
+    let _ = drain_pending_wakers(&lio.inner);
   }
-  let _ = drain_pending_wakers(&lio.inner);
 }
 
 fn ensure_lazy_key(
@@ -584,15 +663,23 @@ fn ensure_lazy_key(
 }
 
 fn finish_inline_spawn_done(lio: &Lio, key: SlabKey) {
-  {
+  let has_wakers = {
     let mut d = lio.inner.borrow_mut();
-    let _ = d.flush_turn_batch();
+    if !d.turn_batch.is_empty()
+      || d.deferred.dirty.get()
+      || d.fixed.pending_close_count() != 0
+    {
+      let _ = d.flush_turn_batch();
+    }
     if let Some(slot) = d.tasks.slots.get_mut(key) {
       slot.polling = false;
     }
     d.tasks.release_empty(key);
+    !d.tasks.pending_wakers.is_empty()
+  };
+  if has_wakers {
+    let _ = drain_pending_wakers(&lio.inner);
   }
-  let _ = drain_pending_wakers(&lio.inner);
 }
 
 fn spawn_managed_boxed<M, S>(
@@ -870,13 +957,13 @@ fn poll_external<T>(
     match step_fn(lcx) {
       ExternalStep::Pending => {
         let key = ensure_lazy_key(lio, &task_slot, LazyTask::External);
-        *task_key = Some(key);
         let budget = has_repoll_budget(attempt);
         if let Some(next_now) =
           after_external_pending(lio, key, cx.waker(), budget)
         {
           now = next_now;
         } else {
+          *task_key = Some(key);
           reset.armed = false;
           return Poll::Pending;
         }
