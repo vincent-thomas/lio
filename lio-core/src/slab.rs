@@ -840,12 +840,6 @@ impl<T> SlotPool<T> {
     self.peek_free().is_some()
   }
 
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn retired(&self) -> usize {
-    self.retired as usize
-  }
-
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
@@ -1524,6 +1518,55 @@ impl<T> SlotPool<T> {
   }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+fn verify_slot_pool_lifecycle_and_spares(
+  alloc: AllocHandle,
+  init: SlotInitFn<u32>,
+) {
+  let Ok(mut pool) = SlotPool::try_with_capacity_init(2, alloc, init) else {
+    return;
+  };
+  let tot0 = pool.total_slots();
+  assert(tot0 == 2);
+  let Some(s0) = pool.peek_free() else { return; };
+  let k0 = pool.commit(s0);
+  let Some(s1) = pool.peek_free() else { return; };
+  let k1 = pool.commit(s1);
+  let has_free = pool.has_free_slot();
+  let g0 = pool.get(k0);
+  let g1 = pool.get(k1);
+  assert(k0 != k1);
+  assert(!has_free);
+  assert(g0.is_some());
+  assert(g1.is_some());
+
+  if k0.generation() < u32::MAX {
+    let wrong_gen = SlabKey { slot: k0.slot(), generation: k0.generation() + 1 };
+    let gw = pool.get(wrong_gen);
+    assert(gw.is_none());
+  }
+
+  pool.apply_remove(k0, true);
+  let g0_after = pool.get(k0);
+  assert(g0_after.is_none());
+  assert(pool.retired_spec() == 1);
+
+  if let Some(s2) = pool.push_spare_to_free(99) {
+    let k2 = pool.commit(s2);
+    let tot1 = pool.total_slots();
+    let g2 = pool.get(k2);
+    let g1_after = pool.get(k1);
+    assert(tot1 == 3);
+    assert(g2.is_some());
+    assert(g1_after.is_some());
+  }
+
+  pool.release(k0.slot());
+  assert(pool.retired_spec() == 0);
+}
+}
+
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<T> SlotPool<T> {
   #[cfg(test)]
@@ -1674,41 +1717,10 @@ impl<T> SlotPool<T> {
   }
 
   #[cfg(test)]
-  fn used(&self) -> impl Iterator<Item = (u32, SlotHeader)> + '_ {
-    let base = self.states.len() as u32;
-    let initial = self.headers.as_slice()[..self.next_slot as usize]
-      .iter()
-      .copied()
-      .enumerate()
-      .map(|(i, h)| (i as u32, h));
-    let spares = self.headers.as_slice()[self.states.len()..]
-      .iter()
-      .copied()
-      .enumerate()
-      .map(move |(i, h)| (base + i as u32, h));
-    initial.chain(spares)
-  }
-
-  #[cfg(test)]
-  pub(crate) fn contains(&self, key: SlabKey) -> bool {
-    self.used().any(|(index, hdr)| {
-      index == key.slot()
-        && hdr.occupied()
-        && hdr.generation == key.generation()
-    })
-  }
-
-  #[cfg(test)]
   pub(crate) fn set_generation(&mut self, index: u32, generation: u32) {
     let mut hdr = *self.headers.at(index as usize);
     hdr.generation = generation;
     self.headers.set(index as usize, hdr);
-  }
-
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn len(&self) -> usize {
-    self.used().filter(|(_, hdr)| hdr.occupied()).count()
   }
 
   pub(crate) fn for_each_occupied(&mut self, mut f: impl FnMut(&mut T)) {
@@ -1849,147 +1861,6 @@ mod tests {
     let (spent, _) = pool.allocate_with(|value| *value = 7).unwrap();
     pool.remove_with(spent, |_| ()).unwrap();
     pool.release(spent.slot());
-  }
-
-  #[test]
-  fn get_and_total_slots_reflect_generation_occupancy_and_spares() {
-    let mut pool: SlotPool<u32> = SlotPool::with_capacity(2, |_| Ok(0));
-    let (k0, s0) = pool.allocate().unwrap();
-    *s0 = 77;
-    let (k1, s1) = pool.allocate().unwrap();
-    *s1 = 88;
-    assert_eq!(pool.total_slots(), 2);
-    assert_eq!(pool.get(k0), Some(&77));
-    let wrong_gen =
-      SlabKey { slot: k0.slot(), generation: k0.generation() + 1 };
-    assert_eq!(pool.get(wrong_gen), None);
-    pool.retire_with(k0, |_| ()).unwrap();
-    assert_eq!(pool.get(k0), None);
-    assert_eq!(pool.get(wrong_gen), None);
-    let (k2, s2) = pool.grow_and_allocate().unwrap().unwrap();
-    *s2 = 99;
-    assert_eq!(pool.total_slots(), 3);
-    assert_eq!(pool.get(k2), Some(&99));
-    assert_eq!(pool.get(k1), Some(&88));
-    pool.release(k0.slot());
-  }
-
-  /// Random step sequences against a reference model of the pool.
-  mod model {
-    use super::*;
-    use proptest::prelude::*;
-
-    #[derive(Clone, Debug)]
-    enum Step {
-      Allocate(u32),
-      Remove(usize),
-      Retire(usize),
-      Release(usize),
-      /// Gives a retired slot its last generation.
-      Age(usize),
-      Get(usize),
-      Stale(usize),
-    }
-
-    fn step() -> impl Strategy<Value = Step> {
-      prop_oneof![
-        4 => any::<u32>().prop_map(Step::Allocate),
-        2 => any::<usize>().prop_map(Step::Remove),
-        2 => any::<usize>().prop_map(Step::Retire),
-        2 => any::<usize>().prop_map(Step::Release),
-        1 => any::<usize>().prop_map(Step::Age),
-        1 => any::<usize>().prop_map(Step::Get),
-        1 => any::<usize>().prop_map(Step::Stale),
-      ]
-    }
-
-    #[derive(Default)]
-    struct Model {
-      live: Vec<(SlabKey, u32)>,
-      retired: Vec<u32>,
-      /// Every key ever handed out.
-      issued: Vec<SlabKey>,
-    }
-
-    fn run(cap: usize, steps: Vec<Step>) {
-      let mut pool: SlotPool<u32> = SlotPool::with_capacity(cap, |_| Ok(0));
-      let mut model = Model::default();
-      for step in steps {
-        match step {
-          Step::Allocate(value) => {
-            let free = model.live.len() + model.retired.len() < cap;
-            let got = pool.allocate_with(|slot| *slot = value);
-            assert_eq!(got.is_some(), free, "allocates iff a slot is free");
-            if let Some((key, _)) = got {
-              assert!(!model.issued.contains(&key), "{key:?} handed out twice");
-              model.live.push((key, value));
-              model.issued.push(key);
-            }
-          }
-          Step::Remove(i) if !model.live.is_empty() => {
-            let (key, value) = model.live.remove(i % model.live.len());
-            assert_eq!(pool.remove_with(key, |slot| *slot), Some(value));
-          }
-          Step::Retire(i) if !model.live.is_empty() => {
-            let (key, value) = model.live.remove(i % model.live.len());
-            assert_eq!(pool.retire_with(key, |slot| *slot), Some(value));
-            model.retired.push(key.slot());
-          }
-          Step::Release(i) if !model.retired.is_empty() => {
-            pool.release(model.retired.remove(i % model.retired.len()));
-          }
-          Step::Age(i) if !model.retired.is_empty() => {
-            let slot = model.retired[i % model.retired.len()];
-            pool.set_generation(slot, u32::MAX);
-          }
-          Step::Get(i) if !model.live.is_empty() => {
-            let (key, mut value) = model.live[i % model.live.len()];
-            assert_eq!(pool.get_mut(key), Some(&mut value));
-          }
-          Step::Stale(i) => {
-            let stale: Vec<_> = model
-              .issued
-              .iter()
-              .filter(|key| !model.live.iter().any(|(live, _)| live == *key))
-              .collect();
-            if let Some(&&key) = stale.get(i % stale.len().max(1)) {
-              assert!(!pool.contains(key));
-              assert_eq!(pool.get_mut(key), None);
-              assert_eq!(pool.retire_with(key, |_| ()), None);
-            }
-          }
-          _ => {}
-        }
-
-        assert_eq!(pool.len(), model.live.len());
-        assert_eq!(pool.retired(), model.retired.len());
-        assert_eq!(
-          pool.has_free_slot(),
-          model.live.len() + model.retired.len() < cap
-        );
-        let free_count = cap - (model.live.len() + model.retired.len());
-        for need in 0..=(cap + 1) {
-          assert_eq!(pool.has_free_slots(need), need <= free_count);
-        }
-        for &(key, mut value) in &model.live {
-          assert!(pool.contains(key));
-          assert_eq!(pool.get_mut(key), Some(&mut value));
-        }
-      }
-    }
-
-    /// Miri runs each step thousands of times slower.
-    const STEPS: usize = if cfg!(miri) { 24 } else { 200 };
-
-    proptest! {
-      #[test]
-      fn pool_matches_model(
-        cap in 1..8usize,
-        steps in prop::collection::vec(step(), 0..STEPS),
-      ) {
-        run(cap, steps);
-      }
-    }
   }
 }
 

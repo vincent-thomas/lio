@@ -51,3 +51,27 @@ pub const fn is_valid_file_offset_raw(offset: Option<u64>) -> bool {
 pub const fn is_valid_file_time_nanos(nanos: u32) -> bool {
   nanos < NANOS_PER_SEC
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn verify_file_offset_timestamp_and_unix_path_bounds(
+  offset: u64,
+  nanos: u32,
+  path_len: u8,
+) {
+  let none_ok = is_valid_file_offset_raw(None);
+  let max_ok = is_valid_file_offset_raw(Some(u64::MAX));
+  let off_ok = is_valid_file_offset_raw(Some(offset));
+  assert(none_ok);
+  assert(!max_ok);
+  assert(off_ok == (offset <= FILE_OFFSET_MAX));
+
+  let boundary_ok = is_valid_file_time_nanos(NANOS_PER_SEC);
+  let nanos_ok = is_valid_file_time_nanos(nanos);
+  assert(!boundary_ok);
+  assert(nanos_ok == (nanos < NANOS_PER_SEC));
+
+  let clamped = clamp_unix_path_len(path_len);
+  assert(clamped <= UNIX_PATH_BUF_LEN);
+}
+}

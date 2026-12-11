@@ -123,3 +123,31 @@ pub const fn can_run_native_chain(
     && (req_sqes as usize) <= op_cap
     && can_run_native_fds(has_fixed_files, req_fds, auto_fds, free_fds)
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn verify_sequential_soft_abort_and_hard_continue(step_ok: bool) {
+  let soft_err = next_sequential_aborted(false, false, Link::Soft);
+  assert(soft_err);
+  let stays_aborted = next_sequential_aborted(true, step_ok, Link::Soft);
+  assert(stays_aborted);
+  let hard_recovers = next_sequential_aborted(true, step_ok, Link::Hard);
+  assert(!hard_recovers);
+  let hard_fresh = next_sequential_aborted(false, false, Link::Hard);
+  assert(!hard_fresh);
+}
+
+fn verify_native_chain_requires_fixed_fds(
+  deferred_fds: u32,
+  auto_fds: u32,
+  free_fds: usize,
+)
+  requires
+    deferred_fds > 0,
+{
+  let no_fixed = can_run_native_fds(false, deferred_fds, auto_fds, free_fds);
+  assert(!no_fixed);
+  let with_fixed = can_run_native_fds(true, deferred_fds, auto_fds, free_fds);
+  assert((deferred_fds as int) + (auto_fds as int) > (free_fds as int) ==> !with_fixed);
+}
+}
