@@ -34,7 +34,7 @@ struct HeapEntry {
 #[derive(Copy, Clone, Debug)]
 struct SlotMeta {
   id: TimerId,
-  #[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
+  #[cfg(verus_keep_ghost)]
   deadline: u64,
   seq: u64,
   state: u8,
@@ -49,7 +49,14 @@ impl SlotMeta {
   ))]
   #[inline]
   const fn empty() -> Self {
-    Self { id: 0, deadline: 0, seq: 0, state: STATE_EMPTY, heap_pos: 0 }
+    Self {
+      id: 0,
+      #[cfg(verus_keep_ghost)]
+      deadline: 0,
+      seq: 0,
+      state: STATE_EMPTY,
+      heap_pos: 0,
+    }
   }
 }
 
@@ -562,7 +569,19 @@ impl Clock {
 }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn duration_to_ticks_spec(duration: Duration) -> u64 {
+  if super::dur_total_nanos(duration) == 0 {
+    1u64
+  } else if (super::dur_total_nanos(duration) + 999_999nat) / 1_000_000nat <= u64::MAX as nat {
+    ((super::dur_total_nanos(duration) + 999_999nat) / 1_000_000nat) as u64
+  } else {
+    u64::MAX
+  }
+}
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Clock {
   #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
@@ -682,9 +701,10 @@ impl Clock {
     requires
       self.wf(),
     ensures
+      ret.is_some() <==> self.active_count_spec() > 0,
       ret.is_some() <==> exists|id: TimerId| #[trigger] self.is_active_spec(id),
       ret matches Some(d) ==> (
-        exists|id: TimerId| #[trigger] self.is_active_spec(id) && self@[id] == d
+        exists|id: TimerId| #[trigger] self.is_active_spec(id) && self@.dom().contains(id) && self@[id] == d
       ),
       ret matches Some(d) ==> (
         forall|id: TimerId| #[trigger] self.is_active_spec(id) ==> d <= self@[id]
@@ -722,6 +742,7 @@ impl Clock {
     ensures
       self.has_expired_spec() ==> (ret matches Some(dur) && super::dur_secs(dur) == 0 && super::dur_subsec_nanos(dur) == 0),
       !self.has_expired_spec() && self.active_count_spec() == 0 ==> ret.is_none(),
+      self.active_count_spec() > 0 ==> ret.is_some(),
   ))]
   #[inline]
   pub fn next_deadline(&self) -> Option<Duration> {
@@ -739,7 +760,7 @@ impl Clock {
   #[cfg_attr(verus_keep_ghost, verus_spec(ret =>
     ensures
       ret >= 1,
-      super::dur_secs(duration) == 0 && super::dur_subsec_nanos(duration) == 0 ==> ret == 1,
+      ret == duration_to_ticks_spec(duration),
   ))]
   #[allow(clippy::option_if_let_else)]
   #[inline]
@@ -1196,6 +1217,7 @@ impl Clock {
     let entry = HeapEntry { deadline: deadline_ticks, seq, id };
     let meta = SlotMeta {
       id,
+      #[cfg(verus_keep_ghost)]
       deadline: deadline_ticks,
       seq,
       state: STATE_ACTIVE,
@@ -1227,6 +1249,17 @@ impl Clock {
       final(self).current_tick_spec() == old(self).current_tick_spec(),
       final(self).is_active_spec(id),
       final(self)@.dom().contains(id),
+      final(self)@[id] as nat == (
+        if old(self).current_tick_spec() as nat + duration_to_ticks_spec(duration) as nat <= u64::MAX as nat {
+          old(self).current_tick_spec() as nat + duration_to_ticks_spec(duration) as nat
+        } else {
+          u64::MAX as nat
+        }
+      ),
+      forall|other: TimerId| #[trigger] final(self)@.dom().contains(other)
+        <==> (other == id || (old(self)@.dom().contains(other) && (other as u32) != (id as u32))),
+      forall|other: TimerId| #[trigger] final(self)@.dom().contains(other) && other != id
+        ==> final(self)@[other] == old(self)@[other],
   ))]
   pub fn schedule(&mut self, id: TimerId, duration: Duration) {
     let ticks = Self::duration_to_ticks(duration);
@@ -1305,6 +1338,7 @@ impl Clock {
     let idx = slot_index(entry.id);
     let expired = SlotMeta {
       id: entry.id,
+      #[cfg(verus_keep_ghost)]
       deadline: entry.deadline,
       seq: entry.seq,
       state: STATE_EXPIRED,
@@ -1553,56 +1587,10 @@ impl Iterator for ExpiredIterator<'_> {
 #[cfg(test)]
 mod tests {
   use alloc_crate::vec::Vec;
-  use core::time::Duration;
   use proptest::prelude::*;
   use std::collections::HashMap;
 
   use crate::time::{Clock, TimerId};
-
-  fn collect_expired(clock: &mut Clock) -> Vec<TimerId> {
-    clock.poll_expired().collect()
-  }
-
-  #[test]
-  fn schedule_order_remove_reschedule_and_saturation() {
-    let mut clock = Clock::new();
-    assert_eq!(clock.next_deadline(), None);
-    clock.schedule(3, Duration::from_millis(30));
-    clock.schedule(1, Duration::from_millis(10));
-    clock.schedule(2, Duration::from_millis(20));
-    assert_eq!(clock.next_deadline(), Some(Duration::from_millis(10)));
-    clock.advance_by(30);
-    assert_eq!(collect_expired(&mut clock), [1, 2, 3]);
-    assert_eq!(clock.next_deadline(), None);
-
-    clock.schedule(1, Duration::from_millis(5));
-    clock.schedule(1, Duration::from_millis(20));
-    clock.advance_by(5);
-    assert!(collect_expired(&mut clock).is_empty());
-    clock.advance_by(15);
-    assert_eq!(collect_expired(&mut clock), [1]);
-
-    clock.schedule(1, Duration::from_millis(1));
-    clock.advance_by(1);
-    assert!(clock.remove(1));
-    assert!(collect_expired(&mut clock).is_empty());
-
-    clock.schedule(10, Duration::from_millis(5));
-    clock.schedule(11, Duration::from_millis(5));
-    clock.schedule(12, Duration::from_millis(5));
-    clock.advance_by(5);
-    assert_eq!(collect_expired(&mut clock), [10, 11, 12]);
-
-    assert_eq!(Clock::duration_to_ticks(Duration::ZERO), 1);
-    assert_eq!(Clock::duration_to_ticks(Duration::from_nanos(1)), 1);
-    assert_eq!(Clock::duration_to_ticks(Duration::from_nanos(1_000_001)), 2);
-    assert_eq!(Clock::duration_to_ticks(Duration::MAX), u64::MAX);
-
-    let mut sat = Clock::new();
-    sat.advance_to(u64::MAX - 5);
-    sat.schedule(1, Duration::MAX);
-    assert!(sat.contains(1));
-  }
 
   #[derive(Clone, Debug)]
   enum Op {

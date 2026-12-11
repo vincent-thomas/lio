@@ -7,6 +7,42 @@ use crate::alloc::AllocHandle;
 use crate::handle::FixedSlot;
 use crate::verus_vec::AllocVec;
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum FixedDropAction {
+  None,
+  QueueClose,
+  ReturnUnused,
+}
+
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(ret =>
+    ensures
+      handled ==> ret == FixedDropAction::None,
+      (!handled && opened) ==> ret == FixedDropAction::QueueClose,
+      (!handled && !opened && owned_by_table) ==> ret == FixedDropAction::ReturnUnused,
+      (!handled && !opened && !owned_by_table) ==> ret == FixedDropAction::None,
+      ret == FixedDropAction::ReturnUnused ==> (owned_by_table && !opened && !handled),
+  )
+)]
+#[inline]
+pub const fn decide_fixed_drop(
+  opened: bool,
+  handled: bool,
+  owned_by_table: bool,
+) -> FixedDropAction {
+  if handled {
+    FixedDropAction::None
+  } else if opened {
+    FixedDropAction::QueueClose
+  } else if owned_by_table {
+    FixedDropAction::ReturnUnused
+  } else {
+    FixedDropAction::None
+  }
+}
+
 pub struct FixedTable {
   base: u32,
   count: u32,

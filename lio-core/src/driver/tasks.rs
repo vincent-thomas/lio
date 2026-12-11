@@ -40,6 +40,7 @@ impl TaskStorage {
   ///
   /// `inline_block` must belong exclusively to this task slot and not be
   /// concurrently accessed.
+  #[inline]
   pub(crate) unsafe fn init<T: 'static>(
     &mut self,
     value: T,
@@ -69,6 +70,7 @@ impl TaskStorage {
     Ok(ptr)
   }
 
+  #[inline]
   pub(crate) fn data_ptr(
     &self,
     inline_block: Option<NonNull<TaskBlock>>,
@@ -82,6 +84,7 @@ impl TaskStorage {
     }
   }
 
+  #[inline]
   pub(crate) fn detach_for_drop(
     &mut self,
     inline_block: Option<NonNull<TaskBlock>>,

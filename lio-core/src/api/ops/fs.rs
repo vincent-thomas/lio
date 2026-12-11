@@ -2,12 +2,76 @@ use super::lazy::LazyLeaf;
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+macro_rules! impl_lazy_op {
+  (
+    pub struct $name:ident < $($T:ident $(: $bound:ident + 'static)? $(= $def:ty)?),+ > (
+      $init:ty,
+      $state:ty,
+      $out:ty,
+      $mask:expr $(,)?
+    );
+  ) => {
+    #[must_use = "an operation does nothing until it is run or polled"]
+    pub struct $name<$($T $(: $bound + 'static)? $(= $def)?),+>(
+      LazyLeaf<$init, $state, $out>,
+    );
+
+    impl<$($T $(: $bound + 'static)?),+> OpModel for $name<$($T),+> {
+      type Item = $out;
+
+      #[inline]
+      fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
+        self.0.poll(cx)
+      }
+    }
+
+    impl<$($T $(: $bound + 'static)?),+> crate::model::sealed::Sealed
+      for $name<$($T),+>
+    {
+      type Out = $out;
+
+      #[inline]
+      fn cancel_inner(&mut self) {
+        self.0.cancel_inner();
+      }
+
+      #[inline]
+      fn poll_timed<'a>(
+        &mut self,
+        cx: Cx<'a>,
+        duration: Duration,
+        timed: &mut TimedDriverState,
+      ) -> Step<'a, Self::Out> {
+        self.0.poll_timed(cx, duration, timed)
+      }
+    }
+
+    impl<$($T: $($bound +)? 'static),+> IntoLeaf for $name<$($T),+> {
+      type State = LazyChainState<$init, $state, $out>;
+      type Out = $out;
+
+      #[inline]
+      fn into_leaf(self) -> Leaf<Self::State, Self::Out> {
+        self.0.into_leaf()
+      }
+    }
+
+    impl<$($T: $($bound +)? 'static),+> ChainOp for $name<$($T),+> {
+      const MASK: OpMask = $mask;
+    }
+  };
+}
+
 type OpenAtInit<P> =
   (Result<DirHandle>, Result<CPath>, Option<P>, Result<OpenFlags>, FileMode);
 
-#[must_use = "an operation does nothing until it is run or polled"]
-pub struct OpenAt<P = CPath>(
-  LazyLeaf<OpenAtInit<P>, OpenAtState, Result<Handle>>,
+impl_lazy_op!(
+  pub struct OpenAt<P = CPath>(
+    OpenAtInit<P>,
+    OpenAtState,
+    Result<Handle>,
+    OpMask::OPEN_AT,
+  );
 );
 
 impl<P: IntoPath> OpenAt<P> {
@@ -74,48 +138,6 @@ impl<P: IntoPath, D> Io<OpenAt<P>, D> {
   }
 }
 
-impl<P> OpModel for OpenAt<P> {
-  type Item = Result<Handle>;
-
-  #[inline]
-  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
-    self.0.poll(cx)
-  }
-}
-
-impl<P> crate::model::sealed::Sealed for OpenAt<P> {
-  type Out = Result<Handle>;
-
-  #[inline]
-  fn cancel_inner(&mut self) {
-    self.0.cancel_inner();
-  }
-
-  #[inline]
-  fn poll_timed<'a>(
-    &mut self,
-    cx: Cx<'a>,
-    duration: Duration,
-    timed: &mut TimedDriverState,
-  ) -> Step<'a, Self::Out> {
-    self.0.poll_timed(cx, duration, timed)
-  }
-}
-
-impl<P: 'static> IntoLeaf for OpenAt<P> {
-  type State = LazyChainState<OpenAtInit<P>, OpenAtState, Result<Handle>>;
-  type Out = Result<Handle>;
-
-  #[inline]
-  fn into_leaf(self) -> Leaf<Self::State, Self::Out> {
-    self.0.into_leaf()
-  }
-}
-
-impl<P: 'static> ChainOp for OpenAt<P> {
-  const MASK: OpMask = OpMask::OPEN_AT;
-}
-
 fn build_openat<'a>(
   s: &'a mut OpenAtState,
   _bctx: &BuildCtx<'a>,
@@ -141,9 +163,6 @@ impl<P: IntoPath> TargetInit<P> {
         path: path.into_cpath_in(alloc),
         follow_symlinks,
       },
-      Self::ResolvedPath { dir, path, follow_symlinks } => {
-        TargetSpec::Path { dir, path, follow_symlinks }
-      }
     }
   }
 }
@@ -164,62 +183,6 @@ fn resolve_target<'a>(
       })
     }
   }
-}
-
-macro_rules! impl_lazy_op {
-  (
-    pub struct $name:ident < $($T:ident $(= $def:ty)?),+ > (
-      $init:ty,
-      $state:ty,
-      $out:ty,
-      $mask:expr $(,)?
-    );
-  ) => {
-    #[must_use = "an operation does nothing until it is run or polled"]
-    pub struct $name<$($T $(= $def)?),+>(LazyLeaf<$init, $state, $out>);
-
-    impl<$($T),+> OpModel for $name<$($T),+> {
-      type Item = $out;
-
-      #[inline]
-      fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
-        self.0.poll(cx)
-      }
-    }
-
-    impl<$($T),+> crate::model::sealed::Sealed for $name<$($T),+> {
-      type Out = $out;
-
-      #[inline]
-      fn cancel_inner(&mut self) {
-        self.0.cancel_inner();
-      }
-
-      #[inline]
-      fn poll_timed<'a>(
-        &mut self,
-        cx: Cx<'a>,
-        duration: Duration,
-        timed: &mut TimedDriverState,
-      ) -> Step<'a, Self::Out> {
-        self.0.poll_timed(cx, duration, timed)
-      }
-    }
-
-    impl<$($T: 'static),+> IntoLeaf for $name<$($T),+> {
-      type State = LazyChainState<$init, $state, $out>;
-      type Out = $out;
-
-      #[inline]
-      fn into_leaf(self) -> Leaf<Self::State, Self::Out> {
-        self.0.into_leaf()
-      }
-    }
-
-    impl<$($T: 'static),+> ChainOp for $name<$($T),+> {
-      const MASK: OpMask = $mask;
-    }
-  };
 }
 
 impl_lazy_op!(
@@ -307,9 +270,13 @@ impl ReadDir {
 
 type ReadlinkInit<B, P> = (Result<DirHandle>, Result<CPath>, Option<P>, B);
 
-#[must_use = "an operation does nothing until it is run or polled"]
-pub struct ReadlinkAt<B: IoBytesMut + 'static, P = CPath>(
-  LazyLeaf<ReadlinkInit<B, P>, ReadlinkAtState<B>, BufResult<usize, B>>,
+impl_lazy_op!(
+  pub struct ReadlinkAt<B: IoBytesMut + 'static, P = CPath>(
+    ReadlinkInit<B, P>,
+    ReadlinkAtState<B>,
+    BufResult<usize, B>,
+    OpMask::READLINK_AT,
+  );
 );
 
 fn build_readlinkat<'a, B: IoBytesMut>(
@@ -347,51 +314,6 @@ impl<B: IoBytesMut + 'static> ReadlinkAt<B, CPath> {
       HandleMode::None,
     ))
   }
-}
-
-impl<B: IoBytesMut + 'static, P> OpModel for ReadlinkAt<B, P> {
-  type Item = BufResult<usize, B>;
-
-  #[inline]
-  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
-    self.0.poll(cx)
-  }
-}
-
-impl<B: IoBytesMut + 'static, P> crate::model::sealed::Sealed
-  for ReadlinkAt<B, P>
-{
-  type Out = BufResult<usize, B>;
-
-  #[inline]
-  fn cancel_inner(&mut self) {
-    self.0.cancel_inner();
-  }
-
-  #[inline]
-  fn poll_timed<'a>(
-    &mut self,
-    cx: Cx<'a>,
-    duration: Duration,
-    timed: &mut TimedDriverState,
-  ) -> Step<'a, Self::Out> {
-    self.0.poll_timed(cx, duration, timed)
-  }
-}
-
-impl<B: IoBytesMut + 'static, P: 'static> IntoLeaf for ReadlinkAt<B, P> {
-  type State =
-    LazyChainState<ReadlinkInit<B, P>, ReadlinkAtState<B>, BufResult<usize, B>>;
-  type Out = BufResult<usize, B>;
-
-  #[inline]
-  fn into_leaf(self) -> Leaf<Self::State, Self::Out> {
-    self.0.into_leaf()
-  }
-}
-
-impl<B: IoBytesMut + 'static, P: 'static> ChainOp for ReadlinkAt<B, P> {
-  const MASK: OpMask = OpMask::READLINK_AT;
 }
 
 impl_leaf_op_generic!(

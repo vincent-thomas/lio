@@ -510,6 +510,11 @@ impl TimeManager {
         final(self).current_tick_spec() >= old(self).current_tick_spec(),
         old(self).has_expired_spec() ==> (ret matches Some(dur) && dur_total_nanos(dur) == 0),
         !old(self).has_expired_spec() && !old(self).has_active_timer_spec() ==> ret.is_none(),
+        old(self).is_paused_spec()
+          && !old(self).has_expired_spec()
+          && (forall|id: TimerId| #[trigger] old(self).is_active_timer_spec(id)
+            ==> old(self).timers_view()[id] > final(self).current_tick_spec())
+          ==> ret.is_none(),
         !old(self).is_paused_spec() && old(self).has_active_timer_spec() ==> ret.is_some(),
         ret matches Some(dur) ==> (forall|id: TimerId| #[trigger] old(self).is_active_timer_spec(id)
           ==> old(self).timers_view().dom().contains(id)
@@ -528,6 +533,14 @@ impl TimeManager {
     self.sample(raw_now);
     let now_ticks = self.clock.current_tick();
     if deadline_ticks <= now_ticks {
+      #[cfg(verus_keep_ghost)]
+      proof! {
+        let min_id = choose|id: TimerId|
+          #[trigger] old(self).clock.is_active_spec(id)
+            && old(self).clock@.dom().contains(id)
+            && old(self).clock@[id] == deadline_ticks;
+        assert(old(self).is_active_timer_spec(min_id));
+      }
       Some(Duration::from_millis(0))
     } else if self.is_paused() {
       None
@@ -616,18 +629,6 @@ impl TimeManager {
       self.sample(raw_now);
     }
     self.clock.drain_expired_into(out);
-  }
-
-  #[cfg(test)]
-  #[cfg_attr(verus_keep_ghost, verifier::external)]
-  pub(crate) fn poll_expired(
-    &mut self,
-    raw_now: Instant,
-  ) -> impl Iterator<Item = TimerId> + '_ {
-    if !self.is_empty() {
-      self.sample(raw_now);
-    }
-    self.clock.poll_expired()
   }
 
   #[cfg_attr(
@@ -762,83 +763,6 @@ impl TimeManager {
 #[cfg(test)]
 mod unit_tests {
   use super::*;
-
-  #[test]
-  fn instant_and_time_manager_track_running_and_paused_time() {
-    let mut tm = TimeManager::with_capacity_in(
-      16,
-      Instant::from_nanos(1_000),
-      crate::alloc::test_alloc(),
-    )
-    .unwrap();
-    assert!(tm.is_empty());
-    assert_eq!(tm.cached_now(), Instant::ZERO);
-    assert_eq!(
-      tm.wait_timeout(
-        Instant::from_nanos(1_000),
-        Some(Duration::from_millis(9))
-      ),
-      Some(Duration::from_millis(9))
-    );
-    assert_eq!(tm.next_deadline(Instant::from_nanos(1_000)), None);
-
-    assert_eq!(
-      tm.sample(Instant::from_nanos(5_000_000 + 1_000)).as_nanos(),
-      5_000_000
-    );
-    assert_eq!(tm.cached_now().as_nanos(), 5_000_000);
-
-    tm.schedule(
-      1,
-      Instant::from_nanos(5_000_000 + 1_000),
-      Duration::from_millis(10),
-    );
-    assert!(!tm.is_empty());
-    assert_eq!(
-      tm.wait_timeout(Instant::from_nanos(5_000_000 + 1_000), None),
-      Some(Duration::from_millis(10))
-    );
-    assert_eq!(
-      tm.wait_timeout(
-        Instant::from_nanos(5_000_000 + 1_000),
-        Some(Duration::from_millis(3))
-      ),
-      Some(Duration::from_millis(3))
-    );
-    assert!(
-      tm.poll_expired(Instant::from_nanos(10_000_000 + 1_000)).next().is_none()
-    );
-
-    tm.pause(Instant::from_nanos(10_000_000 + 1_000));
-    assert!(tm.is_paused());
-    assert_eq!(tm.next_deadline(Instant::from_nanos(99_000_000)), None);
-    assert!(tm.poll_expired(Instant::from_nanos(99_000_000)).next().is_none());
-
-    tm.advance(Instant::from_nanos(99_000_000), Duration::from_millis(5));
-    assert_eq!(
-      tm.next_deadline(Instant::from_nanos(99_000_000)),
-      Some(Duration::ZERO)
-    );
-    let fired: alloc_crate::vec::Vec<_> =
-      tm.poll_expired(Instant::from_nanos(99_000_000)).collect();
-    assert_eq!(fired, alloc_crate::vec![1]);
-
-    tm.resume(Instant::from_nanos(100_000_000));
-    assert!(!tm.is_paused());
-    tm.advance(Instant::from_nanos(101_000_000), Duration::from_millis(2));
-    assert_eq!(
-      tm.sample(Instant::from_nanos(102_000_000)).as_nanos(),
-      19_000_000
-    );
-    tm.schedule(2, Instant::from_nanos(102_000_000), Duration::ZERO);
-    assert!(tm.remove(2));
-    assert!(!tm.remove(2));
-
-    tm.schedule(3, Instant::from_nanos(102_000_000), Duration::from_millis(4));
-    let fired3: alloc_crate::vec::Vec<_> =
-      tm.poll_expired(Instant::from_nanos(110_000_000)).collect();
-    assert_eq!(fired3, alloc_crate::vec![3]);
-  }
 
   #[test]
   fn public_pause_advance_and_resume_drive_lio_clock() {

@@ -815,4 +815,769 @@ proptest! {
     drop(handle);
     prop_assert_eq!(live.get(), 0);
   }
+
+  // New Bug 1: Explicitly closing a kernel-allocated fixed handle (from
+  // AcceptMulti with fixed_base > 0) must not panic in FixedTable::release_unused.
+  #[test]
+  fn prop_close_kernel_allocated_fixed_handle_never_panics(
+    fixed_base in 1u32..16,
+    n_conns in 1usize..5,
+  ) {
+    let backend = ScriptedBackend::new_in(GLOBAL.handle()).with_caps(Caps {
+      flags: CapFlags::ACCEPT_MULTI | CapFlags::FIXED_FILES,
+      fixed_base,
+      fixed_files: 4,
+      ..Caps::NONE
+    });
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      16,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    // SAFETY: synthetic listener handle.
+    let listener = unsafe {
+      Handle::from_raw_in(RawHandle(77), RawCloseFn::noop(), GLOBAL.handle())
+    };
+    let conns: Rc<RefCell<Vec<Handle>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&conns);
+    let task = api::accept_multi(&listener)
+      .with_lio(&lio)
+      .for_each(move |res| {
+        if let Ok(h) = res {
+          sink.borrow_mut().push(h);
+        }
+      });
+    lio.try_run().unwrap();
+    for i in 0..n_conns {
+      let id = backend.in_flight()[0];
+      let ext_slot = fixed_base.saturating_add(100 + i as u32) as usize;
+      backend.complete_with_flags(id, Ok(ext_slot), CqeFlags::MORE, 0);
+      lio.try_run().unwrap();
+    }
+    task.cancel();
+    for id in backend.in_flight() {
+      backend.complete(id, Err(Error::cancelled()));
+    }
+    lio.try_run().unwrap();
+
+    let taken: Vec<Handle> = conns.borrow_mut().drain(..).collect();
+    prop_assert_eq!(taken.len(), n_conns);
+    for h in taken {
+      let rx = api::close(h).with_lio(&lio).send_local();
+      lio.try_run().unwrap();
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 0);
+      }
+      lio.try_run().unwrap();
+      prop_assert!(rx.try_recv().unwrap().is_ok());
+    }
+    lio.try_run().unwrap();
+    prop_assert!(backend.in_flight().is_empty());
+  }
+
+  // New Bug 2: batch() and Leaf::start_linked_timeout() with pending deferred
+  // fixed closes must never panic or corrupt batch_leader.
+  #[test]
+  fn prop_batch_and_linked_timeout_with_pending_fixed_closes_no_panic(
+    n_batch in 2usize..5,
+    extra_cap in 0usize..4,
+    use_linked_timeout in any::<bool>(),
+  ) {
+    let backend = ScriptedBackend::new_in(GLOBAL.handle()).with_caps(Caps {
+      flags: CapFlags::FIXED_FILES | CapFlags::LINKED_SQES,
+      fixed_base: 0,
+      fixed_files: 16,
+      ..Caps::NONE
+    });
+    let op_cap = n_batch.max(2) + extra_cap;
+    let cfg = LioConfig { op_capacity: op_cap, task_capacity: 16, growable_tasks: false };
+    let lio = Lio::new_with_config(
+      Checked::new(backend.clone()),
+      cfg,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+
+    // Create a fixed handle that we drop inside a poll so its CloseFixed stays
+    // in deferred queues until the next drain.
+    let rx_seed = api::openat(&DirHandle::cwd(), "s.txt", OpenFlags::READ, FileMode::empty())
+      .with_lio(&lio)
+      .send_local();
+    lio.try_run().unwrap();
+    for id in backend.in_flight() {
+      backend.complete_ok(id, 0);
+    }
+    lio.try_run().unwrap();
+    let seed = rx_seed.try_recv().unwrap().unwrap();
+
+    type OpenBatch =
+      lio_core::sync::Batch<Vec<Io<api::ops::OpenAt<&'static str>>, AllocHandle>>;
+
+    struct DropAndSubmit {
+      seed: Option<Handle>,
+      n_batch: usize,
+      use_linked_timeout: bool,
+      phase: u8,
+      batch_model: Option<OpenBatch>,
+      timed_model: Option<lio_core::model::Timed<api::ops::OpenAt<&'static str>>>,
+    }
+    impl OpModel for DropAndSubmit {
+      type Item = ();
+      fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, ()> {
+        if self.phase == 0 {
+          self.phase = 1;
+          drop(self.seed.take());
+          if self.use_linked_timeout {
+            self.timed_model = Some(
+              api::openat(&DirHandle::cwd(), "t.txt", OpenFlags::READ, FileMode::empty())
+                .timeout(Duration::from_millis(50))
+                .into_model(),
+            );
+          } else {
+            let mut v = Vec::with_capacity_in(self.n_batch, GLOBAL.handle());
+            for _ in 0..self.n_batch {
+              v.push(api::openat(&DirHandle::cwd(), "b.txt", OpenFlags::READ, FileMode::empty()));
+            }
+            self.batch_model = Some(batch(v).into_model());
+          }
+        }
+        if let Some(m) = self.timed_model.as_mut() {
+          match m.poll(cx) {
+            Step::Pending(p) => Step::Pending(p),
+            Step::Done(_, c) => Step::Done((), c),
+          }
+        } else if let Some(m) = self.batch_model.as_mut() {
+          match m.poll(cx) {
+            Step::Pending(p) => Step::Pending(p),
+            Step::Done(_, c) => Step::Done((), c),
+          }
+        } else {
+          Step::Done((), cx)
+        }
+      }
+    }
+
+    let rx = Io::new(DropAndSubmit {
+      seed: Some(seed),
+      n_batch,
+      use_linked_timeout,
+      phase: 0,
+      batch_model: None,
+      timed_model: None,
+    })
+    .with_lio(&lio)
+    .send_local();
+
+    for _ in 0..16 {
+      lio.try_run().unwrap();
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 0);
+      }
+      lio.try_run().unwrap();
+      if rx.try_recv().is_some() {
+        break;
+      }
+    }
+    for _ in 0..8 {
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 0);
+      }
+      lio.try_run().unwrap();
+    }
+    prop_assert!(backend.in_flight().is_empty());
+  }
+
+  // New Bug 3: Chain with non-deferred CreateAutoFixed before .with_handle()
+  // at exact fixed_files capacity must fall back cleanly instead of panicking.
+  #[test]
+  fn prop_chain_auto_fixed_before_deferred_with_handle_never_panics(
+    fixed_files in 1u32..4,
+  ) {
+    let backend = ScriptedBackend::new_in(GLOBAL.handle()).with_caps(Caps {
+      flags: CapFlags::FIXED_FILES | CapFlags::LINKED_SQES,
+      fixed_base: 0,
+      fixed_files,
+      chain_ops: lio_core::backend::OpMask::OPEN_AT
+        | lio_core::backend::OpMask::CLOSE_FIXED,
+      max_chain_len: 8,
+      ..Caps::NONE
+    });
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      16,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    let rx = lio_core::chain::chain()
+      .push(api::openat(&DirHandle::cwd(), "a.txt", OpenFlags::READ, FileMode::empty()))
+      .with_handle_in(
+        GLOBAL.handle(),
+        api::openat(&DirHandle::cwd(), "b.txt", OpenFlags::READ, FileMode::empty()),
+        |h, b| b.push(api::close(h)),
+      )
+      .build()
+      .with_lio(&lio)
+      .send_local();
+    for _ in 0..16 {
+      lio.try_run().unwrap();
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 0);
+      }
+      lio.try_run().unwrap();
+      if rx.try_recv().is_some() {
+        break;
+      }
+    }
+    for _ in 0..8 {
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 0);
+      }
+      lio.try_run().unwrap();
+    }
+    prop_assert!(backend.in_flight().is_empty());
+  }
+
+  // New Bug 5 + Historical Bug E10: Cancelling ops still queued in turn_batch
+  // (both unlinked swap-remove and Link::Soft linked timeout) preserves
+  // turn_batch_idx bijection and never submits orphan LinkTimeouts.
+  #[test]
+  fn prop_turn_batch_cancel_and_soft_link_cascade(
+    n in 2usize..10,
+    cancel_mask in prop::collection::vec(any::<bool>(), 2..10),
+    with_linked_timeout in any::<bool>(),
+  ) {
+    let flags = if with_linked_timeout { CapFlags::LINKED_SQES } else { CapFlags::empty() };
+    let backend = ScriptedBackend::new_in(GLOBAL.handle())
+      .with_caps(Caps { flags, ..Caps::NONE });
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      n * 2 + 8,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+
+    struct CancelInTurnModel {
+      n: usize,
+      cancel_mask: Vec<bool>,
+      with_linked_timeout: bool,
+      group: Group<lio_core::model::Timed<api::ops::Nop>>,
+      ids: Vec<lio_core::sync::ChildId>,
+      step: u8,
+    }
+    impl OpModel for CancelInTurnModel {
+      type Item = usize;
+      fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, usize> {
+        if self.step == 0 {
+          self.step = 1;
+          for _ in 0..self.n {
+            let dur = if self.with_linked_timeout {
+              Duration::from_secs(10)
+            } else {
+              Duration::from_secs(60)
+            };
+            let id = self.group.push(&mut cx, api::nop().timeout(dur).into_model());
+            self.ids.push(id);
+          }
+          // Poll once so children submit into turn_batch before flush.
+          let _ = self.group.poll_next(cx.reborrow());
+          for (i, &id) in self.ids.iter().enumerate() {
+            if self.cancel_mask.get(i).copied().unwrap_or(false) {
+              self.group.cancel(id);
+            }
+          }
+        }
+        let mut done = 0;
+        loop {
+          match self.group.poll_next(cx.reborrow()) {
+            Next::Item(_, _) => done += 1,
+            Next::End(_) => return Step::Done(done, cx),
+            Next::Pending(_) => return Step::Pending(cx.park()),
+          }
+        }
+      }
+    }
+
+    let rx = Io::new(CancelInTurnModel {
+      n,
+      cancel_mask,
+      with_linked_timeout,
+      group: Group::new(),
+      ids: Vec::new(),
+      step: 0,
+    })
+    .with_lio(&lio)
+    .send_local();
+
+    for _ in 0..16 {
+      lio.try_run().unwrap();
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 0);
+      }
+      lio.try_run().unwrap();
+      if rx.try_recv().is_some() {
+        break;
+      }
+    }
+    prop_assert!(backend.in_flight().is_empty());
+  }
+
+  // New Bug 6: Abandoning an in-flight api::close(fixed_handle) that races with
+  // kernel Ok(0) marks the handle closed_in_ring and does not emit a duplicate CloseFixed.
+  #[test]
+  fn prop_close_fixed_raced_abandon_no_duplicate_close(count in 1usize..5) {
+    let backend = ScriptedBackend::new_in(GLOBAL.handle()).with_caps(Caps {
+      flags: CapFlags::FIXED_FILES,
+      fixed_base: 0,
+      fixed_files: 8,
+      ..Caps::NONE
+    });
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      16,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    for _ in 0..count {
+      let rx = api::openat(&DirHandle::cwd(), "c.txt", OpenFlags::READ, FileMode::empty())
+        .with_lio(&lio)
+        .send_local();
+      lio.try_run().unwrap();
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 0);
+      }
+      lio.try_run().unwrap();
+      let h = rx.try_recv().unwrap().unwrap();
+
+      let close_rx = api::close(h).with_lio(&lio).send_local();
+      lio.try_run().unwrap();
+      let close_ids = backend.in_flight();
+      prop_assert_eq!(close_ids.len(), 1);
+      // Abandon the close op while in flight, then complete it Ok(0) (raced).
+      drop(close_rx);
+      backend.complete_ok(close_ids[0], 0);
+      lio.try_run().unwrap();
+      // Must NOT have staged a second CloseFixed!
+      prop_assert!(backend.in_flight().is_empty());
+    }
+  }
+
+  // Historical Bug A1 (473c034): Cancelled RecvMulti racing with non-EOF Ok CQE
+  // (with or without MORE) must never rearm; spurious Cancelled before cancel rearms.
+  #[test]
+  fn prop_recv_multi_cancel_monotonicity_and_spurious_cancel(
+    spurious_cancels in 0usize..3,
+    raced_with_more in any::<bool>(),
+    raced_len in 1usize..32,
+  ) {
+    let backend = ScriptedBackend::new_in(GLOBAL.handle()).with_caps(Caps {
+      flags: CapFlags::RECV_MULTI,
+      ..Caps::NONE
+    });
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      16,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    lio.register_buf_group(1, 64, 8).unwrap();
+    // SAFETY: synthetic socket handle.
+    let sock = unsafe {
+      Handle::from_raw_in(RawHandle(55), RawCloseFn::noop(), GLOBAL.handle())
+    };
+    let seen = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let sink = Rc::clone(&seen);
+    let task = api::recv_multi(&sock, 1, None)
+      .with_lio(&lio)
+      .for_each(move |res| {
+        if let Ok(buf) = res {
+          sink.borrow_mut().push(buf.len());
+        }
+      });
+    lio.try_run().unwrap();
+    for _ in 0..spurious_cancels {
+      let id = backend.in_flight()[0];
+      backend.complete(id, Err(Error::cancelled()));
+      lio.try_run().unwrap();
+      prop_assert!(seen.borrow().is_empty());
+      prop_assert_eq!(backend.in_flight().len(), 1);
+    }
+    task.cancel();
+    // Deliver a raced non-EOF Ok CQE after cancel.
+    if let Some(&id) = backend.in_flight().first() {
+      let flags = if raced_with_more { CqeFlags::MORE } else { CqeFlags::empty() };
+      backend.complete_with_flags(id, Ok(raced_len), flags, 0);
+      lio.try_run().unwrap();
+      if raced_with_more {
+        for rem in backend.in_flight() {
+          backend.complete(rem, Err(Error::cancelled()));
+        }
+        lio.try_run().unwrap();
+      }
+    }
+    prop_assert!(backend.in_flight().is_empty());
+  }
+
+  // Historical Bugs B2 & B3 (8d126b5, 473c034): Explicit cancel vs timer expiry
+  // resolution across both Linked and Wheel modes, plus nested Init cancel.
+  #[test]
+  fn prop_timed_cancel_vs_expiry_resolution(
+    use_linked in any::<bool>(),
+    explicit_cancel in any::<bool>(),
+    timer_fires in any::<bool>(),
+    primary_ok in any::<bool>(),
+  ) {
+    let flags = if use_linked { CapFlags::LINKED_SQES } else { CapFlags::empty() };
+    let backend = ScriptedBackend::new_in(GLOBAL.handle())
+      .with_caps(Caps { flags, ..Caps::NONE });
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      16,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    lio_core::time::pause(&lio);
+
+    let mut fut = api::nop()
+      .timeout(Duration::from_millis(10))
+      .with_lio(&lio)
+      .into_future();
+    let mut wcx = core::task::Context::from_waker(core::task::Waker::noop());
+    prop_assert!(core::pin::Pin::new(&mut fut).poll(&mut wcx).is_pending());
+    lio.try_run().unwrap();
+
+    if explicit_cancel {
+      fut.cancel();
+    }
+    if timer_fires {
+      lio_core::time::advance(&lio, Duration::from_millis(20));
+      lio.try_run().unwrap();
+    }
+    let inflight = backend.in_flight();
+    if use_linked && inflight.len() == 2 {
+      // inflight[0] = primary, inflight[1] = LinkTimeout
+      if primary_ok {
+        backend.complete_ok(inflight[0], 0);
+        backend.complete(inflight[1], Err(Error::cancelled()));
+      } else {
+        backend.complete(inflight[0], Err(Error::cancelled()));
+        if timer_fires {
+          backend.complete_ok(inflight[1], 0);
+        } else {
+          backend.complete(inflight[1], Err(Error::cancelled()));
+        }
+      }
+    } else {
+      for id in inflight {
+        if primary_ok {
+          backend.complete_ok(id, 0);
+        } else {
+          backend.complete(id, Err(Error::cancelled()));
+        }
+      }
+    }
+    lio.try_run().unwrap();
+    if !explicit_cancel && !timer_fires && !primary_ok {
+      // Complete remaining if needed
+      for id in backend.in_flight() {
+        backend.complete(id, Err(Error::cancelled()));
+      }
+      lio.try_run().unwrap();
+    }
+    let core::task::Poll::Ready(res) = core::pin::Pin::new(&mut fut).poll(&mut wcx) else {
+      prop_assert!(false, "timed future did not resolve");
+      unreachable!()
+    };
+    if primary_ok {
+      prop_assert!(res.is_ok());
+    } else if explicit_cancel {
+      prop_assert_eq!(res.unwrap_err().kind(), ErrorKind::Cancelled);
+    } else if timer_fires {
+      prop_assert_eq!(res.unwrap_err().kind(), ErrorKind::TimedOut);
+    } else {
+      prop_assert_eq!(res.unwrap_err().kind(), ErrorKind::Cancelled);
+    }
+  }
+
+  // Historical Bug C4 (6a24beb, c115221, 473c034): TimeManager pause/resume/advance
+  // passes None to wait for paused future timers and Some(ZERO) for expired timers.
+  #[test]
+  fn prop_time_manager_pause_resume_advance_and_wait_timeout(
+    delay_ms in 5u64..200,
+    advance_ms in 0u64..250,
+  ) {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum RecordedWait {
+      None,
+      Wait(Option<Duration>),
+    }
+
+    #[derive(Clone)]
+    struct TimeoutRecordBackend {
+      now: Rc<Cell<Instant>>,
+      last_timeout: Rc<Cell<RecordedWait>>,
+    }
+    impl IoBackend for TimeoutRecordBackend {
+      fn init(&mut self, _: usize, _: AllocHandle) -> Result<()> { Ok(()) }
+      fn now(&self) -> Instant { self.now.get() }
+      fn raw_close(&self) -> RawCloseFn { RawCloseFn::noop() }
+      fn submit(&mut self, _: &[Submission<'_>], _: &mut Completions<'_>) -> Result<()> { Ok(()) }
+      fn wait(&mut self, timeout: Option<Duration>, _: &mut Completions<'_>) -> Result<()> {
+        self.last_timeout.set(RecordedWait::Wait(timeout));
+        Ok(())
+      }
+      fn cancel(&mut self, _: OpId, _: &mut Completions<'_>) {}
+    }
+
+    let rec = TimeoutRecordBackend {
+      now: Rc::new(Cell::new(Instant::ZERO)),
+      last_timeout: Rc::new(Cell::new(RecordedWait::None)),
+    };
+    let lio = Lio::new_with_allocator(rec.clone(), 8, GLOBAL.handle()).unwrap();
+    lio_core::time::pause(&lio);
+    let _rx = api::sleep(Duration::from_millis(delay_ms)).with_lio(&lio).send_local();
+    lio.try_run().unwrap();
+
+    // While paused with a future timer, wait() must receive None (never wake).
+    lio.run().unwrap();
+    prop_assert_eq!(rec.last_timeout.get(), RecordedWait::Wait(None));
+
+    // Advance paused time and verify monotonicity + firing.
+    let before = lio.now();
+    lio_core::time::advance(&lio, Duration::from_millis(advance_ms));
+    let after = lio.now();
+    prop_assert!(after >= before);
+    if advance_ms >= delay_ms {
+      lio.run_timeout(Duration::from_secs(1)).unwrap();
+      prop_assert_eq!(rec.last_timeout.get(), RecordedWait::Wait(Some(Duration::ZERO)));
+    }
+    lio_core::time::resume(&lio);
+    prop_assert!(lio.now() >= after);
+  }
+
+  // Historical Bugs E8 & E9 (5f59cd7, 9f0d927, abc3179, 4c2f277, c5fe4ed):
+  // Reentrant when_done callbacks and panicking OpModel::poll never leak slots.
+  #[test]
+  fn prop_when_done_reentrancy_and_poll_panic_no_slot_leak(
+    n in 2usize..7,
+    panic_idx in 0usize..6,
+  ) {
+    let backend = ScriptedBackend::new_in(GLOBAL.handle());
+    let cfg = LioConfig { op_capacity: n + 4, task_capacity: 16, growable_tasks: false };
+    let lio = Lio::new_with_config(
+      Checked::new(backend.clone()),
+      cfg,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+
+    // First verify OpModel::poll panicking on first poll does not leak slots.
+    struct PanicOnPoll;
+    impl OpModel for PanicOnPoll {
+      type Item = ();
+      fn poll<'a>(&mut self, _cx: Cx<'a>) -> Step<'a, ()> {
+        panic!("intentional poll panic");
+      }
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = Io::new(PanicOnPoll).with_lio(&lio).send_local();
+    }));
+    prop_assert!(res.is_err());
+
+    // Spawn n ops where one when_done panics and another submits a follow-up.
+    let delivered = Rc::new(Cell::new(0usize));
+    let follow_done = Rc::new(Cell::new(false));
+    let target_panic = panic_idx % n;
+    for i in 0..n {
+      let d = Rc::clone(&delivered);
+      let fd = Rc::clone(&follow_done);
+      let lio_c = lio.clone();
+      api::nop()
+        .with_lio(&lio)
+        .when_done(move |_| {
+          d.set(d.get() + 1);
+          assert!(i != target_panic, "intentional callback panic");
+          if i == (target_panic + 1) % n {
+            let fd2 = Rc::clone(&fd);
+            let _ = api::nop().with_lio(&lio_c).when_done(move |_| fd2.set(true));
+          }
+        });
+      let _ = i;
+    }
+    lio.try_run().unwrap();
+    for id in backend.in_flight() {
+      backend.complete_ok(id, 0);
+    }
+    for _ in 0..8 {
+      let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = lio.try_run();
+      }));
+      for id in backend.in_flight() {
+        backend.complete_ok(id, 0);
+      }
+      if delivered.get() == n && follow_done.get() && backend.in_flight().is_empty() {
+        break;
+      }
+    }
+    prop_assert_eq!(delivered.get(), n);
+    prop_assert!(follow_done.get());
+    prop_assert!(backend.in_flight().is_empty());
+  }
+
+  // Historical Bug F11 (8d126b5): Batch (vec & tuple) driven via IoStream::next()
+  // rebinds leader parent_task and never loses wakeups.
+  #[test]
+  fn prop_batch_io_stream_next_rebind_never_loses_wakeups(
+    n in 2usize..7,
+    reverse in any::<bool>(),
+  ) {
+    struct BatchStream {
+      n: usize,
+      started: bool,
+      b: Option<lio_core::sync::Batch<Vec<Io<api::ops::Nop>, AllocHandle>>>,
+    }
+    impl OpStream for BatchStream {
+      type Item = usize;
+      fn poll_next<'a>(&mut self, cx: Cx<'a>) -> Next<'a, usize> {
+        if !self.started {
+          self.started = true;
+          let mut v = Vec::with_capacity_in(self.n, GLOBAL.handle());
+          for _ in 0..self.n {
+            v.push(api::nop());
+          }
+          self.b = Some(batch(v).into_model());
+          // Yield a dummy item so the second next() allocates a fresh task key.
+          return Next::Item(0, cx);
+        }
+        let Some(b) = self.b.as_mut() else {
+          return Next::End(cx);
+        };
+        match b.poll(cx) {
+          Step::Pending(p) => Next::Pending(p),
+          Step::Done(out, c) => {
+            self.b = None;
+            Next::Item(out.len(), c)
+          }
+        }
+      }
+    }
+
+    let backend = ScriptedBackend::new_in(GLOBAL.handle());
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      n + 8,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    let mut stream = lio_core::IoStream::on(
+      BatchStream { n, started: false, b: None },
+      lio.clone(),
+    );
+    let mut wcx = core::task::Context::from_waker(core::task::Waker::noop());
+    // First next() returns 0 immediately.
+    {
+      let mut f0 = core::pin::pin!(stream.next());
+      prop_assert_eq!(f0.as_mut().poll(&mut wcx), core::task::Poll::Ready(Some(0)));
+    }
+
+    // Second next() polls the batch under a new task key.
+    let mut f1 = core::pin::pin!(stream.next());
+    let mut resolved = None;
+    for _ in 0..16 {
+      if let core::task::Poll::Ready(v) = f1.as_mut().poll(&mut wcx) {
+        resolved = v;
+        break;
+      }
+      let mut inflight = backend.in_flight();
+      if reverse {
+        inflight.reverse();
+      }
+      if let Some(&id) = inflight.first() {
+        backend.complete_ok(id, 0);
+      }
+      lio.try_run().unwrap();
+    }
+    prop_assert_eq!(resolved, Some(n));
+  }
+
+  // Historical Bug I14 (09b1e84, 8440129, 19070e1): Dropped-driver LocalReceiver
+  // returns Some/None cleanly without panicking.
+  #[test]
+  fn prop_dropped_driver_receiver_behavior(
+    n in 1usize..6,
+    complete_count in 0usize..6,
+  ) {
+    let backend = ScriptedBackend::new_in(GLOBAL.handle());
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      n + 4,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    let mut rxs = Vec::new();
+    for _ in 0..n {
+      rxs.push(api::nop().with_lio(&lio).send_local());
+    }
+    lio.try_run().unwrap();
+    let k = complete_count.min(n);
+    for id in backend.in_flight().into_iter().take(k) {
+      backend.complete_ok(id, 0);
+    }
+    lio.try_run().unwrap();
+    // Cancel remaining so Checked drop is clean.
+    for id in backend.in_flight() {
+      backend.complete(id, Err(Error::cancelled()));
+    }
+    drop(lio);
+    let mut ready = 0usize;
+    for rx in rxs {
+      if rx.try_recv().is_some() {
+        ready += 1;
+      }
+    }
+    prop_assert!(ready >= k);
+  }
+
+  // Historical Bug J15 (8d126b5, 19070e1, 5100a30): Empty vectored buffer
+  // collections and SliceMut::uninit_tail work end-to-end without panicking.
+  #[test]
+  fn prop_empty_vectored_bufs_and_uninit_tail_end_to_end(
+    lens in prop::collection::vec(0usize..8, 0..5),
+    prefix in 0usize..8,
+    extra_cap in 0usize..8,
+  ) {
+    let backend = ScriptedBackend::new_in(GLOBAL.handle());
+    let lio = Lio::new_with_allocator(
+      Checked::new(backend.clone()),
+      8,
+      GLOBAL.handle(),
+    )
+    .unwrap();
+    let fd = Handle::stdin();
+
+    let bufs: Vec<Vec<u8>> = lens.iter().map(|&l| vec![0xAA; l]).collect();
+    let rx_w = api::write(&fd, bufs).with_lio(&lio).send_local();
+    lio.try_run().unwrap();
+    for id in backend.in_flight() {
+      backend.complete_ok(id, 0);
+    }
+    lio.try_run().unwrap();
+    let (res, _) = rx_w.try_recv().unwrap();
+    prop_assert!(res.is_ok());
+
+    let mut v = Vec::with_capacity(prefix + extra_cap);
+    v.resize(prefix, 0x5Au8);
+    let slice = SliceMut::uninit_tail(v);
+    let rx_r = api::read(&fd, slice).with_lio(&lio).send_local();
+    lio.try_run().unwrap();
+    for id in backend.in_flight() {
+      backend.complete_ok(id, extra_cap);
+    }
+    lio.try_run().unwrap();
+    let (res_r, out) = rx_r.try_recv().unwrap();
+    prop_assert!(res_r.is_ok());
+    let out_vec = out.into_inner();
+    prop_assert_eq!(out_vec.len(), prefix + extra_cap);
+    prop_assert!(out_vec[..prefix].iter().all(|&b| b == 0x5A));
+  }
 }

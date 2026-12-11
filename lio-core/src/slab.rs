@@ -941,6 +941,7 @@ impl<T> SlotPool<T> {
   }
 
   #[allow(clippy::manual_let_else, clippy::question_mark)]
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(30))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
@@ -960,6 +961,7 @@ impl<T> SlotPool<T> {
             && idx < u32::MAX
             && idx >= final(self).capacity
             && final(self).headers@[idx as int].status == Status::Free
+            && final(self).headers@[idx as int].generation == 0
             && !final(self).free_list@.contains(idx),
           None => final(self).wf()
             && final(self).slot_count_spec() == old(self).slot_count_spec()
@@ -1078,6 +1080,7 @@ impl<T> SlotPool<T> {
   }
 
   #[allow(clippy::manual_let_else, clippy::question_mark)]
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(30))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
@@ -1090,9 +1093,12 @@ impl<T> SlotPool<T> {
         forall|j: int| #![auto] 0 <= j < old(self).headers@.len()
           ==> final(self).headers@[j] == old(self).headers@[j],
         match ret {
-          Some(idx) => final(self).peek_free_spec() == Some(idx)
+          Some(idx) => idx as nat == old(self).slot_count_spec()
+            && final(self).peek_free_spec() == Some(idx)
             && final(self).slot_count_spec() == old(self).slot_count_spec() + 1
-            && final(self).free_count_spec() == old(self).free_count_spec() + 1,
+            && final(self).free_count_spec() == old(self).free_count_spec() + 1
+            && final(self).header_status_spec(idx as int) == Status::Free
+            && final(self).header_generation_spec(idx as int) == 0,
           None => final(self).slot_count_spec() == old(self).slot_count_spec()
             && final(self).free_count_spec() == old(self).free_count_spec(),
         },
@@ -1308,8 +1314,15 @@ impl<T> SlotPool<T> {
             && final(self).peek_free_spec() == Some(slot_idx),
         old(self).header_status_spec(slot_idx as int) == Status::Exhausted
           ==> final(self).header_status_spec(slot_idx as int) == Status::Spent
-            && final(self).slot_count_spec() >= old(self).slot_count_spec()
-            && final(self).free_count_spec() >= old(self).free_count_spec(),
+            && (
+              (final(self).slot_count_spec() == old(self).slot_count_spec() + 1
+                && final(self).free_count_spec() == old(self).free_count_spec() + 1
+                && final(self).header_status_spec(old(self).slot_count_spec() as int) == Status::Free
+                && final(self).header_generation_spec(old(self).slot_count_spec() as int) == 0
+                && final(self).peek_free_spec() == Some(old(self).slot_count_spec() as u32))
+              || (final(self).slot_count_spec() == old(self).slot_count_spec()
+                && final(self).free_count_spec() == old(self).free_count_spec())
+            ),
     )
   )]
   #[inline]
@@ -1548,8 +1561,7 @@ impl<T> SlotPool<T> {
   ) -> Option<(SlabKey, &mut T)> {
     let hdr = self.header_ref(index)?;
     if hdr.occupied() {
-      let key =
-        SlabKey::from_u64((u64::from(hdr.generation) << 32) | u64::from(index));
+      let key = SlabKey { slot: index, generation: hdr.generation };
       self.state_mut_opt(index).map(|state| (key, state))
     } else {
       None
@@ -1626,7 +1638,6 @@ impl<T> SlotPool<T> {
         self.retired as usize <= self.next_slot as usize + self.spares.len()
       );
     }
-    assert!(self.get_mut(key).is_none(), "a removed key stops resolving");
     Some((removed, retire))
   }
 
@@ -1771,109 +1782,10 @@ mod tests {
   }
 
   #[test]
-  fn a_free_slot_is_free() {
-    let pool: SlotPool<()> = SlotPool::with_capacity(1, |_| Ok(()));
-    pool.assert_free(0);
-  }
-
-  #[test]
-  fn a_retired_slot_is_reused_only_after_release() {
-    let mut pool: SlotPool<()> = SlotPool::with_capacity(1, |_| Ok(()));
-    let (key, ()) = pool.allocate().unwrap();
-    pool.retire_with(key, |()| ()).unwrap();
-    assert!(pool.allocate().is_none(), "retired, not free");
-    pool.release(key.slot());
-    let (again, ()) = pool.allocate().unwrap();
-    assert_eq!((again.slot(), again.generation()), (0, 1));
-  }
-
-  #[test]
-  fn the_last_generation_is_usable() {
-    let mut pool: SlotPool<u32> = SlotPool::with_capacity(1, |_| Ok(0));
-    pool.set_generation(0, u32::MAX - 1);
-    let (key, _) = pool.allocate().unwrap();
-    pool.remove_with(key, |_| ()).unwrap();
-    let (last, value) = pool.allocate().unwrap();
-    *value = 7;
-    assert_eq!(last.generation(), u32::MAX);
-    assert_eq!(pool.get_mut(last), Some(&mut 7));
-    assert_eq!(pool.get_mut(key), None, "the previous key stays stale");
-  }
-
-  /// A pool whose slot 0 holds the key of its last generation.
-  fn on_last_generation(cap: usize) -> (SlotPool<u32>, SlabKey) {
-    let mut pool: SlotPool<u32> = SlotPool::with_capacity(cap, |_| Ok(0));
-    pool.set_generation(0, u32::MAX);
-    let (key, _) = pool.allocate_with(|value| *value = 7).unwrap();
-    assert_eq!((key.slot(), key.generation()), (0, u32::MAX));
-    (pool, key)
-  }
-
-  #[test]
-  fn a_spent_slot_is_replaced_by_a_fresh_one() {
-    let (mut pool, spent) = on_last_generation(1);
-    assert_eq!(pool.remove_with(spent, |value| *value), Some(7));
-    assert!(!pool.contains(spent));
-    assert_eq!(pool.get_mut(spent), None);
-    assert_eq!(pool.retire_with(spent, |_| ()), None);
-
-    let (fresh, _) = pool.allocate().unwrap();
-    assert_eq!((fresh.slot(), fresh.generation()), (1, 0));
-    assert!(pool.allocate().is_none(), "the capacity is still one");
-    assert_eq!(pool.get_mut(spent), None, "the old key stays stale");
-    pool.remove_with(fresh, |_| ()).unwrap();
-    let (again, _) = pool.allocate().unwrap();
-    assert_eq!((again.slot(), again.generation()), (1, 1));
-  }
-
-  #[test]
-  fn a_spent_slot_is_held_until_released() {
-    let (mut pool, spent) = on_last_generation(1);
-    assert_eq!(pool.retire_with(spent, |value| *value), Some(7));
-    assert_eq!(pool.retired(), 1);
-    assert!(!pool.has_free_slot(), "retired, not replaced yet");
-    assert_eq!(pool.get_mut(spent), None);
-    pool.release(spent.slot());
-    assert_eq!(pool.retired(), 0);
-    assert!(pool.has_free_slot());
-    let (fresh, _) = pool.allocate().unwrap();
-    assert_eq!(fresh.slot(), 1);
-  }
-
-  #[test]
-  fn spending_a_slot_keeps_the_capacity() {
-    let (mut pool, spent) = on_last_generation(3);
-    pool.remove_with(spent, |_| ()).unwrap();
-    let keys: Vec<_> =
-      std::iter::from_fn(|| pool.allocate().map(|(key, _)| key)).collect();
-    let slots: Vec<_> = keys.iter().map(|key| key.slot()).collect();
-    assert_eq!(slots, [3, 1, 2], "the replacement first, then the rest");
-    assert_eq!(pool.len(), 3);
-    for key in keys {
-      pool.remove_with(key, |_| ()).unwrap();
-    }
-    for _ in 0..3 {
-      assert_ne!(pool.allocate().unwrap().0.slot(), 0, "never handed out");
-    }
-    assert!(pool.allocate().is_none());
-  }
-
-  #[test]
-  fn a_replacement_slot_can_be_spent_too() {
-    let (mut pool, spent) = on_last_generation(1);
-    pool.remove_with(spent, |_| ()).unwrap();
-    pool.set_generation(1, u32::MAX);
-    let (last, _) = pool.allocate().unwrap();
-    assert_eq!((last.slot(), last.generation()), (1, u32::MAX));
-    pool.remove_with(last, |_| ()).unwrap();
-    let (fresh, _) = pool.allocate().unwrap();
-    assert_eq!((fresh.slot(), fresh.generation()), (2, 0));
-    assert_eq!(pool.get_mut(last), None);
-  }
-
-  #[test]
   fn reserved_slots_are_visited_with_the_key_they_had_last() {
-    let (mut pool, spent) = on_last_generation(2);
+    let mut pool: SlotPool<u32> = SlotPool::with_capacity(2, |_| Ok(0));
+    pool.set_generation(0, u32::MAX);
+    let (spent, _) = pool.allocate_with(|value| *value = 7).unwrap();
     let (other, _) = pool.allocate().unwrap();
     let reserved = |pool: &mut SlotPool<u32>| {
       let mut seen = Vec::new();
@@ -1882,13 +1794,10 @@ mod tests {
     };
     assert_eq!(reserved(&mut pool), [spent, other]);
 
-    // Retired, each keeps the key it was allocated with: one used its last
-    // generation, the other moved on to its next.
     pool.retire_with(spent, |_| ()).unwrap();
     pool.retire_with(other, |_| ()).unwrap();
     assert_eq!(reserved(&mut pool), [spent, other]);
 
-    // Released, neither is reserved. The spent slot's replacement is.
     pool.release(spent.slot());
     pool.release(other.slot());
     assert!(reserved(&mut pool).is_empty());
@@ -1901,7 +1810,9 @@ mod tests {
   #[test]
   #[should_panic(expected = "released slot 0, which is not retired")]
   fn releasing_a_spent_slot_twice_panics() {
-    let (mut pool, spent) = on_last_generation(2);
+    let mut pool: SlotPool<u32> = SlotPool::with_capacity(2, |_| Ok(0));
+    pool.set_generation(0, u32::MAX);
+    let (spent, _) = pool.allocate_with(|value| *value = 7).unwrap();
     pool.remove_with(spent, |_| ()).unwrap();
     pool.release(spent.slot());
   }
@@ -2044,40 +1955,6 @@ mod tests {
       ) {
         run(cap, steps);
       }
-    }
-
-    #[test]
-    fn has_free_slots_counts_bump_and_free_list_accurately() {
-      // cap=6, allocate 3, remove 1 -> bump_free=3, free_list=1, total_free=4.
-      let mut pool: SlotPool<u32> = SlotPool::with_capacity(6, |_| Ok(0));
-      let (k0, _) = pool.allocate_with(|s| *s = 0).unwrap();
-      let (k1, _) = pool.allocate_with(|s| *s = 1).unwrap();
-      let (k2, _) = pool.allocate_with(|s| *s = 2).unwrap();
-      assert!(pool.has_free_slots(3));
-      assert!(!pool.has_free_slots(4));
-      assert_eq!(pool.remove_with(k0, |s| *s), Some(0));
-      for need in 0..=4 {
-        assert!(pool.has_free_slots(need), "expected {need} free slots");
-      }
-      assert!(!pool.has_free_slots(5));
-      assert_eq!(pool.remove_with(k1, |s| *s), Some(1));
-      assert!(pool.has_free_slots(5));
-      assert!(!pool.has_free_slots(6));
-      assert_eq!(pool.remove_with(k2, |s| *s), Some(2));
-      assert!(pool.has_free_slots(6));
-      assert!(!pool.has_free_slots(7));
-
-      // Fill completely (bump_free=0), then free two via the free list.
-      let mut keys = Vec::new();
-      for i in 0..6u32 {
-        keys.push(pool.allocate_with(|s| *s = i).unwrap().0);
-      }
-      assert!(!pool.has_free_slots(1));
-      assert!(pool.has_free_slots(0));
-      pool.remove_with(keys[0], |_| ());
-      pool.remove_with(keys[1], |_| ());
-      assert!(pool.has_free_slots(2));
-      assert!(!pool.has_free_slots(3));
     }
   }
 }

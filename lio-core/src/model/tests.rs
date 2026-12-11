@@ -878,7 +878,13 @@ fn direct_submit_deferred_and_prequeued_completions_gates() {
         let unopened = {
           let mut d = cx.driver().borrow_mut();
           let slot = d.fixed.alloc().unwrap();
-          Handle::from_fixed_in(slot, false, d.lease.clone(), d.alloc.clone())
+          Handle::from_fixed_in(
+            slot,
+            false,
+            true,
+            d.lease.clone(),
+            d.alloc.clone(),
+          )
         };
         drop(unopened);
       }

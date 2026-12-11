@@ -44,13 +44,20 @@ impl<S: 'static, Out> BatchSlot<S, Out> {
     Self::Pending(leaf)
   }
 
+  pub(super) fn abandon_in(&mut self, d: &mut crate::driver::DriverInner) {
+    if let Self::Running { key, .. } = self {
+      let k = *key;
+      *self = Self::Done(None);
+      d.abandon_op(k);
+    }
+  }
+
   fn submit_in_group(
     &mut self,
     d: &mut crate::driver::DriverInner,
     parent: SlabKey,
     leader: &mut Option<SlabKey>,
     submitted: &mut u32,
-    weak: &WeakDriver,
     alloc: &AllocHandle,
   ) {
     let Self::Pending(leaf) = self else {
@@ -70,16 +77,8 @@ impl<S: 'static, Out> BatchSlot<S, Out> {
       SubmitStart::Submitted { key, fixed_handle } => {
         let _ = leader.get_or_insert(key);
         *submitted += 1;
-        let Self::Pending(moved_leaf) =
-          core::mem::replace(self, Self::Done(None))
-        else {
-          unreachable!()
-        };
-        *self = Self::Running {
-          leaf: moved_leaf,
-          ticket: Ticket::new(key, weak.clone()),
-          fixed_handle,
-        };
+        let finish = leaf.finish_fn();
+        *self = Self::Running { finish, key, fixed_handle };
       }
     }
   }
@@ -88,7 +87,6 @@ impl<S: 'static, Out> BatchSlot<S, Out> {
     &mut self,
     d: &mut crate::driver::DriverInner,
     task: SlabKey,
-    weak: &WeakDriver,
     alloc: &AllocHandle,
   ) -> bool {
     match self {
@@ -102,27 +100,21 @@ impl<S: 'static, Out> BatchSlot<S, Out> {
             true
           }
           SubmitStart::Submitted { key, fixed_handle } => {
-            let Self::Pending(moved_leaf) =
-              core::mem::replace(self, Self::Done(None))
-            else {
-              unreachable!()
-            };
-            *self = Self::Running {
-              leaf: moved_leaf,
-              ticket: Ticket::new(key, weak.clone()),
-              fixed_handle,
-            };
+            let finish = leaf.finish_fn();
+            *self = Self::Running { finish, key, fixed_handle };
             false
           }
         }
       }
       Self::Done(_) => true,
-      Self::Running { leaf, ticket, fixed_handle } => {
-        match ticket.poll_in(d, task) {
+      Self::Running { finish, key, fixed_handle } => {
+        match Ticket::<S>::poll_key_in(*key, d, task) {
           None => false,
           Some((cqe, s)) => {
+            let f = *finish;
+            let fh = fixed_handle.take();
             let fctx = crate::model::FinishCtx::from_ref(d, alloc);
-            let out = leaf.complete_cqe(cqe, s, fixed_handle.take(), &fctx);
+            let out = f(cqe, s, fh, &fctx);
             *self = Self::Done(Some(out));
             true
           }
@@ -143,6 +135,14 @@ impl<S: 'static, Out> BatchSlot<S, Out> {
 
 macro_rules! impl_batch_tuple {
   ($count:expr, $(($idx:tt, $L:ident, $S:ident, $O:ident)),+) => {
+    impl<$($S: 'static, $O),+> sealed::AbandonSlots
+      for ($(BatchSlot<$S, $O>,)+)
+    {
+      fn abandon_all(&mut self, d: &mut crate::driver::DriverInner) {
+        $(self.$idx.abandon_in(d);)+
+      }
+    }
+
     impl<$($L: IntoLeaf),+> Batchable for ($($L,)+) {
       type State = BatchTupleState<($(BatchSlot<$L::State, $L::Out>,)+)>;
       type Output = ($($L::Out,)+);
@@ -151,6 +151,7 @@ macro_rules! impl_batch_tuple {
         BatchTupleState {
           started: false,
           leader: None,
+          driver: None,
           slots: ($(BatchSlot::new(self.$idx.into_leaf()),)+),
         }
       }
@@ -163,11 +164,12 @@ macro_rules! impl_batch_tuple {
 
       fn poll_batch<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output> {
         let alloc = cx.alloc();
-        let weak = WeakDriver::from_rc(cx.driver());
         let (all_done, has_wakers) = {
           let mut d = cx.driver().borrow_mut();
           let task = cx.task_key_in(&mut d);
           if !self.started {
+            self.driver = Some(WeakDriver::from_rc(cx.driver()));
+            d.drain_deferred();
             if $count <= d.ops.slots.max_capacity() {
               if !d.ops.can_alloc($count) {
                 d.tasks.push_op_waiter(task);
@@ -181,7 +183,6 @@ macro_rules! impl_batch_tuple {
                   task,
                   &mut self.leader,
                   &mut submitted,
-                  &weak,
                   &alloc,
                 );
               )+
@@ -203,7 +204,7 @@ macro_rules! impl_batch_tuple {
           }
           let mut all_done = true;
           $(
-            all_done &= self.slots.$idx.poll_slot_in(&mut d, task, &weak, &alloc);
+            all_done &= self.slots.$idx.poll_slot_in(&mut d, task, &alloc);
           )+
           (all_done, !d.tasks.pending_wakers.is_empty())
         };
@@ -211,6 +212,7 @@ macro_rules! impl_batch_tuple {
           let _ = crate::driver::drain_pending_wakers(cx.driver());
         }
         if all_done {
+          self.driver = None;
           Step::Done(($(self.slots.$idx.take_out(),)+), cx)
         } else {
           Step::Pending(cx.park())
@@ -277,6 +279,7 @@ impl<L: IntoLeaf, A: Allocator> Batchable for Vec<L, A> {
       pending: Some(self),
       started: false,
       leader: None,
+      driver: None,
       slots: None,
     }
   }
@@ -308,13 +311,14 @@ impl<L: IntoLeaf, A: Allocator> BatchPoll for BatchVecState<L, A> {
       self.pending = None;
       return Step::Done(Vec::new_in(alloc), cx);
     }
-    let weak = WeakDriver::from_rc(cx.driver());
     let (all_done, has_wakers) = {
       let mut d = cx.driver().borrow_mut();
       let task = cx.task_key_in(&mut d);
       self.ensure_slots(alloc.clone());
       let slots = self.slots.as_mut().unwrap_or_else(|| unreachable!());
       if !self.started {
+        self.driver = Some(WeakDriver::from_rc(cx.driver()));
+        d.drain_deferred();
         if slots.len() <= d.ops.slots.max_capacity() {
           if !d.ops.can_alloc(slots.len()) {
             d.tasks.push_op_waiter(task);
@@ -328,7 +332,6 @@ impl<L: IntoLeaf, A: Allocator> BatchPoll for BatchVecState<L, A> {
               task,
               &mut self.leader,
               &mut submitted,
-              &weak,
               &alloc,
             );
           }
@@ -350,7 +353,7 @@ impl<L: IntoLeaf, A: Allocator> BatchPoll for BatchVecState<L, A> {
       }
       let mut all_done = true;
       for slot in slots.iter_mut() {
-        if !slot.poll_slot_in(&mut d, task, &weak, &alloc) {
+        if !slot.poll_slot_in(&mut d, task, &alloc) {
           all_done = false;
         }
       }
@@ -360,6 +363,7 @@ impl<L: IntoLeaf, A: Allocator> BatchPoll for BatchVecState<L, A> {
       let _ = crate::driver::drain_pending_wakers(cx.driver());
     }
     if all_done {
+      self.driver = None;
       let slots = self.slots.as_mut().unwrap_or_else(|| unreachable!());
       let mut out = Vec::with_capacity_in(slots.len(), alloc);
       for slot in slots.iter_mut() {

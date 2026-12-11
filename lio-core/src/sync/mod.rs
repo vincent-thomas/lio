@@ -30,8 +30,8 @@ use core::cell::RefCell;
 
 mod sealed {
   use super::{
-    AllocHandle, Allocator, Cx, Handle, Leaf, OpModel, SlabKey, Step, Ticket,
-    Vec,
+    AllocHandle, Allocator, Cx, Handle, Leaf, OpModel, SlabKey, Step, Vec,
+    WeakDriver,
   };
 
   pub trait JoinPoll {
@@ -87,17 +87,39 @@ mod sealed {
   pub enum BatchSlot<S: 'static, Out> {
     Pending(Leaf<S, Out>),
     Running {
-      leaf: Leaf<S, Out>,
-      ticket: Ticket<S>,
+      finish: crate::model::LeafFinishFn<S, Out>,
+      key: SlabKey,
       fixed_handle: Option<Handle>,
     },
     Done(Option<Out>),
   }
 
-  pub struct BatchTupleState<T> {
+  pub trait AbandonSlots {
+    fn abandon_all(&mut self, d: &mut crate::driver::DriverInner);
+  }
+
+  pub struct BatchTupleState<T: AbandonSlots> {
     pub(super) started: bool,
     pub(super) leader: Option<SlabKey>,
+    pub(super) driver: Option<WeakDriver>,
     pub(super) slots: T,
+  }
+
+  impl<T: AbandonSlots> Drop for BatchTupleState<T> {
+    fn drop(&mut self) {
+      if let Some(weak) = self.driver.take()
+        && let Some(rc) = weak.upgrade()
+      {
+        let has_wakers = {
+          let mut d = rc.borrow_mut();
+          self.slots.abandon_all(&mut d);
+          !d.tasks.pending_wakers.is_empty()
+        };
+        if has_wakers {
+          let _ = crate::driver::drain_pending_wakers(&rc);
+        }
+      }
+    }
   }
 
   pub(super) type BatchSlotVec<S, Out> = Vec<BatchSlot<S, Out>, AllocHandle>;
@@ -106,7 +128,28 @@ mod sealed {
     pub(super) pending: Option<Vec<L, A>>,
     pub(super) started: bool,
     pub(super) leader: Option<SlabKey>,
+    pub(super) driver: Option<WeakDriver>,
     pub(super) slots: Option<BatchSlotVec<L::State, L::Out>>,
+  }
+
+  impl<L: IntoLeaf, A: Allocator> Drop for BatchVecState<L, A> {
+    fn drop(&mut self) {
+      if let Some(weak) = self.driver.take()
+        && let Some(slots) = self.slots.as_mut()
+        && let Some(rc) = weak.upgrade()
+      {
+        let has_wakers = {
+          let mut d = rc.borrow_mut();
+          for slot in slots.iter_mut() {
+            slot.abandon_in(&mut d);
+          }
+          !d.tasks.pending_wakers.is_empty()
+        };
+        if has_wakers {
+          let _ = crate::driver::drain_pending_wakers(&rc);
+        }
+      }
+    }
   }
 
   pub trait BatchPoll {

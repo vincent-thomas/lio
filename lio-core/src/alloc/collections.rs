@@ -407,12 +407,15 @@ impl<T> AllocDeque<T> {
     if let Some(v) = self.front.pop() {
       return Some(v);
     }
-    if self.back.is_empty() {
-      return None;
+    match self.back.len() {
+      0 => None,
+      1 => self.back.pop(),
+      _ => {
+        core::mem::swap(&mut self.front, &mut self.back);
+        self.front.reverse();
+        self.front.pop()
+      }
     }
-    core::mem::swap(&mut self.front, &mut self.back);
-    self.front.reverse();
-    self.front.pop()
   }
 }
 

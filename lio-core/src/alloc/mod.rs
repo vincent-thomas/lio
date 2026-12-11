@@ -285,6 +285,12 @@ unsafe impl Allocator for AllocHandle {
   }
 }
 
+#[cold]
+#[inline(never)]
+fn alloc_handle_rc_overflow() -> ! {
+  panic!("AllocHandle reference count overflow");
+}
+
 impl Clone for AllocHandle {
   #[inline]
   fn clone(&self) -> Self {
@@ -294,7 +300,7 @@ impl Clone for AllocHandle {
       unsafe {
         let rc = &(*self.rc_header()).rc;
         let Some(next) = rc.get().checked_add(1) else {
-          panic!("AllocHandle reference count overflow");
+          alloc_handle_rc_overflow();
         };
         rc.set(next);
       }
