@@ -243,7 +243,7 @@ unsafe impl IoBytesMut for CBuf {
     self.cap
   }
 
-  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+  unsafe fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
     // SAFETY: `base` is non-null, and `cap` bytes are lent exclusively for as
     // long as `self` lives (or `cap` is 0).
     unsafe { std::slice::from_raw_parts_mut(self.base().cast(), self.cap) }

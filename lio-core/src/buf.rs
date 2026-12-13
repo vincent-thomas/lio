@@ -111,10 +111,31 @@ impl<'a> BufSliceMut<'a> {
     self.len == 0
   }
 
+  /// # Safety
+  ///
+  /// The caller must not write `MaybeUninit::uninit()` into bytes that were
+  /// already initialized before this call.
   #[inline]
-  pub fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-    // SAFETY: `BufSliceMut<'a>` uniquely borrows `self.len` writable bytes.
+  pub unsafe fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: `BufSliceMut<'a>` uniquely borrows `self.len` writable bytes,
+    // and the caller upholds not de-initializing initialized bytes.
     unsafe { core::slice::from_raw_parts_mut(self.ptr.cast(), self.len) }
+  }
+
+  #[inline]
+  pub fn write_byte(&mut self, index: usize, value: u8) {
+    assert!(index < self.len, "BufSliceMut write index out of bounds");
+    // SAFETY: `index < self.len`, `self` uniquely borrows `self.len` bytes,
+    // and writing an initialized `u8` preserves validity of initialized memory.
+    unsafe { self.ptr.add(index).write(value) };
+  }
+
+  #[inline]
+  pub fn copy_from_slice(&mut self, src: &[u8]) {
+    assert_eq!(src.len(), self.len, "BufSliceMut copy length mismatch");
+    // SAFETY: `self` uniquely borrows `self.len` writable bytes and `src` is
+    // disjoint, initialized memory of the same length.
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, self.len) };
   }
 }
 
@@ -396,7 +417,11 @@ pub unsafe trait IoBytes: Sized {
 pub unsafe trait IoBytesMut: IoBytes {
   fn capacity(&self) -> usize;
 
-  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>];
+  /// # Safety
+  ///
+  /// The caller must not write `MaybeUninit::uninit()` into bytes that were
+  /// already initialized.
+  unsafe fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>];
 
   /// # Safety
   ///
@@ -472,9 +497,10 @@ unsafe impl<A: Allocator> IoBytesMut for Vec<u8, A> {
   }
 
   #[inline]
-  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+  unsafe fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
     let cap = Self::capacity(self);
-    // SAFETY: `Vec` owns `cap` writable bytes at `as_mut_ptr()`.
+    // SAFETY: `Vec` owns `cap` writable bytes at `as_mut_ptr()`, and caller
+    // upholds not writing uninit bytes over `0..len`.
     unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr().cast(), cap) }
   }
 
@@ -502,9 +528,10 @@ unsafe impl<A: Allocator> IoBytesMut for Box<[u8], A> {
   }
 
   #[inline]
-  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+  unsafe fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
     let len = self.len();
-    // SAFETY: `Box<[u8], A>` owns `len` initialized writable bytes.
+    // SAFETY: `Box<[u8], A>` owns `len` initialized writable bytes, and caller
+    // upholds not writing uninit bytes.
     unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr().cast(), len) }
   }
 
@@ -563,8 +590,9 @@ unsafe impl<const N: usize> IoBytesMut for [u8; N] {
   }
 
   #[inline]
-  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-    // SAFETY: `[u8; N]` owns `N` writable bytes in place.
+  unsafe fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: `[u8; N]` owns `N` writable bytes in place, and caller upholds
+    // not writing uninit bytes.
     unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr().cast(), N) }
   }
 
@@ -690,8 +718,10 @@ unsafe impl<B: IoBytesMut> IoBytesMut for SliceMut<B> {
   }
 
   #[inline]
-  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-    &mut self.buf.as_uninit_mut()[self.start..self.end]
+  unsafe fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: caller upholds not writing uninit bytes into initialized memory.
+    let slice = unsafe { self.buf.as_uninit_mut() };
+    &mut slice[self.start..self.end]
   }
 
   #[inline]
@@ -737,7 +767,9 @@ unsafe impl<B: IoBytesMut> IoBufMut for B {
   where
     'buf: 'scr,
   {
-    scratch.one_mut(self.as_uninit_mut())
+    // SAFETY: `BufSliceMut` only exposes safe initialized writes and requires
+    // `unsafe` for `as_uninit_mut`.
+    scratch.one_mut(unsafe { self.as_uninit_mut() })
   }
 
   #[inline]
@@ -787,7 +819,8 @@ macro_rules! impl_io_buf_tuple {
         'buf: 'scr,
       {
         let mut cur = scratch.cursor_mut();
-        $(cur.push(self.$idx.as_uninit_mut());)+
+        // SAFETY: `BufSliceMut` requires `unsafe` to expose `&mut [MaybeUninit<u8>]`.
+        $(cur.push(unsafe { self.$idx.as_uninit_mut() });)+
         cur.finish()
       }
 
@@ -883,7 +916,8 @@ unsafe impl<B: IoBytesMut, const N: usize> IoBufMut for [B; N] {
   {
     let mut cur = scratch.cursor_mut();
     for item in self {
-      cur.push(item.as_uninit_mut());
+      // SAFETY: `BufSliceMut` requires `unsafe` to expose `&mut [MaybeUninit<u8>]`.
+      cur.push(unsafe { item.as_uninit_mut() });
     }
     cur.finish()
   }
@@ -934,7 +968,8 @@ unsafe impl<B: IoBytesMut, A: Allocator> IoBufMut for Vec<B, A> {
   {
     let mut cur = scratch.cursor_mut(self.len());
     for item in self {
-      cur.push(item.as_uninit_mut());
+      // SAFETY: `BufSliceMut` requires `unsafe` to expose `&mut [MaybeUninit<u8>]`.
+      cur.push(unsafe { item.as_uninit_mut() });
     }
     cur.finish()
   }
@@ -1156,7 +1191,8 @@ mod tests {
     assert_eq!(empty_m.len(), 0);
     assert!(empty_m.is_empty());
     assert!(!empty_m.as_mut_ptr().is_null());
-    assert!(empty_m.as_uninit_mut().is_empty());
+    // SAFETY: slice is empty; no bytes are written.
+    assert!(unsafe { empty_m.as_uninit_mut() }.is_empty());
 
     let mut bytes = [9u8, 8u8];
     let raw_ptr = bytes.as_mut_ptr();
@@ -1164,14 +1200,14 @@ mod tests {
     assert_eq!(sm.len(), 2);
     assert!(!sm.is_empty());
     assert_eq!(sm.as_mut_ptr(), raw_ptr);
-    sm.as_uninit_mut()[1].write(7);
+    sm.write_byte(1, 7);
     assert_eq!(bytes, [9, 7]);
 
     let mut uninit = [MaybeUninit::<u8>::uninit(); 3];
     let mut su = BufSliceMut::from_uninit(&mut uninit);
     assert_eq!(su.len(), 3);
     assert!(!su.is_empty());
-    su.as_uninit_mut()[2].write(5);
+    su.write_byte(2, 5);
     // SAFETY: index 2 was written above.
     assert_eq!(unsafe { uninit[2].assume_init() }, 5);
 
@@ -1190,7 +1226,8 @@ mod tests {
     let mut boxed: Box<[u8]> = vec![1u8, 2, 3].into_boxed_slice();
     assert_eq!(IoBytes::as_slice(&boxed), &[1, 2, 3]);
     assert_eq!(IoBytesMut::capacity(&boxed), 3);
-    IoBytesMut::as_uninit_mut(&mut boxed)[1].write(9);
+    // SAFETY: only initialized bytes are written.
+    unsafe { IoBytesMut::as_uninit_mut(&mut boxed)[1].write(9) };
     // SAFETY: `Box<[u8]>` is initialized over its entire length.
     unsafe { IoBytesMut::set_init(&mut boxed, 3) };
     assert_eq!(&*boxed, &[1, 9, 3]);
@@ -1198,7 +1235,8 @@ mod tests {
     let mut arr = [4u8, 5, 6];
     assert_eq!(IoBytes::as_slice(&arr), &[4, 5, 6]);
     assert_eq!(IoBytesMut::capacity(&arr), 3);
-    IoBytesMut::as_uninit_mut(&mut arr)[0].write(8);
+    // SAFETY: only initialized bytes are written.
+    unsafe { IoBytesMut::as_uninit_mut(&mut arr)[0].write(8) };
     // SAFETY: `[u8; 3]` is initialized over all 3 elements.
     unsafe { IoBytesMut::set_init(&mut arr, 3) };
     assert_eq!(arr, [8, 5, 6]);
@@ -1217,8 +1255,8 @@ mod tests {
       let slices = single.fill_slices_mut(&mut s1);
       assert_eq!(slices.len(), 1);
       assert_eq!(slices[0].len(), 8);
-      slices[0].as_uninit_mut()[0].write(b'a');
-      slices[0].as_uninit_mut()[1].write(b'b');
+      slices[0].write_byte(0, b'a');
+      slices[0].write_byte(1, b'b');
     }
     // SAFETY: 2 bytes were written above.
     unsafe { IoBufMut::set_init(&mut single, 2) };
@@ -1231,8 +1269,8 @@ mod tests {
     assert_eq!(tail.end(), 8);
     assert_eq!(IoBytes::as_slice(&tail), b"");
     assert_eq!(IoBytesMut::capacity(&tail), 6);
-    tail.fill_slices_mut(&mut s1)[0].as_uninit_mut()[0].write(b'c');
-    tail.fill_slices_mut(&mut s1)[0].as_uninit_mut()[1].write(b'd');
+    tail.fill_slices_mut(&mut s1)[0].write_byte(0, b'c');
+    tail.fill_slices_mut(&mut s1)[0].write_byte(1, b'd');
     // SAFETY: 2 bytes were written into the uninitialized tail above.
     unsafe { IoBufMut::set_init(&mut tail, 2) };
     let mut full = tail.into_inner();
@@ -1245,7 +1283,8 @@ mod tests {
     assert_eq!(IoBytes::as_slice(&win), b"cd");
     assert_eq!(IoBytesMut::capacity(&win), 3);
     for (idx, b) in (*b"xyz").into_iter().enumerate() {
-      IoBytesMut::as_uninit_mut(&mut win)[idx].write(b);
+      // SAFETY: only initialized bytes are written.
+      unsafe { IoBytesMut::as_uninit_mut(&mut win)[idx].write(b) };
     }
     // SAFETY: 3 bytes were written across `2..5`.
     unsafe { IoBytesMut::set_init(&mut win, 3) };
@@ -1269,11 +1308,11 @@ mod tests {
     {
       let slices = tup.fill_slices_mut(&mut s2);
       assert_eq!(slices.len(), 2);
-      slices[0].as_uninit_mut()[0].write(1);
-      slices[0].as_uninit_mut()[1].write(2);
-      slices[1].as_uninit_mut()[0].write(3);
-      slices[1].as_uninit_mut()[1].write(4);
-      slices[1].as_uninit_mut()[2].write(5);
+      slices[0].write_byte(0, 1);
+      slices[0].write_byte(1, 2);
+      slices[1].write_byte(0, 3);
+      slices[1].write_byte(1, 4);
+      slices[1].write_byte(2, 5);
     }
     // SAFETY: 5 bytes were written across both tuple segments above.
     unsafe { IoBufMut::set_init(&mut tup, 5) };
@@ -1288,10 +1327,10 @@ mod tests {
     {
       let slices = arr.fill_slices_mut(&mut s2);
       assert_eq!(slices.len(), 2);
-      slices[0].as_uninit_mut()[0].write(10);
-      slices[0].as_uninit_mut()[1].write(20);
-      slices[1].as_uninit_mut()[0].write(30);
-      slices[1].as_uninit_mut()[1].write(40);
+      slices[0].write_byte(0, 10);
+      slices[0].write_byte(1, 20);
+      slices[1].write_byte(0, 30);
+      slices[1].write_byte(1, 40);
     }
     // SAFETY: 4 bytes were written sequentially across array elements.
     unsafe { IoBufMut::set_init(&mut arr, 4) };
@@ -1311,10 +1350,10 @@ mod tests {
       let slices = dyn_bufs.fill_slices_mut(&mut sv);
       assert_eq!(live.get(), 2);
       assert_eq!(slices.len(), 2);
-      slices[0].as_uninit_mut()[0].write(7);
-      slices[0].as_uninit_mut()[1].write(8);
-      slices[1].as_uninit_mut()[0].write(9);
-      slices[1].as_uninit_mut()[1].write(10);
+      slices[0].write_byte(0, 7);
+      slices[0].write_byte(1, 8);
+      slices[1].write_byte(0, 9);
+      slices[1].write_byte(1, 10);
     }
     // SAFETY: 4 bytes were written sequentially across `Vec` elements.
     unsafe { IoBufMut::set_init(&mut dyn_bufs, 4) };
@@ -1474,7 +1513,8 @@ mod kani_proofs {
     let mut sm = SliceMut::new(arr, start, end);
     assert_eq!(sm.start(), start);
     assert_eq!(sm.end(), end);
-    assert_eq!(sm.as_uninit_mut().len(), end - start);
+    // SAFETY: no uninit bytes are written.
+    assert_eq!(unsafe { sm.as_uninit_mut() }.len(), end - start);
   }
 
   #[kani::proof_for_contract(BufSlice::new)]
@@ -1502,11 +1542,13 @@ mod kani_proofs {
     let mut bsm = BufSliceMut::from_slice(&mut arr[start..end]);
     assert_eq!(bsm.len(), end - start);
     assert_eq!(bsm.is_empty(), start == end);
-    assert_eq!(bsm.as_uninit_mut().len(), end - start);
+    // SAFETY: no uninit bytes are written.
+    assert_eq!(unsafe { bsm.as_uninit_mut() }.len(), end - start);
 
     let mut empty = BufSliceMut::empty();
     assert_eq!(empty.len(), 0);
     assert!(empty.is_empty());
-    assert_eq!(empty.as_uninit_mut().len(), 0);
+    // SAFETY: slice is empty; no bytes are written.
+    assert_eq!(unsafe { empty.as_uninit_mut() }.len(), 0);
   }
 }
