@@ -788,6 +788,17 @@ mod imp {
     }
   }
 
+  impl<S: 'static, Out> Timed<Leaf<S, Out>> {
+    #[inline]
+    pub(crate) fn poll_with_mask<'a>(
+      &mut self,
+      cx: Cx<'a>,
+      mask: crate::backend::sys::OpMask,
+    ) -> Step<'a, Out> {
+      self.op.poll_timed_with_mask(cx, self.duration, &mut self.state, mask)
+    }
+  }
+
   impl<A: Atomic + sealed::Sealed<Out = A::Item>> sealed::Sealed for Timed<A> {
     type Out = A::Item;
 
