@@ -431,10 +431,12 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
         Step::Pending(_) => false,
         Step::Done(out, _) => self.finish_seq_step(out, aborted),
       },
-      StepRunInner::SeqTimed(timed) => match timed.poll(cx.reborrow()) {
-        Step::Pending(_) => false,
-        Step::Done(out, _) => self.finish_seq_step(out, aborted),
-      },
+      StepRunInner::SeqTimed(timed) => {
+        match timed.poll_with_mask(cx.reborrow(), self.mask) {
+          Step::Pending(_) => false,
+          Step::Done(out, _) => self.finish_seq_step(out, aborted),
+        }
+      }
       StepRunInner::Native { .. } | StepRunInner::Unstarted(_) => {
         unreachable!()
       }

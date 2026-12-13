@@ -484,7 +484,7 @@ fn chain_native_link_timeout_maps_cancelled_op_to_timed_out() {
     .build()
     .with_lio(&lio_ht)
     .when_done(|_| {});
-  assert_eq!(b_ht.in_flight().len(), 2);
+  assert_eq!(b_ht.in_flight().len(), 1);
 
   let b_last = ScriptedBackend::new().with_caps(full_caps);
   let lio_last =
