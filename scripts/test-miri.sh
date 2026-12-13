@@ -53,6 +53,7 @@ list_tests() {
 
 selected=()
 core_lib_list="$(list_tests lio-core --lib)"
+core_int_list="$(list_tests lio-core --test checked_unwind --test no_global_alloc)"
 lio_lib_list="$(list_tests lio --lib)"
 lio_int_list="$(list_tests lio --test cancellation --test capacity --test model)"
 dns_lib_list="$(list_tests lio-dns --lib)"
@@ -61,6 +62,10 @@ while IFS= read -r name; do
   [[ -n "$name" ]] || continue
   selected+=("lio-core:${name}")
 done <<< "$core_lib_list"
+while IFS= read -r name; do
+  [[ -n "$name" ]] || continue
+  selected+=("lio-core:${name}")
+done <<< "$core_int_list"
 while IFS= read -r name; do
   [[ -n "$name" ]] || continue
   if [[ "$name" =~ ^(alloc|backend::tests|chain|driver|error|handle|io_ext|path):: ]]; then
@@ -134,7 +139,7 @@ done
 # also running `test_remove_all`, including across the lib and integration
 # binaries that share this argument list.
 if ((${#core_selected[@]} > 0)); then
-  cargo +"${miri_tc}" miri test -p lio-core --lib -- --exact "${core_selected[@]}"
+  cargo +"${miri_tc}" miri test -p lio-core --lib --test checked_unwind --test no_global_alloc -- --exact "${core_selected[@]}"
 fi
 if ((${#lio_selected[@]} > 0)); then
   cargo +"${miri_tc}" miri test -p lio --lib --test cancellation --test capacity --test model -- --exact "${lio_selected[@]}"

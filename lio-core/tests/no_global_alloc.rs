@@ -67,9 +67,10 @@ impl<const N: usize> Arena<N> {
 // SAFETY: bump-allocates disjoint aligned slices within `mem`.
 unsafe impl<const N: usize> Allocator for Arena<N> {
   fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-    // SAFETY: single-threaded test access.
+    // SAFETY: single-threaded test access; cast through raw pointer to avoid
+    // creating a unique `&mut` over previously handed-out allocations.
     unsafe {
-      let base = (*self.mem.get()).0.as_mut_ptr();
+      let base = self.mem.get().cast::<u8>();
       let base_addr = base as usize;
       let cur_addr =
         base_addr.checked_add(*self.off.get()).ok_or(AllocError)?;

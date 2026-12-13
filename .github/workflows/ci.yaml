@@ -28,7 +28,7 @@ jobs:
         id: lio-core
         if: github.event_name == 'pull_request'
         run: |
-          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core xtask scripts/check-core.sh Cargo.toml Cargo.lock rust-toolchain.toml | grep -q .; then
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio lio-backends lio-test xtask scripts/check-core.sh Cargo.toml Cargo.lock rust-toolchain.toml | grep -q .; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
