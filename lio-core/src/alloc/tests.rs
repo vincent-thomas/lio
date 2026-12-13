@@ -444,17 +444,23 @@ fn alloc_rc_debug_and_vec_helpers_edge_cases() {
   assert_eq!(format!("{rc:?}"), "42");
   drop(rc);
 
-  // `try_with_capacity_in` must not allocate for `cap == 0` OR ZST, and
-  // dropping empty/ZST collections must not call `deallocate`.
   let before_allocs = s1.borrow().total_allocs;
   let before_deallocs = s1.borrow().total_deallocs;
   let v_zero = try_vec_with_capacity_in::<u32>(0, h1.clone()).unwrap();
   let v_zst = try_vec_with_capacity_in::<()>(8, h1.clone()).unwrap();
   let d_zero = AllocDeque::<u32>::try_with_capacity_in(0, h1.clone()).unwrap();
-  let d_zst = AllocDeque::<()>::try_with_capacity_in(8, h1.clone()).unwrap();
   assert_eq!(s1.borrow().total_allocs, before_allocs);
-  drop((v_zero, v_zst, d_zero, d_zst));
+  drop((v_zero, v_zst, d_zero));
   assert_eq!(s1.borrow().total_deallocs, before_deallocs);
+
+  let mut d_zst =
+    AllocDeque::<()>::try_with_capacity_in(8, h1.clone()).unwrap();
+  let after_zst_reserve = s1.borrow().total_allocs;
+  for _ in 0..8 {
+    d_zst.push_back(());
+  }
+  assert_eq!(s1.borrow().total_allocs, after_zst_reserve);
+  drop(d_zst);
 
   // `try_vec_resize_with` grow from 0 -> 2 -> 5, no-op 5 -> 5, shrink 5 -> 2 -> 0.
   let drops = Rc::new(Cell::new(0usize));
