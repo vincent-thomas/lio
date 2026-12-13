@@ -476,8 +476,16 @@ mod imp {
 
     #[inline]
     pub(crate) fn mark_fixed_opened(&self, ok: bool) {
-      if let HandleRepr::Fixed(inner) = &self.repr {
-        inner.state.set(inner.state.get().mark_opened(ok));
+      match &self.repr {
+        HandleRepr::Fixed(inner) => {
+          inner.state.set(inner.state.get().mark_opened(ok));
+        }
+        HandleRepr::Deferred(slot) => {
+          if let Some(inner) = slot.borrow().as_ref() {
+            inner.mark_fixed_opened(ok);
+          }
+        }
+        HandleRepr::Static(_) | HandleRepr::Os(_) => {}
       }
     }
 
@@ -526,7 +534,13 @@ mod imp {
       driver_ptr: *const (),
     ) -> Result<OpTarget> {
       match &self.repr {
-        HandleRepr::Static(raw) => Ok(OpTarget::Os(*raw)),
+        HandleRepr::Static(raw) => {
+          if *raw == RawHandle::INVALID {
+            Err(Error::with_reason(ErrorKind::InvalidInput, Reason::Closed))
+          } else {
+            Ok(OpTarget::Os(*raw))
+          }
+        }
         HandleRepr::Os(inner) => Ok(OpTarget::Os(inner.raw)),
         HandleRepr::Fixed(inner) => {
           if !inner.state.get().can_submit() {
@@ -600,7 +614,9 @@ mod imp {
           inner.close.is_some() && AllocRc::strong_count(inner) == 1
         }
         HandleRepr::Fixed(inner) => {
-          inner.state.get().drop_action() == FixedDropAction::CloseAndRelease
+          !inner.lease.driver_ptr.get().is_null()
+            && inner.state.get().drop_action()
+              == FixedDropAction::CloseAndRelease
             && AllocRc::strong_count(inner) == 1
         }
         HandleRepr::Deferred(s) => {
