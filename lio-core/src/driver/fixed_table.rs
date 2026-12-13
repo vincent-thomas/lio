@@ -238,6 +238,9 @@ impl FixedTable {
       "fixed table: released slot {} outside owned range",
       slot.as_raw()
     );
+    if self.free.len() == usize::MAX {
+      crate::verus_vec::oom_abort::<()>();
+    }
     self.free.push(slot.as_raw());
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -290,6 +293,9 @@ impl FixedTable {
   )]
   #[inline]
   pub(crate) fn enqueue_close(&mut self, slot: FixedSlot) {
+    if self.pending_closes.len() == usize::MAX {
+      crate::verus_vec::oom_abort::<()>();
+    }
     self.pending_closes.push(slot);
     #[cfg(verus_keep_ghost)]
     proof! {

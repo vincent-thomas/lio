@@ -168,7 +168,7 @@ pub enum OpKind {
     cleanup: RacedCleanup,
     in_backend: bool,
     cancelled: bool,
-    abandoned: bool,
+    ownership: crate::driver::op_flags::SingleOwnership,
     batch_leader: u32,
   },
   Multi {
@@ -234,7 +234,8 @@ impl OpPool {
         cap,
         alloc.clone(),
         |_| Ok(OpSlot::new()),
-      )?;
+      )?
+      .with_wrapping_generation();
     let blocks_layout =
       Layout::array::<OpBlock>(cap).map_err(|_| AllocError)?;
     let blocks_ptr = if cap == 0 {
@@ -423,8 +424,10 @@ pub fn cleanup_raced_cqe(
     RacedCleanup::FixedTarget(handle) => {
       handle.mark_fixed_opened(cqe.result.is_ok());
       if let Some(slot) = handle.fixed_slot() {
+        let mut has_target = true;
         crate::driver::op_flags::release_fixed_target_on_err(
           cqe.result.is_ok(),
+          &mut has_target,
           slot,
           fixed,
         );
@@ -445,10 +448,21 @@ pub fn cleanup_raced_cqe(
       }
     }
     RacedCleanup::ClosedFixed(slot) => {
+      let (cqe_ok, retry) = match &cqe.result {
+        Ok(_) => (true, false),
+        Err(err) => (
+          false,
+          matches!(
+            err.kind(),
+            crate::ErrorKind::Interrupted
+              | crate::ErrorKind::WouldBlock
+              | crate::ErrorKind::Cancelled
+              | crate::ErrorKind::OutOfMemory
+          ),
+        ),
+      };
       crate::driver::op_flags::cleanup_closed_fixed_slot(
-        cqe.result.is_ok(),
-        *slot,
-        fixed,
+        cqe_ok, retry, *slot, fixed,
       );
     }
     RacedCleanup::MarkClosedInRing(handle) => {

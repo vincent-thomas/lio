@@ -94,6 +94,16 @@ pub const fn can_run_native_fds(
         && req_sqes <= max_chain_len
         && (req_sqes as usize) <= op_cap
       ),
+      req_fds == 0 ==> (
+        res == (
+          !force_seq
+          && has_linked_sqes
+          && (req_mask_bits & !chain_ops_bits) == 0
+          && (soft_mask_bits & hard_only_bits) == 0
+          && req_sqes <= max_chain_len
+          && (req_sqes as usize) <= op_cap
+        )
+      ),
       (req_fds > 0 && res) ==> (
         has_fixed_files
         && (req_fds as int) + (auto_fds as int) <= (free_fds as int)

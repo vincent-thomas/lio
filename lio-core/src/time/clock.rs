@@ -853,6 +853,7 @@ impl Clock {
       heap_ordered_except_up(old(self).heap@, start as int),
       old(self).expired_count as nat == count_expired(old(self).slots@),
       old(self).pending_index <= old(self).pending_fire@.len(),
+      old(self).expired_count == 0 ==> old(self).pending_fire@.len() == 0,
       pending_no_stale_wf(old(self).pending_has_stale, old(self).pending_index, old(self).pending_fire@, old(self).slots@),
       forall|id: TimerId| #![trigger old(self).model@.dom().contains(id)] #![trigger old(self).contains_spec(id)] old(self).model@.dom().contains(id) <==> old(self).contains_spec(id),
       forall|id: TimerId| #![trigger old(self).model@.dom().contains(id)] #![trigger old(self).contains_spec(id)] old(self).model@.dom().contains(id) ==> old(self).model@[id] == old(self).slots@[(id as u32) as int].deadline,
@@ -888,6 +889,7 @@ impl Clock {
         self.pending_index == old(self).pending_index,
         self.pending_has_stale == old(self).pending_has_stale,
         self.pending_index <= self.pending_fire@.len(),
+        self.expired_count == 0 ==> self.pending_fire@.len() == 0,
         pending_no_stale_wf(self.pending_has_stale, self.pending_index, self.pending_fire@, self.slots@),
         self.model@ == old(self).model@,
         forall|id: TimerId| #![trigger self.model@.dom().contains(id)] #![trigger self.contains_spec(id)] self.model@.dom().contains(id) <==> self.contains_spec(id),
@@ -945,6 +947,7 @@ impl Clock {
       ),
       old(self).expired_count as nat == count_expired(old(self).slots@),
       old(self).pending_index <= old(self).pending_fire@.len(),
+      old(self).expired_count == 0 ==> old(self).pending_fire@.len() == 0,
       pending_no_stale_wf(old(self).pending_has_stale, old(self).pending_index, old(self).pending_fire@, old(self).slots@),
       forall|id: TimerId| #![trigger old(self).model@.dom().contains(id)] #![trigger old(self).contains_spec(id)] old(self).model@.dom().contains(id) <==> old(self).contains_spec(id),
       forall|id: TimerId| #![trigger old(self).model@.dom().contains(id)] #![trigger old(self).contains_spec(id)] old(self).model@.dom().contains(id) ==> old(self).model@[id] == old(self).slots@[(id as u32) as int].deadline,
@@ -987,6 +990,7 @@ impl Clock {
         self.pending_index == old(self).pending_index,
         self.pending_has_stale == old(self).pending_has_stale,
         self.pending_index <= self.pending_fire@.len(),
+        self.expired_count == 0 ==> self.pending_fire@.len() == 0,
         pending_no_stale_wf(self.pending_has_stale, self.pending_index, self.pending_fire@, self.slots@),
         self.model@ == old(self).model@,
         forall|id: TimerId| #![trigger self.model@.dom().contains(id)] #![trigger self.contains_spec(id)] self.model@.dom().contains(id) <==> self.contains_spec(id),
@@ -1213,7 +1217,13 @@ impl Clock {
       }
       self.slots.set(idx, empty);
       self.expired_count -= 1;
-      self.pending_has_stale = true;
+      if self.expired_count == 0 {
+        self.pending_fire.clear();
+        self.pending_index = 0;
+        self.pending_has_stale = false;
+      } else {
+        self.pending_has_stale = true;
+      }
       #[cfg(verus_keep_ghost)]
       proof! {
         assert forall|tid: TimerId| #[trigger] self.model@.dom().contains(tid) <==> self.contains_spec(tid) by {};
@@ -1232,6 +1242,9 @@ impl Clock {
       state: STATE_ACTIVE,
       heap_pos: pos,
     };
+    if self.heap.len() == usize::MAX {
+      crate::verus_vec::oom_abort::<()>();
+    }
     self.heap.push(entry);
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -1313,7 +1326,13 @@ impl Clock {
       }
       self.slots.set(idx, empty);
       self.expired_count -= 1;
-      self.pending_has_stale = true;
+      if self.expired_count == 0 {
+        self.pending_fire.clear();
+        self.pending_index = 0;
+        self.pending_has_stale = false;
+      } else {
+        self.pending_has_stale = true;
+      }
       #[cfg(verus_keep_ghost)]
       proof! {
         assert forall|tid: TimerId| #[trigger] self.model@.dom().contains(tid) <==> self.contains_spec(tid) by {};
@@ -1364,6 +1383,9 @@ impl Clock {
     }
     self.slots.set(idx, expired);
     self.expired_count += 1;
+    if self.pending_fire.len() == usize::MAX {
+      crate::verus_vec::oom_abort::<()>();
+    }
     self.pending_fire.push((entry.id, entry.seq));
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -1469,7 +1491,9 @@ impl Clock {
           }
           self.slots.set(idx, empty);
           self.expired_count -= 1;
-          if self.pending_index == self.pending_fire.len() {
+          if self.expired_count == 0
+            || self.pending_index == self.pending_fire.len()
+          {
             self.pending_fire.clear();
             self.pending_index = 0;
             self.pending_has_stale = false;
@@ -1527,7 +1551,9 @@ impl Clock {
       }
       self.slots.set(idx, empty);
       self.expired_count -= 1;
-      if self.pending_index == self.pending_fire.len() {
+      if self.expired_count == 0
+        || self.pending_index == self.pending_fire.len()
+      {
         self.pending_fire.clear();
         self.pending_index = 0;
       }

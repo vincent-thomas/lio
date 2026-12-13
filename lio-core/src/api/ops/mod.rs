@@ -393,23 +393,31 @@ impl Sleep {
   pub(crate) const fn new(duration: Duration) -> Self {
     Self { duration, ticket: None, cancel_requested: false }
   }
-}
 
-impl OpModel for Sleep {
-  type Item = Result<()>;
-
-  fn poll<'a>(&mut self, mut cx: Cx<'a>) -> Step<'a, Self::Item> {
+  fn poll_with_duration<'a>(
+    &mut self,
+    mut cx: Cx<'a>,
+    duration: Duration,
+  ) -> Step<'a, Result<()>> {
     if self.ticket.is_none() {
       if self.cancel_requested {
         return Step::Done(Err(Error::cancelled()), cx);
       }
-      let Some(ticket) = cx.sleep(self.duration) else {
+      let Some(ticket) = cx.sleep(duration) else {
         return Step::Pending(cx.park());
       };
       self.ticket = Some(ticket);
     }
     let Some(ticket) = &mut self.ticket else { unreachable!() };
     ticket.poll(cx)
+  }
+}
+
+impl OpModel for Sleep {
+  type Item = Result<()>;
+
+  fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
+    self.poll_with_duration(cx, self.duration)
   }
 }
 
@@ -437,11 +445,8 @@ impl crate::model::sealed::Sealed for Sleep {
       duration.as_nanos(),
       self.ticket.is_some(),
     );
-    if decision.next_sleep_nanos != self.duration.as_nanos() {
-      self.duration = duration;
-    }
     if decision.map_ok_to_timed_out {
-      match self.poll(cx) {
+      match self.poll_with_duration(cx, duration) {
         Step::Pending(p) => Step::Pending(p),
         Step::Done(Ok(()), cx) => Step::Done(Err(Error::timed_out()), cx),
         Step::Done(Err(e), cx) => Step::Done(Err(e), cx),

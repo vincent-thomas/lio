@@ -1041,7 +1041,7 @@ mod imp {
             cleanup,
             in_backend: true,
             cancelled: false,
-            abandoned: false,
+            ownership: crate::driver::SingleOwnership::Owned,
             batch_leader,
           };
           d.turn_batch.push(Submission {
@@ -1225,7 +1225,7 @@ mod imp {
         cleanup,
         in_backend: true,
         cancelled: false,
-        abandoned: false,
+        ownership: crate::driver::SingleOwnership::Owned,
         batch_leader: NO_IDX,
       };
       let _ = d.process_completions();
@@ -1350,9 +1350,9 @@ mod imp {
         let d = cx.driver().borrow();
         (d.caps, d.ops.slots.max_capacity())
       };
-      let chain_ops_allow = caps.chain_ops.is_empty()
-        || (caps.chain_ops.contains(crate::backend::sys::OpMask::LINK_TIMEOUT)
-          && caps.chain_ops.contains(op_mask));
+      let chain_ops_allow =
+        caps.chain_ops.contains(crate::backend::sys::OpMask::LINK_TIMEOUT)
+          && caps.chain_ops.contains(op_mask);
       let op_hard_only =
         (op_mask.bits() & caps.hard_only_chain_ops.bits()) != 0;
       let can_link = super::timed_state::can_link_timed(
@@ -1394,7 +1394,7 @@ mod imp {
             cleanup: RacedCleanup::None,
             in_backend: true,
             cancelled: false,
-            abandoned: false,
+            ownership: crate::driver::SingleOwnership::Owned,
             batch_leader: NO_IDX,
           };
           // SAFETY: `tkey` exclusively owns `tblock`.

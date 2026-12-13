@@ -131,29 +131,38 @@ pub const fn transition_allocate(meta: SlotMeta) -> SlotMeta {
     ensures
       res.0.wf(),
       res.0.status != SlotStatus::Occupied,
-      res.0.generation >= meta.generation,
+      !wrap_generation ==> res.0.generation >= meta.generation,
       retire ==> (res.1 == RemoveAction::Retired),
       retire && meta.generation < u32::MAX ==> (
         res.0.status == SlotStatus::Retired && res.0.generation == meta.generation + 1
       ),
-      retire && meta.generation == u32::MAX ==> (
+      retire && meta.generation == u32::MAX && !wrap_generation ==> (
         res.0.status == SlotStatus::Exhausted && res.0.generation == u32::MAX
+      ),
+      retire && meta.generation == u32::MAX && wrap_generation ==> (
+        res.0.status == SlotStatus::Retired && res.0.generation == 1
       ),
       !retire && meta.generation < u32::MAX ==> (
         res.0.status == SlotStatus::Free
           && res.0.generation == meta.generation + 1
           && res.1 == RemoveAction::PushFree
       ),
-      !retire && meta.generation == u32::MAX ==> (
+      !retire && meta.generation == u32::MAX && !wrap_generation ==> (
         res.0.status == SlotStatus::Spent
           && res.0.generation == u32::MAX
           && res.1 == RemoveAction::ReplaceSpare
+      ),
+      !retire && meta.generation == u32::MAX && wrap_generation ==> (
+        res.0.status == SlotStatus::Free
+          && res.0.generation == 0
+          && res.1 == RemoveAction::PushFree
       ),
   )
 )]
 pub const fn transition_remove(
   meta: SlotMeta,
   retire: bool,
+  wrap_generation: bool,
 ) -> (SlotMeta, RemoveAction) {
   if retire {
     if meta.generation < u32::MAX {
@@ -162,6 +171,11 @@ pub const fn transition_remove(
           generation: meta.generation + 1,
           status: SlotStatus::Retired,
         },
+        RemoveAction::Retired,
+      )
+    } else if wrap_generation {
+      (
+        SlotMeta { generation: 1, status: SlotStatus::Retired },
         RemoveAction::Retired,
       )
     } else {
@@ -173,6 +187,11 @@ pub const fn transition_remove(
   } else if meta.generation < u32::MAX {
     (
       SlotMeta { generation: meta.generation + 1, status: SlotStatus::Free },
+      RemoveAction::PushFree,
+    )
+  } else if wrap_generation {
+    (
+      SlotMeta { generation: 0, status: SlotStatus::Free },
       RemoveAction::PushFree,
     )
   } else {

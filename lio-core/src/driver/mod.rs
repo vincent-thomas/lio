@@ -6,6 +6,7 @@
 
 pub mod fixed_table;
 mod op_flags;
+pub use op_flags::SingleOwnership;
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod ops;
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -515,7 +516,7 @@ mod runtime {
           cleanup: RacedCleanup::ClosedFixed(slot),
           in_backend: flags.in_backend,
           cancelled: flags.cancelled,
-          abandoned: flags.abandoned,
+          ownership: flags.ownership,
           batch_leader: NO_IDX,
         };
         self.push_turn_batch(Submission::new(
@@ -704,7 +705,7 @@ mod runtime {
           cleanup,
           in_backend,
           cancelled,
-          abandoned,
+          ownership,
           batch_leader,
         } = &mut slot.kind
         else {
@@ -714,7 +715,7 @@ mod runtime {
         let flags = op_flags::SingleOpFlags {
           in_backend: *in_backend,
           cancelled: *cancelled,
-          abandoned: *abandoned,
+          ownership: *ownership,
           has_cqe: out_cqe.is_some(),
         };
         let out = op_flags::on_single_cqe(flags, leader != NO_IDX);
@@ -737,6 +738,7 @@ mod runtime {
             h.mark_fixed_opened(cqe.result.is_ok());
             if cqe.result.is_err() {
               ret = h.fixed_slot();
+              *cleanup = RacedCleanup::None;
             }
           }
           if out.store_cqe {
@@ -893,12 +895,12 @@ mod runtime {
           OpKind::Single {
             in_backend,
             cancelled,
-            abandoned,
+            ownership,
             cleanup,
             cqe,
             ..
           } => {
-            *abandoned = true;
+            *ownership = op_flags::SingleOwnership::Abandoned;
             let decision = op_flags::decide_abandon(*in_backend, *cancelled);
             *cancelled = decision.new_cancelled;
             if decision.send_cancel {
