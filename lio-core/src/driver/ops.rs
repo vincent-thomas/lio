@@ -378,7 +378,18 @@ impl BufGroupTable {
   }
 
   pub(crate) fn resolve(&self, group: u16, cqe: Cqe) -> Result<RecvBuf> {
-    let bytes = cqe.result?;
+    let bytes = match cqe.result {
+      Ok(bytes) => bytes,
+      Err(err) => {
+        if let Some(buf_id) = cqe.buf_id()
+          && let Some((_, pool)) = self.groups.iter().find(|(g, _)| *g == group)
+          && buf_id < pool.count()
+        {
+          drop(RecvBuf::new(pool.clone(), buf_id, 0));
+        }
+        return Err(err);
+      }
+    };
     let Some(buf_id) = cqe.buf_id() else {
       return Err(Error::with_reason(
         ErrorKind::InvalidData,
