@@ -376,8 +376,99 @@ pub const fn decide_timer_abandon(state: TimerOpFlags) -> TimerAbandonDecision {
   }
 }
 
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(res =>
+    ensures
+      res.wf(),
+  )
+)]
+pub const fn stage_pending_fixed_close_flags() -> SingleOpFlags {
+  SingleOpFlags {
+    in_backend: true,
+    cancelled: false,
+    abandoned: true,
+    has_cqe: false,
+  }
+}
+
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(
+    requires
+      old(fixed).wf(),
+      old(fixed).owns_raw_spec(slot.raw_spec()) ==> (
+        !old(fixed).free_set().contains(slot.raw_spec())
+          && !old(fixed).pending_close_set().contains(slot.raw_spec())
+      ),
+    ensures
+      final(fixed).wf(),
+      !cqe_ok ==> final(fixed).free_set() == old(fixed).free_set(),
+  )
+)]
+pub fn cleanup_closed_fixed_slot(
+  cqe_ok: bool,
+  slot: crate::handle::FixedSlot,
+  fixed: &mut crate::driver::fixed_table::FixedTable,
+) {
+  let _ = cqe_ok;
+  if fixed.owns(slot) {
+    fixed.release_unused(slot);
+  }
+}
+
+#[cfg_attr(
+  verus_keep_ghost,
+  verus_spec(
+    requires
+      old(fixed).wf(),
+      !cqe_ok ==> (
+        old(fixed).owns_raw_spec(slot.raw_spec())
+          && !old(fixed).free_set().contains(slot.raw_spec())
+          && !old(fixed).pending_close_set().contains(slot.raw_spec())
+      ),
+    ensures
+      final(fixed).wf(),
+      !cqe_ok ==> final(fixed).free_set() =~= old(fixed).free_set().insert(slot.raw_spec()),
+      cqe_ok ==> final(fixed).free_set() == old(fixed).free_set(),
+  )
+)]
+pub fn release_fixed_target_on_err(
+  cqe_ok: bool,
+  slot: crate::handle::FixedSlot,
+  fixed: &mut crate::driver::fixed_table::FixedTable,
+) {
+  if !cqe_ok {
+    fixed.release_unused(slot);
+  }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
+fn verify_fixed_target_err_then_abandon_no_double_release(
+  slot: crate::handle::FixedSlot,
+  fixed: &mut crate::driver::fixed_table::FixedTable,
+)
+  requires
+    old(fixed).wf(),
+    old(fixed).owns_raw_spec(slot.raw_spec()),
+    !old(fixed).free_set().contains(slot.raw_spec()),
+    !old(fixed).pending_close_set().contains(slot.raw_spec()),
+{
+  let flags = SingleOpFlags {
+    in_backend: true,
+    cancelled: false,
+    abandoned: false,
+    has_cqe: false,
+  };
+  let cqe_out = on_single_cqe(flags, false);
+  release_fixed_target_on_err(false, slot, fixed);
+  let ab = decide_abandon(cqe_out.next.in_backend, cqe_out.next.cancelled);
+  if ab.release_now && cqe_out.store_cqe {
+    release_fixed_target_on_err(false, slot, fixed);
+  }
+}
+
 fn verify_abandoned_in_flight_single_converges_on_cqe(
   state: SingleOpFlags,
   has_batch_leader: bool,

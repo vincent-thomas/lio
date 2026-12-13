@@ -399,6 +399,7 @@ impl TimeManager {
         final(self).state_spec() == old(self).state_spec(),
         final(self).is_paused_spec() == old(self).is_paused_spec(),
         ret == final(self).cached_now_spec(),
+        final(self).cached_now_spec().nanos_spec() >= old(self).cached_now_spec().nanos_spec(),
         ret.nanos_spec() == time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()),
         final(self).current_tick_spec() == (
           if time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()) / 1_000_000u64

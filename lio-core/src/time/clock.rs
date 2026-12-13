@@ -494,6 +494,7 @@ impl View for Clock {
 impl Clock {
   pub closed spec fn wf(&self) -> bool {
     &&& self.pending_index <= self.pending_fire@.len()
+    &&& (self.expired_count == 0 ==> self.pending_fire@.len() == 0)
     &&& self.expired_count as nat == count_expired(self.slots@)
     &&& slots_bijection(self.heap@, self.slots@)
     &&& heap_ordered(self.heap@)

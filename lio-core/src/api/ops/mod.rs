@@ -432,10 +432,15 @@ impl crate::model::sealed::Sealed for Sleep {
     if matches!(timed.0, TimedStateInner::Init { cancel_requested: true }) {
       self.cancel_inner();
     }
-    if duration < self.duration {
-      if self.ticket.is_none() {
-        self.duration = duration;
-      }
+    let decision = crate::model::timed_state::decide_sleep_poll_timed(
+      self.duration.as_nanos(),
+      duration.as_nanos(),
+      self.ticket.is_some(),
+    );
+    if decision.next_sleep_nanos != self.duration.as_nanos() {
+      self.duration = duration;
+    }
+    if decision.map_ok_to_timed_out {
       match self.poll(cx) {
         Step::Pending(p) => Step::Pending(p),
         Step::Done(Ok(()), cx) => Step::Done(Err(Error::timed_out()), cx),

@@ -509,12 +509,13 @@ mod runtime {
           self.fixed.enqueue_close(slot);
           break;
         };
+        let flags = op_flags::stage_pending_fixed_close_flags();
         op_slot.kind = OpKind::Single {
           cqe: None,
           cleanup: RacedCleanup::ClosedFixed(slot),
-          in_backend: true,
-          cancelled: false,
-          abandoned: true,
+          in_backend: flags.in_backend,
+          cancelled: flags.cancelled,
+          abandoned: flags.abandoned,
           batch_leader: NO_IDX,
         };
         self.push_turn_batch(Submission::new(
