@@ -1,3 +1,4 @@
+use alloc_crate::vec::Vec;
 use core::alloc::{AllocError, Allocator, Layout};
 use core::cell::Cell;
 use core::mem::MaybeUninit;
@@ -215,7 +216,8 @@ pub struct TaskPool {
   pub(crate) pending_wakers: AllocDeque<Waker>,
   pub(crate) op_waiter_head: u32,
   pub(crate) op_waiter_tail: u32,
-  pub(crate) cap_waiter: Option<Waker>,
+  pub(crate) cap_waiters: Vec<(u64, Waker), AllocHandle>,
+  next_cap_waiter_id: u64,
   alloc: AllocHandle,
 }
 
@@ -243,7 +245,8 @@ impl TaskPool {
       pending_wakers,
       op_waiter_head: NO_IDX,
       op_waiter_tail: NO_IDX,
-      cap_waiter: None,
+      cap_waiters: Vec::new_in(alloc.clone()),
+      next_cap_waiter_id: 1,
       alloc,
     })
   }
@@ -386,11 +389,68 @@ impl TaskPool {
     Some((key.slot(), guard))
   }
 
-  pub(crate) fn finish_release(&mut self, slot_idx: u32) {
-    self.slots.release(slot_idx);
-    if let Some(waker) = self.cap_waiter.take() {
+  pub(crate) fn register_cap_waiter(
+    &mut self,
+    slot_id: &mut Option<u64>,
+    waker: &Waker,
+  ) {
+    if let Some(wid) = *slot_id {
+      if let Some((_, existing)) =
+        self.cap_waiters.iter_mut().find(|(id, _)| *id == wid)
+      {
+        if !existing.will_wake(waker) {
+          existing.clone_from(waker);
+        }
+      } else {
+        self.cap_waiters.push((wid, waker.clone()));
+      }
+    } else {
+      let wid = self.next_cap_waiter_id;
+      self.next_cap_waiter_id = self.next_cap_waiter_id.wrapping_add(1);
+      *slot_id = Some(wid);
+      self.cap_waiters.push((wid, waker.clone()));
+    }
+  }
+
+  pub(crate) fn clear_cap_waiter_on_acquire(
+    &mut self,
+    slot_id: &mut Option<u64>,
+  ) {
+    if let Some(wid) = slot_id.take()
+      && let Some(pos) = self.cap_waiters.iter().position(|(id, _)| *id == wid)
+    {
+      let _ = self.cap_waiters.remove(pos);
+    }
+  }
+
+  pub(crate) fn unregister_cap_waiter(
+    &mut self,
+    slot_id: &mut Option<u64>,
+  ) -> bool {
+    let Some(wid) = slot_id.take() else {
+      return false;
+    };
+    if let Some(pos) = self.cap_waiters.iter().position(|(id, _)| *id == wid) {
+      let _ = self.cap_waiters.remove(pos);
+      return false;
+    }
+    if self.has_unreserved_slot() {
+      self.wake_one_cap_waiter();
+      return !self.pending_wakers.is_empty();
+    }
+    false
+  }
+
+  pub(crate) fn wake_one_cap_waiter(&mut self) {
+    if !self.cap_waiters.is_empty() {
+      let (_, waker) = self.cap_waiters.remove(0);
       self.pending_wakers.push_back(waker);
     }
+  }
+
+  pub(crate) fn finish_release(&mut self, slot_idx: u32) {
+    self.slots.release(slot_idx);
+    self.wake_one_cap_waiter();
   }
 
   pub(crate) fn release_empty(&mut self, key: SlabKey) {
@@ -400,9 +460,7 @@ impl TaskPool {
       slot.reset_flags();
     }
     let _ = self.slots.try_remove(key);
-    if let Some(waker) = self.cap_waiter.take() {
-      self.pending_wakers.push_back(waker);
-    }
+    self.wake_one_cap_waiter();
   }
 
   pub(crate) fn push_op_waiter(&mut self, key: SlabKey) {

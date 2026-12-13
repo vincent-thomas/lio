@@ -481,17 +481,31 @@ struct LazySpawnGuard<'a> {
   armed: bool,
 }
 
+fn unreserve_on_drop(
+  driver: &AllocRc<core::cell::RefCell<crate::driver::DriverInner>>,
+) {
+  let has_wakers = if let Ok(mut d) = driver.try_borrow_mut() {
+    d.tasks.unreserve();
+    d.tasks.wake_one_cap_waiter();
+    !d.tasks.pending_wakers.is_empty()
+  } else {
+    if let Ok(d) = driver.try_borrow() {
+      d.tasks.unreserve();
+    }
+    false
+  };
+  if has_wakers {
+    let _ = drain_pending_wakers(driver);
+  }
+}
+
 impl Drop for LazySpawnGuard<'_> {
   fn drop(&mut self) {
     if !self.armed {
       return;
     }
     match self.task_slot.get() {
-      None => {
-        if let Ok(d) = self.driver.try_borrow() {
-          d.tasks.unreserve();
-        }
-      }
+      None => unreserve_on_drop(self.driver),
       Some(key) => {
         if let Ok(mut d) = self.driver.try_borrow_mut() {
           if let Some(slot) = d.tasks.slots.get_mut(key) {
@@ -625,7 +639,7 @@ where
 
 #[inline]
 fn finish_unmaterialized_poll(lio: &Lio) {
-  let (needs_flush, has_wakers) = {
+  let (needs_flush, has_wakers, has_cap_waiters) = {
     let d = lio.inner.borrow();
     d.tasks.unreserve();
     (
@@ -633,7 +647,15 @@ fn finish_unmaterialized_poll(lio: &Lio) {
         || d.deferred.dirty.get()
         || d.fixed.pending_close_count() != 0,
       !d.tasks.pending_wakers.is_empty(),
+      !d.tasks.cap_waiters.is_empty(),
     )
+  };
+  let has_wakers = if has_cap_waiters {
+    let mut d = lio.inner.borrow_mut();
+    d.tasks.wake_one_cap_waiter();
+    !d.tasks.pending_wakers.is_empty()
+  } else {
+    has_wakers
   };
   if !needs_flush && !has_wakers {
     return;
@@ -749,7 +771,13 @@ impl<M: OpModel, D: ResolveDriver> IntoFuture for Io<M, D> {
   #[inline]
   fn into_future(self) -> Self::IntoFuture {
     let lio = self.driver.resolve_lio();
-    IoFuture { model: Some(self.model), lio, task_key: None, done: false }
+    IoFuture {
+      model: Some(self.model),
+      lio,
+      task_key: None,
+      cap_waiter_id: None,
+      done: false,
+    }
   }
 }
 
@@ -757,6 +785,7 @@ pub struct IoFuture<M> {
   model: Option<M>,
   lio: Lio,
   task_key: Option<SlabKey>,
+  cap_waiter_id: Option<u64>,
   done: bool,
 }
 
@@ -810,33 +839,59 @@ impl Drop for ExternalPollGuard<'_> {
     }
     match self.task_slot.get() {
       None => {
-        if !self.was_bound
-          && let Ok(d) = self.driver.try_borrow()
-        {
-          d.tasks.unreserve();
+        if !self.was_bound {
+          unreserve_on_drop(self.driver);
         }
       }
       Some(key) => {
-        if let Ok(mut d) = self.driver.try_borrow_mut() {
+        let has_wakers = if let Ok(mut d) = self.driver.try_borrow_mut() {
           if let Some(slot) = d.tasks.slots.get_mut(key) {
             slot.polling = false;
           }
           if !self.was_bound {
             d.tasks.release_empty(key);
           }
+          !d.tasks.pending_wakers.is_empty()
+        } else {
+          false
+        };
+        if has_wakers {
+          let _ = drain_pending_wakers(self.driver);
         }
       }
     }
   }
 }
 
+fn cancel_cap_waiter(lio: &Lio, cap_waiter_id: &mut Option<u64>) {
+  if cap_waiter_id.is_none() {
+    return;
+  }
+  let has_wakers = match lio.inner.try_borrow_mut() {
+    Ok(mut d) => d.tasks.unregister_cap_waiter(cap_waiter_id),
+    Err(_) => false,
+  };
+  if has_wakers {
+    let _ = crate::driver::drain_pending_wakers(&lio.inner);
+  }
+}
+
 fn begin_external_poll(
   lio: &Lio,
   task_key: &mut Option<SlabKey>,
+  cap_waiter_id: &mut Option<u64>,
   waker: &core::task::Waker,
 ) -> Option<(Option<SlabKey>, crate::time::Instant, AllocHandle)> {
   if task_key.is_none() {
-    let fast = {
+    let fast = if cap_waiter_id.is_some() {
+      let mut d = lio.inner.borrow_mut();
+      if d.tasks.try_reserve() {
+        d.tasks.clear_cap_waiter_on_acquire(cap_waiter_id);
+        Some((d.time.cached_now(), d.alloc.clone()))
+      } else {
+        None
+      }
+    } else {
       let d = lio.inner.borrow();
       if d.tasks.try_reserve() {
         Some((d.time.cached_now(), d.alloc.clone()))
@@ -859,12 +914,13 @@ fn begin_external_poll(
     k
   } else {
     let Some((k, slot)) = d.tasks.try_alloc() else {
-      d.set_cap_waiter(waker.clone());
+      d.register_cap_waiter(cap_waiter_id, waker);
       return None;
     };
     slot.flavor = TaskFlavor::ExternalFuture { waker: None };
     slot.polling = true;
     slot.woke_during_poll = false;
+    d.tasks.clear_cap_waiter_on_acquire(cap_waiter_id);
     *task_key = Some(k);
     k
   };
@@ -944,11 +1000,12 @@ enum ExternalStep<T> {
 fn poll_external<T>(
   lio: &Lio,
   task_key: &mut Option<SlabKey>,
+  cap_waiter_id: &mut Option<u64>,
   cx: &mut Context<'_>,
   mut step_fn: impl FnMut(Cx<'_>) -> ExternalStep<T>,
 ) -> Poll<T> {
   let Some((init_key, mut now, alloc)) =
-    begin_external_poll(lio, task_key, cx.waker())
+    begin_external_poll(lio, task_key, cap_waiter_id, cx.waker())
   else {
     return Poll::Pending;
   };
@@ -996,8 +1053,8 @@ impl<M: OpModel> Future for IoFuture<M> {
     cx: &mut Context<'_>,
   ) -> Poll<Self::Output> {
     assert!(!self.done, "IoFuture polled after completion");
-    let Self { model, lio, task_key, done } = &mut *self;
-    poll_external(lio, task_key, cx, |lcx| {
+    let Self { model, lio, task_key, cap_waiter_id, done } = &mut *self;
+    poll_external(lio, task_key, cap_waiter_id, cx, |lcx| {
       let m = model.as_mut().unwrap_or_else(|| unreachable!());
       match m.poll(lcx) {
         Step::Pending(_) => ExternalStep::Pending,
@@ -1014,6 +1071,7 @@ impl<M: OpModel> Future for IoFuture<M> {
 impl<M> Drop for IoFuture<M> {
   fn drop(&mut self) {
     self.model = None;
+    cancel_cap_waiter(&self.lio, &mut self.cap_waiter_id);
     if let Some(k) = self.task_key.take() {
       finish_external_ready(&self.lio, k, true);
     }
@@ -1095,6 +1153,7 @@ impl<S: OpStream + 'static, D: ResolveDriver> IoStream<S, D> {
       stream: Some(self.stream),
       lio: self.driver.resolve_lio(),
       task_key: None,
+      cap_waiter_id: None,
     }
   }
 
@@ -1152,6 +1211,7 @@ pub struct Items<S> {
   stream: Option<S>,
   lio: Lio,
   task_key: Option<SlabKey>,
+  cap_waiter_id: Option<u64>,
 }
 
 impl<S: OpStream> Items<S> {
@@ -1165,6 +1225,7 @@ impl<S: OpStream> Items<S> {
 impl<S> Drop for Items<S> {
   fn drop(&mut self) {
     self.stream = None;
+    cancel_cap_waiter(&self.lio, &mut self.cap_waiter_id);
     if let Some(k) = self.task_key.take() {
       finish_external_ready(&self.lio, k, true);
     }
@@ -1178,6 +1239,12 @@ pub struct ItemsNextFuture<'s, S> {
 
 impl<S> Unpin for ItemsNextFuture<'_, S> {}
 
+impl<S> Drop for ItemsNextFuture<'_, S> {
+  fn drop(&mut self) {
+    cancel_cap_waiter(&self.items.lio, &mut self.items.cap_waiter_id);
+  }
+}
+
 impl<S: OpStream> Future for ItemsNextFuture<'_, S> {
   type Output = Option<S::Item>;
 
@@ -1185,11 +1252,11 @@ impl<S: OpStream> Future for ItemsNextFuture<'_, S> {
     mut self: Pin<&mut Self>,
     cx: &mut Context<'_>,
   ) -> Poll<Self::Output> {
-    let Items { stream, lio, task_key } = &mut *self.items;
+    let Items { stream, lio, task_key, cap_waiter_id } = &mut *self.items;
     if stream.is_none() {
       return Poll::Ready(None);
     }
-    poll_external(lio, task_key, cx, |lcx| {
+    poll_external(lio, task_key, cap_waiter_id, cx, |lcx| {
       let s = stream.as_mut().unwrap_or_else(|| unreachable!());
       match s.poll_next(lcx) {
         Next::Pending(_) => ExternalStep::Pending,
@@ -1213,6 +1280,7 @@ impl<S: OpStream> IoStream<S, Lio> {
       stream: &mut self.stream,
       lio: self.driver.clone(),
       task_key: None,
+      cap_waiter_id: None,
     }
   }
 }
@@ -1222,6 +1290,7 @@ pub struct NextFuture<'s, S> {
   stream: &'s mut S,
   lio: Lio,
   task_key: Option<SlabKey>,
+  cap_waiter_id: Option<u64>,
 }
 
 impl<S> Unpin for NextFuture<'_, S> {}
@@ -1233,19 +1302,22 @@ impl<S: OpStream> Future for NextFuture<'_, S> {
     mut self: Pin<&mut Self>,
     cx: &mut Context<'_>,
   ) -> Poll<Self::Output> {
-    let Self { stream, lio, task_key } = &mut *self;
-    poll_external(lio, task_key, cx, |lcx| match stream.poll_next(lcx) {
-      Next::Pending(_) => ExternalStep::Pending,
-      Next::Item(val, _) => {
-        ExternalStep::Ready { val: Some(val), keep_slot: false }
+    let Self { stream, lio, task_key, cap_waiter_id } = &mut *self;
+    poll_external(lio, task_key, cap_waiter_id, cx, |lcx| {
+      match stream.poll_next(lcx) {
+        Next::Pending(_) => ExternalStep::Pending,
+        Next::Item(val, _) => {
+          ExternalStep::Ready { val: Some(val), keep_slot: false }
+        }
+        Next::End(_) => ExternalStep::Ready { val: None, keep_slot: false },
       }
-      Next::End(_) => ExternalStep::Ready { val: None, keep_slot: false },
     })
   }
 }
 
 impl<S> Drop for NextFuture<'_, S> {
   fn drop(&mut self) {
+    cancel_cap_waiter(&self.lio, &mut self.cap_waiter_id);
     if let Some(k) = self.task_key.take() {
       finish_external_ready(&self.lio, k, true);
     }
