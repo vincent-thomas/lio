@@ -422,10 +422,12 @@ pub fn cleanup_raced_cqe(
     }
     RacedCleanup::FixedTarget(handle) => {
       handle.mark_fixed_opened(cqe.result.is_ok());
-      if cqe.result.is_err()
-        && let Some(slot) = handle.fixed_slot()
-      {
-        fixed.release_unused(slot);
+      if let Some(slot) = handle.fixed_slot() {
+        crate::driver::op_flags::release_fixed_target_on_err(
+          cqe.result.is_ok(),
+          slot,
+          fixed,
+        );
       }
     }
     RacedCleanup::CloseAllocatedFixed => {
@@ -443,9 +445,11 @@ pub fn cleanup_raced_cqe(
       }
     }
     RacedCleanup::ClosedFixed(slot) => {
-      if fixed.owns(*slot) {
-        fixed.release_unused(*slot);
-      }
+      crate::driver::op_flags::cleanup_closed_fixed_slot(
+        cqe.result.is_ok(),
+        *slot,
+        fixed,
+      );
     }
     RacedCleanup::MarkClosedInRing(handle) => {
       if cqe.result.is_ok() {

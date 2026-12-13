@@ -1565,6 +1565,22 @@ fn verify_slot_pool_lifecycle_and_spares(
   pool.release(k0.slot());
   assert(pool.retired_spec() == 0);
 }
+
+fn verify_op_pool_slot_stays_within_initial_capacity(
+  pool: &mut SlotPool<u32>,
+  key: SlabKey,
+)
+  requires
+    old(pool).wf(),
+    old(pool)@.dom().contains(key),
+{
+  let initial_slots = pool.total_slots();
+  pool.apply_remove(key, false);
+  if let Some(next_slot) = pool.peek_free() {
+    let next_key = pool.commit(next_slot);
+    assert(next_key.slot_spec() < initial_slots as int);
+  }
+}
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]

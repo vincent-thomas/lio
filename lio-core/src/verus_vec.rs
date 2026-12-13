@@ -226,6 +226,8 @@ impl<T> AllocVec<T> {
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
+      requires
+        old(self)@.len() < usize::MAX,
       ensures
         final(self)@ == old(self)@.push(value),
     )
