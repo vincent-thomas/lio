@@ -250,7 +250,8 @@ mod imp {
     /// # Safety
     ///
     /// `close` must safely release an owned `RawHandle` produced by the same
-    /// backend when invoked once on final drop.
+    /// backend when invoked once on final drop, from any thread (including via
+    /// [`SendHandle`]).
     #[inline]
     pub const unsafe fn new(close: unsafe fn(RawHandle)) -> Self {
       Self(close)
