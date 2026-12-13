@@ -45,6 +45,10 @@ pub trait IoBackend {
     None
   }
 
+  /// Submits `batch` all-or-nothing. Returning `Err` guarantees zero entries
+  /// in `batch` were accepted by the OS/kernel (the driver will release their
+  /// op slots and pinned DMA buffers); per-op errors after partial acceptance
+  /// must be reported as error CQEs via `done` with `Ok(())`.
   fn submit(
     &mut self,
     batch: &[Submission<'_>],
