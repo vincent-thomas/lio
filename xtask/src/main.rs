@@ -83,6 +83,11 @@ fn run_static() -> Result<(), String> {
 fn run_core() -> Result<(), String> {
   let env = [("RUSTFLAGS", "-Dwarnings"), ("RUSTDOCFLAGS", "-Dwarnings")];
   run_script("scripts/check-core.sh", &[])?;
+  run(
+    "cargo",
+    &["check", "-p", "lio-core", "--target", "wasm32-wasip3"],
+    &env,
+  )?;
   run("cargo", &["doc", "--no-deps", "-p", "lio-core"], &env)?;
   run("cargo", &["test", "-p", "lio-core", "--all-targets"], &env)?;
   run("cargo", &["test", "--doc", "-p", "lio-core"], &env)
@@ -117,7 +122,7 @@ fn run_lio() -> Result<(), String> {
     &["clippy", "-p", "lio", "--all-targets", "--all-features"],
     &env,
   )?;
-  run("cargo", &["test", "-p", "lio", "--tests"], &env)?;
+  run("cargo", &["test", "-p", "lio"], &env)?;
   run("cargo", &["test", "--doc", "-p", "lio", "--all-features"], &env)
 }
 

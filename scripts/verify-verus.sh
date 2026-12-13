@@ -70,6 +70,10 @@ if ((${#files[@]} == 0)) && [[ "$ran_any" == false ]]; then
 fi
 
 for file in "${files[@]+"${files[@]}"}"; do
+  if git grep -nE '(^|[^:])\b(assume|admit)\s*\(' -- "$file"; then
+    echo "error: assume()/admit() forbidden in $file" >&2
+    exit 1
+  fi
   echo "verus: $file"
-  "$VERUS" --crate-type=lib "$file"
+  "$VERUS" --crate-type=lib --edition=2024 --no-external-by-default "$file"
 done
