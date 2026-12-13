@@ -1672,16 +1672,9 @@ mod runtime {
 
     pub(crate) fn release_task_safe(&self, key: SlabKey) {
       let detached = self.inner.borrow_mut().tasks.prepare_release(key);
-      let has_wakers = if let Some((slot_idx, guard)) = detached {
+      if let Some((slot_idx, guard)) = detached {
+        let _finish = FinishTaskReleaseGuard::new(&self.inner, slot_idx);
         drop(guard);
-        let mut d = self.inner.borrow_mut();
-        d.tasks.finish_release(slot_idx);
-        !d.tasks.pending_wakers.is_empty()
-      } else {
-        false
-      };
-      if has_wakers {
-        let _ = drain_pending_wakers(&self.inner);
       }
     }
 
@@ -1754,6 +1747,36 @@ mod runtime {
     count
   }
 
+  struct FinishTaskReleaseGuard<'a> {
+    driver: &'a AllocRc<RefCell<DriverInner>>,
+    slot_idx: u32,
+  }
+
+  impl<'a> FinishTaskReleaseGuard<'a> {
+    #[inline]
+    const fn new(
+      driver: &'a AllocRc<RefCell<DriverInner>>,
+      slot_idx: u32,
+    ) -> Self {
+      Self { driver, slot_idx }
+    }
+  }
+
+  impl Drop for FinishTaskReleaseGuard<'_> {
+    fn drop(&mut self) {
+      let has_wakers = match self.driver.try_borrow_mut() {
+        Ok(mut d) => {
+          d.tasks.finish_release(self.slot_idx);
+          !d.tasks.pending_wakers.is_empty()
+        }
+        Err(_) => false,
+      };
+      if has_wakers {
+        let _ = drain_pending_wakers(self.driver);
+      }
+    }
+  }
+
   pub fn retire_finished_managed_slot(
     driver: &AllocRc<RefCell<DriverInner>>,
     key: SlabKey,
@@ -1768,9 +1791,8 @@ mod runtime {
       (cancelled, d.tasks.prepare_release(key))
     };
     if let Some((slot_idx, guard)) = detached {
+      let _finish = FinishTaskReleaseGuard::new(driver, slot_idx);
       drop(guard);
-      driver.borrow_mut().tasks.finish_release(slot_idx);
-      let _ = drain_pending_wakers(driver);
     }
     cancelled
   }
@@ -1813,11 +1835,8 @@ mod runtime {
         Err(_) => None,
       };
       if let Some((slot_idx, guard)) = detached {
+        let _finish = FinishTaskReleaseGuard::new(self.driver, slot_idx);
         drop(guard);
-        if let Ok(mut d) = self.driver.try_borrow_mut() {
-          d.tasks.finish_release(slot_idx);
-        }
-        let _ = drain_pending_wakers(self.driver);
       }
     }
   }

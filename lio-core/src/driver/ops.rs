@@ -290,15 +290,27 @@ impl OpPool {
   }
 
   pub(crate) fn release_slot(&mut self, key: SlabKey) {
+    struct RemoveGuard<'a> {
+      slots: &'a mut SlotPool<OpSlot>,
+      key: SlabKey,
+    }
+    impl Drop for RemoveGuard<'_> {
+      fn drop(&mut self) {
+        let _ = self.slots.try_remove(self.key);
+      }
+    }
+
     let block = self.inline_block(key.slot());
-    if let Some(slot) = self.slots.get_mut(key) {
-      // SAFETY: operation has retired, so no kernel or user borrow remains.
-      unsafe { slot.state.drop_stored(block, &self.alloc) };
+    let alloc = self.alloc.clone();
+    let guard = RemoveGuard { slots: &mut self.slots, key };
+    if let Some(slot) = guard.slots.get_mut(key) {
       slot.kind = OpKind::Empty;
       slot.batch_remaining = 0;
       slot.turn_batch_idx = NO_IDX;
+      // SAFETY: operation has retired, so no kernel or user borrow remains.
+      unsafe { slot.state.drop_stored(block, &alloc) };
     }
-    let _ = self.slots.try_remove(key);
+    drop(guard);
   }
 }
 

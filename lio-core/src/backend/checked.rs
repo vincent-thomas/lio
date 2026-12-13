@@ -700,6 +700,7 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     done: &mut Completions<'_>,
   ) -> Result<()> {
     let cap = self.assert_init();
+    let was_poisoned = self.poisoned;
     self.poisoned = true;
     let before = done.len();
     for sub in batch {
@@ -718,7 +719,7 @@ impl<B: IoBackend> IoBackend for Checked<B> {
         self.rollback_submission(sub.id);
       }
     }
-    self.poisoned = false;
+    self.poisoned = was_poisoned;
     res
   }
 
@@ -728,17 +729,19 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     done: &mut Completions<'_>,
   ) -> Result<()> {
     let cap = self.assert_init();
+    let was_poisoned = self.poisoned;
     self.poisoned = true;
     let before = done.len();
     let res = self.inner.wait(timeout, done);
     let added = &done.as_slice()[before..];
     self.verify_completions(added, cap);
-    self.poisoned = false;
+    self.poisoned = was_poisoned;
     res
   }
 
   fn cancel(&mut self, id: OpId, done: &mut Completions<'_>) {
     let cap = self.assert_init();
+    let was_poisoned = self.poisoned;
     self.poisoned = true;
     assert!(
       (id.0 as usize) < cap,
@@ -750,7 +753,7 @@ impl<B: IoBackend> IoBackend for Checked<B> {
     self.inner.cancel(id, done);
     let added = &done.as_slice()[before..];
     self.verify_completions(added, cap);
-    self.poisoned = false;
+    self.poisoned = was_poisoned;
   }
 }
 
