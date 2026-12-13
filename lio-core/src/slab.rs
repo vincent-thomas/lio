@@ -184,6 +184,7 @@ pub struct SlotPool<T> {
   capacity: u32,
   /// Number of retired slots
   retired: u32,
+  wrap_generation: bool,
   #[cfg(verus_keep_ghost)]
   free_list: Ghost<Seq<u32>>,
   #[cfg(verus_keep_ghost)]
@@ -531,6 +532,10 @@ impl<T> SlotPool<T> {
 
   pub closed spec fn retired_spec(&self) -> u32 {
     self.retired
+  }
+
+  pub closed spec fn wrap_generation_spec(&self) -> bool {
+    self.wrap_generation
   }
 
   pub closed spec fn free_count_spec(&self) -> nat {
@@ -927,11 +932,32 @@ impl<T> SlotPool<T> {
       next_slot: 0,
       capacity: cap_u32,
       retired: 0,
+      wrap_generation: false,
       #[cfg(verus_keep_ghost)]
       free_list: empty_ghost_seq(),
       #[cfg(verus_keep_ghost)]
       model: empty_ghost_map(),
     })
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      requires
+        self.wf(),
+      ensures
+        ret.wf(),
+        ret@ =~= self@,
+        ret.slot_count_spec() == self.slot_count_spec(),
+        ret.free_count_spec() == self.free_count_spec(),
+        ret.retired_spec() == self.retired_spec(),
+        ret.wrap_generation_spec(),
+    )
+  )]
+  #[inline]
+  pub(crate) fn with_wrapping_generation(mut self) -> Self {
+    self.wrap_generation = true;
+    self
   }
 
   #[allow(clippy::manual_let_else, clippy::question_mark)]
@@ -944,6 +970,7 @@ impl<T> SlotPool<T> {
       ensures
         final(self)@ =~= old(self)@,
         final(self).retired_spec() == old(self).retired_spec(),
+        final(self).wrap_generation_spec() == old(self).wrap_generation_spec(),
         forall|j: int| #![auto] 0 <= j < old(self).headers@.len()
           ==> final(self).headers@[j] == old(self).headers@[j],
         match ret {
@@ -1003,6 +1030,7 @@ impl<T> SlotPool<T> {
         final(self).wf(),
         final(self)@ =~= old(self)@,
         final(self).retired_spec() == old(self).retired_spec(),
+        final(self).wrap_generation_spec() == old(self).wrap_generation_spec(),
         final(self).free_count_spec() == old(self).free_count_spec() + 1,
         final(self).headers@.len() == old(self).headers@.len(),
         final(self).peek_free_spec() == Some(slot_idx),
@@ -1084,6 +1112,7 @@ impl<T> SlotPool<T> {
         final(self).wf(),
         final(self)@ =~= old(self)@,
         final(self).retired_spec() == old(self).retired_spec(),
+        final(self).wrap_generation_spec() == old(self).wrap_generation_spec(),
         forall|j: int| #![auto] 0 <= j < old(self).headers@.len()
           ==> final(self).headers@[j] == old(self).headers@[j],
         match ret {
@@ -1266,6 +1295,7 @@ impl<T> SlotPool<T> {
         final(self).next_slot == old(self).next_slot,
         final(self).capacity == old(self).capacity,
         final(self).retired == old(self).retired,
+        final(self).wrap_generation_spec() == old(self).wrap_generation_spec(),
         final(self)@ =~= old(self)@,
         final(self).slot_value_spec(index as int) == replacement,
         forall|j: int| #![auto] 0 <= j < old(self).headers@.len() && j != index as int
@@ -1410,6 +1440,8 @@ impl<T> SlotPool<T> {
   }
 
   #[allow(clippy::manual_let_else, clippy::option_if_let_else)]
+  #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+  #[cfg_attr(verus_keep_ghost, verifier::rlimit(50))]
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(
@@ -1420,13 +1452,16 @@ impl<T> SlotPool<T> {
         final(self).wf(),
         !final(self)@.dom().contains(key),
         final(self)@ =~= old(self)@.remove(key),
+        final(self).wrap_generation_spec() == old(self).wrap_generation_spec(),
         forall|j: int| #![auto] 0 <= j < old(self).slot_count_spec() && j != key.slot_spec() as int ==> (
           final(self).header_status_spec(j) == old(self).header_status_spec(j)
             && final(self).header_generation_spec(j) == old(self).header_generation_spec(j)
         ),
-        final(self).header_generation_spec(key.slot_spec() as int) > key.generation_spec()
-          || final(self).header_status_spec(key.slot_spec() as int) == Status::Exhausted
-          || final(self).header_status_spec(key.slot_spec() as int) == Status::Spent,
+        !old(self).wrap_generation_spec() ==> (
+          final(self).header_generation_spec(key.slot_spec() as int) > key.generation_spec()
+            || final(self).header_status_spec(key.slot_spec() as int) == Status::Exhausted
+            || final(self).header_status_spec(key.slot_spec() as int) == Status::Spent
+        ),
         retire ==> final(self).retired_spec() == old(self).retired_spec() + 1
           && final(self).free_count_spec() == old(self).free_count_spec()
           && final(self).slot_count_spec() == old(self).slot_count_spec()
@@ -1434,19 +1469,28 @@ impl<T> SlotPool<T> {
             final(self).header_status_spec(key.slot_spec() as int) == Status::Retired
               && final(self).header_generation_spec(key.slot_spec() as int) == key.generation_spec() + 1
           ))
-          && (key.generation_spec() == u32::MAX ==> (
+          && (key.generation_spec() == u32::MAX && !old(self).wrap_generation_spec() ==> (
             final(self).header_status_spec(key.slot_spec() as int) == Status::Exhausted
               && final(self).header_generation_spec(key.slot_spec() as int) == u32::MAX
+          ))
+          && (key.generation_spec() == u32::MAX && old(self).wrap_generation_spec() ==> (
+            final(self).header_status_spec(key.slot_spec() as int) == Status::Retired
+              && final(self).header_generation_spec(key.slot_spec() as int) == 1
           )),
         !retire ==> final(self).retired_spec() == old(self).retired_spec()
-          && (key.generation_spec() < u32::MAX ==> (
+          && ((key.generation_spec() < u32::MAX || old(self).wrap_generation_spec()) ==> (
             final(self).header_status_spec(key.slot_spec() as int) == Status::Free
-              && final(self).header_generation_spec(key.slot_spec() as int) == key.generation_spec() + 1
               && final(self).slot_count_spec() == old(self).slot_count_spec()
               && final(self).free_count_spec() == old(self).free_count_spec() + 1
               && final(self).peek_free_spec() == Some(key.slot_spec())
           ))
-          && (key.generation_spec() == u32::MAX ==> (
+          && (key.generation_spec() < u32::MAX ==> (
+            final(self).header_generation_spec(key.slot_spec() as int) == key.generation_spec() + 1
+          ))
+          && (key.generation_spec() == u32::MAX && old(self).wrap_generation_spec() ==> (
+            final(self).header_generation_spec(key.slot_spec() as int) == 0
+          ))
+          && (key.generation_spec() == u32::MAX && !old(self).wrap_generation_spec() ==> (
             final(self).header_status_spec(key.slot_spec() as int) == Status::Spent
               && final(self).header_generation_spec(key.slot_spec() as int) == u32::MAX
               && final(self).slot_count_spec() >= old(self).slot_count_spec()
@@ -1462,6 +1506,7 @@ impl<T> SlotPool<T> {
     let (next, action) = transition_remove(
       SlotMeta { generation: hdr.generation, status: hdr.status },
       retire,
+      self.wrap_generation,
     );
     hdr.generation = next.generation;
     hdr.status = next.status;
@@ -1572,6 +1617,7 @@ fn verify_op_pool_slot_stays_within_initial_capacity(
 )
   requires
     old(pool).wf(),
+    old(pool).wrap_generation_spec(),
     old(pool)@.dom().contains(key),
 {
   let initial_slots = pool.total_slots();

@@ -1,13 +1,20 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[allow(clippy::struct_excessive_bools)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleOwnership {
+  Owned,
+  FireAndForget,
+  Abandoned,
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SingleOpFlags {
   pub in_backend: bool,
   pub cancelled: bool,
-  pub abandoned: bool,
+  pub ownership: SingleOwnership,
   pub has_cqe: bool,
 }
 
@@ -32,7 +39,8 @@ verus! {
 impl SingleOpFlags {
   pub open spec fn wf(self) -> bool {
     !(self.in_backend && self.has_cqe)
-      && (self.abandoned ==> (self.in_backend && self.cancelled))
+      && (self.ownership == SingleOwnership::FireAndForget ==> (self.in_backend && !self.cancelled))
+      && (self.ownership == SingleOwnership::Abandoned ==> (self.in_backend && self.cancelled))
   }
 }
 
@@ -180,16 +188,16 @@ pub const fn decide_single_cancel(
       !state.has_cqe,
     ensures
       !res.next.in_backend,
-      res.next.abandoned == state.abandoned,
+      res.next.ownership == state.ownership,
       res.next.cancelled == state.cancelled,
-      state.abandoned ==> (
+      state.ownership != SingleOwnership::Owned ==> (
         res.cleanup_cqe
           && !res.store_cqe
           && res.next.has_cqe == state.has_cqe
           && res.release_now
           && !res.wake_parent
       ),
-      !state.abandoned ==> (
+      state.ownership == SingleOwnership::Owned ==> (
         !res.cleanup_cqe
           && res.store_cqe
           && res.next.has_cqe
@@ -202,22 +210,23 @@ pub const fn on_single_cqe(
   state: SingleOpFlags,
   has_batch_leader: bool,
 ) -> SingleCqeOutcome {
-  if state.abandoned {
-    SingleCqeOutcome {
-      next: SingleOpFlags { in_backend: false, ..state },
-      cleanup_cqe: true,
-      store_cqe: false,
-      release_now: true,
-      wake_parent: false,
+  match state.ownership {
+    SingleOwnership::FireAndForget | SingleOwnership::Abandoned => {
+      SingleCqeOutcome {
+        next: SingleOpFlags { in_backend: false, ..state },
+        cleanup_cqe: true,
+        store_cqe: false,
+        release_now: true,
+        wake_parent: false,
+      }
     }
-  } else {
-    SingleCqeOutcome {
+    SingleOwnership::Owned => SingleCqeOutcome {
       next: SingleOpFlags { in_backend: false, has_cqe: true, ..state },
       cleanup_cqe: false,
       store_cqe: true,
       release_now: false,
       wake_parent: !has_batch_leader,
-    }
+    },
   }
 }
 
@@ -387,7 +396,7 @@ pub const fn stage_pending_fixed_close_flags() -> SingleOpFlags {
   SingleOpFlags {
     in_backend: true,
     cancelled: false,
-    abandoned: true,
+    ownership: SingleOwnership::FireAndForget,
     has_cqe: false,
   }
 }
@@ -397,23 +406,33 @@ pub const fn stage_pending_fixed_close_flags() -> SingleOpFlags {
   verus_spec(
     requires
       old(fixed).wf(),
-      old(fixed).owns_raw_spec(slot.raw_spec()) ==> (
-        !old(fixed).free_set().contains(slot.raw_spec())
-          && !old(fixed).pending_close_set().contains(slot.raw_spec())
-      ),
+      !old(fixed).free_set().contains(slot.raw_spec()),
+      !old(fixed).pending_close_set().contains(slot.raw_spec()),
     ensures
       final(fixed).wf(),
+      cqe_ok ==> final(fixed).pending_close_set() == old(fixed).pending_close_set(),
       !cqe_ok ==> final(fixed).free_set() == old(fixed).free_set(),
+      (!cqe_ok && retry) ==> (
+        final(fixed).pending_close_set()
+          =~= old(fixed).pending_close_set().insert(slot.raw_spec())
+      ),
+      (!cqe_ok && !retry) ==> (
+        final(fixed).pending_close_set() == old(fixed).pending_close_set()
+      ),
   )
 )]
 pub fn cleanup_closed_fixed_slot(
   cqe_ok: bool,
+  retry: bool,
   slot: crate::handle::FixedSlot,
   fixed: &mut crate::driver::fixed_table::FixedTable,
 ) {
-  let _ = cqe_ok;
-  if fixed.owns(slot) {
-    fixed.release_unused(slot);
+  if cqe_ok {
+    if fixed.owns(slot) {
+      fixed.release_unused(slot);
+    }
+  } else if retry {
+    fixed.enqueue_close(slot);
   }
 }
 
@@ -422,24 +441,32 @@ pub fn cleanup_closed_fixed_slot(
   verus_spec(
     requires
       old(fixed).wf(),
-      !cqe_ok ==> (
+      (*old(has_target) && !cqe_ok) ==> (
         old(fixed).owns_raw_spec(slot.raw_spec())
           && !old(fixed).free_set().contains(slot.raw_spec())
           && !old(fixed).pending_close_set().contains(slot.raw_spec())
       ),
     ensures
       final(fixed).wf(),
-      !cqe_ok ==> final(fixed).free_set() =~= old(fixed).free_set().insert(slot.raw_spec()),
-      cqe_ok ==> final(fixed).free_set() == old(fixed).free_set(),
+      (*old(has_target) && !cqe_ok) ==> (
+        !*final(has_target)
+          && final(fixed).free_set() =~= old(fixed).free_set().insert(slot.raw_spec())
+      ),
+      (!*old(has_target) || cqe_ok) ==> (
+        *final(has_target) == *old(has_target)
+          && final(fixed).free_set() == old(fixed).free_set()
+      ),
   )
 )]
 pub fn release_fixed_target_on_err(
   cqe_ok: bool,
+  has_target: &mut bool,
   slot: crate::handle::FixedSlot,
   fixed: &mut crate::driver::fixed_table::FixedTable,
 ) {
-  if !cqe_ok {
+  if *has_target && !cqe_ok {
     fixed.release_unused(slot);
+    *has_target = false;
   }
 }
 
@@ -458,14 +485,15 @@ fn verify_fixed_target_err_then_abandon_no_double_release(
   let flags = SingleOpFlags {
     in_backend: true,
     cancelled: false,
-    abandoned: false,
+    ownership: SingleOwnership::Owned,
     has_cqe: false,
   };
+  let mut has_target = true;
   let cqe_out = on_single_cqe(flags, false);
-  release_fixed_target_on_err(false, slot, fixed);
+  release_fixed_target_on_err(false, &mut has_target, slot, fixed);
   let ab = decide_abandon(cqe_out.next.in_backend, cqe_out.next.cancelled);
   if ab.release_now && cqe_out.store_cqe {
-    release_fixed_target_on_err(false, slot, fixed);
+    release_fixed_target_on_err(false, &mut has_target, slot, fixed);
   }
 }
 
@@ -483,7 +511,7 @@ fn verify_abandoned_in_flight_single_converges_on_cqe(
   let after_ab = SingleOpFlags {
     in_backend: state.in_backend,
     cancelled: ab.new_cancelled,
-    abandoned: true,
+    ownership: SingleOwnership::Abandoned,
     has_cqe: state.has_cqe,
   };
   assert(after_ab.wf());

@@ -75,7 +75,7 @@ pub const fn decide_timed_cancel(phase: TimedPhase) -> TimedCancelDecision {
     ensures
       res == (
         has_linked_sqes
-        && (max_chain_len == 0 || max_chain_len >= 2)
+        && max_chain_len >= 2
         && chain_ops_allow
         && !op_hard_only
         && op_capacity >= 2
@@ -90,7 +90,7 @@ pub const fn can_link_timed(
   op_capacity: usize,
 ) -> bool {
   has_linked_sqes
-    && (max_chain_len == 0 || max_chain_len >= 2)
+    && max_chain_len >= 2
     && chain_ops_allow
     && !op_hard_only
     && op_capacity >= 2
@@ -107,29 +107,18 @@ pub struct SleepTimedDecision {
   verus_keep_ghost,
   verus_spec(res =>
     ensures
-      timeout_nanos < sleep_nanos ==> (
-        res.map_ok_to_timed_out
-          && res.next_sleep_nanos == (if has_ticket { sleep_nanos } else { timeout_nanos })
-      ),
-      timeout_nanos >= sleep_nanos ==> (
-        !res.map_ok_to_timed_out
-          && res.next_sleep_nanos == sleep_nanos
-      ),
+      res.next_sleep_nanos == sleep_nanos,
+      res.map_ok_to_timed_out == (timeout_nanos < sleep_nanos),
   )
 )]
 pub const fn decide_sleep_poll_timed(
   sleep_nanos: u128,
   timeout_nanos: u128,
-  has_ticket: bool,
+  _has_ticket: bool,
 ) -> SleepTimedDecision {
-  if timeout_nanos < sleep_nanos {
-    let next_sleep_nanos = if has_ticket { sleep_nanos } else { timeout_nanos };
-    SleepTimedDecision { next_sleep_nanos, map_ok_to_timed_out: true }
-  } else {
-    SleepTimedDecision {
-      next_sleep_nanos: sleep_nanos,
-      map_ok_to_timed_out: false,
-    }
+  SleepTimedDecision {
+    next_sleep_nanos: sleep_nanos,
+    map_ok_to_timed_out: timeout_nanos < sleep_nanos,
   }
 }
 
@@ -161,7 +150,7 @@ fn verify_can_link_timed_requires_all_caps(
   );
   if ok {
     assert(has_linked_sqes);
-    assert(max_chain_len == 0 || max_chain_len >= 2);
+    assert(max_chain_len >= 2);
     assert(chain_ops_allow);
     assert(!op_hard_only);
     assert(op_capacity >= 2);
@@ -179,7 +168,7 @@ fn verify_can_link_timed_agrees_with_chain_caps(
   requires
     op_bit != 0,
 {
-  let chain_ops_allow = chain_ops_bits == 0 || (op_bit & !chain_ops_bits) == 0;
+  let chain_ops_allow = (op_bit & !chain_ops_bits) == 0;
   let op_hard_only = (op_bit & hard_only_bits) != 0;
   let timed_ok = can_link_timed(
     has_linked_sqes,

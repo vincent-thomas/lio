@@ -400,12 +400,18 @@ impl TimeManager {
         final(self).is_paused_spec() == old(self).is_paused_spec(),
         ret == final(self).cached_now_spec(),
         final(self).cached_now_spec().nanos_spec() >= old(self).cached_now_spec().nanos_spec(),
-        ret.nanos_spec() == time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()),
-        final(self).current_tick_spec() == (
-          if time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()) / 1_000_000u64
-            > old(self).current_tick_spec()
+        ret.nanos_spec() == (
+          if time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec())
+            > old(self).cached_now_spec().nanos_spec()
           {
-            time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()) / 1_000_000u64
+            time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec())
+          } else {
+            old(self).cached_now_spec().nanos_spec()
+          }
+        ),
+        final(self).current_tick_spec() == (
+          if ret.nanos_spec() / 1_000_000u64 > old(self).current_tick_spec() {
+            ret.nanos_spec() / 1_000_000u64
           } else {
             old(self).current_tick_spec()
           }
@@ -427,7 +433,9 @@ impl TimeManager {
     proof! {
       self.clock.lemma_active_in_dom();
     }
-    let logical_ns = sample_ns(self.state, raw_now.as_nanos());
+    let sampled_ns = sample_ns(self.state, raw_now.as_nanos());
+    let prev_ns = self.cached_now.as_nanos();
+    let logical_ns = if sampled_ns > prev_ns { sampled_ns } else { prev_ns };
     self.cached_now = Instant::from_nanos(logical_ns);
     self.clock.advance_to(logical_ns / NANOS_PER_MS);
     self.cached_now
@@ -668,8 +676,16 @@ impl TimeManager {
         final(self).timers_view() == old(self).timers_view(),
         final(self).is_paused_spec(),
         final(self).current_tick_spec() >= old(self).current_tick_spec(),
-        final(self).cached_now_spec().nanos_spec()
-          == time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()),
+        final(self).cached_now_spec().nanos_spec() >= old(self).cached_now_spec().nanos_spec(),
+        final(self).cached_now_spec().nanos_spec() == (
+          if time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec())
+            > old(self).cached_now_spec().nanos_spec()
+          {
+            time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec())
+          } else {
+            old(self).cached_now_spec().nanos_spec()
+          }
+        ),
         forall|t: u64| #[trigger] time_state::spec_sample_ns(final(self).state_spec(), t)
           == time_state::spec_sample_ns(old(self).state_spec(), raw_now.nanos_spec()),
     )

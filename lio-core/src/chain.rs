@@ -285,7 +285,7 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
       cleanup: RacedCleanup::None,
       in_backend: true,
       cancelled: false,
-      abandoned: false,
+      ownership: crate::driver::SingleOwnership::Owned,
       batch_leader: NO_IDX,
     };
     // SAFETY: `tkey` exclusively owns `tblock`.
