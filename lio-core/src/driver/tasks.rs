@@ -215,7 +215,7 @@ pub struct TaskPool {
   pub(crate) pending_wakers: AllocDeque<Waker>,
   pub(crate) op_waiter_head: u32,
   pub(crate) op_waiter_tail: u32,
-  pub(crate) cap_waiter: Option<Waker>,
+  pub(crate) cap_waiters: AllocDeque<Waker>,
   alloc: AllocHandle,
 }
 
@@ -243,7 +243,7 @@ impl TaskPool {
       pending_wakers,
       op_waiter_head: NO_IDX,
       op_waiter_tail: NO_IDX,
-      cap_waiter: None,
+      cap_waiters: AllocDeque::new_in(alloc.clone()),
       alloc,
     })
   }
@@ -388,7 +388,7 @@ impl TaskPool {
 
   pub(crate) fn finish_release(&mut self, slot_idx: u32) {
     self.slots.release(slot_idx);
-    if let Some(waker) = self.cap_waiter.take() {
+    if let Some(waker) = self.cap_waiters.pop_front() {
       self.pending_wakers.push_back(waker);
     }
   }
@@ -400,7 +400,7 @@ impl TaskPool {
       slot.reset_flags();
     }
     let _ = self.slots.try_remove(key);
-    if let Some(waker) = self.cap_waiter.take() {
+    if let Some(waker) = self.cap_waiters.pop_front() {
       self.pending_wakers.push_back(waker);
     }
   }

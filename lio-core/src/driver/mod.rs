@@ -462,6 +462,7 @@ mod runtime {
     pub(crate) deferred: AllocRc<SharedDeferred>,
     pub(crate) next_group_id: u32,
     pub(crate) immediate_completions: bool,
+    no_wait_streak: u8,
     pub(crate) alloc: AllocHandle,
   }
 
@@ -473,7 +474,7 @@ mod runtime {
 
     #[inline]
     pub(crate) fn set_cap_waiter(&mut self, waker: Waker) {
-      self.tasks.cap_waiter = Some(waker);
+      self.tasks.cap_waiters.push_back(waker);
     }
 
     pub(crate) fn drain_deferred_queues(&mut self) {
@@ -1434,6 +1435,7 @@ mod runtime {
           deferred,
           next_group_id: 1,
           immediate_completions: false,
+          no_wait_streak: 0,
           alloc: handle,
         }),
         rc_alloc,
@@ -1550,20 +1552,30 @@ mod runtime {
     }
 
     fn drive(&self, timeout: Option<Duration>) -> Result<usize> {
+      const MAX_NO_WAIT_STREAK: u8 = 16;
       let _poll_scope = PollScope::enter(&self.inner);
       let mut progressed = self.step_ready_and_wakers();
       progressed += self.flush_and_drain()?;
-      if progressed > 0 {
+      let poll_nonblocking = if progressed > 0 {
         progressed += self.step_ready_and_wakers();
         progressed += self.flush_and_drain()?;
-        return Ok(progressed);
-      }
+        let mut d = self.inner.borrow_mut();
+        if d.no_wait_streak < MAX_NO_WAIT_STREAK {
+          d.no_wait_streak += 1;
+          return Ok(progressed);
+        }
+        d.no_wait_streak = 0;
+        true
+      } else {
+        false
+      };
       {
         let mut d_ref = self.inner.borrow_mut();
         let d = &mut *d_ref;
+        d.no_wait_streak = 0;
         let had_immediate =
           core::mem::replace(&mut d.immediate_completions, false);
-        let wait_dur = if had_immediate {
+        let wait_dur = if had_immediate || poll_nonblocking {
           Some(Duration::ZERO)
         } else if d.time.is_empty() {
           timeout
@@ -1723,8 +1735,12 @@ mod runtime {
   }
 
   pub fn drain_pending_wakers(rc: &AllocRc<RefCell<DriverInner>>) -> usize {
+    let max_wakers = match rc.try_borrow() {
+      Ok(d) => d.tasks.slots.max_capacity().max(64),
+      Err(_) => return 0,
+    };
     let mut count = 0usize;
-    loop {
+    while count < max_wakers {
       let next = match rc.try_borrow_mut() {
         Ok(mut d) => d.tasks.pending_wakers.pop_front(),
         Err(_) => break,
