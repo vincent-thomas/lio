@@ -285,7 +285,8 @@ fn build_readlinkat<'a, B: IoBytesMut>(
 ) -> Result<SysOp<'a>> {
   let dir = s.dir.as_ref().map_err(|e| *e)?.raw();
   let path = s.path.as_ref().map_err(|e| *e)?.as_cstr();
-  let buf = BufSliceMut::from_uninit(s.buf.as_uninit_mut());
+  // SAFETY: `BufSliceMut` only exposes safe initialized writes.
+  let buf = BufSliceMut::from_uninit(unsafe { s.buf.as_uninit_mut() });
   Ok(SysOp::ReadlinkAt { dir, path, buf })
 }
 
@@ -328,7 +329,8 @@ impl<B: IoBytesMut + 'static> GetCwd<B> {
     Self(Leaf::new(
       GetCwdState { buf },
       |s, _| {
-        let buf = BufSliceMut::from_uninit(s.buf.as_uninit_mut());
+        // SAFETY: `BufSliceMut` only exposes safe initialized writes.
+        let buf = BufSliceMut::from_uninit(unsafe { s.buf.as_uninit_mut() });
         Ok(SysOp::GetCwd { buf })
       },
       |cqe, s, _, _| finish_bytes_mut(cqe, s.buf),

@@ -250,7 +250,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lio"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "cbindgen",
  "libc",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "lio-backends"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "libc",
  "lio-core",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "lio-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "proptest",
 ]

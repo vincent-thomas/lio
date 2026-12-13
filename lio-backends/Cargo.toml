@@ -1,6 +1,6 @@
 [package]
 name = "lio-backends"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "Platform IoBackend implementations (io_uring, epoll/kqueue Poller, IOCP, WASI 0.3) for lio-core"
 license = "MIT"
@@ -15,7 +15,7 @@ readme = "../README.md"
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-lio-core = { path = "../lio-core", version = "0.4.1" }
+lio-core = { path = "../lio-core", version = "0.5.0" }
 
 [target.'cfg(any(unix, target_os = "wasi"))'.dependencies]
 libc = { workspace = true }

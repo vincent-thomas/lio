@@ -1,6 +1,6 @@
 [package]
 name = "lio-core"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "OS-independent, zero-dependency no_std async I/O bookkeeping core for lio"
 license = "MIT"

@@ -68,9 +68,11 @@ unsafe impl IoBytesMut for CappedBuf {
   }
 
   #[inline]
-  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+  unsafe fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
     let cap = self.cap;
-    &mut self.buf.as_uninit_mut()[..cap]
+    // SAFETY: caller upholds not writing uninit bytes into initialized memory.
+    let slice = unsafe { self.buf.as_uninit_mut() };
+    &mut slice[..cap]
   }
 
   #[inline]
@@ -409,7 +411,7 @@ unsafe impl<A: Allocator + 'static> IoBytesMut for SpareTail<A> {
   }
 
   #[inline]
-  fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+  unsafe fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
     self.0.spare_capacity_mut()
   }
 
