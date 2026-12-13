@@ -1573,8 +1573,10 @@ mod runtime {
         };
         d.backend.wait(wait_dur, &mut Completions::new(&mut d.completions))?;
         progressed += d.process_completions();
-        if !d.time.is_empty() {
-          let raw_after = d.backend.now();
+        let raw_after = d.backend.now();
+        if d.time.is_empty() {
+          let _ = d.time.sample(raw_after);
+        } else {
           progressed += d.process_expired_timers_at(raw_after);
         }
       }
