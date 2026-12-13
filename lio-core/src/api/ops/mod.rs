@@ -192,8 +192,8 @@ mod state {
   }
 
   pub struct SpawnState {
-    pub(super) args_ptrs: Option<Vec<&'static CStr, AllocHandle>>,
-    pub(super) env_ptrs: Option<Vec<&'static CStr, AllocHandle>>,
+    pub(super) args_ptrs: Option<Vec<*const CStr, AllocHandle>>,
+    pub(super) env_ptrs: Option<Vec<*const CStr, AllocHandle>>,
     pub(super) spec: Result<SpawnSpec>,
   }
 

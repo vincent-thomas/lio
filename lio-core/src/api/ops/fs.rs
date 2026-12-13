@@ -685,9 +685,7 @@ fn build_spawn<'a>(
   });
   args_vec.clear();
   for arg in &spec.args {
-    // SAFETY: rebuilt from current `s.spec` on every build call and lives until CQE.
-    let cstr: &'static CStr = unsafe { core::mem::transmute(arg.as_cstr()) };
-    args_vec.push(cstr);
+    args_vec.push(core::ptr::from_ref(arg.as_cstr()));
   }
   let env = if let Some(env_list) = &spec.env {
     let env_vec = s.env_ptrs.get_or_insert_with(|| {
@@ -695,20 +693,23 @@ fn build_spawn<'a>(
     });
     env_vec.clear();
     for entry in env_list {
-      // SAFETY: rebuilt from current `s.spec` on every build call and lives until CQE.
-      let cstr: &'static CStr =
-        unsafe { core::mem::transmute(entry.as_cstr()) };
-      env_vec.push(cstr);
+      env_vec.push(core::ptr::from_ref(entry.as_cstr()));
     }
-    // SAFETY: `env_vec` lives for `'a` and borrows strings pinned in `s.spec`.
-    let slice: &'a [&'a CStr] =
-      unsafe { core::mem::transmute(env_vec.as_slice()) };
+    // SAFETY: every `*const CStr` in `env_vec` points to a valid `CStr` inside
+    // `s.spec` which is pinned for `'a`, and `&CStr` has the same layout as
+    // `*const CStr`.
+    let slice: &'a [&'a CStr] = unsafe {
+      core::slice::from_raw_parts(env_vec.as_ptr().cast(), env_vec.len())
+    };
     Some(slice)
   } else {
     None
   };
-  // SAFETY: `args_vec` lives for `'a` and borrows strings pinned in `s.spec`.
-  let args: &'a [&'a CStr] =
-    unsafe { core::mem::transmute(args_vec.as_slice()) };
+  // SAFETY: every `*const CStr` in `args_vec` points to a valid `CStr` inside
+  // `s.spec` which is pinned for `'a`, and `&CStr` has the same layout as
+  // `*const CStr`.
+  let args: &'a [&'a CStr] = unsafe {
+    core::slice::from_raw_parts(args_vec.as_ptr().cast(), args_vec.len())
+  };
   Ok(SysOp::Spawn { program: spec.program.as_cstr(), args, env })
 }
