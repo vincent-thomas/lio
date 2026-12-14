@@ -1,5 +1,7 @@
 #![allow(clippy::print_stderr)]
 
+mod eval_core;
+
 use std::env;
 use std::process::{Command, ExitCode};
 
@@ -10,6 +12,18 @@ fn main() -> ExitCode {
     return ExitCode::SUCCESS;
   };
   let rest: Vec<String> = args.collect();
+
+  if cmd == "eval-core" {
+    return match eval_core::run(&rest) {
+      Ok(eval_core::EvalExit::Faster) => ExitCode::SUCCESS,
+      Ok(eval_core::EvalExit::NotFaster) => ExitCode::from(2),
+      Ok(eval_core::EvalExit::Failed) => ExitCode::FAILURE,
+      Err(err) => {
+        eprintln!("error: {err}");
+        ExitCode::FAILURE
+      }
+    };
+  }
 
   let result = match cmd.as_str() {
     "static" => run_static(),
@@ -69,7 +83,8 @@ Commands:
   gate-guard verify PR diff does not weaken tests/oracle or touch unsafe
   sanitizers run ASan/LSan and TSan on real-OS backends and FFI (Linux nightly)
   semver     run cargo-semver-checks on public crates
-  verify     run Verus and Kani formal verification (optional: -p <pkg>...)"
+  verify     run Verus and Kani formal verification (optional: -p <pkg>...)
+  eval-core  full lio-core autonomous eval (API, Verus, Kani, tests, Miri, bench vs base)"
   );
 }
 
@@ -322,8 +337,6 @@ fn run_semver() -> Result<(), String> {
       "--baseline-rev",
       &base,
       "-p",
-      "lio-core",
-      "-p",
       "lio-backends",
       "-p",
       "lio",
@@ -341,7 +354,10 @@ fn has_tool(program: &str) -> bool {
     .is_ok_and(|s| s.success())
 }
 
-fn ensure_cargo_tool(subcmd: &str, crate_name: &str) -> Result<(), String> {
+pub(crate) fn ensure_cargo_tool(
+  subcmd: &str,
+  crate_name: &str,
+) -> Result<(), String> {
   let ok = Command::new("cargo")
     .args([subcmd, "--version"])
     .stdout(std::process::Stdio::null())

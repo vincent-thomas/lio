@@ -24,31 +24,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check if lio-core changed
-        id: lio-core
-        if: github.event_name == 'pull_request'
-        run: |
-          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio lio-backends lio-test xtask scripts/check-core.sh Cargo.toml Cargo.lock rust-toolchain.toml | grep -q .; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
 
-      - uses: Swatinem/rust-cache@v2
-        if: github.event_name != 'pull_request' || steps.lio-core.outputs.changed == 'true'
-        with:
-          key: core
-
       - name: static
         run: cargo xtask static
-
-      - name: core
-        if: github.event_name != 'pull_request' || steps.lio-core.outputs.changed == 'true'
-        run: cargo xtask core
 
   os:
     name: os-${{ matrix.os }}
@@ -151,6 +132,7 @@ jobs:
         env:
           PROPTEST_CASES: "8"
           LIO_LIFECYCLE_DEPTH: "2"
+          EXCLUDE_CORE: "1"
         run: cargo xtask miri
 
   sanitizers:
@@ -219,7 +201,7 @@ jobs:
         id: kani
         if: github.event_name == 'pull_request'
         run: |
-          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-dns Cargo.toml Cargo.lock rust-toolchain.toml .github/workflows/ci.yaml | grep -q .; then
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-dns Cargo.toml Cargo.lock rust-toolchain.toml .github/workflows/ci.yaml | grep -q .; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -244,9 +226,9 @@ jobs:
         if: github.event_name != 'pull_request' || steps.kani.outputs.changed == 'true'
         run: cargo kani setup
 
-      - name: Verify lio-core and lio-dns
+      - name: Verify lio-dns
         if: github.event_name != 'pull_request' || steps.kani.outputs.changed == 'true'
-        run: cargo xtask verify --kani-only
+        run: cargo xtask verify --kani-only -p lio-dns
 
   verus:
     name: verus
@@ -264,7 +246,7 @@ jobs:
         id: verus
         if: github.event_name == 'pull_request'
         run: |
-          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-core lio-backends lio-dns lio-tls scripts/verify-verus.sh .github/workflows/ci.yaml | grep -q .; then
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- lio-backends lio-dns lio-tls scripts/verify-verus.sh .github/workflows/ci.yaml | grep -q .; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -292,7 +274,7 @@ jobs:
 
       - name: Verify with Verus
         if: github.event_name != 'pull_request' || steps.verus.outputs.changed == 'true'
-        run: VERUS=~/.verus/verus-x86-linux/verus cargo xtask verify --verus-only
+        run: VERUS=~/.verus/verus-x86-linux/verus cargo xtask verify --verus-only -p lio-backends -p lio-dns -p lio-tls
 
   ci-gate:
     name: ci-gate
