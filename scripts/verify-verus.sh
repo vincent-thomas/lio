@@ -42,7 +42,7 @@ fi
 
 ran_any=false
 if [[ "$verify_lio_core" == true ]]; then
-  if git grep -nE '(^|[^:])\b(assume|admit)\s*\(' -- 'lio-core/src/*.rs' 'lio-core/src/**/*.rs'; then
+  if git grep --untracked -nE '(^|[^:])\b(assume|admit)\s*\(' -- 'lio-core/src/*.rs' 'lio-core/src/**/*.rs'; then
     echo "error: assume()/admit() forbidden in lio-core/src" >&2
     exit 1
   fi

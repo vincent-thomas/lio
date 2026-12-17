@@ -52,20 +52,22 @@ list_tests() {
 }
 
 selected=()
-core_lib_list="$(list_tests lio-core --lib)"
-core_int_list="$(list_tests lio-core --test checked_unwind --test no_global_alloc)"
+if [[ "${EXCLUDE_CORE:-0}" != "1" ]]; then
+  core_lib_list="$(list_tests lio-core --lib)"
+  core_int_list="$(list_tests lio-core --test checked_unwind --test no_global_alloc)"
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    selected+=("lio-core:${name}")
+  done <<< "$core_lib_list"
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    selected+=("lio-core:${name}")
+  done <<< "$core_int_list"
+fi
 lio_lib_list="$(list_tests lio --lib)"
 lio_int_list="$(list_tests lio --test cancellation --test capacity --test model)"
 dns_lib_list="$(list_tests lio-dns --lib)"
 backends_lib_list="$(list_tests lio-backends --lib)"
-while IFS= read -r name; do
-  [[ -n "$name" ]] || continue
-  selected+=("lio-core:${name}")
-done <<< "$core_lib_list"
-while IFS= read -r name; do
-  [[ -n "$name" ]] || continue
-  selected+=("lio-core:${name}")
-done <<< "$core_int_list"
 while IFS= read -r name; do
   [[ -n "$name" ]] || continue
   if [[ "$name" =~ ^(alloc|backend::tests|chain|driver|error|handle|io_ext|path):: ]]; then

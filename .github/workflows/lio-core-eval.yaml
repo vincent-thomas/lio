@@ -1,0 +1,151 @@
+name: lio-core eval
+
+on:
+  pull_request:
+    paths:
+      - "lio-core/src/**"
+      - "lio-core/tests/**"
+      - "lio-core/Cargo.toml"
+      - "lio-core/build.rs"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Base git ref to compare against"
+        default: "origin/main"
+        required: false
+      bench_runs:
+        description: "Number of interleaved benchmark rounds"
+        default: "8"
+        required: false
+      max_regression:
+        description: "Max allowed per-benchmark regression %"
+        default: "5.0"
+        required: false
+      min_speedup:
+        description: "Min required geomean speedup %"
+        default: "1.0"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  KANI_VERSION: 0.68.0
+  VERUS_TAG: release/0.2026.12.06.d8ac11a
+  VERUS_ARCHIVE: verus-0.2026.12.06.d8ac11a-x86-linux.zip
+  VERUS_RUST_TOOLCHAIN: 1.100.1-x86_64-unknown-linux-gnu
+
+jobs:
+  eval:
+    name: lio-core-eval
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check PR branch is up to date with base
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ! git merge-base --is-ancestor "origin/${GITHUB_BASE_REF}" "${PR_HEAD_SHA}"; then
+            echo "::error::PR branch (${PR_HEAD_SHA}) is behind origin/${GITHUB_BASE_REF}; rebase or merge ${GITHUB_BASE_REF} first."
+            exit 1
+          fi
+
+      - name: Install nightly + miri
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-public-api
+
+      - name: Cache Kani
+        id: kani-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}
+
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked "kani-verifier@${KANI_VERSION}"
+
+      - name: Setup Kani
+        run: cargo kani setup
+
+      - name: Cache Verus
+        id: verus-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.verus
+          key: verus-${{ runner.os }}-${{ env.VERUS_TAG }}
+
+      - name: Install Verus
+        if: steps.verus-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.verus
+          curl -sL "https://github.com/verus-lang/verus/releases/download/${VERUS_TAG}/${VERUS_ARCHIVE}" -o /tmp/verus.zip
+          unzip -q -o /tmp/verus.zip -d ~/.verus
+          rm -f /tmp/verus.zip
+
+      - name: Install Verus Rust toolchain
+        run: rustup toolchain install "${VERUS_RUST_TOOLCHAIN}" --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lio-core-eval
+
+      - name: Run lio-core eval against base
+        env:
+          INPUT_BASE: ${{ inputs.base }}
+          BENCH_RUNS: ${{ inputs.bench_runs || '8' }}
+          MAX_REGRESSION: ${{ inputs.max_regression || '5.0' }}
+          MIN_SPEEDUP: ${{ inputs.min_speedup || '1.0' }}
+        run: |
+          base_ref="${GITHUB_BASE_REF:+origin/${GITHUB_BASE_REF}}"
+          base_ref="${base_ref:-${INPUT_BASE:-origin/main}}"
+          VERUS=~/.verus/verus-x86-linux/verus \
+            cargo xtask eval-core \
+              --base "${base_ref}" \
+              --bench-runs "${BENCH_RUNS}" \
+              --max-regression "${MAX_REGRESSION}" \
+              --min-speedup "${MIN_SPEEDUP}" \
+              --json target/eval-core/report.json
+
+      - name: Write job summary
+        if: always() && hashFiles('target/eval-core/report.json') != ''
+        run: |
+          {
+            echo "### lio-core eval: \`$(jq -r .verdict target/eval-core/report.json)\`"
+            echo ""
+            echo "| Stage | Status | Time | Detail |"
+            echo "|---|---|---:|---|"
+            jq -r '.stages[] | "| `\(.name)` | \(if .skipped then "SKIP" elif .passed then "PASS" else "FAIL" end) | \(.duration_secs)s | \(.detail | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' target/eval-core/report.json
+            if jq -e '.benchmarks != null' target/eval-core/report.json >/dev/null; then
+              echo ""
+              echo "**Benchmarks** (geomean \`$(jq -r '.benchmarks.geomean_speedup_pct' target/eval-core/report.json)%\`, rounds \`$(jq -r '.benchmarks.rounds' target/eval-core/report.json)\`):"
+              echo ""
+              echo "| Benchmark | Base (ns) | Candidate (ns) | Delta |"
+              echo "|---|---:|---:|---:|"
+              jq -r '.benchmarks.items[] | "| `\(.name)` | \(.base_ns) | \(.candidate_ns) | \(.speedup_pct)%\(if .regressed then " REGRESSION" else "" end) |"' target/eval-core/report.json
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always() && hashFiles('target/eval-core/report.json') != ''
+        with:
+          name: lio-core-eval-report
+          path: target/eval-core/report.json
