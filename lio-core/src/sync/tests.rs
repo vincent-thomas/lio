@@ -36,7 +36,7 @@ impl MockRead {
       },
       |cqe, (_, mut b, _), _, _: &FinishCtx<'_>| {
         // SAFETY: the mock backend initialized `n` bytes in `b`.
-        let res = cqe.result.inspect(|&n| unsafe { b.set_init(n) });
+        let res = cqe.result().inspect(|&n| unsafe { b.set_init(n) });
         (res, b)
       },
       HandleMode::None,
@@ -77,7 +77,7 @@ impl MockSocket {
         })
       },
       |cqe, (), fixed, fctx| {
-        let raw = cqe.result?;
+        let raw = cqe.result()?;
         Ok(match fixed {
           Some(h) => h,
           None => fctx.adopt_raw_handle(raw),
@@ -255,7 +255,7 @@ impl MockAccept {
         })
       },
       |cqe, (), fixed, fctx| {
-        let raw = cqe.result?;
+        let raw = cqe.result()?;
         let h = fixed.unwrap_or_else(|| fctx.adopt_raw_handle(raw));
         Ok((h, 99))
       },
@@ -283,7 +283,7 @@ impl MockRecvFrom {
     Self(Leaf::new(
       (),
       |(), _| Ok(SysOp::Nop),
-      |cqe, (), _, _| (cqe.result, [1, 2], 7),
+      |cqe, (), _, _| (cqe.result(), [1, 2], 7),
       HandleMode::None,
     ))
   }

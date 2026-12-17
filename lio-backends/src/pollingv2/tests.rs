@@ -96,7 +96,7 @@ fn parked_receive_wakes_on_readiness_and_cancel_clears_waiter() {
   io.cancel(OpId(2), &mut Completions::new(&mut out));
   assert_eq!(out.len(), 1);
   assert_eq!(out[0].id, OpId(2));
-  assert_eq!(out[0].result.unwrap_err().kind(), ErrorKind::Cancelled);
+  assert_eq!(out[0].result().unwrap_err().kind(), ErrorKind::Cancelled);
   out.clear();
 
   peer.write_all(b"world").unwrap();

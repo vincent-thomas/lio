@@ -24,9 +24,26 @@ macro_rules! portable_flags {
       const $flag:ident = $bits:expr;
     )*
   ) => {
+    portable_flags! {
+      $(#[$meta])*
+      pub struct $name: u32;
+      $(
+        $(#[$flag_meta])*
+        const $flag = $bits;
+      )*
+    }
+  };
+  (
+    $(#[$meta:meta])*
+    pub struct $name:ident : $repr:ty;
+    $(
+      $(#[$flag_meta:meta])*
+      const $flag:ident = $bits:expr;
+    )*
+  ) => {
     $(#[$meta])*
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-    pub struct $name(u32);
+    pub struct $name($repr);
 
     impl $name {
       $(
@@ -40,12 +57,12 @@ macro_rules! portable_flags {
       }
 
       #[inline]
-      pub const fn from_bits_retain(bits: u32) -> Self {
+      pub const fn from_bits_retain(bits: $repr) -> Self {
         Self(bits)
       }
 
       #[inline]
-      pub const fn bits(self) -> u32 {
+      pub const fn bits(self) -> $repr {
         self.0
       }
 
@@ -119,12 +136,29 @@ portable_flags! {
   const HAS_BUF_ID = 1 << 1;
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(C)]
 pub struct Cqe {
   pub id: OpId,
-  pub result: Result<usize>,
-  pub flags: CqeFlags,
-  pub aux: u32,
+  aux: u16,
+  flags: u8,
+  is_err: bool,
+  payload: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<Cqe>() == 16);
+
+#[allow(clippy::missing_fields_in_debug)]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl fmt::Debug for Cqe {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Cqe")
+      .field("id", &self.id)
+      .field("result", &self.result())
+      .field("flags", &CqeFlags(u32::from(self.flags)))
+      .field("aux", &self.aux)
+      .finish()
+  }
 }
 
 #[cfg(verus_keep_ghost)]
@@ -136,16 +170,32 @@ impl CqeFlags {
 }
 
 impl Cqe {
+  pub closed spec fn id_spec(self) -> OpId {
+    self.id
+  }
+
+  pub closed spec fn result_spec(self) -> Result<usize> {
+    if self.is_err {
+      Err(Error::from_u64_spec(self.payload))
+    } else {
+      Ok(self.payload as usize)
+    }
+  }
+
   pub closed spec fn has_more_spec(self) -> bool {
-    (self.flags.bits_spec() & CqeFlags::MORE.bits_spec()) == CqeFlags::MORE.bits_spec()
+    (self.flags_raw_spec() & CqeFlags::MORE.bits_spec()) == CqeFlags::MORE.bits_spec()
   }
 
   pub closed spec fn has_buf_id_spec(self) -> bool {
-    (self.flags.bits_spec() & CqeFlags::HAS_BUF_ID.bits_spec()) == CqeFlags::HAS_BUF_ID.bits_spec()
+    (self.flags_raw_spec() & CqeFlags::HAS_BUF_ID.bits_spec()) == CqeFlags::HAS_BUF_ID.bits_spec()
   }
 
   pub closed spec fn flags_raw_spec(self) -> u32 {
-    self.flags.bits_spec()
+    self.flags as u32
+  }
+
+  pub closed spec fn aux_spec(self) -> u16 {
+    self.aux
   }
 }
 
@@ -170,38 +220,145 @@ impl Cqe {
     verus_keep_ghost,
     verus_spec(ret =>
       ensures
-        ret.id == id,
-        ret.result == Ok(value),
+        ret.id_spec() == id,
+        ret.result_spec() == Ok(value),
         ret.flags_raw_spec() == 0,
         !ret.has_more_spec(),
         !ret.has_buf_id_spec(),
-        ret.aux == 0,
+        ret.aux_spec() == 0,
     )
   )]
   #[inline]
   pub const fn ok(id: OpId, value: usize) -> Self {
     #[cfg(verus_keep_ghost)]
     proof! { lemma_zero_cqe_flags(); }
-    Self { id, result: Ok(value), flags: CqeFlags(0), aux: 0 }
+    Self { id, aux: 0, flags: 0, is_err: false, payload: value as u64 }
   }
 
   #[cfg_attr(
     verus_keep_ghost,
     verus_spec(ret =>
       ensures
-        ret.id == id,
-        ret.result == Err(err),
+        ret.id_spec() == id,
+        ret.result_spec() == Err(err),
         ret.flags_raw_spec() == 0,
         !ret.has_more_spec(),
         !ret.has_buf_id_spec(),
-        ret.aux == 0,
+        ret.aux_spec() == 0,
     )
   )]
   #[inline]
   pub const fn err(id: OpId, err: Error) -> Self {
     #[cfg(verus_keep_ghost)]
     proof! { lemma_zero_cqe_flags(); }
-    Self { id, result: Err(err), flags: CqeFlags(0), aux: 0 }
+    Self { id, aux: 0, flags: 0, is_err: true, payload: err.to_u64() }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret.id_spec() == id,
+        ret.result_spec() == result,
+        ret.flags_raw_spec() == 0,
+        !ret.has_more_spec(),
+        !ret.has_buf_id_spec(),
+        ret.aux_spec() == 0,
+    )
+  )]
+  #[inline]
+  pub const fn new(id: OpId, result: Result<usize>) -> Self {
+    match result {
+      Ok(value) => Self::ok(id, value),
+      Err(err) => Self::err(id, err),
+    }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret.id_spec() == id,
+        ret.result_spec() == result,
+        ret.flags_raw_spec() == (flags.bits_spec() as u8) as u32,
+        ret.aux_spec() == aux,
+    )
+  )]
+  #[inline]
+  pub const fn with_flags(
+    id: OpId,
+    result: Result<usize>,
+    flags: CqeFlags,
+    aux: u16,
+  ) -> Self {
+    match result {
+      Ok(value) => Self {
+        id,
+        aux,
+        flags: flags.0 as u8,
+        is_err: false,
+        payload: value as u64,
+      },
+      Err(err) => Self {
+        id,
+        aux,
+        flags: flags.0 as u8,
+        is_err: true,
+        payload: err.to_u64(),
+      },
+    }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == self.id_spec(),
+    )
+  )]
+  #[inline]
+  pub const fn id(self) -> OpId {
+    self.id
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(ret =>
+      ensures
+        ret == self.result_spec(),
+    )
+  )]
+  #[inline]
+  pub const fn result(self) -> Result<usize> {
+    if self.is_err {
+      Err(Error::from_u64(self.payload))
+    } else {
+      Ok(self.payload as usize)
+    }
+  }
+
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+      ensures
+        final(self).id_spec() == old(self).id_spec(),
+        final(self).result_spec() == result,
+        final(self).flags_raw_spec() == old(self).flags_raw_spec(),
+        final(self).aux_spec() == old(self).aux_spec(),
+    )
+  )]
+  #[inline]
+  pub const fn set_result(&mut self, result: Result<usize>) {
+    match result {
+      Ok(value) => {
+        self.is_err = false;
+        self.payload = value as u64;
+      }
+      Err(err) => {
+        self.is_err = true;
+        self.payload = err.to_u64();
+      }
+    }
   }
 
   #[cfg_attr(
@@ -213,7 +370,7 @@ impl Cqe {
   )]
   #[inline]
   pub const fn has_more(self) -> bool {
-    (self.flags.0 & CqeFlags::MORE.0) == CqeFlags::MORE.0
+    (self.flags as u32 & CqeFlags::MORE.0) == CqeFlags::MORE.0
   }
 
   #[cfg_attr(
@@ -221,13 +378,13 @@ impl Cqe {
     verus_spec(ret =>
       ensures
         self.has_buf_id_spec() <==> ret.is_some(),
-        ret matches Some(bid) ==> bid == self.aux as u16,
+        ret matches Some(bid) ==> bid == self.aux_spec(),
     )
   )]
   #[inline]
   pub const fn buf_id(self) -> Option<u16> {
-    if (self.flags.0 & CqeFlags::HAS_BUF_ID.0) == CqeFlags::HAS_BUF_ID.0 {
-      Some(self.aux as u16)
+    if (self.flags as u32 & CqeFlags::HAS_BUF_ID.0) == CqeFlags::HAS_BUF_ID.0 {
+      Some(self.aux)
     } else {
       None
     }
@@ -278,7 +435,7 @@ mod descriptors {
   }
 
   portable_flags! {
-    pub struct OpMask;
+    pub struct OpMask: u64;
     const NOP = 1 << 0;
     const READ = 1 << 1;
     const WRITE = 1 << 2;
@@ -669,6 +826,8 @@ mod descriptors {
     const EXCLUSIVE = 1 << 5;
     const DIRECTORY = 1 << 6;
     const NOFOLLOW = 1 << 7;
+    const DIRECT = 1 << 8;
+    const NOATIME = 1 << 9;
   }
 
   impl OpenFlags {
@@ -883,38 +1042,160 @@ mod descriptors {
     }
   }
 
-  #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+  #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
   pub struct FileStat {
-    pub file_type: FileType,
     pub size: u64,
-    pub permissions: u32,
     pub mode: u32,
-    pub nlink: u64,
+    pub nlink: u32,
     pub uid: u32,
     pub gid: u32,
-    pub dev: Option<u64>,
-    pub ino: Option<u64>,
-    pub accessed: Option<FileTime>,
-    pub modified: Option<FileTime>,
-    pub changed: Option<FileTime>,
+    pub file_type: FileType,
+    present: u8,
+    dev: u64,
+    ino: u64,
+    atime_secs: i64,
+    mtime_secs: i64,
+    ctime_secs: i64,
+    atime_nsec: u32,
+    mtime_nsec: u32,
+    ctime_nsec: u32,
   }
 
+  const _: () = assert!(core::mem::size_of::<FileStat>() <= 80);
+
   impl FileStat {
+    const PRESENT_DEV: u8 = 1 << 0;
+    const PRESENT_INO: u8 = 1 << 1;
+    const PRESENT_ATIME: u8 = 1 << 2;
+    const PRESENT_MTIME: u8 = 1 << 3;
+    const PRESENT_CTIME: u8 = 1 << 4;
+
     pub const fn zeroed() -> Self {
       Self {
-        file_type: FileType::Unknown,
         size: 0,
-        permissions: 0,
         mode: 0,
         nlink: 0,
         uid: 0,
         gid: 0,
-        dev: None,
-        ino: None,
-        accessed: None,
-        modified: None,
-        changed: None,
+        file_type: FileType::Unknown,
+        present: 0,
+        dev: 0,
+        ino: 0,
+        atime_secs: 0,
+        mtime_secs: 0,
+        ctime_secs: 0,
+        atime_nsec: 0,
+        mtime_nsec: 0,
+        ctime_nsec: 0,
       }
+    }
+
+    #[inline]
+    pub const fn permissions(&self) -> u32 {
+      self.mode & 0o7777
+    }
+
+    #[inline]
+    pub const fn dev(&self) -> Option<u64> {
+      if self.present & Self::PRESENT_DEV != 0 { Some(self.dev) } else { None }
+    }
+
+    #[inline]
+    pub const fn ino(&self) -> Option<u64> {
+      if self.present & Self::PRESENT_INO != 0 { Some(self.ino) } else { None }
+    }
+
+    #[inline]
+    pub const fn accessed(&self) -> Option<FileTime> {
+      if self.present & Self::PRESENT_ATIME != 0 {
+        Some(FileTime { secs: self.atime_secs, nanos: self.atime_nsec })
+      } else {
+        None
+      }
+    }
+
+    #[inline]
+    pub const fn modified(&self) -> Option<FileTime> {
+      if self.present & Self::PRESENT_MTIME != 0 {
+        Some(FileTime { secs: self.mtime_secs, nanos: self.mtime_nsec })
+      } else {
+        None
+      }
+    }
+
+    #[inline]
+    pub const fn changed(&self) -> Option<FileTime> {
+      if self.present & Self::PRESENT_CTIME != 0 {
+        Some(FileTime { secs: self.ctime_secs, nanos: self.ctime_nsec })
+      } else {
+        None
+      }
+    }
+
+    #[inline]
+    pub const fn with_dev(mut self, dev: Option<u64>) -> Self {
+      if let Some(val) = dev {
+        self.present |= Self::PRESENT_DEV;
+        self.dev = val;
+      } else {
+        self.present &= !Self::PRESENT_DEV;
+        self.dev = 0;
+      }
+      self
+    }
+
+    #[inline]
+    pub const fn with_ino(mut self, ino: Option<u64>) -> Self {
+      if let Some(val) = ino {
+        self.present |= Self::PRESENT_INO;
+        self.ino = val;
+      } else {
+        self.present &= !Self::PRESENT_INO;
+        self.ino = 0;
+      }
+      self
+    }
+
+    #[inline]
+    pub const fn with_accessed(mut self, accessed: Option<FileTime>) -> Self {
+      if let Some(time) = accessed {
+        self.present |= Self::PRESENT_ATIME;
+        self.atime_secs = time.secs;
+        self.atime_nsec = time.nanos;
+      } else {
+        self.present &= !Self::PRESENT_ATIME;
+        self.atime_secs = 0;
+        self.atime_nsec = 0;
+      }
+      self
+    }
+
+    #[inline]
+    pub const fn with_modified(mut self, modified: Option<FileTime>) -> Self {
+      if let Some(time) = modified {
+        self.present |= Self::PRESENT_MTIME;
+        self.mtime_secs = time.secs;
+        self.mtime_nsec = time.nanos;
+      } else {
+        self.present &= !Self::PRESENT_MTIME;
+        self.mtime_secs = 0;
+        self.mtime_nsec = 0;
+      }
+      self
+    }
+
+    #[inline]
+    pub const fn with_changed(mut self, changed: Option<FileTime>) -> Self {
+      if let Some(time) = changed {
+        self.present |= Self::PRESENT_CTIME;
+        self.ctime_secs = time.secs;
+        self.ctime_nsec = time.nanos;
+      } else {
+        self.present &= !Self::PRESENT_CTIME;
+        self.ctime_secs = 0;
+        self.ctime_nsec = 0;
+      }
+      self
     }
 
     #[inline]
@@ -948,8 +1229,10 @@ mod descriptors {
     pub name_offset: u32,
     pub name_len: u16,
     pub file_type: Option<FileType>,
-    pub ino: Option<u64>,
+    pub ino: Option<core::num::NonZeroU64>,
   }
+
+  const _: () = assert!(core::mem::size_of::<DirEntryRef>() == 16);
 
   #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
   pub struct ReadDirResult {
@@ -1099,7 +1382,7 @@ mod descriptors {
       Some(DirEntryView {
         name: &self.raw[start..end],
         file_type: entry.file_type,
-        ino: entry.ino,
+        ino: entry.ino.map(core::num::NonZeroU64::get),
       })
     }
   }
@@ -1189,7 +1472,7 @@ mod descriptors {
     },
     Bind {
       fd: OpTarget,
-      addr: NetAddr,
+      addr: &'a NetAddr,
     },
     Listen {
       fd: OpTarget,
@@ -1197,7 +1480,7 @@ mod descriptors {
     },
     Connect {
       fd: OpTarget,
-      addr: NetAddr,
+      addr: &'a NetAddr,
     },
     Accept {
       fd: OpTarget,
@@ -1212,7 +1495,7 @@ mod descriptors {
     Send {
       fd: OpTarget,
       bufs: &'a [BufSlice<'a>],
-      to: Option<NetAddr>,
+      to: Option<&'a NetAddr>,
       flags: SendFlags,
     },
     Shutdown {
@@ -1271,8 +1554,8 @@ mod descriptors {
     },
     SetTimes {
       target: PathOrFd<'a>,
-      accessed: FileTimeUpdate,
-      modified: FileTimeUpdate,
+      accessed: &'a FileTimeUpdate,
+      modified: &'a FileTimeUpdate,
     },
     Spawn {
       program: &'a CStr,
@@ -1295,6 +1578,8 @@ mod descriptors {
       flags: RecvFlags,
     },
   }
+
+  const _: () = assert!(core::mem::size_of::<SysOp<'static>>() <= 56);
 
   impl SysOp<'_> {
     pub const fn mask(&self) -> OpMask {

@@ -239,7 +239,7 @@ impl ScriptedBackend {
         unsafe { touch_op(&rec, result.is_ok(), &mut s.bytes_read) };
       }
     }
-    s.ready.push_back(Cqe { id, result, flags, aux });
+    s.ready.push_back(Cqe::with_flags(id, result, flags, aux as u16));
   }
 
   pub fn complete_provided_buf(
@@ -259,12 +259,7 @@ impl ScriptedBackend {
         s.in_flight.retain(|r| r.meta.id != id);
         let err =
           Error::with_reason(ErrorKind::ResourceBusy, Reason::NoProvidedBuf);
-        s.ready.push_back(Cqe {
-          id,
-          result: Err(err),
-          flags: CqeFlags::empty(),
-          aux: 0,
-        });
+        s.ready.push_back(Cqe::err(id, err));
         return;
       };
       assert!(payload.len() <= ring.buf_size as usize);

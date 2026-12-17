@@ -64,7 +64,7 @@ impl AcceptAddr {
       AcceptState { listener, peer: None },
       build_accept,
       |cqe, s, fh, fctx| {
-        cqe.result.map(|raw| (adopt_created_handle(raw, fh, fctx), s.peer))
+        cqe.result().map(|raw| (adopt_created_handle(raw, fh, fctx), s.peer))
       },
       HandleMode::CreateAutoFixed,
     ))
@@ -115,7 +115,7 @@ fn finish_accept_ip(
   fh: Option<Handle>,
   fctx: &FinishCtx<'_>,
 ) -> Result<(Handle, SocketAddr)> {
-  let raw = cqe.result?;
+  let raw = cqe.result()?;
   let handle = adopt_created_handle(raw, fh, fctx);
   s.peer.and_then(NetAddr::to_socket_addr).map_or_else(
     || Err(Error::with_reason(ErrorKind::Unsupported, Reason::InvalidAddress)),
@@ -161,7 +161,7 @@ fn finish_accept_unix(
   fh: Option<Handle>,
   fctx: &FinishCtx<'_>,
 ) -> Result<(Handle, UnixAddr)> {
-  let raw = cqe.result?;
+  let raw = cqe.result()?;
   let handle = adopt_created_handle(raw, fh, fctx);
   UnixAddr::from_net_addr(s.peer).map(|peer| (handle, peer))
 }
@@ -174,7 +174,7 @@ impl Connect {
       AddrOpState { socket, addr },
       |s, bctx| {
         let fd = bctx.check_target(&s.socket)?;
-        Ok(SysOp::Connect { fd, addr: s.addr? })
+        Ok(SysOp::Connect { fd, addr: s.addr.as_ref().map_err(|&e| e)? })
       },
       finish_unit,
       HandleMode::None,
@@ -190,7 +190,7 @@ impl Bind {
       AddrOpState { socket, addr },
       |s, bctx| {
         let fd = bctx.check_target(&s.socket)?;
-        Ok(SysOp::Bind { fd, addr: s.addr? })
+        Ok(SysOp::Bind { fd, addr: s.addr.as_ref().map_err(|&e| e)? })
       },
       finish_unit,
       HandleMode::None,
@@ -257,7 +257,7 @@ fn finish_sockname_ip(
   _fh: Option<Handle>,
   _fctx: &FinishCtx<'_>,
 ) -> Result<SocketAddr> {
-  let _ = cqe.result?;
+  let _ = cqe.result()?;
   s.out.and_then(NetAddr::to_socket_addr).map_or_else(
     || Err(Error::with_reason(ErrorKind::Unsupported, Reason::InvalidAddress)),
     Ok,
@@ -349,7 +349,7 @@ impl<B: IoBuf + 'static> Send<B> {
     Self(Leaf::new(
       SendState { socket, buf, scratch: None, flags },
       build_send,
-      |cqe, s, _, _| (cqe.result, s.buf),
+      |cqe, s, _, _| (cqe.result(), s.buf),
       HandleMode::None,
     ))
   }
@@ -384,7 +384,7 @@ impl<B: IoBuf + 'static> SendTo<B> {
     Self(Leaf::new(
       SendToState { socket, buf, scratch: None, to, flags },
       build_send_to,
-      |cqe, s, _, _| (cqe.result, s.buf),
+      |cqe, s, _, _| (cqe.result(), s.buf),
       HandleMode::None,
     ))
   }
@@ -395,7 +395,7 @@ fn build_send_to<'a, B: IoBuf>(
   bctx: &BuildCtx<'a>,
 ) -> Result<SysOp<'a>> {
   let fd = bctx.check_target(&s.socket)?;
-  let to = Some(s.to?);
+  let to = Some(s.to.as_ref().map_err(|&e| e)?);
   let scratch =
     s.scratch.get_or_insert_with(|| B::Scratch::new_in(bctx.alloc()));
   let bufs = s.buf.fill_slices(scratch);
@@ -464,7 +464,7 @@ impl<B: IoBuf + 'static> Write<B> {
     Self(Leaf::new(
       WriteState { file, buf, scratch: None, offset, flags },
       build_write,
-      |cqe, s, _, _| (cqe.result, s.buf),
+      |cqe, s, _, _| (cqe.result(), s.buf),
       HandleMode::None,
     ))
   }

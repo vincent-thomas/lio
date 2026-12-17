@@ -44,7 +44,7 @@ fn finish_read<B: IoBufMut>(
   _fh: Option<Handle>,
   _fctx: &FinishCtx<'_>,
 ) -> BufResult<usize, B> {
-  let res = cqe.result.inspect(|&n| {
+  let res = cqe.result().inspect(|&n| {
     // SAFETY: backend initialized `n` bytes in `s.buf`.
     unsafe { s.buf.set_init(n) };
   });
@@ -78,7 +78,7 @@ fn mock_socket(auto_fixed: bool) -> Io<Leaf<(), Result<Handle>>> {
       })
     },
     |cqe, (), fixed, fctx| {
-      let raw = cqe.result?;
+      let raw = cqe.result()?;
       Ok(match fixed {
         Some(h) => h,
         None => fctx.adopt_raw_handle(raw),
@@ -454,7 +454,7 @@ fn make_slice_write<B: IoBytes + 'static>(
         flags: crate::backend::sys::WriteFlags::empty(),
       })
     },
-    |cqe, (_, s, _), _, _| (cqe.result, s),
+    |cqe, (_, s, _), _, _| (cqe.result(), s),
     HandleMode::None,
   )
 }
@@ -659,33 +659,33 @@ fn verify_buf_group_table_edges(lio: &Lio) {
     lio.unregister_buf_group(1).unwrap_err().kind(),
     ErrorKind::NotFound
   );
-  let ok_cqe = crate::backend::sys::Cqe {
-    id: OpId(0),
-    result: Ok(4),
-    flags: CqeFlags::HAS_BUF_ID,
-    aux: 0,
-  };
+  let ok_cqe = crate::backend::sys::Cqe::with_flags(
+    OpId(0),
+    Ok(4),
+    CqeFlags::HAS_BUF_ID,
+    0,
+  );
   let rb = crate::driver::resolve_recv_buf(&lio.inner, 2, ok_cqe).unwrap();
   assert_eq!(rb.len(), 4);
   drop(rb);
-  let over_cqe = crate::backend::sys::Cqe {
-    id: OpId(0),
-    result: Ok(5),
-    flags: CqeFlags::HAS_BUF_ID,
-    aux: 0,
-  };
+  let over_cqe = crate::backend::sys::Cqe::with_flags(
+    OpId(0),
+    Ok(5),
+    CqeFlags::HAS_BUF_ID,
+    0,
+  );
   assert_eq!(
     crate::driver::resolve_recv_buf(&lio.inner, 2, over_cqe)
       .unwrap_err()
       .kind(),
     ErrorKind::InvalidData
   );
-  let bad_id_cqe = crate::backend::sys::Cqe {
-    id: OpId(0),
-    result: Ok(2),
-    flags: CqeFlags::HAS_BUF_ID,
-    aux: 1,
-  };
+  let bad_id_cqe = crate::backend::sys::Cqe::with_flags(
+    OpId(0),
+    Ok(2),
+    CqeFlags::HAS_BUF_ID,
+    1,
+  );
   assert_eq!(
     crate::driver::resolve_recv_buf(&lio.inner, 2, bad_id_cqe)
       .unwrap_err()
@@ -735,7 +735,7 @@ fn fixed_table_base_range_ownership_and_failed_target_release() {
   let fail_build = Leaf::new(
     (),
     |(), _| Err(Error::new(ErrorKind::InvalidInput)),
-    |cqe, (), _, _| cqe.result,
+    |cqe, (), _, _| cqe.result(),
     HandleMode::CreateAutoFixed,
   );
   assert!(lio.block_on(Io::new(fail_build)).unwrap().is_err());
@@ -1088,7 +1088,7 @@ fn timed_wheel_cancel_expiry_and_non_cancelled_error_preservation() {
   let fail_timed = Io::new(Leaf::new(
     (),
     |(), _| Err(Error::new(ErrorKind::InvalidInput)),
-    |cqe, (), _, _| cqe.result,
+    |cqe, (), _, _| cqe.result(),
     HandleMode::None,
   ))
   .timeout(Duration::from_secs(5));

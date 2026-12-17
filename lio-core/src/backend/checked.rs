@@ -131,8 +131,8 @@ spec fn cqes_all_valid(init: Set<u32>, cap: usize, cqes: Seq<Cqe>, n: int) -> bo
     let prev = apply_cqes(init, cqes, n - 1);
     let c = cqes[n - 1];
     cqes_all_valid(init, cap, cqes, n - 1)
-      && (c.id.0 as usize) < cap
-      && prev.contains(c.id.0)
+      && (c.id_spec().0 as usize) < cap
+      && prev.contains(c.id_spec().0)
   }
 }
 
@@ -163,8 +163,8 @@ spec fn apply_cqes(init: Set<u32>, cqes: Seq<Cqe>, n: int) -> Set<u32>
   } else {
     let prev = apply_cqes(init, cqes, n - 1);
     let c = cqes[n - 1];
-    if prev.contains(c.id.0) && !c.has_more_spec() {
-      prev.remove(c.id.0)
+    if prev.contains(c.id_spec().0) && !c.has_more_spec() {
+      prev.remove(c.id_spec().0)
     } else {
       prev
     }
@@ -552,7 +552,7 @@ impl<B> Checked<B> {
     )]
     while pos < slice.len() {
       let cqe = slice[pos];
-      let idx = cqe.id.0 as usize;
+      let idx = cqe.id().0 as usize;
       if idx >= cap {
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -562,7 +562,7 @@ impl<B> Checked<B> {
           }
         }
         self.in_flight = Some(table);
-        return Err(CheckedViolation::OutOfRange(cqe.id.0));
+        return Err(CheckedViolation::OutOfRange(cqe.id().0));
       }
       let has_more = cqe.has_more();
       if *table.at(idx) {
@@ -574,7 +574,7 @@ impl<B> Checked<B> {
         #[cfg(verus_keep_ghost)]
         proof! {
           if !has_more {
-            self.in_flight_set = Ghost(self.in_flight_set@.remove(cqe.id.0));
+            self.in_flight_set = Ghost(self.in_flight_set@.remove(cqe.id_spec().0));
           }
         }
       } else {
@@ -586,7 +586,7 @@ impl<B> Checked<B> {
           }
         }
         self.in_flight = Some(table);
-        return Err(CheckedViolation::UnknownCompletion(cqe.id.0));
+        return Err(CheckedViolation::UnknownCompletion(cqe.id().0));
       }
       pos += 1;
     }

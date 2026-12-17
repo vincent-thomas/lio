@@ -359,13 +359,13 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
           };
           if matches!(
             crate::model::timed_state::resolve_cancelled_primary(
-              matches!(ocqe.result, Err(e) if e.kind() == ErrorKind::Cancelled),
+              matches!(ocqe.result(), Err(e) if e.kind() == ErrorKind::Cancelled),
               false,
-              !matches!(tcqe.result, Err(e) if e.kind() == ErrorKind::Cancelled),
+              !matches!(tcqe.result(), Err(e) if e.kind() == ErrorKind::Cancelled),
             ),
             crate::model::timed_state::TimedResolution::TimedOut
           ) {
-            ocqe.result = Err(Error::timed_out());
+            ocqe.set_result(Err(Error::timed_out()));
           }
           let fctx = cx.finish_ctx();
           let out = leaf.complete_cqe(ocqe, s, fixed_handle.take(), &fctx);

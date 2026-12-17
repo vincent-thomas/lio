@@ -343,26 +343,33 @@ impl PendingEntry {
 )]
 fn file_stat_from_statx(statx: &lio_uring::statx) -> FileStat {
   let mask = statx.stx_mask;
-  FileStat {
-    file_type: file_type_from_mode(statx.stx_mode as u32),
-    size: statx.stx_size,
-    permissions: (statx.stx_mode as u32) & 0o7777,
-    mode: statx.stx_mode as u32,
-    nlink: statx.stx_nlink as u64,
-    uid: statx.stx_uid,
-    gid: statx.stx_gid,
-    dev: Some(libc::makedev(statx.stx_dev_major, statx.stx_dev_minor) as u64),
-    ino: (mask & STATX_INO != 0).then_some(statx.stx_ino),
-    accessed: (mask & STATX_ATIME != 0)
-      .then(|| FileTime::new(statx.stx_atime.tv_sec, statx.stx_atime.tv_nsec))
-      .flatten(),
-    modified: (mask & STATX_MTIME != 0)
-      .then(|| FileTime::new(statx.stx_mtime.tv_sec, statx.stx_mtime.tv_nsec))
-      .flatten(),
-    changed: (mask & STATX_CTIME != 0)
-      .then(|| FileTime::new(statx.stx_ctime.tv_sec, statx.stx_ctime.tv_nsec))
-      .flatten(),
-  }
+  let mut out = FileStat::zeroed();
+  out.file_type = file_type_from_mode(statx.stx_mode as u32);
+  out.size = statx.stx_size;
+  out.mode = statx.stx_mode as u32;
+  out.nlink = statx.stx_nlink;
+  out.uid = statx.stx_uid;
+  out.gid = statx.stx_gid;
+  out
+    .with_dev(Some(
+      libc::makedev(statx.stx_dev_major, statx.stx_dev_minor) as u64
+    ))
+    .with_ino((mask & STATX_INO != 0).then_some(statx.stx_ino))
+    .with_accessed(
+      (mask & STATX_ATIME != 0)
+        .then(|| FileTime::new(statx.stx_atime.tv_sec, statx.stx_atime.tv_nsec))
+        .flatten(),
+    )
+    .with_modified(
+      (mask & STATX_MTIME != 0)
+        .then(|| FileTime::new(statx.stx_mtime.tv_sec, statx.stx_mtime.tv_nsec))
+        .flatten(),
+    )
+    .with_changed(
+      (mask & STATX_CTIME != 0)
+        .then(|| FileTime::new(statx.stx_ctime.tv_sec, statx.stx_ctime.tv_nsec))
+        .flatten(),
+    )
 }
 
 struct ReadDirState {
@@ -615,15 +622,15 @@ impl IoUring {
     };
 
     let mut flags = CqeFlags::empty();
-    let mut aux = 0u32;
+    let mut aux = 0u16;
     if has_more {
       flags |= CqeFlags::MORE;
     }
     if let Some(bid) = c.buffer_id() {
       flags |= CqeFlags::HAS_BUF_ID;
-      aux = u32::from(bid);
+      aux = bid;
     }
-    out.push(Cqe { id, result, flags, aux });
+    out.push(Cqe::with_flags(id, result, flags, aux));
   }
 
   fn reap_completion(
@@ -731,7 +738,7 @@ impl IoUring {
     } else {
       decode_raw_result(raw_res)
     };
-    done.push(Cqe { id: sub.id, result, flags: CqeFlags::empty(), aux: 0 });
+    done.push(Cqe::new(sub.id, result));
   }
 
   fn run_immediate_op(op: &SysOp<'_>) -> (isize, bool) {
@@ -749,10 +756,10 @@ impl IoUring {
       },
       SysOp::GetCwd { buf } => (unix_ops::getcwd(buf), false),
       SysOp::SetTimes { target, accessed, modified } => {
-        if !is_valid_file_time(*accessed) || !is_valid_file_time(*modified) {
+        if !is_valid_file_time(**accessed) || !is_valid_file_time(**modified) {
           (-(libc::EINVAL as isize), false)
         } else {
-          (unix_ops::set_times(*target, *accessed, *modified), false)
+          (unix_ops::set_times(*target, **accessed, **modified), false)
         }
       }
       SysOp::Spawn { program, args, env } => {
@@ -782,7 +789,7 @@ impl IoUring {
         }
       }
       SysOp::Bind { fd, addr } => {
-        match (unix_ops::resolve_fd(*fd), net_addr_to_storage(*addr)) {
+        match (unix_ops::resolve_fd(*fd), net_addr_to_storage(**addr)) {
           (Ok(raw_fd), Ok((st, len))) => (
             syscall!(raw bind(raw_fd, (&st as *const Storage).cast(), len)),
             false,
@@ -851,7 +858,7 @@ impl IoUring {
         self.build_recv(*fd, bufs, from_out, *flags, link_sqe)
       }
       SysOp::Send { fd, bufs, to, flags } => {
-        self.build_send(*fd, bufs, *to, *flags, sub.link, link_sqe)
+        self.build_send(*fd, bufs, to.copied(), *flags, sub.link, link_sqe)
       }
       other => self.build_misc_entry(other, target_slot, link_sqe),
     }
@@ -1117,7 +1124,7 @@ impl IoUring {
           return Err(Error::unsupported());
         }
         let (raw_fd, fd_flag) = Self::sqe_target(*fd);
-        let (storage, len) = net_addr_to_storage(*addr)?;
+        let (storage, len) = net_addr_to_storage(**addr)?;
         let box_addr = self.scratch_pool.take_addr(storage, len);
         let entry = Bind::new(
           raw_fd,
@@ -1155,7 +1162,7 @@ impl IoUring {
       }
       SysOp::Connect { fd, addr } => {
         let (raw_fd, fd_flag) = Self::sqe_target(*fd);
-        let (storage, len) = net_addr_to_storage(*addr)?;
+        let (storage, len) = net_addr_to_storage(**addr)?;
         let box_addr = self.scratch_pool.take_addr(storage, len);
         let entry = Connect::new(
           raw_fd,
@@ -1614,7 +1621,7 @@ impl IoUring {
         name_offset: raw_written as u32,
         name_len: name.len() as u16,
         file_type: file_type_from_dirent_dtype(dtype),
-        ino: Some(ino),
+        ino: core::num::NonZeroU64::new(ino),
       };
       raw_written += name.len();
       written += 1;

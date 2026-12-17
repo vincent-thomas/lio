@@ -53,6 +53,62 @@ pub enum ErrorKind {
   Other,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ErrorKind {
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        val <= 39u8 ==> res as u8 == val,
+        val > 39u8 ==> res == Self::Other,
+    )
+  )]
+  const fn from_u8(val: u8) -> Self {
+    match val {
+      0 => Self::NotFound,
+      1 => Self::PermissionDenied,
+      2 => Self::ConnectionRefused,
+      3 => Self::ConnectionReset,
+      4 => Self::HostUnreachable,
+      5 => Self::NetworkUnreachable,
+      6 => Self::ConnectionAborted,
+      7 => Self::NotConnected,
+      8 => Self::AddrInUse,
+      9 => Self::AddrNotAvailable,
+      10 => Self::NetworkDown,
+      11 => Self::BrokenPipe,
+      12 => Self::AlreadyExists,
+      13 => Self::WouldBlock,
+      14 => Self::NotADirectory,
+      15 => Self::IsADirectory,
+      16 => Self::DirectoryNotEmpty,
+      17 => Self::ReadOnlyFilesystem,
+      18 => Self::StaleNetworkFileHandle,
+      19 => Self::InvalidInput,
+      20 => Self::InvalidData,
+      21 => Self::TimedOut,
+      22 => Self::WriteZero,
+      23 => Self::StorageFull,
+      24 => Self::NotSeekable,
+      25 => Self::QuotaExceeded,
+      26 => Self::FileTooLarge,
+      27 => Self::ResourceBusy,
+      28 => Self::ExecutableFileBusy,
+      29 => Self::Deadlock,
+      30 => Self::CrossesDevices,
+      31 => Self::TooManyLinks,
+      32 => Self::InvalidFilename,
+      33 => Self::ArgumentListTooLong,
+      34 => Self::Interrupted,
+      35 => Self::Cancelled,
+      36 => Self::Unsupported,
+      37 => Self::UnexpectedEof,
+      38 => Self::OutOfMemory,
+      _ => Self::Other,
+    }
+  }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum Reason {
@@ -210,6 +266,25 @@ pub enum SourceTag {
   Reason = 2,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl SourceTag {
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        val <= 2u8 ==> res as u8 == val,
+        val > 2u8 ==> res == Self::None,
+    )
+  )]
+  const fn from_u8(val: u8) -> Self {
+    match val {
+      1 => Self::Os,
+      2 => Self::Reason,
+      _ => Self::None,
+    }
+  }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub struct Error {
   kind: ErrorKind,
@@ -264,6 +339,10 @@ verus! {
           && self.os_code_spec() == 0,
       }
     }
+
+    pub uninterp spec fn to_u64_spec(self) -> u64;
+
+    pub uninterp spec fn from_u64_spec(raw: u64) -> Self;
   }
 }
 
@@ -450,6 +529,41 @@ impl Error {
     match self.reason() {
       Some(r) => r.as_str(),
       None => self.kind.as_str(),
+    }
+  }
+
+  #[inline]
+  #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res == self.to_u64_spec(),
+        Self::from_u64_spec(res) == self,
+    )
+  )]
+  pub(crate) const fn to_u64(self) -> u64 {
+    (self.kind as u8 as u64)
+      | ((self.tag as u8 as u64) << 8)
+      | ((self.reason as u64) << 16)
+      | ((self.os_code as u32 as u64) << 32)
+  }
+
+  #[inline]
+  #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+  #[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+      ensures
+        res == Self::from_u64_spec(raw),
+    )
+  )]
+  pub(crate) const fn from_u64(raw: u64) -> Self {
+    Self {
+      kind: ErrorKind::from_u8(raw as u8),
+      tag: SourceTag::from_u8((raw >> 8) as u8),
+      reason: (raw >> 16) as u8,
+      os_code: (raw >> 32) as u32 as i32,
     }
   }
 }

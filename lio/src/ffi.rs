@@ -364,13 +364,13 @@ const fn file_type_to_ffi(file_type: FileType) -> libc::c_int {
   }
 }
 
-const fn file_stat_to_ffi(stat: FileStat) -> lio_file_stat_t {
+fn file_stat_to_ffi(stat: FileStat) -> lio_file_stat_t {
   lio_file_stat_t {
     file_type: file_type_to_ffi(stat.file_type),
     size: stat.size,
-    permissions: stat.permissions,
+    permissions: stat.permissions(),
     mode: stat.mode,
-    nlink: stat.nlink,
+    nlink: u64::from(stat.nlink),
     uid: stat.uid,
     gid: stat.gid,
   }
@@ -1703,7 +1703,7 @@ pub unsafe extern "C" fn lio_readdir(
           name_len: entry.name_len,
           file_type: entry.file_type.map_or(0, file_type_to_ffi),
           has_ino: i32::from(entry.ino.is_some()),
-          ino: entry.ino.unwrap_or(0),
+          ino: entry.ino.map_or(0, core::num::NonZeroU64::get),
         })
         .collect();
       let raw = &buf.raw[..buf.result.raw_written];

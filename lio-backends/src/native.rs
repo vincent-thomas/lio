@@ -186,6 +186,38 @@ pub fn open_flags(flags: OpenFlags) -> Result<i32> {
       bits |= native;
     }
   }
+  if flags.contains(OpenFlags::DIRECT) {
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "android",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "dragonfly"
+    ))]
+    {
+      bits |= libc::O_DIRECT;
+    }
+    #[cfg(not(any(
+      target_os = "linux",
+      target_os = "android",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "dragonfly"
+    )))]
+    {
+      return Err(from_os_code(libc::ENOTSUP));
+    }
+  }
+  if flags.contains(OpenFlags::NOATIME) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+      bits |= libc::O_NOATIME;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+      return Err(from_os_code(libc::ENOTSUP));
+    }
+  }
   Ok(bits)
 }
 

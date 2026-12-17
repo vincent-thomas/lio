@@ -227,7 +227,7 @@ mod tests {
     io.wait(Some(Duration::from_millis(5)), &mut Completions::new(out_vec))
       .unwrap();
     assert_eq!(out_vec.len(), 4);
-    assert_eq!(out_vec[0].result, Ok(3));
+    assert_eq!(out_vec[0].result(), Ok(3));
     // SAFETY: `Checked` poison-filled 3 bytes on `OpId(0)` completion.
     unsafe { IoBufMut::set_init(read_buf, 3) };
     assert_eq!(*read_buf, [POISON, POISON, POISON]);
@@ -236,14 +236,14 @@ mod tests {
     assert!(out_vec[2].has_more());
     assert_eq!(out_vec[2].buf_id(), Some(1));
     assert_eq!(
-      out_vec[3].result.unwrap_err().reason(),
+      out_vec[3].result().unwrap_err().reason(),
       Some(Reason::NoProvidedBuf)
     );
     out_vec.clear();
     io.wait(Some(Duration::from_millis(5)), &mut Completions::new(out_vec))
       .unwrap();
     assert_eq!(out_vec.len(), 1);
-    assert_eq!(out_vec[0].result.unwrap_err().kind(), ErrorKind::Cancelled);
+    assert_eq!(out_vec[0].result().unwrap_err().kind(), ErrorKind::Cancelled);
   }
 
   #[test]
@@ -506,8 +506,8 @@ mod tests {
             path: c"tm",
             follow_symlinks: true,
           },
-          accessed: FileTimeUpdate::Omit,
-          modified: FileTimeUpdate::Omit,
+          accessed: &FileTimeUpdate::Omit,
+          modified: &FileTimeUpdate::Omit,
         },
       ),
       Submission::new(

@@ -60,21 +60,19 @@ pub fn file_type_from_mode(mode: u32) -> FileType {
 
 #[allow(clippy::useless_conversion)]
 pub fn file_stat_from_raw(stat: &libc::stat) -> FileStat {
-  let file_type = file_type_from_mode(stat.st_mode.into());
-  FileStat {
-    file_type,
-    size: stat.st_size as u64,
-    permissions: (stat.st_mode & 0o7777).into(),
-    mode: stat.st_mode.into(),
-    nlink: stat.st_nlink.into(),
-    uid: stat.st_uid,
-    gid: stat.st_gid,
-    dev: Some(stat.st_dev.to_u64()),
-    ino: Some(stat.st_ino.to_u64()),
-    accessed: file_time(stat.st_atime, stat.st_atime_nsec),
-    modified: file_time(stat.st_mtime, stat.st_mtime_nsec),
-    changed: file_time(stat.st_ctime, stat.st_ctime_nsec),
-  }
+  let mut out = FileStat::zeroed();
+  out.file_type = file_type_from_mode(stat.st_mode.into());
+  out.size = stat.st_size as u64;
+  out.mode = stat.st_mode.into();
+  out.nlink = u32::try_from(stat.st_nlink).unwrap_or(u32::MAX);
+  out.uid = stat.st_uid;
+  out.gid = stat.st_gid;
+  out
+    .with_dev(Some(stat.st_dev.to_u64()))
+    .with_ino(Some(stat.st_ino.to_u64()))
+    .with_accessed(file_time(stat.st_atime, stat.st_atime_nsec))
+    .with_modified(file_time(stat.st_mtime, stat.st_mtime_nsec))
+    .with_changed(file_time(stat.st_ctime, stat.st_ctime_nsec))
 }
 
 pub fn file_type_from_dirent_dtype(dtype: u8) -> Option<FileType> {

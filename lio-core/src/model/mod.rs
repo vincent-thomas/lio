@@ -1210,8 +1210,8 @@ mod imp {
         let cqe = d.completions[0];
         d.completions.clear();
         if let RacedCleanup::FixedTarget(h) = &cleanup {
-          h.mark_fixed_opened(cqe.result.is_ok());
-          if cqe.result.is_err()
+          h.mark_fixed_opened(cqe.result().is_ok());
+          if cqe.result().is_err()
             && let Some(fs) = h.fixed_slot()
           {
             d.fixed.release_unused(fs);
@@ -1503,7 +1503,7 @@ mod imp {
       apply_timeout_result(
         &mut ocqe,
         *explicit_cancel,
-        !matches!(tcqe.result, Err(e) if e.kind() == ErrorKind::Cancelled),
+        !matches!(tcqe.result(), Err(e) if e.kind() == ErrorKind::Cancelled),
       );
       let fctx = cx.finish_ctx();
       Some((self.finish)(ocqe, s, fixed_handle.take(), &fctx))
@@ -1591,12 +1591,12 @@ mod imp {
     timer_expired: bool,
   ) {
     if super::timed_state::resolve_cancelled_primary(
-      matches!(ocqe.result, Err(e) if e.kind() == ErrorKind::Cancelled),
+      matches!(ocqe.result(), Err(e) if e.kind() == ErrorKind::Cancelled),
       explicit_cancel,
       timer_expired,
     ) == super::timed_state::TimedResolution::TimedOut
     {
-      ocqe.result = Err(Error::timed_out());
+      ocqe.set_result(Err(Error::timed_out()));
     }
   }
 }

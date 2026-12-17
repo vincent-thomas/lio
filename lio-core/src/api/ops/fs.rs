@@ -200,7 +200,7 @@ fn finish_stat(
   _fh: Option<Handle>,
   _fctx: &FinishCtx<'_>,
 ) -> Result<FileStat> {
-  cqe.result.map(|_| s.out)
+  cqe.result().map(|_| s.out)
 }
 
 impl<P: IntoPath> Stat<P> {
@@ -246,7 +246,7 @@ impl ReadDir {
           buf: crate::backend::sys::OutMut::new(&mut s.buf),
         })
       },
-      |cqe, s, _, _| cqe.result.map(|_| s.buf),
+      |cqe, s, _, _| cqe.result().map(|_| s.buf),
       HandleMode::None,
     ))
   }
@@ -552,7 +552,7 @@ fn build_set_times<'a>(
     ));
   }
   let target = resolve_target(&s.target, bctx)?;
-  Ok(SysOp::SetTimes { target, accessed: s.accessed, modified: s.modified })
+  Ok(SysOp::SetTimes { target, accessed: &s.accessed, modified: &s.modified })
 }
 
 impl SetTimes<CPath> {
@@ -651,7 +651,7 @@ fn finish_spawn(
   _fh: Option<Handle>,
   _fctx: &FinishCtx<'_>,
 ) -> Result<Pid> {
-  cqe.result.map(|raw| Pid::from_raw(raw as i64))
+  cqe.result().map(|raw| Pid::from_raw(raw as i64))
 }
 
 impl<P, A> Spawn<P, A, A>

@@ -160,9 +160,9 @@ fn verify_can_link_timed_requires_all_caps(
 fn verify_can_link_timed_agrees_with_chain_caps(
   has_linked_sqes: bool,
   max_chain_len: u16,
-  op_bit: u32,
-  chain_ops_bits: u32,
-  hard_only_bits: u32,
+  op_bit: u64,
+  chain_ops_bits: u64,
+  hard_only_bits: u64,
   op_capacity: usize,
 )
   requires

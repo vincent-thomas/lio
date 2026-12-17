@@ -27,7 +27,7 @@ fn nop_and_getcwd_complete_on_wasi_backend() {
     .unwrap();
   assert_eq!(out.len(), 2);
   assert_eq!(out[0], Cqe::ok(OpId(0), 0));
-  assert!(out[1].result.unwrap() >= 1);
+  assert!(out[1].result().unwrap() >= 1);
 }
 
 #[test]
@@ -56,7 +56,7 @@ fn file_open_write_read_roundtrip_on_wasi_backend() {
     io.wait(Some(Duration::from_secs(1)), &mut Completions::new(&mut out))
       .unwrap();
   }
-  let raw_fd = out.pop().unwrap().result.unwrap();
+  let raw_fd = out.pop().unwrap().result().unwrap();
   let h = unsafe {
     Handle::from_raw_in(
       RawHandle(raw_fd as u64),
@@ -83,7 +83,7 @@ fn file_open_write_read_roundtrip_on_wasi_backend() {
     io.wait(Some(Duration::from_secs(1)), &mut Completions::new(&mut out))
       .unwrap();
   }
-  assert_eq!(out.pop().unwrap().result, Ok(payload.len()));
+  assert_eq!(out.pop().unwrap().result(), Ok(payload.len()));
 
   let mut read_back = [0u8; 7];
   {
@@ -106,7 +106,7 @@ fn file_open_write_read_roundtrip_on_wasi_backend() {
         .unwrap();
     }
   }
-  assert_eq!(out.pop().unwrap().result, Ok(7));
+  assert_eq!(out.pop().unwrap().result(), Ok(7));
   assert_eq!(&read_back, payload);
   drop(h);
 

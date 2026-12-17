@@ -381,7 +381,7 @@ impl BufGroupTable {
   }
 
   pub(crate) fn resolve(&self, group: u16, cqe: Cqe) -> Result<RecvBuf> {
-    let bytes = cqe.result?;
+    let bytes = cqe.result()?;
     let Some(buf_id) = cqe.buf_id() else {
       return Err(Error::with_reason(
         ErrorKind::InvalidData,
@@ -419,17 +419,17 @@ pub fn cleanup_raced_cqe(
   match cleanup {
     RacedCleanup::None => {}
     RacedCleanup::CloseRawHandle => {
-      if let Ok(raw) = cqe.result {
+      if let Ok(raw) = cqe.result() {
         // SAFETY: `cqe` created a fresh OS handle whose ticket was abandoned.
         unsafe { raw_close.call(RawHandle(raw as u64)) };
       }
     }
     RacedCleanup::FixedTarget(handle) => {
-      handle.mark_fixed_opened(cqe.result.is_ok());
+      handle.mark_fixed_opened(cqe.result().is_ok());
       if let Some(slot) = handle.fixed_slot() {
         let mut has_target = true;
         crate::driver::op_flags::release_fixed_target_on_err(
-          cqe.result.is_ok(),
+          cqe.result().is_ok(),
           &mut has_target,
           slot,
           fixed,
@@ -437,7 +437,7 @@ pub fn cleanup_raced_cqe(
       }
     }
     RacedCleanup::CloseAllocatedFixed => {
-      if let Ok(idx) = cqe.result {
+      if let Ok(idx) = cqe.result() {
         // SAFETY: `idx` is a fixed-file slot allocated by the kernel.
         let slot = unsafe { FixedSlot::from_raw(idx as u32) };
         if lease.matches(core::ptr::from_ref(deferred).cast::<()>()) {
@@ -446,7 +446,7 @@ pub fn cleanup_raced_cqe(
       }
     }
     RacedCleanup::ClosedFixed(slot) => {
-      let (cqe_ok, retry) = match &cqe.result {
+      let (cqe_ok, retry) = match cqe.result() {
         Ok(_) => (true, false),
         Err(err) => (
           false,
@@ -464,7 +464,7 @@ pub fn cleanup_raced_cqe(
       );
     }
     RacedCleanup::MarkClosedInRing(handle) => {
-      if cqe.result.is_ok() {
+      if cqe.result().is_ok() {
         handle.mark_closed_in_ring();
       }
     }

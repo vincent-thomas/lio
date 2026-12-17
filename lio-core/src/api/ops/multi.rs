@@ -132,7 +132,7 @@ fn step_accept_multi<'a>(
     MultiStep::Pending(p) => (MultiPoll::Yield(Next::Pending(p)), None),
     MultiStep::More(cqe, next_cx) => {
       let fctx = next_cx.finish_ctx();
-      let item = cqe.result.map(|val| {
+      let item = cqe.result().map(|val| {
         if is_fixed {
           fctx.adopt_allocated_fixed(val)
         } else {
@@ -143,12 +143,12 @@ fn step_accept_multi<'a>(
     }
     MultiStep::Done(cqe, _slot, next_cx) => {
       use crate::api::recv_multi_state::{RecvDoneOutcome, resolve_recv_done};
-      let is_ok = cqe.result.is_ok();
+      let is_ok = cqe.result().is_ok();
       let is_cancelled_err =
-        matches!(cqe.result, Err(e) if e.kind() == ErrorKind::Cancelled);
+        matches!(cqe.result(), Err(e) if e.kind() == ErrorKind::Cancelled);
       match resolve_recv_done(is_ok, false, is_cancelled_err, cancelled) {
         RecvDoneOutcome::YieldAndEnd | RecvDoneOutcome::YieldAndRearm => {
-          let Ok(val) = cqe.result else { unreachable!() };
+          let Ok(val) = cqe.result() else { unreachable!() };
           let fctx = next_cx.finish_ctx();
           let h = if is_fixed {
             fctx.adopt_allocated_fixed(val)
@@ -169,7 +169,7 @@ fn step_accept_multi<'a>(
           (MultiPoll::Rearm(next_cx), Some(AcceptMultiMode::Idle))
         }
         RecvDoneOutcome::YieldErrAndEnd => {
-          let Err(err) = cqe.result else { unreachable!() };
+          let Err(err) = cqe.result() else { unreachable!() };
           (
             MultiPoll::Yield(Next::Item(Err(err), next_cx)),
             Some(AcceptMultiMode::Ended),
@@ -378,10 +378,9 @@ impl OpStream for RecvMulti {
             return Next::Item(res, next_cx);
           }
           MultiStep::Done(cqe, _, next_cx) => {
-            let is_ok = cqe.result.is_ok();
-            let is_eof = matches!(cqe.result, Ok(0));
-            let is_cancelled_err =
-              matches!(cqe.result, Err(e) if e.kind() == ErrorKind::Cancelled);
+            let is_ok = cqe.result().is_ok();
+            let is_eof = matches!(cqe.result(), Ok(0));
+            let is_cancelled_err = matches!(cqe.result(), Err(e) if e.kind() == ErrorKind::Cancelled);
             match crate::api::recv_multi_state::resolve_recv_done(
               is_ok,
               is_eof,
@@ -412,7 +411,7 @@ impl OpStream for RecvMulti {
                 return Next::End(next_cx);
               }
               crate::api::recv_multi_state::RecvDoneOutcome::YieldErrAndEnd => {
-                let Err(err) = cqe.result else { unreachable!() };
+                let Err(err) = cqe.result() else { unreachable!() };
                 self.mode = RecvMultiMode::Ended;
                 return Next::Item(Err(err), next_cx);
               }

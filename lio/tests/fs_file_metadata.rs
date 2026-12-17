@@ -27,11 +27,11 @@ fn file_metadata_reads_open_file_metadata() {
 
   assert!(stat.is_file());
   assert_eq!(stat.len(), b"hello metadata".len() as u64);
-  assert!(stat.dev.is_some());
-  assert!(stat.ino.is_some());
-  assert!(stat.accessed.is_some());
-  assert!(stat.modified.is_some());
-  assert!(stat.changed.is_some());
+  assert!(stat.dev().is_some());
+  assert!(stat.ino().is_some());
+  assert!(stat.accessed().is_some());
+  assert!(stat.modified().is_some());
+  assert!(stat.changed().is_some());
 }
 
 #[test]
@@ -65,5 +65,5 @@ fn file_sync_data_set_len_and_set_times() {
   let mut stat_rx = file.metadata().with_lio(&lio).send();
   let stat = common::poll_recv(&mut lio, &mut stat_rx).unwrap();
   assert_eq!(stat.len(), 3);
-  assert_eq!(stat.modified.map(|t| t.secs), Some(target_time.secs));
+  assert_eq!(stat.modified().map(|t| t.secs), Some(target_time.secs));
 }

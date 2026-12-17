@@ -43,11 +43,11 @@ use windows_sys::Win32::System::IO::{
 use crate::alloc::AllocHandle;
 use crate::backend::IoBackend;
 use crate::backend::sys::{
-  Caps, Completions, Cqe, CqeFlags, DirEntryRef, FileStat, FileTime,
-  FileTimeUpdate, FileType, Link, LinkKind, NetAddr, OpId, OpaqueDropFn,
-  OpenFlags, PathOrFd, ReadDirBuf, ReadDirResult, ReadFlags, RecvFlags,
-  SendFlags, ShutdownHow, SockDomain, SockProto, SockType, Submission, SysOp,
-  UnlinkKind, WriteFlags, is_valid_file_offset, is_valid_file_time,
+  Caps, Completions, Cqe, DirEntryRef, FileStat, FileTime, FileTimeUpdate,
+  FileType, Link, LinkKind, NetAddr, OpId, OpaqueDropFn, OpenFlags, PathOrFd,
+  ReadDirBuf, ReadDirResult, ReadFlags, RecvFlags, SendFlags, ShutdownHow,
+  SockDomain, SockProto, SockType, Submission, SysOp, UnlinkKind, WriteFlags,
+  is_valid_file_offset, is_valid_file_time,
 };
 use crate::buf::{BufSlice, BufSliceMut};
 use crate::errno::{
@@ -432,7 +432,7 @@ fn complete_raw(
   } else {
     decode_raw_result(raw_res)
   };
-  done.push(Cqe { id, result, flags: CqeFlags::empty(), aux: 0 });
+  done.push(Cqe::new(id, result));
 }
 
 pub struct Iocp {
@@ -567,14 +567,14 @@ impl Iocp {
         (self.submit_recv(sub.id, *fd, bufs, out, *flags), false)
       }
       SysOp::Send { fd, bufs, to, flags } => {
-        (self.submit_send(sub.id, *fd, bufs, *to, *flags), false)
+        (self.submit_send(sub.id, *fd, bufs, to.copied(), *flags), false)
       }
       SysOp::Accept { fd, peer } => {
         let out = peer.as_ref().map(|r| r.as_mut_ptr());
         (self.start_accept(sub.id, *fd, out), true)
       }
       SysOp::Connect { fd, addr } => {
-        (self.start_connect(sub.id, *fd, *addr), false)
+        (self.start_connect(sub.id, *fd, **addr), false)
       }
       other => self.submit_other(sub.id, other),
     };
@@ -596,7 +596,7 @@ impl Iocp {
       SysOp::Socket { domain, ty, proto } => {
         (Some(submit_socket(*domain, *ty, *proto)), true)
       }
-      SysOp::Bind { fd, addr } => (Some(submit_bind(*fd, *addr)), false),
+      SysOp::Bind { fd, addr } => (Some(submit_bind(*fd, **addr)), false),
       SysOp::Listen { fd, backlog } => {
         let Ok(h) = target_handle(*fd) else {
           return (Some(neg(ERROR_NOT_SUPPORTED)), false);
@@ -670,7 +670,7 @@ impl Iocp {
         )
       }
       SysOp::SetTimes { target, accessed, modified } => {
-        if !is_valid_file_time(*accessed) || !is_valid_file_time(*modified) {
+        if !is_valid_file_time(**accessed) || !is_valid_file_time(**modified) {
           return (Some(neg(ERROR_INVALID_PARAMETER)), false);
         }
         let bp = match Self::to_blocking_path(*target) {
@@ -684,8 +684,8 @@ impl Iocp {
         }
         let req = BlockingReq::SetTimes {
           target: bp,
-          accessed: *accessed,
-          modified: *modified,
+          accessed: **accessed,
+          modified: **modified,
         };
         (self.offload(id, false, req), false)
       }
@@ -1809,7 +1809,10 @@ fn open_at(dir: HANDLE, path: &CStr, flags: OpenFlags) -> io::Result<isize> {
   if !flags.reads() && !flags.writes() {
     return Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32));
   }
-  if flags.contains(OpenFlags::NOFOLLOW) {
+  if flags.contains(OpenFlags::NOFOLLOW)
+    || flags.contains(OpenFlags::DIRECT)
+    || flags.contains(OpenFlags::NOATIME)
+  {
     return Err(io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED as i32));
   }
   let resolved = resolve(dir, path)?;
@@ -1959,7 +1962,7 @@ fn stat_handle(handle: HANDLE) -> io::Result<FileStat> {
     unsafe { GetFileInformationByHandle(handle, &mut info) } != FALSE;
   let (nlink, dev, inode, mut accessed, mut modified) = if has_info {
     (
-      u64::from(info.nNumberOfLinks),
+      info.nNumberOfLinks,
       Some(u64::from(info.dwVolumeSerialNumber)),
       Some(
         (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
@@ -2000,20 +2003,19 @@ fn stat_handle(handle: HANDLE) -> io::Result<FileStat> {
   if file_type == FileType::Directory {
     permissions |= 0o111;
   }
-  Ok(FileStat {
-    file_type,
-    size: metadata.len(),
-    permissions,
-    mode: type_bits | permissions,
-    nlink,
-    uid: 0,
-    gid: 0,
-    dev,
-    ino: inode,
-    accessed,
-    modified,
-    changed,
-  })
+  let mut out = FileStat::zeroed();
+  out.file_type = file_type;
+  out.size = metadata.len();
+  out.mode = type_bits | permissions;
+  out.nlink = nlink;
+  Ok(
+    out
+      .with_dev(dev)
+      .with_ino(inode)
+      .with_accessed(accessed)
+      .with_modified(modified)
+      .with_changed(changed),
+  )
 }
 
 struct DirState {
@@ -2162,7 +2164,7 @@ mod tests {
       .unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].id, OpId(1));
-    assert!(out[0].result.unwrap() > 0);
+    assert!(out[0].result().unwrap() > 0);
     assert_eq!(io.inner().blocking_in_flight, 0);
     assert_eq!(io.inner().refuse_blocking_posts.load(Ordering::SeqCst), 0);
   }

@@ -738,8 +738,8 @@ mod runtime {
         } else {
           let mut ret = None;
           if let RacedCleanup::FixedTarget(h) = cleanup {
-            h.mark_fixed_opened(cqe.result.is_ok());
-            if cqe.result.is_err() {
+            h.mark_fixed_opened(cqe.result().is_ok());
+            if cqe.result().is_err() {
               ret = h.fixed_slot();
               *cleanup = RacedCleanup::None;
             }

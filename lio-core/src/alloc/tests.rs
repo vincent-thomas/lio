@@ -633,7 +633,7 @@ fn inline_task_and_op_blocks_run_with_zero_heap_allocations() {
         assert_eq!(arr[15], 5);
         Ok(SysOp::Nop)
       },
-      |cqe, arr, _, _| cqe.result.unwrap() + arr[0] as usize,
+      |cqe, arr, _, _| cqe.result().unwrap() + arr[0] as usize,
       HandleMode::None,
     )
   };
@@ -722,7 +722,7 @@ fn custom_alloc_handles_in_cx_and_build_ctx_and_oversized_spills() {
       assert_eq!(*tmp, 9);
       Ok(SysOp::Nop)
     },
-    |cqe, arr, _, _| cqe.result.unwrap() + arr[16] as usize,
+    |cqe, arr, _, _| cqe.result().unwrap() + arr[16] as usize,
     HandleMode::None,
   );
   assert_eq!(lio.block_on(Io::new(big_leaf)).unwrap(), 10);

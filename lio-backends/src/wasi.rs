@@ -28,11 +28,11 @@ use lio_wasi::{
 use crate::alloc::AllocHandle;
 use crate::backend::IoBackend;
 use crate::backend::sys::{
-  Caps, Completions, Cqe, CqeFlags, DirEntryRef, FileStat, FileTime,
-  FileTimeUpdate, FileType, Link, LinkKind, NetAddr, OpId, OpenFlags, PathOrFd,
-  ReadDirBuf, ReadDirResult, RecvFlags, SendFlags, ShutdownHow, SockDomain,
-  SockProto, SockType, Submission, SysOp, UnlinkKind, WriteFlags,
-  is_supported_socket, is_valid_file_offset, is_valid_file_time,
+  Caps, Completions, Cqe, DirEntryRef, FileStat, FileTime, FileTimeUpdate,
+  FileType, Link, LinkKind, NetAddr, OpId, OpenFlags, PathOrFd, ReadDirBuf,
+  ReadDirResult, RecvFlags, SendFlags, ShutdownHow, SockDomain, SockProto,
+  SockType, Submission, SysOp, UnlinkKind, WriteFlags, is_supported_socket,
+  is_valid_file_offset, is_valid_file_time,
 };
 use crate::errno::{decode_raw_result, from_os_code, monotonic_now};
 use crate::error::{Error, Result};
@@ -621,7 +621,7 @@ fn convert_op(op: &SysOp<'_>) -> WasiOp {
       let Ok(fd) = target_wasi_fd(*fd) else { return WasiOp::Unsupported };
       let pairs =
         bufs.iter().map(|b| (b.as_ptr().cast_mut(), b.len())).collect();
-      WasiOp::Send { fd, bufs: pairs, to: *to, flags: *flags }
+      WasiOp::Send { fd, bufs: pairs, to: to.copied(), flags: *flags }
     }
     other => convert_misc_op(other),
   }
@@ -633,7 +633,7 @@ fn convert_misc_op(op: &SysOp<'_>) -> WasiOp {
       WasiOp::Socket { domain: *domain, ty: *ty, proto: *proto }
     }
     SysOp::Bind { fd, addr } => match target_wasi_fd(*fd) {
-      Ok(fd) => WasiOp::Bind { fd, addr: *addr },
+      Ok(fd) => WasiOp::Bind { fd, addr: **addr },
       Err(()) => WasiOp::Unsupported,
     },
     SysOp::Listen { fd, backlog } => match target_wasi_fd(*fd) {
@@ -647,7 +647,7 @@ fn convert_misc_op(op: &SysOp<'_>) -> WasiOp {
       Err(()) => WasiOp::Unsupported,
     },
     SysOp::Connect { fd, addr } => match target_wasi_fd(*fd) {
-      Ok(fd) => WasiOp::Connect { fd, addr: *addr },
+      Ok(fd) => WasiOp::Connect { fd, addr: **addr },
       Err(()) => WasiOp::Unsupported,
     },
     SysOp::Shutdown { fd, how } => match target_wasi_fd(*fd) {
@@ -725,8 +725,8 @@ fn convert_fs_op_more(op: &SysOp<'_>) -> WasiOp {
       match convert_target(*target) {
         Ok(t) => WasiOp::SetTimes {
           target: t,
-          accessed: *accessed,
-          modified: *modified,
+          accessed: **accessed,
+          modified: **modified,
         },
         Err(()) => WasiOp::Unsupported,
       }
@@ -885,17 +885,14 @@ fn write_stat(
   let file_time = |inst: Option<fs::Instant>| {
     inst.and_then(|t| FileTime::new(t.seconds, t.nanoseconds))
   };
-  let fs_stat = FileStat {
-    file_type: file_type(&stat.type_),
-    size: stat.size,
-    nlink: stat.link_count,
-    dev: None,
-    ino: None,
-    accessed: file_time(stat.data_access_timestamp),
-    modified: file_time(stat.data_modification_timestamp),
-    changed: file_time(stat.status_change_timestamp),
-    ..FileStat::zeroed()
-  };
+  let mut fs_stat = FileStat::zeroed();
+  fs_stat.file_type = file_type(&stat.type_);
+  fs_stat.size = stat.size;
+  fs_stat.nlink = u32::try_from(stat.link_count).unwrap_or(u32::MAX);
+  let fs_stat = fs_stat
+    .with_accessed(file_time(stat.data_access_timestamp))
+    .with_modified(file_time(stat.data_modification_timestamp))
+    .with_changed(file_time(stat.status_change_timestamp));
   // SAFETY: `out` points to live operation-owned `FileStat` storage.
   unsafe { **out = fs_stat };
   0
@@ -1457,7 +1454,7 @@ impl Wasi {
       } else {
         decode_raw_result(raw_res)
       };
-      done.push(Cqe { id, result, flags: CqeFlags::empty(), aux: 0 });
+      done.push(Cqe::new(id, result));
     }
   }
 
@@ -2596,6 +2593,9 @@ fn connect_call(
 fn wasi_open_flags(
   flags: OpenFlags,
 ) -> core::result::Result<(fs::OpenFlags, DescriptorFlags), isize> {
+  if flags.contains(OpenFlags::DIRECT) || flags.contains(OpenFlags::NOATIME) {
+    return Err(fail(libc::ENOTSUP));
+  }
   let mut open = fs::OpenFlags::empty();
   let mut desc = DescriptorFlags::empty();
   if flags.reads() {

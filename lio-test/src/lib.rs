@@ -58,21 +58,21 @@ macro_rules! test_io_backend {
       }
 
       fn is_err(&self) -> bool {
-        self.0.result.is_err()
+        self.0.result().is_err()
       }
 
       fn ok_value(&self) -> usize {
-        self.0.result.unwrap_or_else(|e| {
+        self.0.result().unwrap_or_else(|e| {
           panic!("expected Ok Cqe for {:?}, got {e:?}", self.0.id)
         })
       }
 
       fn err_kind(&self) -> Option<ErrorKind> {
-        self.0.result.err().map(|e| e.kind())
+        self.0.result().err().map(|e| e.kind())
       }
 
       fn signed_len(&self) -> isize {
-        match self.0.result {
+        match self.0.result() {
           Ok(n) => n as isize,
           Err(_) => -1,
         }
@@ -138,7 +138,7 @@ macro_rules! test_io_backend {
     fn assert_ok_result(completed: &DoneOp, id: u64, expected: usize) {
       assert_eq!(completed.registration_id(), id);
       assert_eq!(
-        completed.0.result,
+        completed.0.result(),
         Ok(expected),
         "unexpected result for registration {}",
         id
@@ -152,7 +152,7 @@ macro_rules! test_io_backend {
         Some(expected),
         "unexpected error kind for registration {}: {:?}",
         id,
-        completed.0.result
+        completed.0.result()
       );
     }
 
@@ -164,7 +164,7 @@ macro_rules! test_io_backend {
         "expected one of {:?} for registration {}, got {:?}",
         expected,
         id,
-        completed.0.result
+        completed.0.result()
       );
     }
 
@@ -351,7 +351,7 @@ macro_rules! test_io_backend {
       let loopback = NetAddr::from(SocketAddr::from(([127, 0, 0, 1], 0)));
       let bind_done = run_setup_op(
         backend,
-        SysOp::Bind { fd: listener.target(), addr: loopback },
+        SysOp::Bind { fd: listener.target(), addr: &loopback },
       );
       assert_eq!(bind_done.ok_value(), 0);
       let listen_done = run_setup_op(
@@ -508,7 +508,7 @@ macro_rules! test_io_backend {
           mode: FileMode::empty(),
         },
       );
-      if let Ok(raw) = unix_null.0.result {
+      if let Ok(raw) = unix_null.0.result() {
         return adopt_raw(backend, raw);
       }
       let win_null = run_setup_op(
@@ -1665,7 +1665,8 @@ macro_rules! test_io_backend {
         );
         let addr = unix_net_addr(&path);
 
-        backend.push(46, SysOp::Connect { fd: client_res.target(), addr });
+        backend
+          .push(46, SysOp::Connect { fd: client_res.target(), addr: &addr });
 
         let completed = wait_completions(&mut backend, Some(Duration::ZERO));
         assert_eq!(completed.len(), 1);
@@ -1693,7 +1694,8 @@ macro_rules! test_io_backend {
           SockProto::TCP,
         );
 
-        backend.push(53, SysOp::Connect { fd: client_res.target(), addr });
+        backend
+          .push(53, SysOp::Connect { fd: client_res.target(), addr: &addr });
 
         let completed = wait_for_single_completion(&mut backend);
         assert_ok_result(&completed, 53, 0);
@@ -1709,8 +1711,10 @@ macro_rules! test_io_backend {
         let path = unix_socket_path("connect-ebadf");
         let addr = unix_net_addr(&path);
 
-        backend
-          .push(59, SysOp::Connect { fd: invalid_fd_handle().target(), addr });
+        backend.push(
+          59,
+          SysOp::Connect { fd: invalid_fd_handle().target(), addr: &addr },
+        );
 
         let completed = wait_for_single_completion(&mut backend);
         assert_err_kind(&completed, 59, ErrorKind::InvalidInput);
@@ -1732,7 +1736,8 @@ macro_rules! test_io_backend {
         );
         let addr = unix_net_addr(&path);
 
-        backend.push(63, SysOp::Connect { fd: client_res.target(), addr });
+        backend
+          .push(63, SysOp::Connect { fd: client_res.target(), addr: &addr });
 
         let completed = wait_completions(&mut backend, Some(Duration::ZERO));
         assert_eq!(completed.len(), 1);
@@ -1916,11 +1921,11 @@ macro_rules! test_io_backend {
         assert_ok_result(&completed, 32, 0);
         assert!(out.is_file());
         assert_eq!(out.len(), 5);
-        assert!(out.dev.is_some());
-        assert!(out.ino.is_some());
-        assert!(out.accessed.is_some());
-        assert!(out.modified.is_some());
-        assert!(out.changed.is_some());
+        assert!(out.dev().is_some());
+        assert!(out.ino().is_some());
+        assert!(out.accessed().is_some());
+        assert!(out.modified().is_some());
+        assert!(out.changed().is_some());
         fs::remove_file(path).ok();
       }
 
@@ -1982,12 +1987,12 @@ macro_rules! test_io_backend {
         );
         assert_ok_result(&wait_for_single_completion(&mut backend), 37, 0);
 
-        assert!(stat_a.dev.is_some());
-        assert!(stat_a.ino.is_some());
-        assert_eq!(stat_a.dev, stat_b.dev);
-        assert_eq!(stat_a.ino, stat_b.ino);
+        assert!(stat_a.dev().is_some());
+        assert!(stat_a.ino().is_some());
+        assert_eq!(stat_a.dev(), stat_b.dev());
+        assert_eq!(stat_a.ino(), stat_b.ino());
         assert!(stat_a.nlink >= 2);
-        assert_ne!((stat_a.dev, stat_a.ino), (stat_c.dev, stat_c.ino));
+        assert_ne!((stat_a.dev(), stat_a.ino()), (stat_c.dev(), stat_c.ino()));
 
         fs::remove_file(link).ok();
         fs::remove_file(original).ok();
@@ -2183,8 +2188,8 @@ macro_rules! test_io_backend {
           21,
           SysOp::SetTimes {
             target: PathOrFd::Fd(file.target()),
-            accessed: FileTimeUpdate::At(atime),
-            modified: FileTimeUpdate::At(mtime),
+            accessed: &FileTimeUpdate::At(atime),
+            modified: &FileTimeUpdate::At(mtime),
           },
         );
         assert_ok_result(&wait_for_single_completion(&mut backend), 21, 0);
@@ -2198,15 +2203,15 @@ macro_rules! test_io_backend {
           },
         );
         assert_ok_result(&wait_for_single_completion(&mut backend), 22, 0);
-        assert_eq!(st.accessed.map(|t| t.secs), Some(atime.secs));
-        assert_eq!(st.modified.map(|t| t.secs), Some(mtime.secs));
+        assert_eq!(st.accessed().map(|t| t.secs), Some(atime.secs));
+        assert_eq!(st.modified().map(|t| t.secs), Some(mtime.secs));
 
         backend.push(
           23,
           SysOp::SetTimes {
             target: PathOrFd::Fd(file.target()),
-            accessed: FileTimeUpdate::Now,
-            modified: FileTimeUpdate::Omit,
+            accessed: &FileTimeUpdate::Now,
+            modified: &FileTimeUpdate::Omit,
           },
         );
         assert_ok_result(&wait_for_single_completion(&mut backend), 23, 0);
@@ -2220,8 +2225,8 @@ macro_rules! test_io_backend {
           },
         );
         assert_ok_result(&wait_for_single_completion(&mut backend), 24, 0);
-        assert_eq!(after.modified.map(|t| t.secs), Some(mtime.secs));
-        assert!(after.accessed.is_some_and(|t| t.secs > atime.secs));
+        assert_eq!(after.modified().map(|t| t.secs), Some(mtime.secs));
+        assert!(after.accessed().is_some_and(|t| t.secs > atime.secs));
 
         drop(file);
         fs::remove_file(path).ok();
@@ -2248,8 +2253,8 @@ macro_rules! test_io_backend {
               path: &clink,
               follow_symlinks: true,
             },
-            accessed: FileTimeUpdate::At(followed_time),
-            modified: FileTimeUpdate::At(followed_time),
+            accessed: &FileTimeUpdate::At(followed_time),
+            modified: &FileTimeUpdate::At(followed_time),
           },
         );
         assert_ok_result(&wait_for_single_completion(&mut backend), 25, 0);
@@ -2268,7 +2273,7 @@ macro_rules! test_io_backend {
         );
         assert_ok_result(&wait_for_single_completion(&mut backend), 26, 0);
         assert_eq!(
-          target_stat.modified.map(|t| t.secs),
+          target_stat.modified().map(|t| t.secs),
           Some(followed_time.secs)
         );
 
@@ -2281,8 +2286,8 @@ macro_rules! test_io_backend {
               path: &clink,
               follow_symlinks: false,
             },
-            accessed: FileTimeUpdate::At(link_time),
-            modified: FileTimeUpdate::At(link_time),
+            accessed: &FileTimeUpdate::At(link_time),
+            modified: &FileTimeUpdate::At(link_time),
           },
         );
         assert_ok_result(&wait_for_single_completion(&mut backend), 27, 0);
@@ -2300,7 +2305,7 @@ macro_rules! test_io_backend {
           },
         );
         assert_ok_result(&wait_for_single_completion(&mut backend), 28, 0);
-        assert_eq!(link_stat.modified.map(|t| t.secs), Some(link_time.secs));
+        assert_eq!(link_stat.modified().map(|t| t.secs), Some(link_time.secs));
 
         let mut target_after = FileStat::zeroed();
         backend.push(
@@ -2316,7 +2321,7 @@ macro_rules! test_io_backend {
         );
         assert_ok_result(&wait_for_single_completion(&mut backend), 29, 0);
         assert_eq!(
-          target_after.modified.map(|t| t.secs),
+          target_after.modified().map(|t| t.secs),
           Some(followed_time.secs)
         );
 
@@ -2335,8 +2340,8 @@ macro_rules! test_io_backend {
           30,
           SysOp::SetTimes {
             target: PathOrFd::Fd(invalid_fd_handle().target()),
-            accessed: bad,
-            modified: FileTimeUpdate::Omit,
+            accessed: &bad,
+            modified: &FileTimeUpdate::Omit,
           },
         );
         assert_err_kind(
@@ -2349,8 +2354,8 @@ macro_rules! test_io_backend {
           31,
           SysOp::SetTimes {
             target: PathOrFd::Fd(invalid_fd_handle().target()),
-            accessed: FileTimeUpdate::Omit,
-            modified: bad,
+            accessed: &FileTimeUpdate::Omit,
+            modified: &bad,
           },
         );
         assert_err_kind(
@@ -2369,8 +2374,8 @@ macro_rules! test_io_backend {
               path: &cmissing,
               follow_symlinks: true,
             },
-            accessed: FileTimeUpdate::Now,
-            modified: FileTimeUpdate::Now,
+            accessed: &FileTimeUpdate::Now,
+            modified: &FileTimeUpdate::Now,
           },
         );
         assert_err_kind(
@@ -2383,8 +2388,8 @@ macro_rules! test_io_backend {
           33,
           SysOp::SetTimes {
             target: PathOrFd::Fd(invalid_fd_handle().target()),
-            accessed: FileTimeUpdate::Now,
-            modified: FileTimeUpdate::Now,
+            accessed: &FileTimeUpdate::Now,
+            modified: &FileTimeUpdate::Now,
           },
         );
         assert_err_kind(
@@ -2838,8 +2843,10 @@ macro_rules! test_io_backend {
         let mut buf = [0_u8; 4];
         let mut slice = [BufSliceMut::from_slice(&mut buf)];
 
-        backend
-          .push(60, SysOp::Connect { fd: invalid_fd_handle().target(), addr });
+        backend.push(
+          60,
+          SysOp::Connect { fd: invalid_fd_handle().target(), addr: &addr },
+        );
         backend.push(
           61,
           SysOp::Read {
@@ -2867,8 +2874,10 @@ macro_rules! test_io_backend {
         let path = unix_socket_path("buffer-reuse");
         let addr = unix_net_addr(&path);
 
-        backend
-          .push(62, SysOp::Connect { fd: invalid_fd_handle().target(), addr });
+        backend.push(
+          62,
+          SysOp::Connect { fd: invalid_fd_handle().target(), addr: &addr },
+        );
 
         let completed = wait_completions(&mut backend, Some(Duration::ZERO));
         assert_eq!(completed.len(), 1);
@@ -2886,8 +2895,10 @@ macro_rules! test_io_backend {
         let path = unix_socket_path("wait-idempotent");
         let addr = unix_net_addr(&path);
 
-        backend
-          .push(63, SysOp::Connect { fd: invalid_fd_handle().target(), addr });
+        backend.push(
+          63,
+          SysOp::Connect { fd: invalid_fd_handle().target(), addr: &addr },
+        );
 
         let completed = wait_completions(&mut backend, Some(Duration::ZERO));
         assert_eq!(completed.len(), 1);
@@ -2905,8 +2916,10 @@ macro_rules! test_io_backend {
         let path = unix_socket_path("no-dup");
         let addr = unix_net_addr(&path);
 
-        backend
-          .push(54, SysOp::Connect { fd: invalid_fd_handle().target(), addr });
+        backend.push(
+          54,
+          SysOp::Connect { fd: invalid_fd_handle().target(), addr: &addr },
+        );
 
         let completed = wait_completions(&mut backend, Some(Duration::ZERO));
         assert_eq!(completed.len(), 1);
@@ -3323,7 +3336,7 @@ macro_rules! test_io_backend {
               .unwrap();
           }
           assert_eq!(ready.len(), 1);
-          assert_eq!(ready[0].result, Ok(0));
+          assert_eq!(ready[0].result(), Ok(0));
         }
 
         assert_eq!(

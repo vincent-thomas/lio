@@ -349,7 +349,7 @@ fn complete_raw(
   } else {
     decode_raw_result(raw_res)
   };
-  done.push(Cqe { id, result, flags: CqeFlags::empty(), aux: 0 });
+  done.push(Cqe::new(id, result));
 }
 
 #[derive(Default)]
@@ -525,7 +525,7 @@ impl Poller {
         name_offset: raw_written as u32,
         name_len: name.len() as u16,
         file_type: file_type_from_dirent_dtype(entry.d_type),
-        ino: Some(Self::dirent_ino(entry)),
+        ino: core::num::NonZeroU64::new(Self::dirent_ino(entry)),
       };
       raw_written += name.len();
       written += 1;
@@ -977,7 +977,7 @@ impl Poller {
         self.submit_recv(sub.id, *fd, bufs, from_ptr, *flags, done)
       }
       SysOp::Send { fd, bufs, to, flags } => {
-        self.submit_send(sub.id, *fd, bufs, *to, *flags, done)
+        self.submit_send(sub.id, *fd, bufs, to.copied(), *flags, done)
       }
       SysOp::Accept { fd, peer } => {
         let peer_ptr = peer.as_ref().map(lio_core::backend::OutMut::as_mut_ptr);
@@ -987,7 +987,7 @@ impl Poller {
         self.submit_accept_multi(sub.id, *fd, *allocate_fixed, done)
       }
       SysOp::Connect { fd, addr } => {
-        self.submit_connect(sub.id, *fd, *addr, done)
+        self.submit_connect(sub.id, *fd, **addr, done)
       }
       other => Some(self.submit_immediate(sub.id, other, done)),
     }
@@ -1011,7 +1011,7 @@ impl Poller {
       SysOp::Socket { domain, ty, proto } => {
         (Self::exec_socket(*domain, *ty, *proto), true)
       }
-      SysOp::Bind { fd, addr } => (Self::exec_bind(*fd, *addr), false),
+      SysOp::Bind { fd, addr } => (Self::exec_bind(*fd, **addr), false),
       SysOp::Listen { fd, backlog } => match unix_ops::resolve_fd(*fd) {
         Ok(raw_fd) => (syscall!(raw listen(raw_fd, *backlog)), false),
         Err(code) => (code, false),
@@ -1069,10 +1069,10 @@ impl Poller {
         false,
       ),
       SysOp::SetTimes { target, accessed, modified } => {
-        if !is_valid_file_time(*accessed) || !is_valid_file_time(*modified) {
+        if !is_valid_file_time(**accessed) || !is_valid_file_time(**modified) {
           (-(libc::EINVAL as isize), false)
         } else {
-          (unix_ops::set_times(*target, *accessed, *modified), false)
+          (unix_ops::set_times(*target, **accessed, **modified), false)
         }
       }
       SysOp::SockName { fd, peer, out } => {
@@ -1422,12 +1422,12 @@ impl Poller {
         return Some(false);
       }
       self.immediate_ready = true;
-      done.push(Cqe {
+      done.push(Cqe::with_flags(
         id,
-        result: Ok(from_raw_fd_val(res as RawFd).0 as usize),
-        flags: CqeFlags::MORE,
-        aux: 0,
-      });
+        Ok(from_raw_fd_val(res as RawFd).0 as usize),
+        CqeFlags::MORE,
+        0,
+      ));
     }
     self.park(id, ParkedOp::AcceptMulti { raw }, done);
     None
@@ -1483,12 +1483,12 @@ impl Poller {
         complete_raw(done, id, res, false);
         return true;
       }
-      done.push(Cqe {
+      done.push(Cqe::with_flags(
         id,
-        result: Ok(from_raw_fd_val(res as RawFd).0 as usize),
-        flags: CqeFlags::MORE,
-        aux: 0,
-      });
+        Ok(from_raw_fd_val(res as RawFd).0 as usize),
+        CqeFlags::MORE,
+        0,
+      ));
     }
   }
 
