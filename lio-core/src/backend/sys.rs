@@ -3,6 +3,7 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use alloc_crate::boxed::Box;
 use alloc_crate::vec::Vec;
 use core::ffi::CStr;
 use core::fmt;
@@ -359,21 +360,27 @@ mod descriptors {
     fn unregister_buf_ring(&mut self, group: u16) -> Result<()>;
   }
 
+  const CPATH_INLINE_CAP: usize = 30;
+
   enum CPathRepr {
     Static(&'static CStr),
-    Owned(Vec<u8, AllocHandle>),
+    Inline { len: u8, buf: [u8; CPATH_INLINE_CAP] },
+    Owned(Box<[u8], AllocHandle>),
   }
 
   impl Clone for CPathRepr {
     fn clone(&self) -> Self {
       match self {
         Self::Static(s) => Self::Static(s),
+        Self::Inline { len, buf } => Self::Inline { len: *len, buf: *buf },
         Self::Owned(v) => Self::Owned(v.clone()),
       }
     }
   }
 
   pub struct CPath(CPathRepr);
+
+  const _: () = assert!(core::mem::size_of::<CPath>() <= 32);
 
   impl Clone for CPath {
     #[inline]
@@ -404,6 +411,22 @@ mod descriptors {
       Self(CPathRepr::Static(cstr))
     }
 
+    fn inline_from_non_nul(bytes: &[u8]) -> Self {
+      let mut buf = [0u8; CPATH_INLINE_CAP];
+      buf[..bytes.len()].copy_from_slice(bytes);
+      Self(CPathRepr::Inline { len: (bytes.len() + 1) as u8, buf })
+    }
+
+    fn from_non_nul_in(bytes: &[u8], alloc: AllocHandle) -> Self {
+      if bytes.len() < CPATH_INLINE_CAP {
+        return Self::inline_from_non_nul(bytes);
+      }
+      let mut buf = Vec::with_capacity_in(bytes.len() + 1, alloc);
+      buf.extend_from_slice(bytes);
+      buf.push(0);
+      Self(CPathRepr::Owned(buf.into_boxed_slice()))
+    }
+
     pub fn new_in(bytes: &[u8], alloc: AllocHandle) -> Result<Self> {
       if bytes.contains(&0) {
         return Err(Error::with_reason(
@@ -411,10 +434,7 @@ mod descriptors {
           Reason::InteriorNul,
         ));
       }
-      let mut buf = Vec::with_capacity_in(bytes.len() + 1, alloc);
-      buf.extend_from_slice(bytes);
-      buf.push(0);
-      Ok(Self(CPathRepr::Owned(buf)))
+      Ok(Self::from_non_nul_in(bytes, alloc))
     }
 
     pub fn from_vec(mut buf: Vec<u8, AllocHandle>) -> Result<Self> {
@@ -424,21 +444,33 @@ mod descriptors {
           Reason::InteriorNul,
         ));
       }
+      if buf.len() < CPATH_INLINE_CAP {
+        return Ok(Self::inline_from_non_nul(&buf));
+      }
       buf.push(0);
-      Ok(Self(CPathRepr::Owned(buf)))
+      Ok(Self(CPathRepr::Owned(buf.into_boxed_slice())))
     }
 
     pub fn from_cstr_in(cstr: &CStr, alloc: AllocHandle) -> Self {
       let bytes = cstr.to_bytes_with_nul();
+      if bytes.len() <= CPATH_INLINE_CAP {
+        let mut buf = [0u8; CPATH_INLINE_CAP];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        return Self(CPathRepr::Inline { len: bytes.len() as u8, buf });
+      }
       let mut buf = Vec::with_capacity_in(bytes.len(), alloc);
       buf.extend_from_slice(bytes);
-      Self(CPathRepr::Owned(buf))
+      Self(CPathRepr::Owned(buf.into_boxed_slice()))
     }
 
     #[inline]
     pub fn as_cstr(&self) -> &CStr {
       match &self.0 {
         CPathRepr::Static(cstr) => cstr,
+        // SAFETY: `CPath` constructors enforce a trailing NUL with no interior NULs within `..*len`.
+        CPathRepr::Inline { len, buf } => unsafe {
+          CStr::from_bytes_with_nul_unchecked(&buf[..usize::from(*len)])
+        },
         // SAFETY: `CPath` constructors enforce a trailing NUL with no interior NULs.
         CPathRepr::Owned(buf) => unsafe {
           CStr::from_bytes_with_nul_unchecked(buf)
@@ -465,10 +497,21 @@ mod descriptors {
       }
       let base = self.as_bytes();
       if base.is_empty() || child.starts_with(b"/") {
-        return Self::new_in(child, alloc);
+        return Ok(Self::from_non_nul_in(child, alloc));
       }
       let needs_sep = !base.ends_with(b"/");
       let total = base.len() + usize::from(needs_sep) + child.len() + 1;
+      if total <= CPATH_INLINE_CAP {
+        let mut buf = [0u8; CPATH_INLINE_CAP];
+        buf[..base.len()].copy_from_slice(base);
+        let mut pos = base.len();
+        if needs_sep {
+          buf[pos] = b'/';
+          pos += 1;
+        }
+        buf[pos..pos + child.len()].copy_from_slice(child);
+        return Ok(Self(CPathRepr::Inline { len: total as u8, buf }));
+      }
       let mut buf = Vec::with_capacity_in(total, alloc);
       buf.extend_from_slice(base);
       if needs_sep {
@@ -476,7 +519,7 @@ mod descriptors {
       }
       buf.extend_from_slice(child);
       buf.push(0);
-      Ok(Self(CPathRepr::Owned(buf)))
+      Ok(Self(CPathRepr::Owned(buf.into_boxed_slice())))
     }
   }
 

@@ -233,6 +233,11 @@ impl<M: OpModel + 'static> Group<M> {
       *dirty_next = idx;
     }
     self.ready_tail = idx;
+    if self.len == 0 {
+      self.last_parent = Some(parent_key);
+    } else if self.last_parent != Some(parent_key) {
+      self.last_parent = None;
+    }
     self.len = crate::sync_state::inc_group_len(self.len);
     Ok(key)
   }
@@ -341,34 +346,32 @@ impl<M: OpModel + 'static> Group<M> {
       return;
     };
     let mut cur = pslot.child_dirty_head;
+    if cur == NO_IDX {
+      return;
+    }
     pslot.child_dirty_head = NO_IDX;
     pslot.child_dirty_tail = NO_IDX;
     let mut foreign_head = NO_IDX;
     let mut foreign_tail = NO_IDX;
     while cur != NO_IDX {
-      let Some(ck) = d.tasks.slots.active_key(cur) else {
+      let Some((ck, cs)) = d.tasks.slots.get_mut_by_slot(cur) else {
         break;
       };
-      let (gid, next) = {
-        let Some(cs) = d.tasks.slots.get_mut(ck) else {
-          break;
-        };
-        let TaskFlavor::GroupChild {
-          group_id,
-          dirty_prev,
-          dirty_next,
-          parent,
-          ..
-        } = &mut cs.flavor
-        else {
-          break;
-        };
-        *parent = parent_key;
-        let next = *dirty_next;
-        *dirty_prev = NO_IDX;
-        *dirty_next = NO_IDX;
-        (*group_id, next)
+      let TaskFlavor::GroupChild {
+        group_id,
+        dirty_prev,
+        dirty_next,
+        parent,
+        ..
+      } = &mut cs.flavor
+      else {
+        break;
       };
+      *parent = parent_key;
+      let next = *dirty_next;
+      *dirty_prev = NO_IDX;
+      *dirty_next = NO_IDX;
+      let gid = *group_id;
       if gid == self.group_id {
         self.push_local_ready(&mut d, cur);
       } else if foreign_tail == NO_IDX {
@@ -376,8 +379,7 @@ impl<M: OpModel + 'static> Group<M> {
         foreign_tail = cur;
       } else {
         let prev_foreign = foreign_tail;
-        if let Some(fk) = d.tasks.slots.active_key(prev_foreign)
-          && let Some(fs) = d.tasks.slots.get_mut(fk)
+        if let Some((_, fs)) = d.tasks.slots.get_mut_by_slot(prev_foreign)
           && let TaskFlavor::GroupChild { dirty_next, .. } = &mut fs.flavor
         {
           *dirty_next = cur;
@@ -391,7 +393,9 @@ impl<M: OpModel + 'static> Group<M> {
       }
       cur = next;
     }
-    if let Some(pslot) = d.tasks.slots.get_mut(parent_key) {
+    if foreign_head != NO_IDX
+      && let Some(pslot) = d.tasks.slots.get_mut(parent_key)
+    {
       pslot.child_dirty_head = foreign_head;
       pslot.child_dirty_tail = foreign_tail;
     }
@@ -609,25 +613,36 @@ impl<M> Drop for Group<M> {
     self.ready_tail = NO_IDX;
     self.len = 0;
 
-    let mut prev_sidx: Option<u32> = None;
-    while cur != NO_IDX && remaining > 0 {
-      remaining -= 1;
-      let detached = {
-        let mut d = rc.borrow_mut();
-        if let Some(sidx) = prev_sidx.take() {
-          d.tasks.finish_release(sidx);
+    let has_wakers = if core::mem::needs_drop::<M>() {
+      let mut prev_sidx: Option<u32> = None;
+      while cur != NO_IDX && remaining > 0 {
+        remaining -= 1;
+        let detached = {
+          let mut d = rc.borrow_mut();
+          if let Some(sidx) = prev_sidx.take() {
+            d.tasks.finish_release(sidx);
+          }
+          detach_next_for_drop(&mut d, &mut cur)
+        };
+        if let Some((slot_idx, guard)) = detached {
+          drop(guard);
+          prev_sidx = Some(slot_idx);
         }
-        detach_next_for_drop(&mut d, &mut cur)
-      };
-      if let Some((slot_idx, guard)) = detached {
-        drop(guard);
-        prev_sidx = Some(slot_idx);
       }
-    }
-    let has_wakers = {
       let mut d = rc.borrow_mut();
       if let Some(sidx) = prev_sidx {
         d.tasks.finish_release(sidx);
+      }
+      !d.tasks.pending_wakers.is_empty()
+    } else {
+      let mut d = rc.borrow_mut();
+      while cur != NO_IDX && remaining > 0 {
+        remaining -= 1;
+        if let Some((slot_idx, guard)) = detach_next_for_drop(&mut d, &mut cur)
+        {
+          drop(guard);
+          d.tasks.finish_release(slot_idx);
+        }
       }
       !d.tasks.pending_wakers.is_empty()
     };

@@ -10,9 +10,8 @@ use crate::api::{Pid, UnixAddr};
 use crate::backend::sys::{
   CPath, CapFlags, Cqe, FileMode, FileStat, FileTimeUpdate, IntoPath, LinkKind,
   NetAddr, OpMask, OpenFlags, PathOrFd, ReadDirBuf, ReadFlags, RecvFlags,
-  SendFlags, ShutdownHow, SockDomain, SockProto, SockType, SpawnSpec, SysOp,
-  UnlinkKind, WriteFlags, is_supported_socket, is_valid_file_offset,
-  is_valid_file_time,
+  SendFlags, ShutdownHow, SockDomain, SockProto, SockType, SysOp, UnlinkKind,
+  WriteFlags, is_supported_socket, is_valid_file_offset, is_valid_file_time,
 };
 use crate::buf::{
   BufResult, BufScratch, BufSliceMut, IoBuf, IoBufMut, IoBytesMut, RecvBuf,
@@ -34,9 +33,9 @@ mod state {
   use super::{
     AllocHandle, BuildCtx, CPath, CStr, Cqe, DirHandle, FileMode, FileStat,
     FileTimeUpdate, FinishCtx, Handle, IoBuf, IoBufMut, IoBytesMut, LinkKind,
-    NetAddr, OpenFlags, ReadDirBuf, ReadFlags, RecvFlags, Result, SendFlags,
-    ShutdownHow, SockDomain, SockProto, SockType, SpawnSpec, SysOp, TargetSpec,
-    UnlinkKind, Vec, WriteFlags,
+    NetAddr, OpenFlags, ReadDirBuf, RecvFlags, Result, SendFlags, ShutdownHow,
+    SockDomain, SockProto, SockType, SysOp, TargetSpec, UnlinkKind, Vec,
+    WriteFlags,
   };
 
   pub struct CloseState {
@@ -110,7 +109,6 @@ mod state {
     pub(super) buf: B,
     pub(super) scratch: Option<B::Scratch>,
     pub(super) offset: Option<u64>,
-    pub(super) flags: ReadFlags,
   }
 
   pub struct WriteState<B: IoBuf> {
@@ -171,17 +169,11 @@ mod state {
   }
 
   pub struct RenameAtState {
-    pub(super) old_dir: Result<DirHandle>,
-    pub(super) old_path: Result<CPath>,
-    pub(super) new_dir: Result<DirHandle>,
-    pub(super) new_path: Result<CPath>,
+    pub(super) args: Result<(DirHandle, CPath, DirHandle, CPath)>,
   }
 
   pub struct LinkAtState {
-    pub(super) source_dir: Result<DirHandle>,
-    pub(super) source_path: Result<CPath>,
-    pub(super) new_dir: Result<DirHandle>,
-    pub(super) new_path: Result<CPath>,
+    pub(super) args: Result<(DirHandle, CPath, DirHandle, CPath)>,
     pub(super) kind: LinkKind,
   }
 
@@ -191,34 +183,48 @@ mod state {
     pub(super) modified: FileTimeUpdate,
   }
 
+  pub struct FlatSpawnSpec {
+    pub(super) bytes: Vec<u8, AllocHandle>,
+    pub(super) arg_count: usize,
+    pub(super) env_count: Option<usize>,
+  }
+
   pub struct SpawnState {
-    pub(super) args_ptrs: Option<Vec<*const CStr, AllocHandle>>,
-    pub(super) env_ptrs: Option<Vec<*const CStr, AllocHandle>>,
-    pub(super) spec: Result<SpawnSpec>,
+    pub(super) spec: Result<FlatSpawnSpec>,
+    pub(super) ptrs: Option<Vec<*const CStr, AllocHandle>>,
   }
 
   type MakeStateFn<Init, S> = fn(Init, AllocHandle) -> S;
 
-  pub enum TargetInit<P> {
-    Fd(Handle),
-    Path { dir: Result<DirHandle>, path: P, follow_symlinks: bool },
+  pub struct TargetInit<P> {
+    pub(super) dir: Result<DirHandle>,
+    pub(super) path: P,
+    pub(super) follow_symlinks: bool,
   }
 
-  pub struct LazyChainState<Init, S, Out> {
-    pub(super) init: Option<(Init, MakeStateFn<Init, S>)>,
-    pub(super) state: Option<S>,
-    pub(super) build: for<'a> fn(&'a mut S, &BuildCtx<'a>) -> Result<SysOp<'a>>,
-    pub(super) finish: fn(Cqe, S, Option<Handle>, &FinishCtx<'_>) -> Out,
+  pub enum LazyChainState<Init, S, Out> {
+    Init {
+      init: Init,
+      make_state: MakeStateFn<Init, S>,
+      build: for<'a> fn(&'a mut S, &BuildCtx<'a>) -> Result<SysOp<'a>>,
+      finish: fn(Cqe, S, Option<Handle>, &FinishCtx<'_>) -> Out,
+    },
+    Active {
+      state: S,
+      build: for<'a> fn(&'a mut S, &BuildCtx<'a>) -> Result<SysOp<'a>>,
+      finish: fn(Cqe, S, Option<Handle>, &FinishCtx<'_>) -> Out,
+    },
+    Empty,
   }
 }
 
 use state::{
-  AcceptState, AddrOpState, CloseState, FsyncState, FtruncateState,
-  GetCwdState, LazyChainState, LinkAtState, ListenState, MkdirAtState,
-  OpenAtState, ReadDirState, ReadState, ReadlinkAtState, RecvFromState,
-  RecvState, RenameAtState, SendState, SendToState, SetTimesState,
-  ShutdownState, SockNameState, SocketState, SpawnState, StatState, TargetInit,
-  UnlinkAtState, WriteState,
+  AcceptState, AddrOpState, CloseState, FlatSpawnSpec, FsyncState,
+  FtruncateState, GetCwdState, LazyChainState, LinkAtState, ListenState,
+  MkdirAtState, OpenAtState, ReadDirState, ReadState, ReadlinkAtState,
+  RecvFromState, RecvState, RenameAtState, SendState, SendToState,
+  SetTimesState, ShutdownState, SockNameState, SocketState, SpawnState,
+  StatState, TargetInit, UnlinkAtState, WriteState,
 };
 
 macro_rules! impl_leaf_op {

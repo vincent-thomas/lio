@@ -289,7 +289,7 @@ impl<S: 'static, Out: ChainOutcome> StepRun<S, Out> {
       batch_leader: NO_IDX,
     };
     // SAFETY: `tkey` exclusively owns `tblock`.
-    let _ = unsafe { tslot.state.store((), tblock, &d.alloc.clone()) };
+    let _ = unsafe { tslot.state.store((), tblock, &d.alloc) };
     d.push_turn_batch(Submission {
       id: OpId(tkey.slot()),
       op: SysOp::LinkTimeout { duration: dur },
@@ -724,7 +724,6 @@ macro_rules! impl_chain_build_and_poll {
           $(
             self.$idx.add_reqs(&mut reqs, $idx == $last_idx);
           )+
-          let weak = WeakDriver::from_rc(cx.driver());
           let mut d = cx.driver().borrow_mut();
           let caps = d.caps;
           d.drain_deferred();
@@ -736,6 +735,7 @@ macro_rules! impl_chain_build_and_poll {
               drop(d);
               return Step::Pending(cx.park());
             }
+            let weak = WeakDriver::from_rc(cx.driver());
             let batch_start = d.turn_batch.len();
             let mut native_ok = true;
             $(

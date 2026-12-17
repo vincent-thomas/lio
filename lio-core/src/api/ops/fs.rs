@@ -62,8 +62,7 @@ macro_rules! impl_lazy_op {
   };
 }
 
-type OpenAtInit<P> =
-  (Result<DirHandle>, Result<CPath>, Option<P>, Result<OpenFlags>, FileMode);
+type OpenAtInit<P> = (Result<DirHandle>, P, Result<OpenFlags>, FileMode);
 
 impl_lazy_op!(
   pub struct OpenAt<P = CPath>(
@@ -86,10 +85,12 @@ impl<P: IntoPath> OpenAt<P> {
       _ => HandleMode::CreateAutoFixed,
     };
     Self(LazyLeaf::new(
-      (dir, Err(Error::cancelled()), Some(path), flags, mode),
-      |(dir, pre, raw, flags, mode), alloc| {
-        let path = raw.map_or(pre, |p| p.into_cpath_in(alloc));
-        OpenAtState { dir, path, flags, mode }
+      (dir, path, flags, mode),
+      |(dir, path, flags, mode), alloc| OpenAtState {
+        dir,
+        path: path.into_cpath_in(alloc),
+        flags,
+        mode,
       },
       build_openat,
       finish_created,
@@ -115,14 +116,8 @@ impl OpenAt<CPath> {
       Ok(f) if f.contains(OpenFlags::DIRECTORY) => HandleMode::CreateOs,
       _ => HandleMode::CreateAutoFixed,
     };
-    Self(LazyLeaf::new(
-      (dir, path, None, flags, mode),
-      |(dir, pre, _, flags, mode), _| OpenAtState {
-        dir,
-        path: pre,
-        flags,
-        mode,
-      },
+    Self(LazyLeaf::from_ready(
+      OpenAtState { dir, path, flags, mode },
       build_openat,
       finish_created,
       handle_mode,
@@ -156,13 +151,10 @@ pub(crate) enum TargetSpec {
 
 impl<P: IntoPath> TargetInit<P> {
   fn into_spec(self, alloc: AllocHandle) -> TargetSpec {
-    match self {
-      Self::Fd(fd) => TargetSpec::Fd(fd),
-      Self::Path { dir, path, follow_symlinks } => TargetSpec::Path {
-        dir,
-        path: path.into_cpath_in(alloc),
-        follow_symlinks,
-      },
+    TargetSpec::Path {
+      dir: self.dir,
+      path: self.path.into_cpath_in(alloc),
+      follow_symlinks: self.follow_symlinks,
     }
   }
 }
@@ -218,7 +210,7 @@ impl<P: IntoPath> Stat<P> {
     follow_symlinks: bool,
   ) -> Self {
     Self(LazyLeaf::new(
-      TargetInit::Path { dir, path, follow_symlinks },
+      TargetInit { dir, path, follow_symlinks },
       |init, alloc| StatState {
         target: init.into_spec(alloc),
         out: FileStat::zeroed(),
@@ -232,16 +224,8 @@ impl<P: IntoPath> Stat<P> {
 
 impl Stat<CPath> {
   pub fn from_fd(fd: Handle) -> Self {
-    Self::from_init(TargetInit::Fd(fd))
-  }
-
-  fn from_init(init: TargetInit<CPath>) -> Self {
-    Self(LazyLeaf::new(
-      init,
-      |init, alloc| StatState {
-        target: init.into_spec(alloc),
-        out: FileStat::zeroed(),
-      },
+    Self(LazyLeaf::from_ready(
+      StatState { target: TargetSpec::Fd(fd), out: FileStat::zeroed() },
       build_stat,
       finish_stat,
       HandleMode::None,
@@ -268,7 +252,7 @@ impl ReadDir {
   }
 }
 
-type ReadlinkInit<B, P> = (Result<DirHandle>, Result<CPath>, Option<P>, B);
+type ReadlinkInit<B, P> = (Result<DirHandle>, B, P);
 
 impl_lazy_op!(
   pub struct ReadlinkAt<B: IoBytesMut + 'static, P = CPath>(
@@ -293,10 +277,11 @@ fn build_readlinkat<'a, B: IoBytesMut>(
 impl<B: IoBytesMut + 'static, P: IntoPath> ReadlinkAt<B, P> {
   pub(crate) fn new_lazy(dir: Result<DirHandle>, path: P, buf: B) -> Self {
     Self(LazyLeaf::new(
-      (dir, Err(Error::cancelled()), Some(path), buf),
-      |(dir, pre, raw, buf), alloc| {
-        let path = raw.map_or(pre, |p| p.into_cpath_in(alloc));
-        ReadlinkAtState { dir, path, buf }
+      (dir, buf, path),
+      |(dir, buf, path), alloc| ReadlinkAtState {
+        dir,
+        path: path.into_cpath_in(alloc),
+        buf,
       },
       build_readlinkat::<B>,
       |cqe, s, _, _| finish_bytes_mut(cqe, s.buf),
@@ -307,9 +292,8 @@ impl<B: IoBytesMut + 'static, P: IntoPath> ReadlinkAt<B, P> {
 
 impl<B: IoBytesMut + 'static> ReadlinkAt<B, CPath> {
   pub fn new(dir: Result<DirHandle>, path: Result<CPath>, buf: B) -> Self {
-    Self(LazyLeaf::new(
-      (dir, path, None, buf),
-      |(dir, pre, _, buf), _| ReadlinkAtState { dir, path: pre, buf },
+    Self(LazyLeaf::from_ready(
+      ReadlinkAtState { dir, path, buf },
       build_readlinkat::<B>,
       |cqe, s, _, _| finish_bytes_mut(cqe, s.buf),
       HandleMode::None,
@@ -379,7 +363,7 @@ impl<P: IntoPath> MkdirAt<P> {
   }
 }
 
-type UnlinkInit<P> = (Result<DirHandle>, Result<CPath>, Option<P>, UnlinkKind);
+type UnlinkInit<P> = (Result<DirHandle>, P, UnlinkKind);
 
 impl_lazy_op!(
   pub struct UnlinkAt<P = CPath>(
@@ -406,10 +390,10 @@ impl<P: IntoPath> UnlinkAt<P> {
     kind: UnlinkKind,
   ) -> Self {
     Self(LazyLeaf::new(
-      (dir, Err(Error::cancelled()), Some(path), kind),
-      |(dir, pre, raw, kind), alloc| UnlinkAtState {
+      (dir, path, kind),
+      |(dir, path, kind), alloc| UnlinkAtState {
         dir,
-        path: raw.map_or(pre, |p| p.into_cpath_in(alloc)),
+        path: path.into_cpath_in(alloc),
         kind,
       },
       build_unlinkat,
@@ -425,9 +409,8 @@ impl UnlinkAt<CPath> {
     path: Result<CPath>,
     kind: UnlinkKind,
   ) -> Self {
-    Self(LazyLeaf::new(
-      (dir, path, None, kind),
-      |(dir, pre, _, kind), _| UnlinkAtState { dir, path: pre, kind },
+    Self(LazyLeaf::from_ready(
+      UnlinkAtState { dir, path, kind },
       build_unlinkat,
       finish_unit,
       HandleMode::None,
@@ -446,15 +429,32 @@ impl_lazy_op!(
   );
 );
 
+fn resolve_path_pair<P1: IntoPath, P2: IntoPath>(
+  first_dir: Result<DirHandle>,
+  first_path: P1,
+  second_dir: Result<DirHandle>,
+  second_path: P2,
+  alloc: AllocHandle,
+) -> Result<(DirHandle, CPath, DirHandle, CPath)> {
+  let d1 = first_dir?;
+  let p1 = first_path.into_cpath_in(alloc.clone())?;
+  let d2 = second_dir?;
+  let p2 = second_path.into_cpath_in(alloc)?;
+  Ok((d1, p1, d2, p2))
+}
+
 fn build_renameat<'a>(
   s: &'a mut RenameAtState,
   _bctx: &BuildCtx<'a>,
 ) -> Result<SysOp<'a>> {
-  let old_dir = s.old_dir.as_ref().map_err(|e| *e)?.raw();
-  let old_path = s.old_path.as_ref().map_err(|e| *e)?.as_cstr();
-  let new_dir = s.new_dir.as_ref().map_err(|e| *e)?.raw();
-  let new_path = s.new_path.as_ref().map_err(|e| *e)?.as_cstr();
-  Ok(SysOp::RenameAt { old_dir, old_path, new_dir, new_path })
+  let (old_dir, old_path, new_dir, new_path) =
+    s.args.as_ref().map_err(|e| *e)?;
+  Ok(SysOp::RenameAt {
+    old_dir: old_dir.raw(),
+    old_path: old_path.as_cstr(),
+    new_dir: new_dir.raw(),
+    new_path: new_path.as_cstr(),
+  })
 }
 
 impl<P1: IntoPath, P2: IntoPath> RenameAt<P1, P2> {
@@ -467,10 +467,7 @@ impl<P1: IntoPath, P2: IntoPath> RenameAt<P1, P2> {
     Self(LazyLeaf::new(
       (old_dir, old_path, new_dir, new_path),
       |(old_dir, old_path, new_dir, new_path), alloc| RenameAtState {
-        old_dir,
-        old_path: old_path.into_cpath_in(alloc.clone()),
-        new_dir,
-        new_path: new_path.into_cpath_in(alloc),
+        args: resolve_path_pair(old_dir, old_path, new_dir, new_path, alloc),
       },
       build_renameat,
       finish_unit,
@@ -495,11 +492,15 @@ fn build_linkat<'a>(
   s: &'a mut LinkAtState,
   _bctx: &BuildCtx<'a>,
 ) -> Result<SysOp<'a>> {
-  let source_dir = s.source_dir.as_ref().map_err(|e| *e)?.raw();
-  let source_path = s.source_path.as_ref().map_err(|e| *e)?.as_cstr();
-  let new_dir = s.new_dir.as_ref().map_err(|e| *e)?.raw();
-  let new_path = s.new_path.as_ref().map_err(|e| *e)?.as_cstr();
-  Ok(SysOp::LinkAt { kind: s.kind, source_dir, source_path, new_dir, new_path })
+  let (source_dir, source_path, new_dir, new_path) =
+    s.args.as_ref().map_err(|e| *e)?;
+  Ok(SysOp::LinkAt {
+    kind: s.kind,
+    source_dir: source_dir.raw(),
+    source_path: source_path.as_cstr(),
+    new_dir: new_dir.raw(),
+    new_path: new_path.as_cstr(),
+  })
 }
 
 impl<P1: IntoPath, P2: IntoPath> LinkAt<P1, P2> {
@@ -513,10 +514,13 @@ impl<P1: IntoPath, P2: IntoPath> LinkAt<P1, P2> {
     Self(LazyLeaf::new(
       (source_dir, source_path, new_dir, new_path, kind),
       |(source_dir, source_path, new_dir, new_path, kind), alloc| LinkAtState {
-        source_dir,
-        source_path: source_path.into_cpath_in(alloc.clone()),
-        new_dir,
-        new_path: new_path.into_cpath_in(alloc),
+        args: resolve_path_pair(
+          source_dir,
+          source_path,
+          new_dir,
+          new_path,
+          alloc,
+        ),
         kind,
       },
       build_linkat,
@@ -557,17 +561,8 @@ impl SetTimes<CPath> {
     accessed: FileTimeUpdate,
     modified: FileTimeUpdate,
   ) -> Self {
-    Self::from_init((TargetInit::Fd(fd), accessed, modified))
-  }
-
-  fn from_init(init: SetTimesInit<CPath>) -> Self {
-    Self(LazyLeaf::new(
-      init,
-      |(t, accessed, modified), alloc| SetTimesState {
-        target: t.into_spec(alloc),
-        accessed,
-        modified,
-      },
+    Self(LazyLeaf::from_ready(
+      SetTimesState { target: TargetSpec::Fd(fd), accessed, modified },
       build_set_times,
       finish_unit,
       HandleMode::None,
@@ -584,7 +579,7 @@ impl<P: IntoPath> SetTimes<P> {
     modified: FileTimeUpdate,
   ) -> Self {
     Self(LazyLeaf::new(
-      (TargetInit::Path { dir, path, follow_symlinks }, accessed, modified),
+      (TargetInit { dir, path, follow_symlinks }, accessed, modified),
       |(t, accessed, modified), alloc| SetTimesState {
         target: t.into_spec(alloc),
         accessed,
@@ -611,28 +606,43 @@ impl_lazy_op!(
 fn make_spawn_spec<P, I, E>(
   (path, argv, envp): SpawnInit<P, I, E>,
   alloc: AllocHandle,
-) -> Result<SpawnSpec>
+) -> Result<FlatSpawnSpec>
 where
   P: IntoPath,
   I: IntoIterator<Item = P>,
   E: IntoIterator<Item = P>,
 {
-  let program = path.into_cpath_in(alloc.clone())?;
-  let mut collected = Vec::new_in(alloc.clone());
-  for arg in argv {
-    collected.push(arg.into_cpath_in(alloc.clone())?);
+  let prog = path.into_cpath_in(alloc.clone())?;
+  let prog_bytes = prog.as_cstr().to_bytes_with_nul();
+  let argv_iter = argv.into_iter();
+  let env_iter = envp.map(IntoIterator::into_iter);
+  let arg_hint = argv_iter.size_hint().0;
+  let env_hint = env_iter.as_ref().map_or(0, |it| it.size_hint().0);
+  let cap = prog_bytes
+    .len()
+    .saturating_add(arg_hint.saturating_add(env_hint).saturating_mul(16));
+  let mut bytes = Vec::with_capacity_in(cap, alloc.clone());
+  bytes.extend_from_slice(prog_bytes);
+  drop(prog);
+  let mut arg_count = 0usize;
+  for arg in argv_iter {
+    let cpath = arg.into_cpath_in(alloc.clone())?;
+    bytes.extend_from_slice(cpath.as_cstr().to_bytes_with_nul());
+    arg_count += 1;
   }
-  let env = match envp {
-    Some(list) => {
-      let mut out = Vec::new_in(alloc.clone());
-      for item in list {
-        out.push(item.into_cpath_in(alloc.clone())?);
+  let env_count = match env_iter {
+    Some(iter) => {
+      let mut count = 0usize;
+      for item in iter {
+        let cpath = item.into_cpath_in(alloc.clone())?;
+        bytes.extend_from_slice(cpath.as_cstr().to_bytes_with_nul());
+        count += 1;
       }
-      Some(out)
+      Some(count)
     }
     None => None,
   };
-  Ok(SpawnSpec { program, args: collected, env })
+  Ok(FlatSpawnSpec { bytes, arg_count, env_count })
 }
 
 fn finish_spawn(
@@ -665,8 +675,7 @@ where
       (path, argv, envp),
       |init, alloc| SpawnState {
         spec: make_spawn_spec(init, alloc),
-        args_ptrs: None,
-        env_ptrs: None,
+        ptrs: None,
       },
       build_spawn,
       finish_spawn,
@@ -679,37 +688,34 @@ fn build_spawn<'a>(
   s: &'a mut SpawnState,
   bctx: &BuildCtx<'a>,
 ) -> Result<SysOp<'a>> {
+  const EMPTY: &[&CStr] = &[];
   let spec = s.spec.as_ref().map_err(|e| *e)?;
-  let args_vec = s.args_ptrs.get_or_insert_with(|| {
-    Vec::with_capacity_in(spec.args.len(), bctx.alloc())
-  });
-  args_vec.clear();
-  for arg in &spec.args {
-    args_vec.push(core::ptr::from_ref(arg.as_cstr()));
-  }
-  let env = if let Some(env_list) = &spec.env {
-    let env_vec = s.env_ptrs.get_or_insert_with(|| {
-      Vec::with_capacity_in(env_list.len(), bctx.alloc())
+  let Ok(program) = CStr::from_bytes_until_nul(&spec.bytes) else {
+    unreachable!()
+  };
+  let total = spec.arg_count + spec.env_count.unwrap_or(0);
+  if total == 0 {
+    return Ok(SysOp::Spawn {
+      program,
+      args: EMPTY,
+      env: spec.env_count.map(|_| EMPTY),
     });
-    env_vec.clear();
-    for entry in env_list {
-      env_vec.push(core::ptr::from_ref(entry.as_cstr()));
-    }
-    // SAFETY: every `*const CStr` in `env_vec` points to a valid `CStr` inside
-    // `s.spec` which is pinned for `'a`, and `&CStr` has the same layout as
-    // `*const CStr`.
-    let slice: &'a [&'a CStr] = unsafe {
-      core::slice::from_raw_parts(env_vec.as_ptr().cast(), env_vec.len())
-    };
-    Some(slice)
-  } else {
-    None
-  };
-  // SAFETY: every `*const CStr` in `args_vec` points to a valid `CStr` inside
-  // `s.spec` which is pinned for `'a`, and `&CStr` has the same layout as
-  // `*const CStr`.
-  let args: &'a [&'a CStr] = unsafe {
-    core::slice::from_raw_parts(args_vec.as_ptr().cast(), args_vec.len())
-  };
-  Ok(SysOp::Spawn { program: spec.program.as_cstr(), args, env })
+  }
+  let ptrs =
+    s.ptrs.get_or_insert_with(|| Vec::with_capacity_in(total, bctx.alloc()));
+  ptrs.clear();
+  let mut rest = &spec.bytes[program.count_bytes() + 1..];
+  for _ in 0..total {
+    let Ok(cstr) = CStr::from_bytes_until_nul(rest) else { unreachable!() };
+    ptrs.push(core::ptr::from_ref(cstr));
+    rest = &rest[cstr.count_bytes() + 1..];
+  }
+  // SAFETY: every `*const CStr` in `ptrs` points to a valid `CStr` inside
+  // `spec.bytes`, whose heap buffer is not mutated or reallocated while `s`
+  // is borrowed for `'a`, and `&CStr` has the same layout as `*const CStr`.
+  let all: &'a [&'a CStr] =
+    unsafe { core::slice::from_raw_parts(ptrs.as_ptr().cast(), ptrs.len()) };
+  let (args, env_slice) = all.split_at(spec.arg_count);
+  let env = spec.env_count.map(|_| env_slice);
+  Ok(SysOp::Spawn { program, args, env })
 }

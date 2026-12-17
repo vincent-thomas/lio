@@ -1,14 +1,24 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-pub(super) struct LazyLeaf<Init, S: 'static, Out> {
-  init: Option<Init>,
-  make_state: fn(Init, AllocHandle) -> S,
-  build: for<'a> fn(&'a mut S, &BuildCtx<'a>) -> Result<SysOp<'a>>,
-  finish: fn(Cqe, S, Option<Handle>, &FinishCtx<'_>) -> Out,
-  handle_mode: HandleMode,
-  cancelled: bool,
-  active: Option<Leaf<S, Out>>,
+pub(super) enum LazyLeaf<Init, S: 'static, Out> {
+  Init {
+    init: Init,
+    make_state: fn(Init, AllocHandle) -> S,
+    build: for<'a> fn(&'a mut S, &BuildCtx<'a>) -> Result<SysOp<'a>>,
+    finish: fn(Cqe, S, Option<Handle>, &FinishCtx<'_>) -> Out,
+    handle_mode: HandleMode,
+    cancelled: bool,
+  },
+  Ready {
+    state: S,
+    build: for<'a> fn(&'a mut S, &BuildCtx<'a>) -> Result<SysOp<'a>>,
+    finish: fn(Cqe, S, Option<Handle>, &FinishCtx<'_>) -> Out,
+    handle_mode: HandleMode,
+    cancelled: bool,
+  },
+  Active(Leaf<S, Out>),
+  Done,
 }
 
 impl<Init, S: 'static, Out> LazyLeaf<Init, S, Out> {
@@ -19,37 +29,64 @@ impl<Init, S: 'static, Out> LazyLeaf<Init, S, Out> {
     finish: fn(Cqe, S, Option<Handle>, &FinishCtx<'_>) -> Out,
     handle_mode: HandleMode,
   ) -> Self {
-    Self {
-      init: Some(init),
+    Self::Init {
+      init,
       make_state,
       build,
       finish,
       handle_mode,
       cancelled: false,
-      active: None,
     }
+  }
+
+  pub(super) const fn from_ready(
+    state: S,
+    build: for<'a> fn(&'a mut S, &BuildCtx<'a>) -> Result<SysOp<'a>>,
+    finish: fn(Cqe, S, Option<Handle>, &FinishCtx<'_>) -> Out,
+    handle_mode: HandleMode,
+  ) -> Self {
+    Self::Ready { state, build, finish, handle_mode, cancelled: false }
   }
 
   pub(super) fn set_handle_mode(&mut self, mode: HandleMode) {
-    self.handle_mode = mode;
-    if let Some(leaf) = &mut self.active {
-      leaf.set_handle_mode(mode);
+    match self {
+      Self::Init { handle_mode, .. } | Self::Ready { handle_mode, .. } => {
+        *handle_mode = mode;
+      }
+      Self::Active(leaf) => leaf.set_handle_mode(mode),
+      Self::Done => {}
     }
   }
 
-  fn materialize(&mut self, alloc: AllocHandle) -> &mut Leaf<S, Out> {
-    if self.active.is_none() {
-      let init = self.init.take().unwrap_or_else(|| unreachable!());
-      let state = (self.make_state)(init, alloc);
-      let mut leaf =
-        Leaf::new(state, self.build, self.finish, self.handle_mode);
-      if self.cancelled {
+  fn materialize(&mut self, cx: &Cx<'_>) -> &mut Leaf<S, Out> {
+    if !matches!(self, Self::Active(_)) {
+      let prev = core::mem::replace(self, Self::Done);
+      let (state, build, finish, handle_mode, cancelled) = match prev {
+        Self::Init {
+          init,
+          make_state,
+          build,
+          finish,
+          handle_mode,
+          cancelled,
+        } => {
+          (make_state(init, cx.alloc()), build, finish, handle_mode, cancelled)
+        }
+        Self::Ready { state, build, finish, handle_mode, cancelled } => {
+          (state, build, finish, handle_mode, cancelled)
+        }
+        Self::Active(_) | Self::Done => unreachable!(),
+      };
+      let mut leaf = Leaf::new(state, build, finish, handle_mode);
+      if cancelled {
         crate::model::sealed::Sealed::cancel_inner(&mut leaf);
       }
-      self.active = Some(leaf);
+      *self = Self::Active(leaf);
     }
-    self.active.as_mut().unwrap_or_else(|| unreachable!())
+    let Self::Active(leaf) = self else { unreachable!() };
+    leaf
   }
+
   pub(super) fn poll_timed_with_mask<'a>(
     &mut self,
     cx: Cx<'a>,
@@ -57,8 +94,8 @@ impl<Init, S: 'static, Out> LazyLeaf<Init, S, Out> {
     timed: &mut TimedDriverState,
     op_mask: OpMask,
   ) -> Step<'a, Out> {
-    let alloc = cx.alloc();
-    self.materialize(alloc).poll_timed_with_mask(cx, duration, timed, op_mask)
+    let leaf = self.materialize(&cx);
+    leaf.poll_timed_with_mask(cx, duration, timed, op_mask)
   }
 }
 
@@ -67,8 +104,8 @@ impl<Init, S: 'static, Out> OpModel for LazyLeaf<Init, S, Out> {
 
   #[inline]
   fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Item> {
-    let alloc = cx.alloc();
-    self.materialize(alloc).poll(cx)
+    let leaf = self.materialize(&cx);
+    leaf.poll(cx)
   }
 }
 
@@ -79,9 +116,12 @@ impl<Init, S: 'static, Out> crate::model::sealed::Sealed
 
   #[inline]
   fn cancel_inner(&mut self) {
-    self.cancelled = true;
-    if let Some(leaf) = &mut self.active {
-      crate::model::sealed::Sealed::cancel_inner(leaf);
+    match self {
+      Self::Init { cancelled, .. } | Self::Ready { cancelled, .. } => {
+        *cancelled = true;
+      }
+      Self::Active(leaf) => crate::model::sealed::Sealed::cancel_inner(leaf),
+      Self::Done => {}
     }
   }
 
@@ -92,8 +132,8 @@ impl<Init, S: 'static, Out> crate::model::sealed::Sealed
     duration: Duration,
     timed: &mut TimedDriverState,
   ) -> Step<'a, Self::Out> {
-    let alloc = cx.alloc();
-    self.materialize(alloc).poll_timed(cx, duration, timed)
+    let leaf = self.materialize(&cx);
+    leaf.poll_timed(cx, duration, timed)
   }
 }
 
@@ -101,27 +141,36 @@ fn build_lazy_chain<'a, Init, S, Out>(
   lcs: &'a mut LazyChainState<Init, S, Out>,
   bctx: &BuildCtx<'a>,
 ) -> Result<SysOp<'a>> {
-  if lcs.state.is_none() {
-    let (init, make_state) = lcs.init.take().unwrap_or_else(|| unreachable!());
-    lcs.state = Some(make_state(init, bctx.alloc()));
+  if !matches!(lcs, LazyChainState::Active { .. }) {
+    let LazyChainState::Init { init, make_state, build, finish } =
+      core::mem::replace(lcs, LazyChainState::Empty)
+    else {
+      unreachable!()
+    };
+    *lcs = LazyChainState::Active {
+      state: make_state(init, bctx.alloc()),
+      build,
+      finish,
+    };
   }
-  let state = lcs.state.as_mut().unwrap_or_else(|| unreachable!());
-  (lcs.build)(state, bctx)
+  let LazyChainState::Active { state, build, .. } = lcs else { unreachable!() };
+  build(state, bctx)
 }
 
 fn finish_lazy_chain<Init, S, Out>(
   cqe: Cqe,
-  mut lcs: LazyChainState<Init, S, Out>,
+  lcs: LazyChainState<Init, S, Out>,
   fh: Option<Handle>,
   fctx: &FinishCtx<'_>,
 ) -> Out {
-  let state = if let Some(s) = lcs.state.take() {
-    s
-  } else {
-    let (init, make_state) = lcs.init.take().unwrap_or_else(|| unreachable!());
-    make_state(init, fctx.alloc())
+  let (state, finish) = match lcs {
+    LazyChainState::Active { state, finish, .. } => (state, finish),
+    LazyChainState::Init { init, make_state, finish, .. } => {
+      (make_state(init, fctx.alloc()), finish)
+    }
+    LazyChainState::Empty => unreachable!(),
   };
-  (lcs.finish)(cqe, state, fh, fctx)
+  finish(cqe, state, fh, fctx)
 }
 
 impl<Init: 'static, S: 'static, Out: 'static> IntoLeaf
@@ -130,21 +179,35 @@ impl<Init: 'static, S: 'static, Out: 'static> IntoLeaf
   type State = LazyChainState<Init, S, Out>;
   type Out = Out;
 
-  fn into_leaf(mut self) -> Leaf<Self::State, Self::Out> {
-    assert!(self.active.is_none(), "cannot convert active LazyLeaf into Leaf");
-    let init = self.init.take().unwrap_or_else(|| unreachable!());
+  fn into_leaf(self) -> Leaf<Self::State, Self::Out> {
+    let (chain_state, handle_mode, cancelled) = match self {
+      Self::Init {
+        init,
+        make_state,
+        build,
+        finish,
+        handle_mode,
+        cancelled,
+      } => (
+        LazyChainState::Init { init, make_state, build, finish },
+        handle_mode,
+        cancelled,
+      ),
+      Self::Ready { state, build, finish, handle_mode, cancelled } => (
+        LazyChainState::Active { state, build, finish },
+        handle_mode,
+        cancelled,
+      ),
+      Self::Active(_) => panic!("cannot convert active LazyLeaf into Leaf"),
+      Self::Done => unreachable!(),
+    };
     let mut leaf = Leaf::new(
-      LazyChainState {
-        init: Some((init, self.make_state)),
-        state: None,
-        build: self.build,
-        finish: self.finish,
-      },
+      chain_state,
       build_lazy_chain::<Init, S, Out>,
       finish_lazy_chain::<Init, S, Out>,
-      self.handle_mode,
+      handle_mode,
     );
-    if self.cancelled {
+    if cancelled {
       crate::model::sealed::Sealed::cancel_inner(&mut leaf);
     }
     leaf

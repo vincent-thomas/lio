@@ -24,7 +24,7 @@ pub type BufResult<T, B> = (crate::Result<T>, B);
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct BufSlice<'a> {
-  ptr: *const u8,
+  ptr: NonNull<u8>,
   len: usize,
   _lt: PhantomData<&'a [u8]>,
 }
@@ -36,20 +36,28 @@ unsafe impl Sync for BufSlice<'_> {}
 
 impl<'a> BufSlice<'a> {
   #[inline]
-  #[cfg_attr(kani, kani::ensures(|res: &Self| res.len == bytes.len() && res.ptr == bytes.as_ptr()))]
+  #[cfg_attr(
+    kani,
+    kani::ensures(|res: &Self| res.len == bytes.len()
+      && res.ptr.as_ptr().cast_const() == bytes.as_ptr())
+  )]
   pub const fn new(bytes: &'a [u8]) -> Self {
-    Self { ptr: bytes.as_ptr(), len: bytes.len(), _lt: PhantomData }
+    Self {
+      ptr: NonNull::from_ref(bytes).cast(),
+      len: bytes.len(),
+      _lt: PhantomData,
+    }
   }
 
   #[inline]
   #[cfg_attr(kani, kani::ensures(|res: &Self| res.len == 0))]
   pub const fn empty() -> Self {
-    Self { ptr: NonNull::<u8>::dangling().as_ptr(), len: 0, _lt: PhantomData }
+    Self { ptr: NonNull::dangling(), len: 0, _lt: PhantomData }
   }
 
   #[inline]
   pub const fn as_ptr(self) -> *const u8 {
-    self.ptr
+    self.ptr.as_ptr().cast_const()
   }
 
   #[inline]
@@ -65,14 +73,16 @@ impl<'a> BufSlice<'a> {
   #[inline]
   pub const fn as_slice(self) -> &'a [u8] {
     // SAFETY: `BufSlice<'a>` is only constructed from valid `'a` byte slices.
-    unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    unsafe {
+      core::slice::from_raw_parts(self.ptr.as_ptr().cast_const(), self.len)
+    }
   }
 }
 
 #[repr(C)]
 #[derive(Debug)]
 pub struct BufSliceMut<'a> {
-  ptr: *mut u8,
+  ptr: NonNull<u8>,
   len: usize,
   _lt: PhantomData<&'a mut [MaybeUninit<u8>]>,
 }
@@ -83,22 +93,30 @@ unsafe impl Send for BufSliceMut<'_> {}
 impl<'a> BufSliceMut<'a> {
   #[inline]
   pub fn from_uninit(bytes: &'a mut [MaybeUninit<u8>]) -> Self {
-    Self { ptr: bytes.as_mut_ptr().cast(), len: bytes.len(), _lt: PhantomData }
+    Self {
+      ptr: NonNull::from_mut(bytes).cast(),
+      len: bytes.len(),
+      _lt: PhantomData,
+    }
   }
 
   #[inline]
   pub fn from_slice(bytes: &'a mut [u8]) -> Self {
-    Self { ptr: bytes.as_mut_ptr(), len: bytes.len(), _lt: PhantomData }
+    Self {
+      ptr: NonNull::from_mut(bytes).cast(),
+      len: bytes.len(),
+      _lt: PhantomData,
+    }
   }
 
   #[inline]
   pub const fn empty() -> Self {
-    Self { ptr: NonNull::<u8>::dangling().as_ptr(), len: 0, _lt: PhantomData }
+    Self { ptr: NonNull::dangling(), len: 0, _lt: PhantomData }
   }
 
   #[inline]
   pub const fn as_mut_ptr(&self) -> *mut u8 {
-    self.ptr
+    self.ptr.as_ptr()
   }
 
   #[inline]
@@ -119,7 +137,9 @@ impl<'a> BufSliceMut<'a> {
   pub unsafe fn as_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
     // SAFETY: `BufSliceMut<'a>` uniquely borrows `self.len` writable bytes,
     // and the caller upholds not de-initializing initialized bytes.
-    unsafe { core::slice::from_raw_parts_mut(self.ptr.cast(), self.len) }
+    unsafe {
+      core::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), self.len)
+    }
   }
 
   #[inline]
@@ -127,7 +147,7 @@ impl<'a> BufSliceMut<'a> {
     assert!(index < self.len, "BufSliceMut write index out of bounds");
     // SAFETY: `index < self.len`, `self` uniquely borrows `self.len` bytes,
     // and writing an initialized `u8` preserves validity of initialized memory.
-    unsafe { self.ptr.add(index).write(value) };
+    unsafe { self.ptr.as_ptr().add(index).write(value) };
   }
 
   #[inline]
@@ -135,7 +155,9 @@ impl<'a> BufSliceMut<'a> {
     assert_eq!(src.len(), self.len, "BufSliceMut copy length mismatch");
     // SAFETY: `self` uniquely borrows `self.len` writable bytes and `src` is
     // disjoint, initialized memory of the same length.
-    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, self.len) };
+    unsafe {
+      core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.as_ptr(), self.len);
+    }
   }
 }
 
@@ -147,7 +169,7 @@ mod scratch {
   #[repr(C)]
   #[derive(Copy, Clone, Debug)]
   pub struct RawSlice {
-    ptr: *mut u8,
+    ptr: NonNull<u8>,
     len: usize,
   }
 
@@ -165,22 +187,17 @@ mod scratch {
   // SAFETY: `RawSlice` has no interior mutability.
   unsafe impl Sync for RawSlice {}
 
-  impl RawSlice {
-    pub const EMPTY: Self =
-      Self { ptr: NonNull::<u8>::dangling().as_ptr(), len: 0 };
-  }
-
   pub trait BufScratch {
     fn new_in(alloc: AllocHandle) -> Self;
   }
 
   #[derive(Debug)]
-  pub struct InlineScratch<const N: usize>([RawSlice; N]);
+  pub struct InlineScratch<const N: usize>([MaybeUninit<RawSlice>; N]);
 
   impl<const N: usize> InlineScratch<N> {
     #[inline]
     pub const fn new() -> Self {
-      Self([RawSlice::EMPTY; N])
+      Self([MaybeUninit::uninit(); N])
     }
   }
 
@@ -200,7 +217,10 @@ mod scratch {
     where
       'buf: 'scr,
     {
-      self.0[0] = RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() };
+      self.0[0].write(RawSlice {
+        ptr: NonNull::from_ref(bytes).cast(),
+        len: bytes.len(),
+      });
       // SAFETY: `RawSlice` and `BufSlice<'buf>` are `#[repr(C)]` `(ptr, len)`
       // pairs, and `self.0[0]` was just initialized from `bytes` (`'buf: 'scr`).
       unsafe { core::slice::from_raw_parts(self.0.as_ptr().cast(), 1) }
@@ -214,7 +234,10 @@ mod scratch {
     where
       'buf: 'scr,
     {
-      self.0[0] = RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() };
+      self.0[0].write(RawSlice {
+        ptr: NonNull::from_mut(bytes).cast(),
+        len: bytes.len(),
+      });
       // SAFETY: `RawSlice` and `BufSliceMut<'buf>` are `#[repr(C)]` `(ptr, len)`
       // pairs, and `self.0[0]` uniquely borrows `bytes` for `'scr` (`'buf: 'scr`).
       unsafe { core::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), 1) }
@@ -242,7 +265,7 @@ mod scratch {
   }
 
   pub struct ScratchCursor<'scr, 'buf> {
-    slots: &'scr mut [RawSlice],
+    slots: &'scr mut [MaybeUninit<RawSlice>],
     len: usize,
     _lt: PhantomData<&'scr [BufSlice<'buf>]>,
   }
@@ -254,8 +277,10 @@ mod scratch {
     #[inline]
     pub fn push(&mut self, bytes: &'buf [u8]) {
       assert!(self.len < self.slots.len(), "InlineScratch capacity exceeded");
-      self.slots[self.len] =
-        RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() };
+      self.slots[self.len].write(RawSlice {
+        ptr: NonNull::from_ref(bytes).cast(),
+        len: bytes.len(),
+      });
       self.len += 1;
     }
 
@@ -270,7 +295,7 @@ mod scratch {
   }
 
   pub struct ScratchCursorMut<'scr, 'buf> {
-    slots: &'scr mut [RawSlice],
+    slots: &'scr mut [MaybeUninit<RawSlice>],
     len: usize,
     _lt: PhantomData<&'scr mut [BufSliceMut<'buf>]>,
   }
@@ -282,8 +307,10 @@ mod scratch {
     #[inline]
     pub fn push(&mut self, bytes: &'buf mut [MaybeUninit<u8>]) {
       assert!(self.len < self.slots.len(), "InlineScratch capacity exceeded");
-      self.slots[self.len] =
-        RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() };
+      self.slots[self.len].write(RawSlice {
+        ptr: NonNull::from_mut(bytes).cast(),
+        len: bytes.len(),
+      });
       self.len += 1;
     }
 
@@ -349,9 +376,10 @@ mod scratch {
   {
     #[inline]
     pub fn push(&mut self, bytes: &'buf [u8]) {
-      self
-        .vec
-        .push(RawSlice { ptr: bytes.as_ptr().cast_mut(), len: bytes.len() });
+      self.vec.push(RawSlice {
+        ptr: NonNull::from_ref(bytes).cast(),
+        len: bytes.len(),
+      });
     }
 
     #[inline]
@@ -375,9 +403,10 @@ mod scratch {
   {
     #[inline]
     pub fn push(&mut self, bytes: &'buf mut [MaybeUninit<u8>]) {
-      self
-        .vec
-        .push(RawSlice { ptr: bytes.as_mut_ptr().cast(), len: bytes.len() });
+      self.vec.push(RawSlice {
+        ptr: NonNull::from_mut(bytes).cast(),
+        len: bytes.len(),
+      });
     }
 
     #[inline]
@@ -1025,7 +1054,7 @@ impl BufPoolInner {
     }
     let layout = core::alloc::Layout::array::<u8>(total_len)
       .map_err(|_| core::alloc::AllocError)?;
-    let raw = alloc.allocate_zeroed(layout)?.cast::<u8>();
+    let raw = alloc.allocate(layout)?.cast::<u8>();
     Ok(Self {
       ptr: raw,
       total_len,
