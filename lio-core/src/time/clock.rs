@@ -604,6 +604,7 @@ impl Clock {
         Err(_) => true,
       },
   ))]
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub fn with_capacity_in(
     capacity: usize,
     alloc: AllocHandle,
@@ -1173,6 +1174,7 @@ impl Clock {
       ),
   ))]
   #[allow(clippy::too_many_lines)]
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub(crate) fn schedule_at(&mut self, id: TimerId, deadline_ticks: u64) {
     let idx = slot_index(id);
     if idx >= self.slots.len() {
@@ -1304,6 +1306,7 @@ impl Clock {
       forall|other: TimerId| #[trigger] final(self).is_undelivered_spec(other)
         ==> other != id && old(self).is_undelivered_spec(other),
   ))]
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub fn remove(&mut self, id: TimerId) -> bool {
     let idx = slot_index(id);
     if idx >= self.slots.len() {
@@ -1406,6 +1409,7 @@ impl Clock {
       forall|id: TimerId| #[trigger] old(self).is_active_spec(id) && old(self)@[id] <= final(self).current_tick_spec()
         ==> final(self).is_undelivered_spec(id),
   ))]
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub fn advance_to(&mut self, now_ticks: u64) {
     if now_ticks > self.current_tick {
       self.current_tick = now_ticks;
@@ -1607,6 +1611,7 @@ impl Clock {
     ExpiredIterator { clock: self }
   }
 
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub(crate) fn drain_expired_into(
     &mut self,
     out: &mut alloc_crate::vec::Vec<TimerId, AllocHandle>,

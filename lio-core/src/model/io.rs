@@ -58,6 +58,7 @@ impl<T> LocalReceiver<T> {
     }
   }
 
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub fn recv(self) -> Result<T> {
     match self.inner {
       LocalReceiverInner::Ready(cell) => cell.take().ok_or_else(|| {
@@ -98,6 +99,7 @@ pub struct Task {
 }
 
 impl Task {
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub fn cancel(&self) -> bool {
     let Some(rc) = self.driver.upgrade() else {
       return false;
@@ -346,6 +348,7 @@ impl<M: OpModel + 'static, D: ResolveDriver> Io<M, D> {
     spawn_managed(&lio, self.model, tx)
   }
 
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub fn send_with<Tx>(self, tx: Tx) -> Task
   where
     Tx: Sender<M::Item> + 'static,
@@ -355,6 +358,7 @@ impl<M: OpModel + 'static, D: ResolveDriver> Io<M, D> {
     })
   }
 
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub fn send_local(self) -> LocalReceiver<M::Item> {
     let lio = self.driver.resolve_lio();
     let fast = {
@@ -409,6 +413,7 @@ enum InlineSpawnResult<M: OpModel, S> {
   Oom(M, S),
 }
 
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn spawn_managed<M, S>(
   lio: &Lio,
   model: M,
@@ -451,6 +456,7 @@ where
   spawn_managed_slow(lio, model, sender)
 }
 
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn spawn_managed_slow<M, S>(
   lio: &Lio,
   model: M,
@@ -505,6 +511,7 @@ impl Drop for LazySpawnGuard<'_> {
   }
 }
 
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn poll_inline_or_park<M, S>(
   lio: &Lio,
   mut now: crate::time::Instant,
@@ -694,6 +701,7 @@ fn finish_inline_spawn_done(lio: &Lio, key: SlabKey) {
   }
 }
 
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn spawn_managed_boxed<M, S>(
   lio: &Lio,
   key: SlabKey,

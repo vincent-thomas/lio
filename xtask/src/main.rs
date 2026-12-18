@@ -84,7 +84,7 @@ Commands:
   sanitizers run ASan/LSan and TSan on real-OS backends and FFI (Linux nightly)
   semver     run cargo-semver-checks on public crates
   verify     run Verus and Kani formal verification (optional: -p <pkg>...)
-  eval-core  full lio-core autonomous eval (API, Verus, Kani, tests, Miri, bench vs base)"
+  eval-core  lio-core eval (public-api, Verus, Kani, hotpath bench vs base)"
   );
 }
 
