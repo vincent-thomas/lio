@@ -484,6 +484,7 @@ mod runtime {
       self.tasks.cap_waiter = Some(waker);
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn drain_deferred_queues(&mut self) {
       if self.deferred.dirty.get() {
         self.deferred.dirty.set(false);
@@ -501,6 +502,7 @@ mod runtime {
       }
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn drain_deferred(&mut self) {
       self.drain_deferred_queues();
       self.stage_pending_fixed_closes();
@@ -634,6 +636,7 @@ mod runtime {
       self.turn_batch.truncate(new_len);
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn flush_turn_batch(&mut self) -> Result<usize> {
       self.drain_deferred();
       if self.turn_batch.is_empty() {
@@ -667,6 +670,7 @@ mod runtime {
       Ok(completed)
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn process_completions(&mut self) -> usize {
       let len = self.completions.len();
       if len == 0 {
@@ -693,6 +697,7 @@ mod runtime {
       count
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn handle_cqe(&mut self, cqe: Cqe) {
       let (key, wake_parent, release_now, dec_leader, return_fixed) = {
         let Some((key, slot)) = self.ops.slots.get_mut_by_slot(cqe.id.0) else {
@@ -835,6 +840,7 @@ mod runtime {
       }
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn process_expired_timers_at(
       &mut self,
       raw_now: Instant,
@@ -883,6 +889,7 @@ mod runtime {
       count
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn abandon_op(&mut self, key: SlabKey) {
       let mut cancel_id = None;
       let mut remove_timer = None;
@@ -1079,6 +1086,7 @@ mod runtime {
       }
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn cancel_op_soft(&mut self, key: SlabKey) {
       let mut cancel_id = None;
       let mut immediate_cancel = false;
@@ -1142,6 +1150,7 @@ mod runtime {
       }
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn submit_multi_in_slot<S: 'static>(
       &mut self,
       state: S,
@@ -1218,6 +1227,7 @@ mod runtime {
       let _ = core::mem::ManuallyDrop::new(stuck_bufs);
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn drop_tasks_and_cancel_ops(&mut self) {
       let mut task_keys = Vec::new_in(self.alloc.clone());
       self.tasks.slots.for_each_occupied_key(|key| task_keys.push(key));
@@ -1253,6 +1263,7 @@ mod runtime {
   }
 
   impl Drop for DriverInner {
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn drop(&mut self) {
       self.lease.detach();
       self.buf_groups.detach_only();
@@ -1370,6 +1381,7 @@ mod runtime {
       Self::new_with_config(backend, LioConfig::with_capacity(capacity), alloc)
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn new_with_config<B: IoBackend + 'static, A: Allocator + 'static>(
       mut backend: B,
       config: LioConfig,
@@ -1673,6 +1685,7 @@ mod runtime {
       count
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn release_task_safe(&self, key: SlabKey) {
       let detached = self.inner.borrow_mut().tasks.prepare_release(key);
       let has_wakers = if let Some((slot_idx, guard)) = detached {
@@ -1688,6 +1701,7 @@ mod runtime {
       }
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn finish_managed_poll(&self, key: SlabKey, step: TaskStep) {
       let _ = self.finish_managed_poll_inner(key, step);
     }
@@ -1747,6 +1761,7 @@ mod runtime {
     }
   }
 
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub fn drain_pending_wakers(rc: &AllocRc<RefCell<DriverInner>>) -> usize {
     let mut count = 0usize;
     loop {
@@ -1763,6 +1778,7 @@ mod runtime {
     count
   }
 
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub fn retire_finished_managed_slot(
     driver: &AllocRc<RefCell<DriverInner>>,
     key: SlabKey,

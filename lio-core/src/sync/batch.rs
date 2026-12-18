@@ -6,6 +6,7 @@ pub struct Batch<B: Batchable> {
 }
 
 #[inline]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn batch<B: Batchable>(ops: B) -> Io<Batch<B>> {
   Io::new(Batch { inner: ops.into_batch_state() })
 }
@@ -147,7 +148,8 @@ macro_rules! impl_batch_tuple {
       type State = BatchTupleState<($(BatchSlot<$L::State, $L::Out>,)+)>;
       type Output = ($($L::Out,)+);
 
-      fn into_batch_state(self) -> Self::State {
+      #[cfg_attr(feature = "hotpath", hotpath::measure)]
+  fn into_batch_state(self) -> Self::State {
         BatchTupleState {
           started: false,
           leader: None,
@@ -162,7 +164,8 @@ macro_rules! impl_batch_tuple {
     {
       type Output = ($($O,)+);
 
-      fn poll_batch<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output> {
+      #[cfg_attr(feature = "hotpath", hotpath::measure)]
+  fn poll_batch<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output> {
         let alloc = cx.alloc_ref();
         let (all_done, has_wakers) = {
           let mut d = cx.driver().borrow_mut();
@@ -274,6 +277,7 @@ impl<L: IntoLeaf, A: Allocator> Batchable for Vec<L, A> {
   type State = BatchVecState<L, A>;
   type Output = Vec<L::Out, AllocHandle>;
 
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   fn into_batch_state(self) -> Self::State {
     BatchVecState {
       pending: Some(self),
@@ -309,6 +313,7 @@ impl<L: IntoLeaf, A: Allocator> BatchVecState<L, A> {
 impl<L: IntoLeaf, A: Allocator> BatchPoll for BatchVecState<L, A> {
   type Output = Vec<L::Out, AllocHandle>;
 
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   fn poll_batch<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Self::Output> {
     let alloc = cx.alloc_ref();
     if self.slots.is_none() && self.pending.as_ref().is_some_and(Vec::is_empty)

@@ -134,11 +134,11 @@ jobs:
             jq -r '.stages[] | "| `\(.name)` | \(if .skipped then "SKIP" elif .passed then "PASS" else "FAIL" end) | \(.duration_secs)s | \(.detail | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' target/eval-core/report.json
             if jq -e '.benchmarks != null' target/eval-core/report.json >/dev/null; then
               echo ""
-              echo "**Benchmarks** (wall geomean \`$(jq -r '.benchmarks.geomean_speedup_pct' target/eval-core/report.json)%\`, cpu geomean \`$(jq -r '.benchmarks.geomean_cpu_speedup_pct // "n/a"' target/eval-core/report.json)%\`, alloc improved \`$(jq -r '.benchmarks.alloc_improved' target/eval-core/report.json)\`, rounds \`$(jq -r '.benchmarks.rounds' target/eval-core/report.json)\`):"
+              echo "**Hotpath** (geomean \`$(jq -r '.benchmarks.geomean_speedup_pct' target/eval-core/report.json)%\`, alloc improved \`$(jq -r '.benchmarks.alloc_improved' target/eval-core/report.json)\`, rounds \`$(jq -r '.benchmarks.rounds' target/eval-core/report.json)\`):"
               echo ""
-              echo "| Benchmark | Base (ns) | Cand (ns) | Wall | CPU | Mops/s | Allocs (B) |"
+              echo "| Function | Calls | Base (ns) | Cand (ns) | Delta | Allocs | Bytes |"
               echo "|---|---:|---:|---:|---:|---:|---:|"
-              jq -r '.benchmarks.items[] | "| `\(.name)` | \(.base_ns) | \(.candidate_ns) | \(.speedup_pct)% | \(if .cpu_speedup_pct != null then "\(.cpu_speedup_pct)%" else "n/a" end) | \(if .candidate_throughput_ops_per_sec != null then ((.candidate_throughput_ops_per_sec / 1000000 * 100 | round) / 100) else "n/a" end) | \(if .candidate_allocs != null then "\(if .base_allocs != null then "\(.base_allocs)->" else "" end)\(.candidate_allocs) (\(.candidate_alloc_bytes // 0)B)" else "n/a" end)\(if .regressed then " REGRESSION" else "" end) |"' target/eval-core/report.json
+              jq -r '.benchmarks.items[] | "| `\(.name | sub("^lio_core::"; ""))` | \(.calls) | \(.base_ns) | \(.candidate_ns) | \(.speedup_pct)% | \(.candidate_alloc_count // "n/a") | \(.candidate_alloc_bytes // "n/a")\(if .regressed then " REGRESSION" else "" end) |"' target/eval-core/report.json
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 

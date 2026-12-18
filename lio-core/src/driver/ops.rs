@@ -228,6 +228,7 @@ pub struct OpPool {
 }
 
 impl OpPool {
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub(crate) fn try_new_in(
     cap: usize,
     alloc: AllocHandle,

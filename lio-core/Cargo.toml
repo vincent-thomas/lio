@@ -12,12 +12,12 @@ authors = ["Vincent Thomas <vincent@v-thomas.com>"]
 readme = "../README.md"
 
 [features]
-hotpath = ["dep:hotpath", "hotpath/hotpath"]
+hotpath = ["dep:hotpath", "hotpath/hotpath", "hotpath/threads"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu"]
 
 [dependencies]
-hotpath = { version = "0.33", default-features = false, optional = true }
+hotpath = { version = "0.34", default-features = false, optional = true }
 
 [dev-dependencies]
 proptest = { version = "1.4", default-features = false, features = ["std"] }
@@ -25,6 +25,7 @@ proptest = { version = "1.4", default-features = false, features = ["std"] }
 [[bench]]
 name = "core_bench"
 harness = false
+required-features = ["hotpath"]
 
 [lints]
 workspace = true

@@ -49,7 +49,7 @@ test_forbidden_hits="$(perl -0777 -ne '
   my $s = $_;
   $s =~ s{//[^\n]*}{}g;
   $s =~ s{/\*.*?\*/}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
-  $s =~ s{"(?!hotpath")(?:\\.|[^"\\])*"}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
+  $s =~ s{"hotpath"|"(?:\\.|[^"\\])*"}{$& eq qq("hotpath") ? $& : do { my $m = $&; $m =~ s/[^\n]/ /g; $m }}gse;
 
   my $line_no = 1;
   for my $line (split /\n/, $s, -1) {
@@ -75,7 +75,7 @@ forbidden_hits="$(perl -0777 -ne '
   my $s = $_;
   $s =~ s{//[^\n]*}{}g;
   $s =~ s{/\*.*?\*/}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
-  $s =~ s{"(?!hotpath")(?:\\.|[^"\\])*"}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
+  $s =~ s{"hotpath"|"(?:\\.|[^"\\])*"}{$& eq qq("hotpath") ? $& : do { my $m = $&; $m =~ s/[^\n]/ /g; $m }}gse;
 
   my $out = "";
   my $i = 0;
