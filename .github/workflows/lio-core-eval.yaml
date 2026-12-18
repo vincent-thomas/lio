@@ -139,6 +139,24 @@ jobs:
               echo "| Function | Calls | Base (ns) | Cand (ns) | Delta | Allocs | Bytes |"
               echo "|---|---:|---:|---:|---:|---:|---:|"
               jq -r '.benchmarks.items[] | "| `\(.name | sub("^lio_core::"; ""))` | \(.calls) | \(.base_ns) | \(.candidate_ns) | \(.speedup_pct)% | \(.candidate_alloc_count // "n/a") | \(.candidate_alloc_bytes // "n/a")\(if .regressed then " REGRESSION" else "" end) |"' target/eval-core/report.json
+              if [[ -f target/eval-core/hotpath-candidate-table.txt ]]; then
+                echo ""
+                echo "<details><summary>Raw hotpath output (candidate)</summary>"
+                echo ""
+                echo '```text'
+                cat target/eval-core/hotpath-candidate-table.txt
+                echo '```'
+                echo "</details>"
+              fi
+              if [[ -f target/eval-core/hotpath-base-table.txt ]]; then
+                echo ""
+                echo "<details><summary>Raw hotpath output (base)</summary>"
+                echo ""
+                echo '```text'
+                cat target/eval-core/hotpath-base-table.txt
+                echo '```'
+                echo "</details>"
+              fi
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -146,4 +164,6 @@ jobs:
         if: always() && hashFiles('target/eval-core/report.json') != ''
         with:
           name: lio-core-eval-report
-          path: target/eval-core/*.json
+          path: |
+            target/eval-core/*.json
+            target/eval-core/*.txt

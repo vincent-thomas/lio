@@ -772,6 +772,8 @@ fn run_benchmarks(
     eval_dir.join("hotpath-candidate-alloc-bytes.json");
   let cand_alloc_count_path =
     eval_dir.join("hotpath-candidate-alloc-count.json");
+  let cand_table_path = eval_dir.join("hotpath-candidate-table.txt");
+  save_hotpath_table(&cand_alloc_bin, &cand_table_path)?;
 
   if !base_has_hotpath {
     eprintln!(
@@ -828,6 +830,8 @@ fn run_benchmarks(
   let base_timing_path = eval_dir.join("hotpath-base-timing.json");
   let base_alloc_bytes_path = eval_dir.join("hotpath-base-alloc-bytes.json");
   let base_alloc_count_path = eval_dir.join("hotpath-base-alloc-count.json");
+  let base_table_path = eval_dir.join("hotpath-base-table.txt");
+  save_hotpath_table(&base_alloc_bin, &base_table_path)?;
 
   let mut base_ns_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
   let mut cand_ns_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
@@ -1034,6 +1038,26 @@ fn build_bench_binary(
     }
   }
   Err(format!("could not locate core_bench executable in {}", dir.display()))
+}
+
+fn save_hotpath_table(bin: &Path, output_path: &Path) -> Result<(), String> {
+  let _ = fs::remove_file(output_path);
+  let output = Command::new(bin)
+    .env("HOTPATH_METRICS_SERVER_OFF", "1")
+    .env("HOTPATH_OUTPUT_FORMAT", "table")
+    .env("HOTPATH_OUTPUT_PATH", output_path)
+    .env("NO_COLOR", "1")
+    .output()
+    .map_err(|e| format!("failed to execute {}: {e}", bin.display()))?;
+  if !output.status.success() {
+    return Err(format!(
+      "benchmark {} (table) failed with {}: {}",
+      bin.display(),
+      output.status,
+      String::from_utf8_lossy(&output.stderr)
+    ));
+  }
+  Ok(())
 }
 
 fn exec_hotpath(
@@ -1295,6 +1319,15 @@ fn print_summary(
       if b.alloc_improved {
         println!("  allocations:     improved");
       }
+    }
+    if let Some(dir) = report_path.parent()
+      && let Ok(table) =
+        fs::read_to_string(dir.join("hotpath-candidate-table.txt"))
+    {
+      println!(
+        "\n--- raw hotpath output (candidate) ---\n{}",
+        table.trim_end()
+      );
     }
   }
   println!("\nVERDICT: {verdict}");
