@@ -247,17 +247,28 @@ fn bench_alloc_handle_clone(iters: usize) {
   }
 }
 
+fn bench_scale() -> u64 {
+  std::env::var("LIO_BENCH_SCALE")
+    .ok()
+    .and_then(|v| v.parse::<u64>().ok())
+    .filter(|&n| n > 0)
+    .unwrap_or(if cfg!(feature = "hotpath-cpu") { 10 } else { 1 })
+}
+
 #[cfg_attr(
   feature = "hotpath",
   hotpath::main(percentiles = [50, 95, 99], limit = 0)
 )]
 fn main() {
-  run_workload(5, || bench_group_drop(2000, false));
-  run_workload(5, || bench_group_drop(2000, true));
-  run_workload(20, || bench_driver_cancel_queued(1000));
-  run_workload(20, || bench_nop_roundtrip(10_000));
-  run_workload(20, || bench_batch_64(200));
-  run_workload(50, || bench_clock_schedule_pop(2000));
-  run_workload(20, || bench_clock_next_deadline(100_000));
-  run_workload(20, || bench_alloc_handle_clone(1_000_000));
+  let scale = bench_scale();
+  for _ in 0..scale {
+    run_workload(5, || bench_group_drop(2000, false));
+    run_workload(5, || bench_group_drop(2000, true));
+    run_workload(20, || bench_driver_cancel_queued(1000));
+    run_workload(20, || bench_nop_roundtrip(10_000));
+    run_workload(20, || bench_batch_64(200));
+    run_workload(50, || bench_clock_schedule_pop(2000));
+    run_workload(20, || bench_clock_next_deadline(100_000));
+    run_workload(20, || bench_alloc_handle_clone(1_000_000));
+  }
 }
