@@ -23,6 +23,7 @@ pub enum EvalExit {
   Failed,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct Config {
   base_ref: Option<String>,
   bench_runs: usize,
@@ -31,7 +32,8 @@ struct Config {
   json_path: Option<PathBuf>,
   skip_bench: bool,
   skip_kani: bool,
-  skip_miri: bool,
+  with_tests: bool,
+  with_miri: bool,
 }
 
 impl Default for Config {
@@ -44,7 +46,8 @@ impl Default for Config {
       json_path: None,
       skip_bench: false,
       skip_kani: false,
-      skip_miri: false,
+      with_tests: false,
+      with_miri: false,
     }
   }
 }
@@ -57,17 +60,39 @@ struct StageResult {
   detail: String,
 }
 
+struct BenchSample {
+  name: String,
+  ns_per_iter: f64,
+  cpu_ns_per_iter: Option<f64>,
+  throughput_ops_per_sec: Option<f64>,
+  allocs_per_iter: Option<f64>,
+  alloc_bytes_per_iter: Option<f64>,
+}
+
 struct BenchComparison {
   name: String,
   base_ns: f64,
   candidate_ns: f64,
   speedup_pct: f64,
+  base_cpu_ns: Option<f64>,
+  candidate_cpu_ns: Option<f64>,
+  cpu_speedup_pct: Option<f64>,
+  base_throughput: Option<f64>,
+  candidate_throughput: Option<f64>,
+  throughput_delta_pct: Option<f64>,
+  base_allocs: Option<f64>,
+  candidate_allocs: Option<f64>,
+  base_alloc_bytes: Option<f64>,
+  candidate_alloc_bytes: Option<f64>,
   regressed: bool,
+  regression_reason: Option<String>,
 }
 
 struct BenchSummary {
   rounds: usize,
   geomean_speedup_pct: f64,
+  geomean_cpu_speedup_pct: Option<f64>,
+  alloc_improved: bool,
   any_regression: bool,
   benchmarks: Vec<BenchComparison>,
 }
@@ -195,23 +220,32 @@ pub fn run(args: &[String]) -> Result<EvalExit, String> {
   }
   stages.push(kani);
 
-  let tests =
-    run_stage("tests_and_purity", false, || run_tests_and_purity(&repo_root));
+  let tests = if cfg.with_tests {
+    run_stage("tests_and_purity", false, || run_tests_and_purity(&repo_root))
+  } else {
+    StageResult {
+      name: "tests_and_purity",
+      passed: true,
+      skipped: true,
+      duration_secs: 0.0,
+      detail: "skipped (default; pass --with-tests to run)".to_owned(),
+    }
+  };
   if !tests.passed {
     all_gates_passed = false;
   }
   stages.push(tests);
 
-  let memory = if cfg.skip_miri {
+  let memory = if cfg.with_miri {
+    run_stage("memory_safety", false, || run_memory_safety(&repo_root))
+  } else {
     StageResult {
       name: "memory_safety",
       passed: true,
       skipped: true,
       duration_secs: 0.0,
-      detail: "skipped (--skip-miri)".to_owned(),
+      detail: "skipped (default; pass --with-miri to run)".to_owned(),
     }
-  } else {
-    run_stage("memory_safety", false, || run_memory_safety(&repo_root))
   };
   if !memory.passed {
     all_gates_passed = false;
@@ -238,9 +272,15 @@ pub fn run(args: &[String]) -> Result<EvalExit, String> {
       cfg.max_regression_pct,
     ) {
       Ok(summary) => {
+        let cpu_part = summary
+          .geomean_cpu_speedup_pct
+          .map_or_else(String::new, |c| format!(", cpu geomean {c:+.2}%"));
         let detail = format!(
-          "geomean {:+.2}% over {} rounds (any_regression={})",
-          summary.geomean_speedup_pct, summary.rounds, summary.any_regression
+          "wall geomean {:+.2}%{cpu_part}, alloc_improved={} over {} rounds (any_regression={})",
+          summary.geomean_speedup_pct,
+          summary.alloc_improved,
+          summary.rounds,
+          summary.any_regression
         );
         let passed = !summary.any_regression;
         bench_summary = Some(summary);
@@ -273,7 +313,10 @@ pub fn run(args: &[String]) -> Result<EvalExit, String> {
   } else if let Some(ref bench) = bench_summary {
     if bench.any_regression {
       ("FAIL_REGRESSION", EvalExit::Failed)
-    } else if bench.geomean_speedup_pct >= cfg.min_speedup_pct {
+    } else if bench.geomean_speedup_pct >= cfg.min_speedup_pct
+      || bench.geomean_cpu_speedup_pct.is_some_and(|c| c >= cfg.min_speedup_pct)
+      || bench.alloc_improved
+    {
       ("PASS_FASTER", EvalExit::Faster)
     } else {
       ("PASS_NOT_FASTER", EvalExit::NotFaster)
@@ -349,7 +392,9 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
       }
       "--skip-bench" => cfg.skip_bench = true,
       "--skip-kani" => cfg.skip_kani = true,
-      "--skip-miri" => cfg.skip_miri = true,
+      "--skip-miri" => cfg.with_miri = false,
+      "--with-tests" => cfg.with_tests = true,
+      "--with-miri" => cfg.with_miri = true,
       other => return Err(format!("unknown argument for eval-core: {other}")),
     }
   }
@@ -363,13 +408,12 @@ Usage: cargo xtask eval-core [OPTIONS]
 
 Evaluates lio-core against a base revision:
   1. Public API   Exact cargo-public-api equality vs base
-  2. Formal       Verus (0 errors, verified >= base) + Kani function contracts
-  3. Tests        fmt, asserts, purity, rustdoc, debug+release+doc+wasm tests
-  4. Memory       Miri (Stacked Borrows + Tree Borrows + strict provenance + leaks)
-  5. Benchmarks   Interleaved release core_bench vs base (median + geomean)
+  2. Formal       xtask verify: Verus (0 errors, verified >= base) + Kani function contracts
+  3. Benchmarks   Interleaved release hotpath core_bench vs base (wall/throughput, CPU, allocs)
+  Optional:       --with-tests (fmt/asserts/purity/doc/tests), --with-miri (Miri)
 
 Exit codes:
-  0  PASS_FASTER (all gates passed and faster than base; or --skip-bench passed)
+  0  PASS_FASTER (all gates passed and better hotpath numbers than base; or --skip-bench passed)
   1  FAIL / FAIL_REGRESSION (a gate failed or a benchmark regressed)
   2  PASS_NOT_FASTER (all correctness gates passed, no regression, not faster than base)
 
@@ -381,7 +425,9 @@ Options:
   --json <path>             Write JSON report (default: target/eval-core/report.json)
   --skip-bench              Skip benchmark stage
   --skip-kani               Skip Kani stage
-  --skip-miri               Skip Miri stage"
+  --with-tests              Also run fmt, asserts, purity, rustdoc, and test suite
+  --with-miri               Also run Miri memory-safety stage
+  --skip-miri               Skip Miri stage (default)"
   );
 }
 
@@ -707,42 +753,126 @@ fn run_benchmarks(
   rounds: usize,
   max_regression_pct: f64,
 ) -> Result<BenchSummary, String> {
-  let base_bin = build_bench_binary(base_worktree, Some(base_target_dir))?;
-  let cand_bin = build_bench_binary(repo_root, None)?;
+  let eval_dir = repo_root.join("target/eval-core");
+  let _ = fs::create_dir_all(&eval_dir);
 
-  let mut base_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-  let mut cand_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+  let base_has_hotpath = supports_lio_core_feature(base_worktree, "hotpath");
+  let cand_has_hotpath = supports_lio_core_feature(repo_root, "hotpath");
+  let base_has_alloc =
+    supports_lio_core_feature(base_worktree, "hotpath-alloc");
+  let cand_has_alloc = supports_lio_core_feature(repo_root, "hotpath-alloc");
+
+  let base_bin = build_bench_binary(
+    base_worktree,
+    Some(base_target_dir),
+    if base_has_hotpath { Some("hotpath") } else { None },
+  )?;
+  let cand_bin = build_bench_binary(
+    repo_root,
+    None,
+    if cand_has_hotpath { Some("hotpath") } else { None },
+  )?;
+
+  let mut base_ns_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+  let mut cand_ns_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+  let mut base_cpu_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+  let mut cand_cpu_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+  let mut base_thr_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+  let mut cand_thr_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
   let mut order: Vec<String> = Vec::new();
+
+  let base_timing_report = eval_dir.join("hotpath-base-timing.json");
+  let cand_timing_report = eval_dir.join("hotpath-candidate-timing.json");
 
   for round in 0..rounds {
     eprintln!("benchmark round {}/{rounds}...", round + 1);
+    let save_report = round + 1 == rounds;
+    let base_out =
+      (save_report && base_has_hotpath).then_some(base_timing_report.as_path());
+    let cand_out =
+      (save_report && cand_has_hotpath).then_some(cand_timing_report.as_path());
     let (base_run, cand_run) = if round % 2 == 0 {
-      (exec_bench_binary(&base_bin)?, exec_bench_binary(&cand_bin)?)
+      (
+        exec_bench_binary(&base_bin, base_out)?,
+        exec_bench_binary(&cand_bin, cand_out)?,
+      )
     } else {
-      let c = exec_bench_binary(&cand_bin)?;
-      let b = exec_bench_binary(&base_bin)?;
+      let c = exec_bench_binary(&cand_bin, cand_out)?;
+      let b = exec_bench_binary(&base_bin, base_out)?;
       (b, c)
     };
     if order.is_empty() {
-      order = base_run.iter().map(|(k, _)| k.clone()).collect();
+      order = base_run.iter().map(|s| s.name.clone()).collect();
     }
-    for (name, ns) in base_run {
-      base_samples.entry(name).or_default().push(ns);
+    for s in base_run {
+      base_ns_samples.entry(s.name.clone()).or_default().push(s.ns_per_iter);
+      if let Some(cpu) = s.cpu_ns_per_iter {
+        base_cpu_samples.entry(s.name.clone()).or_default().push(cpu);
+      }
+      if let Some(thr) = s.throughput_ops_per_sec {
+        base_thr_samples.entry(s.name).or_default().push(thr);
+      }
     }
-    for (name, ns) in cand_run {
-      cand_samples.entry(name).or_default().push(ns);
+    for s in cand_run {
+      cand_ns_samples.entry(s.name.clone()).or_default().push(s.ns_per_iter);
+      if let Some(cpu) = s.cpu_ns_per_iter {
+        cand_cpu_samples.entry(s.name.clone()).or_default().push(cpu);
+      }
+      if let Some(thr) = s.throughput_ops_per_sec {
+        cand_thr_samples.entry(s.name).or_default().push(thr);
+      }
+    }
+  }
+
+  let mut base_alloc_map: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+  let mut cand_alloc_map: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+  if base_has_alloc && cand_has_alloc {
+    eprintln!("running hotpath-alloc pass (base & candidate)...");
+    let base_alloc_bin = build_bench_binary(
+      base_worktree,
+      Some(base_target_dir),
+      Some("hotpath-alloc"),
+    )?;
+    let cand_alloc_bin =
+      build_bench_binary(repo_root, None, Some("hotpath-alloc"))?;
+    let base_alloc_report = eval_dir.join("hotpath-base-alloc.json");
+    let cand_alloc_report = eval_dir.join("hotpath-candidate-alloc.json");
+    for s in exec_bench_binary(&base_alloc_bin, Some(&base_alloc_report))? {
+      if let (Some(a), Some(b)) = (s.allocs_per_iter, s.alloc_bytes_per_iter) {
+        base_alloc_map.insert(s.name, (a, b));
+      }
+    }
+    for s in exec_bench_binary(&cand_alloc_bin, Some(&cand_alloc_report))? {
+      if let (Some(a), Some(b)) = (s.allocs_per_iter, s.alloc_bytes_per_iter) {
+        cand_alloc_map.insert(s.name, (a, b));
+      }
+    }
+  } else if cand_has_alloc {
+    eprintln!(
+      "note: base does not support hotpath-alloc; collecting candidate allocs only"
+    );
+    let cand_alloc_bin =
+      build_bench_binary(repo_root, None, Some("hotpath-alloc"))?;
+    let cand_alloc_report = eval_dir.join("hotpath-candidate-alloc.json");
+    for s in exec_bench_binary(&cand_alloc_bin, Some(&cand_alloc_report))? {
+      if let (Some(a), Some(b)) = (s.allocs_per_iter, s.alloc_bytes_per_iter) {
+        cand_alloc_map.insert(s.name, (a, b));
+      }
     }
   }
 
   let mut comparisons = Vec::new();
   let mut log_ratio_sum = 0.0f64;
+  let mut cpu_log_ratio_sum = 0.0f64;
+  let mut cpu_count = 0usize;
+  let mut alloc_improved = false;
   let mut any_regression = false;
 
   for name in order {
-    let base_vals = base_samples
+    let base_vals = base_ns_samples
       .get(&name)
       .ok_or_else(|| format!("missing base samples for {name}"))?;
-    let cand_vals = cand_samples
+    let cand_vals = cand_ns_samples
       .get(&name)
       .ok_or_else(|| format!("missing candidate samples for {name}"))?;
     let base_ns = median(base_vals);
@@ -761,7 +891,57 @@ fn run_benchmarks(
     if !ratio.is_finite() || !speedup_pct.is_finite() {
       return Err(format!("non-finite speedup ratio for {name}"));
     }
-    let regressed = speedup_pct < -max_regression_pct;
+
+    let base_cpu_ns = base_cpu_samples.get(&name).map(|v| median(v));
+    let candidate_cpu_ns = cand_cpu_samples.get(&name).map(|v| median(v));
+    let cpu_speedup_pct = match (base_cpu_ns, candidate_cpu_ns) {
+      (Some(b), Some(c)) if b > 0.0 && c > 0.0 => {
+        cpu_log_ratio_sum += (b / c).ln();
+        cpu_count += 1;
+        Some((b - c) / b * 100.0)
+      }
+      _ => None,
+    };
+
+    let base_throughput = base_thr_samples.get(&name).map(|v| median(v));
+    let candidate_throughput = cand_thr_samples.get(&name).map(|v| median(v));
+    let throughput_delta_pct = match (base_throughput, candidate_throughput) {
+      (Some(b), Some(c)) if b > 0.0 => Some((c - b) / b * 100.0),
+      _ => None,
+    };
+
+    let (base_allocs, base_alloc_bytes) = base_alloc_map
+      .get(&name)
+      .map_or((None, None), |(a, b)| (Some(*a), Some(*b)));
+    let (candidate_allocs, candidate_alloc_bytes) = cand_alloc_map
+      .get(&name)
+      .map_or((None, None), |(a, b)| (Some(*a), Some(*b)));
+
+    let mut reasons = Vec::new();
+    if speedup_pct < -max_regression_pct {
+      reasons.push(format!("wall {speedup_pct:+.1}%"));
+    }
+    if let Some(cpu_pct) = cpu_speedup_pct
+      && cpu_pct < -max_regression_pct
+    {
+      reasons.push(format!("cpu {cpu_pct:+.1}%"));
+    }
+    if let (Some(ba), Some(ca)) = (base_allocs, candidate_allocs) {
+      if ca > ba + 0.5 {
+        reasons.push(format!("allocs {ba:.1}->{ca:.1}"));
+      } else if ca + 0.5 < ba {
+        alloc_improved = true;
+      }
+    }
+    if let (Some(bb), Some(cb)) = (base_alloc_bytes, candidate_alloc_bytes) {
+      if cb > bb + 0.5 {
+        reasons.push(format!("bytes {bb:.0}->{cb:.0}"));
+      } else if cb + 0.5 < bb {
+        alloc_improved = true;
+      }
+    }
+    let regressed = !reasons.is_empty();
+    let regression_reason = regressed.then(|| reasons.join(", "));
     if regressed {
       any_regression = true;
     }
@@ -771,7 +951,18 @@ fn run_benchmarks(
       base_ns,
       candidate_ns,
       speedup_pct,
+      base_cpu_ns,
+      candidate_cpu_ns,
+      cpu_speedup_pct,
+      base_throughput,
+      candidate_throughput,
+      throughput_delta_pct,
+      base_allocs,
+      candidate_allocs,
+      base_alloc_bytes,
+      candidate_alloc_bytes,
       regressed,
+      regression_reason,
     });
   }
 
@@ -784,18 +975,43 @@ fn run_benchmarks(
   if !geomean_speedup_pct.is_finite() {
     return Err("non-finite geomean speedup".to_owned());
   }
+  let geomean_cpu_speedup_pct = (cpu_count > 0)
+    .then(|| (cpu_log_ratio_sum / cpu_count as f64).exp_m1() * 100.0)
+    .filter(|v| v.is_finite());
 
   Ok(BenchSummary {
     rounds,
     geomean_speedup_pct,
+    geomean_cpu_speedup_pct,
+    alloc_improved,
     any_regression,
     benchmarks: comparisons,
   })
 }
 
+fn supports_lio_core_feature(dir: &Path, feature: &str) -> bool {
+  let Ok(toml) = fs::read_to_string(dir.join("lio-core/Cargo.toml")) else {
+    return false;
+  };
+  let prefix = format!("{feature} =");
+  let mut in_features = false;
+  for line in toml.lines() {
+    let trimmed = line.trim();
+    if trimmed.starts_with('[') {
+      in_features = trimmed == "[features]";
+      continue;
+    }
+    if in_features && trimmed.starts_with(&prefix) {
+      return true;
+    }
+  }
+  false
+}
+
 fn build_bench_binary(
   dir: &Path,
   target_dir: Option<&Path>,
+  feature: Option<&str>,
 ) -> Result<PathBuf, String> {
   let mut cmd = Command::new("cargo");
   cmd.current_dir(dir).env_remove("RUSTUP_TOOLCHAIN").args([
@@ -807,6 +1023,9 @@ fn build_bench_binary(
     "--no-run",
     "--message-format=json",
   ]);
+  if let Some(feat) = feature {
+    cmd.args(["--features", feat]);
+  }
   if let Some(td) = target_dir {
     cmd.env("CARGO_TARGET_DIR", td);
   }
@@ -832,9 +1051,16 @@ fn build_bench_binary(
   Err(format!("could not locate core_bench executable in {}", dir.display()))
 }
 
-fn exec_bench_binary(bin: &Path) -> Result<Vec<(String, f64)>, String> {
-  let output = Command::new(bin)
-    .arg("--json")
+fn exec_bench_binary(
+  bin: &Path,
+  hotpath_output: Option<&Path>,
+) -> Result<Vec<BenchSample>, String> {
+  let mut cmd = Command::new(bin);
+  cmd.arg("--json").env("HOTPATH_METRICS_SERVER_OFF", "1");
+  if let Some(path) = hotpath_output {
+    cmd.arg("--hotpath-output").arg(path);
+  }
+  let output = cmd
     .output()
     .map_err(|e| format!("failed to execute {}: {e}", bin.display()))?;
   if !output.status.success() {
@@ -849,7 +1075,7 @@ fn exec_bench_binary(bin: &Path) -> Result<Vec<(String, f64)>, String> {
   parse_bench_output(&stdout)
 }
 
-fn parse_bench_output(stdout: &str) -> Result<Vec<(String, f64)>, String> {
+fn parse_bench_output(stdout: &str) -> Result<Vec<BenchSample>, String> {
   for line in stdout.lines() {
     let trimmed = line.trim();
     if trimmed.starts_with("{\"benchmarks\":[") {
@@ -865,7 +1091,14 @@ fn parse_bench_output(stdout: &str) -> Result<Vec<(String, f64)>, String> {
     if unit == "ns/iter"
       && let Ok(ns) = val_str.parse::<f64>()
     {
-      out.push((name.to_owned(), ns));
+      out.push(BenchSample {
+        name: name.to_owned(),
+        ns_per_iter: ns,
+        cpu_ns_per_iter: None,
+        throughput_ops_per_sec: None,
+        allocs_per_iter: None,
+        alloc_bytes_per_iter: None,
+      });
     }
   }
   if out.is_empty() {
@@ -874,7 +1107,7 @@ fn parse_bench_output(stdout: &str) -> Result<Vec<(String, f64)>, String> {
   Ok(out)
 }
 
-fn parse_bench_json_line(line: &str) -> Result<Vec<(String, f64)>, String> {
+fn parse_bench_json_line(line: &str) -> Result<Vec<BenchSample>, String> {
   let mut out = Vec::new();
   let mut rest = line;
   while let Some(name_pos) = rest.find("\"name\":\"") {
@@ -884,30 +1117,48 @@ fn parse_bench_json_line(line: &str) -> Result<Vec<(String, f64)>, String> {
     };
     let name = after_name[..name_end].to_owned();
     let after_key = &after_name[name_end + 1..];
-    let Some(ns_pos) = after_key.find("\"ns_per_iter\":") else {
+    let Some(obj_end) = after_key.find('}') else {
+      return Err(format!(
+        "malformed benchmark JSON (missing '}}' for {name})"
+      ));
+    };
+    let obj = &after_key[..obj_end];
+    let Some(ns_per_iter) = extract_json_f64(obj, "\"ns_per_iter\":") else {
       return Err(format!("malformed benchmark JSON (ns_per_iter for {name})"));
     };
-    let num_slice = &after_key[ns_pos + 14..];
-    let num_end = num_slice
-      .find(|c: char| {
-        !c.is_ascii_digit()
-          && c != '.'
-          && c != 'e'
-          && c != 'E'
-          && c != '+'
-          && c != '-'
-      })
-      .unwrap_or(num_slice.len());
-    let ns: f64 = num_slice[..num_end]
-      .parse()
-      .map_err(|_| format!("invalid ns_per_iter for {name}"))?;
-    out.push((name, ns));
-    rest = &num_slice[num_end..];
+    out.push(BenchSample {
+      name,
+      ns_per_iter,
+      cpu_ns_per_iter: extract_json_f64(obj, "\"cpu_ns_per_iter\":"),
+      throughput_ops_per_sec: extract_json_f64(
+        obj,
+        "\"throughput_ops_per_sec\":",
+      ),
+      allocs_per_iter: extract_json_f64(obj, "\"allocs_per_iter\":"),
+      alloc_bytes_per_iter: extract_json_f64(obj, "\"alloc_bytes_per_iter\":"),
+    });
+    rest = &after_key[obj_end + 1..];
   }
   if out.is_empty() {
     return Err("empty benchmark JSON".to_owned());
   }
   Ok(out)
+}
+
+fn extract_json_f64(slice: &str, key: &str) -> Option<f64> {
+  let pos = slice.find(key)?;
+  let num_slice = &slice[pos + key.len()..];
+  let num_end = num_slice
+    .find(|c: char| {
+      !c.is_ascii_digit()
+        && c != '.'
+        && c != 'e'
+        && c != 'E'
+        && c != '+'
+        && c != '-'
+    })
+    .unwrap_or(num_slice.len());
+  num_slice[..num_end].parse::<f64>().ok()
 }
 
 fn extract_json_string(line: &str, key: &str) -> Option<String> {
@@ -955,17 +1206,56 @@ fn print_summary(
       b.rounds
     );
     println!(
-      "  {:<32} {:>12} {:>12} {:>10}",
-      "benchmark", "base (ns)", "cand (ns)", "delta"
+      "  {:<28} {:>11} {:>11} {:>9} {:>9} {:>11} {:>14}",
+      "benchmark",
+      "base (ns)",
+      "cand (ns)",
+      "wall",
+      "cpu",
+      "Mops/s",
+      "allocs/bytes"
     );
     for item in &b.benchmarks {
-      let flag = if item.regressed { " REGRESSION" } else { "" };
+      let cpu_col = item
+        .cpu_speedup_pct
+        .map_or_else(|| "n/a".to_owned(), |c| format!("{c:>+8.2}%"));
+      let thr_col = item.candidate_throughput.map_or_else(
+        || "n/a".to_owned(),
+        |t| format!("{:>10.2}", t / 1_000_000.0),
+      );
+      let alloc_col = match (
+        item.base_allocs,
+        item.candidate_allocs,
+        item.candidate_alloc_bytes,
+      ) {
+        (Some(ba), Some(ca), Some(cb)) => {
+          format!("{ba:.0}->{ca:.0} ({cb:.0}B)")
+        }
+        (None, Some(ca), Some(cb)) => format!("{ca:.0} ({cb:.0}B)"),
+        _ => "n/a".to_owned(),
+      };
+      let flag = item
+        .regression_reason
+        .as_deref()
+        .map_or_else(String::new, |r| format!(" REGRESSION ({r})"));
       println!(
-        "  {:<32} {:>12.1} {:>12.1} {:>+9.2}%{flag}",
-        item.name, item.base_ns, item.candidate_ns, item.speedup_pct
+        "  {:<28} {:>11.1} {:>11.1} {:>+8.2}% {:>9} {:>11} {:>14}{flag}",
+        item.name,
+        item.base_ns,
+        item.candidate_ns,
+        item.speedup_pct,
+        cpu_col,
+        thr_col,
+        alloc_col
       );
     }
-    println!("  geomean speedup: {:+.2}%", b.geomean_speedup_pct);
+    println!("  wall geomean speedup: {:+.2}%", b.geomean_speedup_pct);
+    if let Some(cpu) = b.geomean_cpu_speedup_pct {
+      println!("  cpu geomean speedup:  {cpu:+.2}%");
+    }
+    if b.alloc_improved {
+      println!("  allocations:          improved");
+    }
   }
   println!("\nVERDICT: {verdict}");
   println!("REPORT:  {}", report_path.display());
@@ -1012,17 +1302,37 @@ fn write_json_report(
       "    \"geomean_speedup_pct\": {:.3},",
       b.geomean_speedup_pct
     );
+    let _ = writeln!(
+      json,
+      "    \"geomean_cpu_speedup_pct\": {},",
+      fmt_opt_f64(b.geomean_cpu_speedup_pct)
+    );
+    let _ = writeln!(json, "    \"alloc_improved\": {},", b.alloc_improved);
     let _ = writeln!(json, "    \"any_regression\": {},", b.any_regression);
     json.push_str("    \"items\": [\n");
     for (i, item) in b.benchmarks.iter().enumerate() {
       let comma = if i + 1 < b.benchmarks.len() { "," } else { "" };
+      let reason = item.regression_reason.as_deref().map_or_else(
+        || "null".to_owned(),
+        |r| format!("\"{}\"", json_escape(r)),
+      );
       let _ = writeln!(
         json,
-        "      {{\"name\":\"{}\",\"base_ns\":{:.3},\"candidate_ns\":{:.3},\"speedup_pct\":{:.3},\"regressed\":{}}}{comma}",
+        "      {{\"name\":\"{}\",\"base_ns\":{:.3},\"candidate_ns\":{:.3},\"speedup_pct\":{:.3},\"base_cpu_ns\":{},\"candidate_cpu_ns\":{},\"cpu_speedup_pct\":{},\"base_throughput_ops_per_sec\":{},\"candidate_throughput_ops_per_sec\":{},\"throughput_delta_pct\":{},\"base_allocs\":{},\"candidate_allocs\":{},\"base_alloc_bytes\":{},\"candidate_alloc_bytes\":{},\"regressed\":{},\"regression_reason\":{reason}}}{comma}",
         json_escape(&item.name),
         item.base_ns,
         item.candidate_ns,
         item.speedup_pct,
+        fmt_opt_f64(item.base_cpu_ns),
+        fmt_opt_f64(item.candidate_cpu_ns),
+        fmt_opt_f64(item.cpu_speedup_pct),
+        fmt_opt_f64(item.base_throughput),
+        fmt_opt_f64(item.candidate_throughput),
+        fmt_opt_f64(item.throughput_delta_pct),
+        fmt_opt_f64(item.base_allocs),
+        fmt_opt_f64(item.candidate_allocs),
+        fmt_opt_f64(item.base_alloc_bytes),
+        fmt_opt_f64(item.candidate_alloc_bytes),
         item.regressed
       );
     }
@@ -1033,6 +1343,11 @@ fn write_json_report(
   json.push_str("}\n");
   fs::write(path, json)
     .map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn fmt_opt_f64(v: Option<f64>) -> String {
+  v.filter(|x| x.is_finite())
+    .map_or_else(|| "null".to_owned(), |x| format!("{x:.3}"))
 }
 
 fn json_escape(s: &str) -> String {

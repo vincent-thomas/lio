@@ -4,15 +4,15 @@ set -euo pipefail
 
 meta="$(cargo metadata --no-deps --format-version 1)"
 
-deps_count="$(jq '[.packages[] | select(.name == "lio-core") | .dependencies[] | select(.kind == null or .kind == "build")] | length' <<<"${meta}")"
-if [[ "${deps_count}" != "0" ]]; then
-  echo "lio-core must have zero dependencies (found ${deps_count})." >&2
+forbidden_deps="$(jq -r '.packages[] | select(.name == "lio-core") | .dependencies[] | select((.kind == null or .kind == "build") and ((.name != "hotpath") or (.optional == false))) | .name' <<<"${meta}")"
+if [[ -n "${forbidden_deps}" ]]; then
+  echo "lio-core must have zero required dependencies (only optional hotpath is allowed; found: ${forbidden_deps})." >&2
   exit 1
 fi
 
-features_count="$(jq '.packages[] | select(.name == "lio-core") | .features | length' <<<"${meta}")"
-if [[ "${features_count}" != "0" ]]; then
-  echo "lio-core must have zero features (found ${features_count})." >&2
+forbidden_features="$(jq -r '.packages[] | select(.name == "lio-core") | .features | keys[] | select(. != "hotpath" and . != "hotpath-alloc" and . != "hotpath-cpu")' <<<"${meta}")"
+if [[ -n "${forbidden_features}" ]]; then
+  echo "lio-core may only expose hotpath profiling features (found: ${forbidden_features})." >&2
   exit 1
 fi
 
@@ -49,7 +49,7 @@ test_forbidden_hits="$(perl -0777 -ne '
   my $s = $_;
   $s =~ s{//[^\n]*}{}g;
   $s =~ s{/\*.*?\*/}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
-  $s =~ s{"(?:\\.|[^"\\])*"}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
+  $s =~ s{"(?!hotpath")(?:\\.|[^"\\])*"}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
 
   my $line_no = 1;
   for my $line (split /\n/, $s, -1) {
@@ -75,13 +75,13 @@ forbidden_hits="$(perl -0777 -ne '
   my $s = $_;
   $s =~ s{//[^\n]*}{}g;
   $s =~ s{/\*.*?\*/}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
-  $s =~ s{"(?:\\.|[^"\\])*"}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
+  $s =~ s{"(?!hotpath")(?:\\.|[^"\\])*"}{my $m = $&; $m =~ s/[^\n]/ /g; $m}gse;
 
   my $out = "";
   my $i = 0;
   my $n = length($s);
   while ($i < $n) {
-    if (substr($s, $i) =~ /\A#\[\s*cfg\s*\(\s*(?:test|kani|any\s*\(\s*test\s*,\s*kani\s*\))\s*\)\s*\]/) {
+    if (substr($s, $i) =~ /\A#\[\s*cfg\s*\(\s*(?:test|kani|feature\s*=\s*"hotpath"|any\s*\(\s*test\s*,\s*(?:kani|feature\s*=\s*"hotpath")\s*\))\s*\)\s*\]/) {
       my $len = length($&);
       my $chunk = substr($s, $i, $len);
       $chunk =~ s/[^\n]/ /g;

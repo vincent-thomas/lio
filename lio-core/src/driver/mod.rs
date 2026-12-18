@@ -1566,6 +1566,7 @@ mod runtime {
       self.drive(Some(timeout))
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn drive(&self, timeout: Option<Duration>) -> Result<usize> {
       let _poll_scope = PollScope::enter(&self.inner);
       let mut progressed = self.step_ready_and_wakers();
@@ -1602,6 +1603,7 @@ mod runtime {
       Ok(progressed)
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn flush_and_drain(&self) -> Result<usize> {
       let (count, has_wakers) = {
         let mut d = self.inner.borrow_mut();
@@ -1615,6 +1617,7 @@ mod runtime {
       }
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn step_ready_and_wakers(&self) -> usize {
       let (max_turns, mut has_wakers) = {
         let d = self.inner.borrow();

@@ -24,7 +24,7 @@
 #![doc = include_str!("crate.md")]
 
 extern crate alloc as alloc_crate;
-#[cfg(test)]
+#[cfg(any(test, feature = "hotpath"))]
 extern crate std;
 
 #[macro_use]
