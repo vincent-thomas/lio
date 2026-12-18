@@ -3,7 +3,7 @@ use alloc_crate::vec::Vec;
 use core::alloc::{AllocError, Allocator, Layout};
 use core::cell::Cell;
 use core::fmt;
-use core::mem::ManuallyDrop;
+use core::mem::{self, ManuallyDrop, MaybeUninit};
 use core::ops::Deref;
 use core::ptr::{self, NonNull};
 
@@ -374,56 +374,113 @@ impl<T> Drop for AllocWeak<T> {
 }
 
 pub struct AllocDeque<T> {
-  buf: Vec<Option<T>, AllocHandle>,
+  buf: Vec<MaybeUninit<T>, AllocHandle>,
   head: usize,
+  len: usize,
 }
 
 impl<T> AllocDeque<T> {
   #[inline]
   pub(crate) fn new_in(alloc: AllocHandle) -> Self {
-    Self { buf: Vec::new_in(alloc), head: 0 }
+    Self { buf: Vec::new_in(alloc), head: 0, len: 0 }
   }
 
   pub(crate) fn try_with_capacity_in(
     cap: usize,
     alloc: AllocHandle,
   ) -> Result<Self, AllocError> {
-    let alloc_cap = if size_of::<T>() == 0 { 0 } else { cap };
-    let buf = try_vec_with_capacity_in(alloc_cap, alloc)?;
-    Ok(Self { buf, head: 0 })
+    if cap == 0 || size_of::<T>() == 0 {
+      return Ok(Self::new_in(alloc));
+    }
+    let alloc_cap = cap.checked_next_power_of_two().ok_or(AllocError)?;
+    let mut buf = try_vec_with_capacity_in(alloc_cap, alloc)?;
+    // SAFETY: `MaybeUninit<T>` requires no initialization, and `buf` was
+    // reserved for at least `alloc_cap` elements.
+    unsafe { buf.set_len(alloc_cap) };
+    Ok(Self { buf, head: 0, len: 0 })
   }
 
   #[inline]
   pub(crate) fn is_empty(&self) -> bool {
-    self.head == self.buf.len()
+    self.len == 0
   }
 
   #[inline]
   pub(crate) fn push_back(&mut self, value: T) {
-    if self.head == self.buf.len() {
-      self.buf.clear();
-      self.head = 0;
-    } else if self.buf.len() == self.buf.capacity() && self.head > 0 {
-      let remaining = self.buf.len() - self.head;
-      self.buf.rotate_left(self.head);
-      self.buf.truncate(remaining);
-      self.head = 0;
+    if self.len == self.buf.len() {
+      self.grow();
     }
-    self.buf.push(Some(value));
+    let tail = (self.head + self.len) & (self.buf.len() - 1);
+    self.buf[tail].write(value);
+    self.len += 1;
   }
 
   #[inline]
   pub(crate) fn pop_front(&mut self) -> Option<T> {
-    if self.head == self.buf.len() {
+    if self.len == 0 {
       return None;
     }
-    let v = self.buf[self.head].take();
-    self.head += 1;
-    if self.head == self.buf.len() {
-      self.buf.clear();
-      self.head = 0;
+    let idx = self.head;
+    self.head = (idx + 1) & (self.buf.len() - 1);
+    self.len -= 1;
+    // SAFETY: `idx` was at the front of the live range before decrementing
+    // `self.len`, so the slot is initialized and ownership transfers out.
+    Some(unsafe { self.buf[idx].assume_init_read() })
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn grow(&mut self) {
+    let old_cap = self.buf.len();
+    let new_cap = if old_cap == 0 {
+      4
+    } else {
+      let Some(doubled) = old_cap.checked_mul(2) else {
+        panic!("AllocDeque capacity overflow");
+      };
+      doubled
+    };
+    let mut next = Vec::with_capacity_in(new_cap, self.buf.allocator().clone());
+    let dst = next.as_mut_ptr();
+    if self.len > 0 {
+      let first = (old_cap - self.head).min(self.len);
+      let second = self.len - first;
+      let src = self.buf.as_ptr();
+      // SAFETY: `self.head + first <= old_cap == self.buf.len()`,
+      // `first <= self.len <= new_cap`, and `next` is a distinct allocation.
+      unsafe {
+        ptr::copy_nonoverlapping(src.add(self.head), dst, first);
+      }
+      if second > 0 {
+        // SAFETY: `second == self.len - first <= self.head < old_cap`,
+        // `first + second == self.len <= new_cap`, and `next` is distinct.
+        unsafe {
+          ptr::copy_nonoverlapping(src, dst.add(first), second);
+        }
+      }
     }
-    v
+    // SAFETY: `MaybeUninit<T>` requires no initialization, and `next` was
+    // allocated with capacity at least `new_cap`.
+    unsafe { next.set_len(new_cap) };
+    self.buf = next;
+    self.head = 0;
+  }
+}
+
+impl<T> Drop for AllocDeque<T> {
+  fn drop(&mut self) {
+    if !mem::needs_drop::<T>() {
+      return;
+    }
+    let mask = self.buf.len().wrapping_sub(1);
+    while self.len > 0 {
+      let idx = self.head;
+      self.head = (idx + 1) & mask;
+      self.len -= 1;
+      // SAFETY: `idx` was at the front of the live range before decrementing
+      // `self.len`, so the slot is initialized and uniquely owned.
+      unsafe { ptr::drop_in_place(self.buf[idx].as_mut_ptr()) };
+    }
   }
 }
 

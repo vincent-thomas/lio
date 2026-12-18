@@ -1,3 +1,4 @@
+use alloc_crate::boxed::Box;
 use alloc_crate::vec::Vec;
 use core::alloc::{AllocError, Allocator, Layout};
 use core::mem::MaybeUninit;
@@ -14,7 +15,7 @@ const INLINE_WORDS: usize = 16;
 const INLINE_BYTES: usize = INLINE_WORDS * size_of::<u64>();
 const INLINE_ALIGN: usize = align_of::<u64>();
 
-#[repr(C, align(8))]
+#[repr(C, align(128))]
 pub struct OpBlock {
   inline: [MaybeUninit<u64>; INLINE_WORDS],
 }
@@ -161,6 +162,15 @@ pub enum RacedCleanup {
 
 pub const NO_IDX: u32 = u32::MAX;
 
+pub struct MultiOpState {
+  pub(crate) cqes: AllocDeque<Cqe>,
+  pub(crate) terminal: Option<Cqe>,
+  pub(crate) cleanup: RacedCleanup,
+  pub(crate) in_backend: bool,
+  pub(crate) cancelled: bool,
+  pub(crate) abandoned: bool,
+}
+
 pub enum OpKind {
   Empty,
   Single {
@@ -171,14 +181,7 @@ pub enum OpKind {
     ownership: crate::driver::op_flags::SingleOwnership,
     batch_leader: u32,
   },
-  Multi {
-    cqes: AllocDeque<Cqe>,
-    terminal: Option<Cqe>,
-    cleanup: RacedCleanup,
-    in_backend: bool,
-    cancelled: bool,
-    abandoned: bool,
-  },
+  Multi(Box<MultiOpState, AllocHandle>),
   Timer {
     fired: bool,
     cancelled: bool,
@@ -188,12 +191,12 @@ pub enum OpKind {
 
 impl OpKind {
   #[inline]
-  pub(crate) const fn is_in_backend(&self) -> bool {
-    matches!(
-      self,
-      Self::Single { in_backend: true, .. }
-        | Self::Multi { in_backend: true, .. }
-    )
+  pub(crate) fn is_in_backend(&self) -> bool {
+    match self {
+      Self::Single { in_backend, .. } => *in_backend,
+      Self::Multi(m) => m.in_backend,
+      Self::Empty | Self::Timer { .. } => false,
+    }
   }
 }
 
@@ -410,8 +413,8 @@ pub fn cleanup_raced_cqe(
   raw_close: RawCloseFn,
   fixed: &mut FixedTable,
   buf_groups: &BufGroupTable,
-  lease: &AllocRc<DriverLease>,
-  alloc: &AllocHandle,
+  lease: &DriverLease,
+  deferred: &crate::driver::SharedDeferred,
 ) {
   match cleanup {
     RacedCleanup::None => {}
@@ -437,14 +440,9 @@ pub fn cleanup_raced_cqe(
       if let Ok(idx) = cqe.result {
         // SAFETY: `idx` is a fixed-file slot allocated by the kernel.
         let slot = unsafe { FixedSlot::from_raw(idx as u32) };
-        let h = Handle::from_fixed_in(
-          slot,
-          true,
-          false,
-          lease.clone(),
-          alloc.clone(),
-        );
-        drop(h);
+        if lease.matches(core::ptr::from_ref(deferred).cast::<()>()) {
+          deferred.queue_close_fixed(slot);
+        }
       }
     }
     RacedCleanup::ClosedFixed(slot) => {

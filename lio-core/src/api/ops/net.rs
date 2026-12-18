@@ -269,8 +269,8 @@ fn build_recv<'a, B: IoBufMut>(
   bctx: &BuildCtx<'a>,
 ) -> Result<SysOp<'a>> {
   let fd = bctx.check_target(&s.socket)?;
-  let alloc = bctx.alloc();
-  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let scratch =
+    s.scratch.get_or_insert_with(|| B::Scratch::new_in(bctx.alloc()));
   let bufs = s.buf.fill_slices_mut(scratch);
   Ok(SysOp::Recv { fd, bufs, from: None, flags: s.flags })
 }
@@ -298,8 +298,8 @@ fn build_recv_from<'a, B: IoBufMut>(
   bctx: &BuildCtx<'a>,
 ) -> Result<SysOp<'a>> {
   let fd = bctx.check_target(&s.socket)?;
-  let alloc = bctx.alloc();
-  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let scratch =
+    s.scratch.get_or_insert_with(|| B::Scratch::new_in(bctx.alloc()));
   let bufs = s.buf.fill_slices_mut(scratch);
   s.from = None;
   let from = Some(crate::backend::sys::OutMut::new(&mut s.from));
@@ -360,8 +360,8 @@ fn build_send<'a, B: IoBuf>(
   bctx: &BuildCtx<'a>,
 ) -> Result<SysOp<'a>> {
   let fd = bctx.check_target(&s.socket)?;
-  let alloc = bctx.alloc();
-  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let scratch =
+    s.scratch.get_or_insert_with(|| B::Scratch::new_in(bctx.alloc()));
   let bufs = s.buf.fill_slices(scratch);
   Ok(SysOp::Send { fd, bufs, to: None, flags: s.flags })
 }
@@ -396,8 +396,8 @@ fn build_send_to<'a, B: IoBuf>(
 ) -> Result<SysOp<'a>> {
   let fd = bctx.check_target(&s.socket)?;
   let to = Some(s.to?);
-  let alloc = bctx.alloc();
-  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let scratch =
+    s.scratch.get_or_insert_with(|| B::Scratch::new_in(bctx.alloc()));
   let bufs = s.buf.fill_slices(scratch);
   Ok(SysOp::Send { fd, bufs, to, flags: s.flags })
 }
@@ -412,7 +412,7 @@ impl_leaf_op_generic!(
 impl<B: IoBufMut + 'static> Read<B> {
   pub fn new(file: Handle, buf: B, offset: Option<u64>) -> Self {
     Self(Leaf::new(
-      ReadState { file, buf, scratch: None, offset, flags: ReadFlags::empty() },
+      ReadState { file, buf, scratch: None, offset },
       build_read,
       |cqe, s, _, _| finish_buf_mut(cqe, s.buf),
       HandleMode::None,
@@ -431,10 +431,10 @@ fn build_read<'a, B: IoBufMut>(
     ));
   }
   let fd = bctx.check_target(&s.file)?;
-  let alloc = bctx.alloc();
-  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let scratch =
+    s.scratch.get_or_insert_with(|| B::Scratch::new_in(bctx.alloc()));
   let bufs = s.buf.fill_slices_mut(scratch);
-  Ok(SysOp::Read { fd, bufs, offset: s.offset, flags: s.flags })
+  Ok(SysOp::Read { fd, bufs, offset: s.offset, flags: ReadFlags::empty() })
 }
 
 impl_leaf_op_generic!(
@@ -481,8 +481,8 @@ fn build_write<'a, B: IoBuf>(
     ));
   }
   let fd = bctx.check_target(&s.file)?;
-  let alloc = bctx.alloc();
-  let scratch = s.scratch.get_or_insert_with(|| B::Scratch::new_in(alloc));
+  let scratch =
+    s.scratch.get_or_insert_with(|| B::Scratch::new_in(bctx.alloc()));
   let bufs = s.buf.fill_slices(scratch);
   Ok(SysOp::Write { fd, bufs, offset: s.offset, flags: s.flags })
 }

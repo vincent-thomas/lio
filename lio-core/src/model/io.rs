@@ -580,7 +580,7 @@ where
   M: OpModel + 'static,
   S: Sender<M::Item> + 'static,
 {
-  let oom = {
+  let (oom, has_wakers) = {
     let mut d = lio.inner.borrow_mut();
     let _ = d.flush_turn_batch();
     let now = d.time.cached_now();
@@ -594,7 +594,7 @@ where
       ManagedCell { model: cell.model.take(), sender: cell.sender.take() };
     // SAFETY: `key` exclusively owns `block`.
     let init_res = unsafe { slot.storage.init(moved, block, alloc) };
-    match init_res {
+    let oom = match init_res {
       Ok(_) => {
         *guard_armed = false;
         slot.polling = false;
@@ -614,9 +614,12 @@ where
           recovered.sender.take().unwrap_or_else(|| unreachable!()),
         ))
       }
-    }
+    };
+    (oom, !d.tasks.pending_wakers.is_empty())
   };
-  let _ = drain_pending_wakers(&lio.inner);
+  if has_wakers {
+    let _ = drain_pending_wakers(&lio.inner);
+  }
   match oom {
     Some((model, sender)) => InlineParkOutcome::Oom(model, sender),
     None => InlineParkOutcome::Parked,
@@ -749,7 +752,7 @@ impl<M: OpModel, D: ResolveDriver> IntoFuture for Io<M, D> {
   #[inline]
   fn into_future(self) -> Self::IntoFuture {
     let lio = self.driver.resolve_lio();
-    IoFuture { model: Some(self.model), lio, task_key: None, done: false }
+    IoFuture { model: Some(self.model), lio, task_key: None }
   }
 }
 
@@ -757,7 +760,6 @@ pub struct IoFuture<M> {
   model: Option<M>,
   lio: Lio,
   task_key: Option<SlabKey>,
-  done: bool,
 }
 
 impl<M> Unpin for IoFuture<M> {}
@@ -878,7 +880,7 @@ fn after_external_pending(
   repoll_budget_left: bool,
 ) -> Option<crate::time::Instant> {
   let mut old_waker = None;
-  let repoll_now = {
+  let (repoll_now, has_wakers) = {
     let mut d = lio.inner.borrow_mut();
     let _ = d.flush_turn_batch();
     let now = d.time.cached_now();
@@ -906,10 +908,10 @@ fn after_external_pending(
         }
       }
     }
-    repoll
+    (repoll, !d.tasks.pending_wakers.is_empty())
   };
   drop(old_waker);
-  if repoll_now.is_none() {
+  if repoll_now.is_none() && has_wakers {
     let _ = drain_pending_wakers(&lio.inner);
   }
   repoll_now
@@ -917,7 +919,7 @@ fn after_external_pending(
 
 fn finish_external_ready(lio: &Lio, key: SlabKey, release: bool) {
   let mut old_waker = None;
-  {
+  let has_wakers = {
     let mut d = lio.inner.borrow_mut();
     let _ = d.flush_turn_batch();
     if let Some(slot) = d.tasks.slots.get_mut(key) {
@@ -931,9 +933,12 @@ fn finish_external_ready(lio: &Lio, key: SlabKey, release: bool) {
     if release {
       d.tasks.release_empty(key);
     }
-  }
+    !d.tasks.pending_wakers.is_empty()
+  };
   drop(old_waker);
-  let _ = drain_pending_wakers(&lio.inner);
+  if has_wakers {
+    let _ = drain_pending_wakers(&lio.inner);
+  }
 }
 
 enum ExternalStep<T> {
@@ -995,14 +1000,13 @@ impl<M: OpModel> Future for IoFuture<M> {
     mut self: Pin<&mut Self>,
     cx: &mut Context<'_>,
   ) -> Poll<Self::Output> {
-    assert!(!self.done, "IoFuture polled after completion");
-    let Self { model, lio, task_key, done } = &mut *self;
+    assert!(self.model.is_some(), "IoFuture polled after completion");
+    let Self { model, lio, task_key } = &mut *self;
     poll_external(lio, task_key, cx, |lcx| {
       let m = model.as_mut().unwrap_or_else(|| unreachable!());
       match m.poll(lcx) {
         Step::Pending(_) => ExternalStep::Pending,
         Step::Done(val, _) => {
-          *done = true;
           *model = None;
           ExternalStep::Ready { val, keep_slot: false }
         }

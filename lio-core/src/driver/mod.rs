@@ -31,8 +31,8 @@ use crate::alloc::{
 use crate::backend::IoBackend;
 use crate::backend::sys::{Caps, Completions, Cqe, OpId, Submission, SysOp};
 use crate::driver::ops::{
-  BufGroupTable, ErasedBuildFn, FixedTable, NO_IDX, OpKind, OpPool,
-  RacedCleanup, cleanup_raced_cqe,
+  BufGroupTable, ErasedBuildFn, FixedTable, MultiOpState, NO_IDX, OpKind,
+  OpPool, RacedCleanup, cleanup_raced_cqe,
 };
 use crate::driver::tasks::{TaskFlavor, TaskPool, TaskStep};
 use crate::error::{Error, ErrorKind, Result};
@@ -372,6 +372,14 @@ mod runtime {
       .map_err(oom)?;
       Ok((deferred, lease))
     }
+
+    pub(crate) fn queue_close_fixed(&self, slot: FixedSlot) {
+      self.dirty.set(true);
+      self.queues.borrow_mut().fixed_closes.push(slot);
+      if self.active_polls.get() == 0 {
+        flush_deferred_close_now(self);
+      }
+    }
   }
 
   pub struct PollScope(AllocRc<SharedDeferred>);
@@ -639,16 +647,11 @@ mod runtime {
         core::mem::swap(&mut batch, &mut self.turn_batch);
         let _ = self.process_completions();
         for sub in &batch {
-          let still_in_backend =
-            self.ops.slots.get_mut_by_slot(sub.id.0).is_some_and(
-              |(_, slot)| {
-                matches!(
-                  &slot.kind,
-                  OpKind::Single { in_backend: true, .. }
-                    | OpKind::Multi { in_backend: true, .. }
-                )
-              },
-            );
+          let still_in_backend = self
+            .ops
+            .slots
+            .get_mut_by_slot(sub.id.0)
+            .is_some_and(|(_, slot)| slot.kind.is_in_backend());
           if still_in_backend {
             self.handle_cqe(Cqe::err(sub.id, err));
           }
@@ -695,7 +698,7 @@ mod runtime {
         let Some((key, slot)) = self.ops.slots.get_mut_by_slot(cqe.id.0) else {
           return;
         };
-        if matches!(&slot.kind, OpKind::Multi { .. }) {
+        if matches!(&slot.kind, OpKind::Multi(_)) {
           self.handle_multi_cqe(key, cqe);
           return;
         }
@@ -729,7 +732,7 @@ mod runtime {
             &mut self.fixed,
             &self.buf_groups,
             &self.lease,
-            &self.alloc,
+            &self.deferred,
           );
           (key, None, out.release_now, NO_IDX, None)
         } else {
@@ -781,17 +784,17 @@ mod runtime {
           return;
         };
         let parent = slot.parent_task;
-        let OpKind::Multi {
+        let OpKind::Multi(multi) = &mut slot.kind else {
+          return;
+        };
+        let MultiOpState {
           cqes,
           terminal,
           cleanup,
           in_backend,
           cancelled,
           abandoned,
-        } = &mut slot.kind
-        else {
-          return;
-        };
+        } = multi.as_mut();
         let outcome = op_flags::on_multi_cqe(
           op_flags::MultiOpFlags {
             in_backend: *in_backend,
@@ -810,7 +813,7 @@ mod runtime {
             &mut self.fixed,
             &self.buf_groups,
             &self.lease,
-            &self.alloc,
+            &self.deferred,
           );
           (None, outcome.release_now)
         } else {
@@ -886,7 +889,7 @@ mod runtime {
       let mut release_now = false;
       let is_multi = matches!(
         self.ops.slots.get(key).map(|s| &s.kind),
-        Some(OpKind::Multi { .. })
+        Some(OpKind::Multi(_))
       );
       if is_multi {
         (cancel_id, release_now) = self.abandon_multi_slot(key);
@@ -916,7 +919,7 @@ mod runtime {
                   &mut self.fixed,
                   &self.buf_groups,
                   &self.lease,
-                  &self.alloc,
+                  &self.deferred,
                 );
               }
               release_now = true;
@@ -934,7 +937,7 @@ mod runtime {
             }
             release_now = dec.release_now;
           }
-          OpKind::Empty | OpKind::Multi { .. } => {}
+          OpKind::Empty | OpKind::Multi(_) => {}
         }
       }
       if let Some(tid) = remove_timer {
@@ -955,19 +958,13 @@ mod runtime {
           && self.turn_batch[idx - 1].link != crate::backend::Link::None)
     }
 
-    fn remove_from_turn_batch(
-      &mut self,
-      pos: usize,
-      end: usize,
-      cancelled: &mut Vec<OpId, AllocHandle>,
-    ) {
+    fn remove_from_turn_batch(&mut self, pos: usize, end: usize) {
       let last = self.turn_batch.len() - 1;
       if pos > 0 && self.turn_batch[pos - 1].link != crate::backend::Link::None
       {
         self.turn_batch[pos - 1].link = crate::backend::Link::None;
       }
       for sub in &self.turn_batch[pos..end] {
-        cancelled.push(sub.id);
         if let Some((_, slot)) = self.ops.slots.get_mut_by_slot(sub.id.0) {
           slot.turn_batch_idx = NO_IDX;
         }
@@ -1012,8 +1009,17 @@ mod runtime {
           {
             end += 1;
           }
-          let mut cancelled = Vec::new_in(self.alloc.clone());
-          self.remove_from_turn_batch(pos, end, &mut cancelled);
+          if end == pos + 1 {
+            self.remove_from_turn_batch(pos, end);
+            self.handle_cqe(Cqe::err(id, Error::cancelled()));
+            return;
+          }
+          let mut cancelled =
+            Vec::with_capacity_in(end - pos, self.alloc.clone());
+          for sub in &self.turn_batch[pos..end] {
+            cancelled.push(sub.id);
+          }
+          self.remove_from_turn_batch(pos, end);
           for cid in cancelled {
             self.handle_cqe(Cqe::err(cid, Error::cancelled()));
           }
@@ -1029,17 +1035,17 @@ mod runtime {
       let Some(slot) = self.ops.slots.get_mut(key) else {
         return (None, false);
       };
-      let OpKind::Multi {
+      let OpKind::Multi(multi) = &mut slot.kind else {
+        return (None, false);
+      };
+      let MultiOpState {
         cqes,
         terminal,
         cleanup,
         in_backend,
         cancelled,
         abandoned,
-      } = &mut slot.kind
-      else {
-        return (None, false);
-      };
+      } = multi.as_mut();
       *abandoned = true;
       let clean = cleanup.clone();
       while let Some(queued) = cqes.pop_front() {
@@ -1050,7 +1056,7 @@ mod runtime {
           &mut self.fixed,
           &self.buf_groups,
           &self.lease,
-          &self.alloc,
+          &self.deferred,
         );
       }
       if let Some(term) = terminal.take() {
@@ -1061,7 +1067,7 @@ mod runtime {
           &mut self.fixed,
           &self.buf_groups,
           &self.lease,
-          &self.alloc,
+          &self.deferred,
         );
       }
       let decision = op_flags::decide_abandon(*in_backend, *cancelled);
@@ -1096,7 +1102,9 @@ mod runtime {
               }
             }
           }
-          OpKind::Multi { in_backend, cancelled, abandoned, .. } => {
+          OpKind::Multi(multi) => {
+            let MultiOpState { in_backend, cancelled, abandoned, .. } =
+              multi.as_mut();
             let dec = op_flags::decide_multi_cancel(op_flags::MultiOpFlags {
               in_backend: *in_backend,
               cancelled: *cancelled,
@@ -1153,15 +1161,24 @@ mod runtime {
       let op_result = unsafe { build(s_ptr, lease_id, &alloc) };
       match op_result {
         Ok(sys_op) => {
-          slot.parent_task = parent_task;
-          slot.kind = OpKind::Multi {
-            cqes: AllocDeque::new_in(alloc),
-            terminal: None,
-            cleanup,
-            in_backend: true,
-            cancelled: false,
-            abandoned: false,
+          let Ok(multi) = try_box_in(
+            MultiOpState {
+              cqes: AllocDeque::new_in(alloc.clone()),
+              terminal: None,
+              cleanup,
+              in_backend: true,
+              cancelled: false,
+              abandoned: false,
+            },
+            alloc,
+          ) else {
+            // SAFETY: `store::<S>` wrote `S` into `slot.state`.
+            let recovered = unsafe { slot.state.take::<S>(block, &self.alloc) };
+            let _ = self.ops.slots.try_remove(key);
+            return Err((Error::new(ErrorKind::OutOfMemory), recovered));
           };
+          slot.parent_task = parent_task;
+          slot.kind = OpKind::Multi(multi);
           self.push_turn_batch(Submission::new(OpId(key.slot()), sys_op));
           Ok(key)
         }
@@ -1648,8 +1665,7 @@ mod runtime {
         // `DriverInner` is unborrowed.
         let step = unsafe { poll_fn(ptr, cx) };
         guard.disarm();
-        self.finish_managed_poll(key, step);
-        has_wakers = true;
+        has_wakers = self.finish_managed_poll_inner(key, step);
       }
       count
     }
@@ -1670,11 +1686,15 @@ mod runtime {
     }
 
     pub(crate) fn finish_managed_poll(&self, key: SlabKey, step: TaskStep) {
+      let _ = self.finish_managed_poll_inner(key, step);
+    }
+
+    fn finish_managed_poll_inner(&self, key: SlabKey, step: TaskStep) -> bool {
       match step {
-        TaskStep::Done => {}
+        TaskStep::Done => true,
         TaskStep::Pending => {
           let mut cancel_now = false;
-          {
+          let has_wakers = {
             let mut d = self.inner.borrow_mut();
             let mut requeue = false;
             if let Some(slot) = d.tasks.slots.get_mut(key) {
@@ -1690,10 +1710,12 @@ mod runtime {
             if requeue {
               d.tasks.ready.push_back(key);
             }
-          }
+            !d.tasks.pending_wakers.is_empty()
+          };
           if cancel_now {
             self.release_task_safe(key);
           }
+          has_wakers
         }
       }
     }
@@ -1753,8 +1775,14 @@ mod runtime {
     };
     if let Some((slot_idx, guard)) = detached {
       drop(guard);
-      driver.borrow_mut().tasks.finish_release(slot_idx);
-      let _ = drain_pending_wakers(driver);
+      let has_wakers = {
+        let mut d = driver.borrow_mut();
+        d.tasks.finish_release(slot_idx);
+        !d.tasks.pending_wakers.is_empty()
+      };
+      if has_wakers {
+        let _ = drain_pending_wakers(driver);
+      }
     }
     cancelled
   }

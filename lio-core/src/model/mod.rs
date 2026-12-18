@@ -416,19 +416,31 @@ mod imp {
   struct OpTicket {
     key: SlabKey,
     driver: WeakDriver,
-    harvested: bool,
   }
+
+  const _: () = assert!(
+    core::mem::size_of::<OpTicket>() == 8 + core::mem::size_of::<usize>()
+  );
 
   impl OpTicket {
     #[inline]
     fn new(key: SlabKey, driver: WeakDriver) -> Self {
-      Self { key, driver, harvested: false }
+      Self { key, driver }
+    }
+
+    #[inline]
+    fn is_harvested(&self) -> bool {
+      self.key.slot() == NO_IDX
+    }
+
+    #[inline]
+    fn mark_harvested(&mut self) {
+      self.key = SlabKey::from_u64(u64::MAX);
+      self.driver = WeakDriver::empty();
     }
 
     fn cancel(&mut self) {
-      if !self.harvested
-        && let Some(rc) = self.driver.upgrade()
-      {
+      if let Some(rc) = self.driver.upgrade() {
         let has_wakers = {
           let mut d = rc.borrow_mut();
           d.cancel_op_soft(self.key);
@@ -443,9 +455,7 @@ mod imp {
 
   impl Drop for OpTicket {
     fn drop(&mut self) {
-      if !self.harvested
-        && let Some(rc) = self.driver.upgrade()
-      {
+      if let Some(rc) = self.driver.upgrade() {
         let has_wakers = {
           let mut d = rc.borrow_mut();
           d.abandon_op(self.key);
@@ -478,21 +488,21 @@ mod imp {
     }
 
     pub(crate) fn rollback_unsubmitted(&mut self, d: &mut DriverInner) -> S {
-      assert!(!self.0.harvested, "Ticket rolled back after completion");
-      self.0.harvested = true;
-      let alloc = d.alloc.clone();
-      let block = d.ops.inline_block(self.0.key.slot());
+      assert!(!self.0.is_harvested(), "Ticket rolled back after completion");
+      let key = self.0.key;
+      self.0.mark_harvested();
+      let block = d.ops.inline_block(key.slot());
       let slot = d
         .ops
         .slots
-        .get_mut(self.0.key)
+        .get_mut(key)
         .unwrap_or_else(|| unreachable!("unsubmitted Ticket slot missing"));
       // SAFETY: `Ticket<S>` was created from `store::<S>`.
-      let state = unsafe { slot.state.take::<S>(block, &alloc) };
+      let state = unsafe { slot.state.take::<S>(block, &d.alloc) };
       slot.kind = OpKind::Empty;
       slot.batch_remaining = 0;
       slot.turn_batch_idx = NO_IDX;
-      let _ = d.ops.slots.try_remove(self.0.key);
+      let _ = d.ops.slots.try_remove(key);
       state
     }
 
@@ -525,9 +535,9 @@ mod imp {
       d: &mut DriverInner,
       task: SlabKey,
     ) -> Option<(Cqe, S)> {
-      assert!(!self.0.harvested, "Ticket polled after completion");
+      assert!(!self.0.is_harvested(), "Ticket polled after completion");
       let res = Self::poll_key_in(self.0.key, d, task)?;
-      self.0.harvested = true;
+      self.0.mark_harvested();
       Some(res)
     }
 
@@ -576,7 +586,7 @@ mod imp {
         Done(Cqe, S),
       }
       assert!(
-        !self.0.harvested,
+        !self.0.is_harvested(),
         "MultiTicket polled after terminal completion"
       );
       let (action, has_wakers) = {
@@ -586,29 +596,29 @@ mod imp {
         let task = cx.task_key_in(&mut d);
         if let Some(slot) = d.ops.slots.get_mut(self.0.key) {
           slot.parent_task = task;
-          if let OpKind::Multi { cqes, terminal, .. } = &mut slot.kind {
-            more_cqe = cqes.pop_front();
+          if let OpKind::Multi(multi) = &mut slot.kind {
+            more_cqe = multi.cqes.pop_front();
             if more_cqe.is_none() {
-              term_cqe = terminal.take();
+              term_cqe = multi.terminal.take();
             }
           }
         }
         let action = if let Some(cqe) = more_cqe {
           Action::More(cqe)
         } else if let Some(cqe) = term_cqe {
-          let alloc = d.alloc.clone();
-          let block = d.ops.inline_block(self.0.key.slot());
-          let slot = d
+          let driver = &mut *d;
+          let block = driver.ops.inline_block(self.0.key.slot());
+          let slot = driver
             .ops
             .slots
             .get_mut(self.0.key)
             .unwrap_or_else(|| unreachable!("slot verified occupied above"));
           // SAFETY: `MultiTicket<S>` was created from `store::<S>`.
-          let state = unsafe { slot.state.take::<S>(block, &alloc) };
+          let state = unsafe { slot.state.take::<S>(block, &driver.alloc) };
           slot.kind = OpKind::Empty;
           slot.turn_batch_idx = NO_IDX;
-          let _ = d.ops.slots.try_remove(self.0.key);
-          d.notify_op_freed();
+          let _ = driver.ops.slots.try_remove(self.0.key);
+          driver.notify_op_freed();
           Action::Done(cqe, state)
         } else {
           Action::Wait
@@ -619,7 +629,7 @@ mod imp {
         Action::Wait => MultiStep::Pending(cx.park()),
         Action::More(cqe) => MultiStep::More(cqe, cx),
         Action::Done(cqe, state) => {
-          self.0.harvested = true;
+          self.0.mark_harvested();
           if has_wakers {
             let _ = drain_pending_wakers(cx.driver());
           }
@@ -638,7 +648,7 @@ mod imp {
 
   impl TimerTicket {
     pub(crate) fn poll<'a>(&mut self, cx: Cx<'a>) -> Step<'a, Result<()>> {
-      assert!(!self.0.harvested, "TimerTicket polled after completion");
+      assert!(!self.0.is_harvested(), "TimerTicket polled after completion");
       let (res, has_wakers) = {
         let mut d = cx.driver().borrow_mut();
         let mut out = None;
@@ -664,7 +674,7 @@ mod imp {
       };
       match res {
         Some(r) => {
-          self.0.harvested = true;
+          self.0.mark_harvested();
           if has_wakers {
             let _ = drain_pending_wakers(cx.driver());
           }
@@ -1096,6 +1106,7 @@ mod imp {
   }
 
   impl<S: 'static, Out> Leaf<S, Out> {
+    #[inline]
     fn try_submit_direct(
       &mut self,
       cx: &Cx<'_>,
@@ -1346,6 +1357,15 @@ mod imp {
       timed: &mut TimedDriverState,
       op_mask: crate::backend::sys::OpMask,
     ) -> Step<'a, Out> {
+      match timed.0 {
+        TimedStateInner::Linked { .. } => {
+          return self.poll_timed_linked(cx, duration, timed);
+        }
+        TimedStateInner::Wheel { .. } => {
+          return self.poll_timed_wheel(cx, duration, timed);
+        }
+        TimedStateInner::Init { .. } => {}
+      }
       let (caps, max_cap) = {
         let d = cx.driver().borrow();
         (d.caps, d.ops.slots.max_capacity())
@@ -1398,7 +1418,7 @@ mod imp {
             batch_leader: NO_IDX,
           };
           // SAFETY: `tkey` exclusively owns `tblock`.
-          let _ = unsafe { tslot.state.store((), tblock, &d.alloc.clone()) };
+          let _ = unsafe { tslot.state.store((), tblock, &d.alloc) };
           d.push_turn_batch(Submission::new(
             OpId(tkey.slot()),
             SysOp::LinkTimeout { duration },

@@ -254,12 +254,19 @@ mod tests {
 
   #[test]
   fn os_path_into_cpath_in_uses_provided_allocator() {
-    let before = TEST_ALLOC_COUNT.load(Ordering::Relaxed);
-    let cp =
+    let before_short = TEST_ALLOC_COUNT.load(Ordering::Relaxed);
+    let short =
       path("/tmp/custom-alloc").into_cpath_in(TEST_ALLOC.handle()).unwrap();
+    let after_short = TEST_ALLOC_COUNT.load(Ordering::Relaxed);
+    assert_eq!(after_short, before_short);
+    assert_eq!(short.as_bytes(), b"/tmp/custom-alloc");
+
+    let long_path = "/tmp/custom-allocator-path-longer-than-inline-sso";
+    let before = TEST_ALLOC_COUNT.load(Ordering::Relaxed);
+    let cp = path(long_path).into_cpath_in(TEST_ALLOC.handle()).unwrap();
     let after = TEST_ALLOC_COUNT.load(Ordering::Relaxed);
     assert!(after > before);
-    assert_eq!(cp.as_bytes(), b"/tmp/custom-alloc");
+    assert_eq!(cp.as_bytes(), long_path.as_bytes());
   }
 
   #[test]
