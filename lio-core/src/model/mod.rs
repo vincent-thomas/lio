@@ -418,7 +418,9 @@ mod imp {
     driver: WeakDriver,
   }
 
-  const _: () = assert!(core::mem::size_of::<OpTicket>() == 16);
+  const _: () = assert!(
+    core::mem::size_of::<OpTicket>() == 8 + core::mem::size_of::<usize>()
+  );
 
   impl OpTicket {
     #[inline]
