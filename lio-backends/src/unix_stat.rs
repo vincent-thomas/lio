@@ -58,7 +58,7 @@ pub fn file_type_from_mode(mode: u32) -> FileType {
   }
 }
 
-#[allow(clippy::useless_conversion)]
+#[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)]
 pub fn file_stat_from_raw(stat: &libc::stat) -> FileStat {
   let mut out = FileStat::zeroed();
   out.file_type = file_type_from_mode(stat.st_mode.into());
