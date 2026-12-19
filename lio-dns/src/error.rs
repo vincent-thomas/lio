@@ -71,8 +71,10 @@ impl From<Error> for io::Error {
   }
 }
 
+// std::io::Error::from_raw_os_error takes usize on UEFI, i32 elsewhere.
+#[allow(clippy::useless_conversion)]
 pub fn into_io_error(err: lio_core::Error) -> io::Error {
-  err.raw_os_error().map_or_else(
+  err.raw_os_error().and_then(|code| code.try_into().ok()).map_or_else(
     || io::Error::from(to_io_error_kind(err.kind())),
     io::Error::from_raw_os_error,
   )
