@@ -23,6 +23,7 @@
 )]
 #![doc = include_str!("crate.md")]
 
+#[cfg(any(feature = "alloc", test))]
 extern crate alloc as alloc_crate;
 #[cfg(test)]
 extern crate std;

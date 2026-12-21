@@ -621,7 +621,7 @@ where
   let cap = prog_bytes
     .len()
     .saturating_add(arg_hint.saturating_add(env_hint).saturating_mul(16));
-  let mut bytes = Vec::with_capacity_in(cap, alloc.clone());
+  let mut bytes = CoreVec::with_capacity_in(cap, alloc.clone());
   bytes.extend_from_slice(prog_bytes);
   drop(prog);
   let mut arg_count = 0usize;
@@ -701,8 +701,9 @@ fn build_spawn<'a>(
       env: spec.env_count.map(|_| EMPTY),
     });
   }
-  let ptrs =
-    s.ptrs.get_or_insert_with(|| Vec::with_capacity_in(total, bctx.alloc()));
+  let ptrs = s
+    .ptrs
+    .get_or_insert_with(|| CoreVec::with_capacity_in(total, bctx.alloc()));
   ptrs.clear();
   let mut rest = &spec.bytes[program.count_bytes() + 1..];
   for _ in 0..total {

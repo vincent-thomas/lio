@@ -3,14 +3,14 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use alloc_crate::boxed::Box;
+#[cfg(feature = "alloc")]
 use alloc_crate::vec::Vec;
 use core::ffi::CStr;
 use core::fmt;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use core::time::Duration;
 
-use crate::alloc::AllocHandle;
+use crate::alloc::{AllocHandle, CoreBytes, CoreVec};
 use crate::buf::{BufSlice, BufSliceMut};
 use crate::error::{Error, ErrorKind, Reason, Result};
 use crate::handle::{FixedSlot, OpTarget, RawHandle};
@@ -238,34 +238,58 @@ impl Cqe {
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 mod descriptors {
   use super::*;
+  enum CompletionsBuf<'a> {
+    Core(&'a mut CoreVec<Cqe>),
+    #[cfg(feature = "alloc")]
+    Alloc(&'a mut Vec<Cqe, AllocHandle>),
+  }
+
   pub struct Completions<'a> {
-    buf: &'a mut Vec<Cqe, AllocHandle>,
+    buf: CompletionsBuf<'a>,
   }
 
   impl<'a> Completions<'a> {
     #[inline]
+    pub(crate) fn from_core(buf: &'a mut CoreVec<Cqe>) -> Self {
+      Self { buf: CompletionsBuf::Core(buf) }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
     pub fn new(buf: &'a mut Vec<Cqe, AllocHandle>) -> Self {
-      Self { buf }
+      Self { buf: CompletionsBuf::Alloc(buf) }
     }
 
     #[inline]
     pub fn push(&mut self, cqe: Cqe) {
-      self.buf.push(cqe);
+      match &mut self.buf {
+        CompletionsBuf::Core(buf) => buf.push(cqe),
+        #[cfg(feature = "alloc")]
+        CompletionsBuf::Alloc(buf) => buf.push(cqe),
+      }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-      self.buf.len()
+      match &self.buf {
+        CompletionsBuf::Core(buf) => buf.len(),
+        #[cfg(feature = "alloc")]
+        CompletionsBuf::Alloc(buf) => buf.len(),
+      }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-      self.buf.is_empty()
+      self.len() == 0
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[Cqe] {
-      self.buf.as_slice()
+      match &self.buf {
+        CompletionsBuf::Core(buf) => buf.as_slice(),
+        #[cfg(feature = "alloc")]
+        CompletionsBuf::Alloc(buf) => buf.as_slice(),
+      }
     }
   }
 
@@ -365,7 +389,7 @@ mod descriptors {
   enum CPathRepr {
     Static(&'static CStr),
     Inline { len: u8, buf: [u8; CPATH_INLINE_CAP] },
-    Owned(Box<[u8], AllocHandle>),
+    Owned(CoreBytes),
   }
 
   impl Clone for CPathRepr {
@@ -421,10 +445,7 @@ mod descriptors {
       if bytes.len() < CPATH_INLINE_CAP {
         return Self::inline_from_non_nul(bytes);
       }
-      let mut buf = Vec::with_capacity_in(bytes.len() + 1, alloc);
-      buf.extend_from_slice(bytes);
-      buf.push(0);
-      Self(CPathRepr::Owned(buf.into_boxed_slice()))
+      Self(CPathRepr::Owned(CoreBytes::from_parts_in(&[bytes, &[0]], alloc)))
     }
 
     pub fn new_in(bytes: &[u8], alloc: AllocHandle) -> Result<Self> {
@@ -437,7 +458,8 @@ mod descriptors {
       Ok(Self::from_non_nul_in(bytes, alloc))
     }
 
-    pub fn from_vec(mut buf: Vec<u8, AllocHandle>) -> Result<Self> {
+    #[cfg(feature = "alloc")]
+    pub fn from_vec(buf: Vec<u8, AllocHandle>) -> Result<Self> {
       if buf.contains(&0) {
         return Err(Error::with_reason(
           ErrorKind::InvalidInput,
@@ -447,8 +469,8 @@ mod descriptors {
       if buf.len() < CPATH_INLINE_CAP {
         return Ok(Self::inline_from_non_nul(&buf));
       }
-      buf.push(0);
-      Ok(Self(CPathRepr::Owned(buf.into_boxed_slice())))
+      let alloc = buf.allocator().clone();
+      Ok(Self(CPathRepr::Owned(CoreBytes::from_parts_in(&[&buf, &[0]], alloc))))
     }
 
     pub fn from_cstr_in(cstr: &CStr, alloc: AllocHandle) -> Self {
@@ -458,9 +480,7 @@ mod descriptors {
         buf[..bytes.len()].copy_from_slice(bytes);
         return Self(CPathRepr::Inline { len: bytes.len() as u8, buf });
       }
-      let mut buf = Vec::with_capacity_in(bytes.len(), alloc);
-      buf.extend_from_slice(bytes);
-      Self(CPathRepr::Owned(buf.into_boxed_slice()))
+      Self(CPathRepr::Owned(CoreBytes::from_parts_in(&[bytes], alloc)))
     }
 
     #[inline]
@@ -473,7 +493,7 @@ mod descriptors {
         },
         // SAFETY: `CPath` constructors enforce a trailing NUL with no interior NULs.
         CPathRepr::Owned(buf) => unsafe {
-          CStr::from_bytes_with_nul_unchecked(buf)
+          CStr::from_bytes_with_nul_unchecked(buf.as_slice())
         },
       }
     }
@@ -512,14 +532,11 @@ mod descriptors {
         buf[pos..pos + child.len()].copy_from_slice(child);
         return Ok(Self(CPathRepr::Inline { len: total as u8, buf }));
       }
-      let mut buf = Vec::with_capacity_in(total, alloc);
-      buf.extend_from_slice(base);
-      if needs_sep {
-        buf.push(b'/');
-      }
-      buf.extend_from_slice(child);
-      buf.push(0);
-      Ok(Self(CPathRepr::Owned(buf.into_boxed_slice())))
+      let sep: &[u8] = if needs_sep { b"/" } else { b"" };
+      Ok(Self(CPathRepr::Owned(CoreBytes::from_parts_in(
+        &[base, sep, child, &[0]],
+        alloc,
+      ))))
     }
   }
 
@@ -584,11 +601,13 @@ mod descriptors {
   impl_into_path!(&[u8], |self, a| CPath::new_in(self, a), |self| {
     NetAddr::unix_checked(self)
   });
+  #[cfg(feature = "alloc")]
   impl_into_path!(
     &alloc_crate::string::String,
     |self, a| CPath::new_in(self.as_bytes(), a),
     |self| NetAddr::unix_checked(self.as_bytes())
   );
+  #[cfg(feature = "alloc")]
   impl_into_path!(
     &alloc_crate::ffi::CString,
     |self, a| Ok(CPath::from_cstr_in(self.as_c_str(), a)),
@@ -983,8 +1002,8 @@ mod descriptors {
 
   #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
   pub struct ReadDirBuf {
-    pub raw: Vec<u8, AllocHandle>,
-    pub entries: Vec<DirEntryRef, AllocHandle>,
+    pub(crate) raw: CoreVec<u8>,
+    pub(crate) entries: CoreVec<DirEntryRef>,
     pub result: ReadDirResult,
     opaque: *mut (),
     opaque_drop: Option<OpaqueDropFn>,
@@ -1007,9 +1026,9 @@ mod descriptors {
       entries_cap: usize,
       alloc: AllocHandle,
     ) -> Self {
-      let mut raw = Vec::with_capacity_in(scratch_bytes, alloc.clone());
+      let mut raw = CoreVec::with_capacity_in(scratch_bytes, alloc.clone());
       raw.resize(scratch_bytes, 0);
-      let mut entries = Vec::with_capacity_in(entries_cap, alloc);
+      let mut entries = CoreVec::with_capacity_in(entries_cap, alloc);
       entries.resize(entries_cap, DirEntryRef::default());
       Self {
         raw,
@@ -1018,6 +1037,26 @@ mod descriptors {
         opaque: core::ptr::null_mut(),
         opaque_drop: None,
       }
+    }
+
+    #[inline]
+    pub fn raw(&self) -> &[u8] {
+      self.raw.as_slice()
+    }
+
+    #[inline]
+    pub fn raw_mut(&mut self) -> &mut [u8] {
+      self.raw.as_mut_slice()
+    }
+
+    #[inline]
+    pub fn entries(&self) -> &[DirEntryRef] {
+      self.entries.as_slice()
+    }
+
+    #[inline]
+    pub fn entries_mut(&mut self) -> &mut [DirEntryRef] {
+      self.entries.as_mut_slice()
     }
 
     #[doc(hidden)]
@@ -1104,6 +1143,7 @@ mod descriptors {
     }
   }
 
+  #[cfg(feature = "alloc")]
   #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
   pub struct SpawnSpec {
     pub program: CPath,
@@ -1111,6 +1151,7 @@ mod descriptors {
     pub env: Option<Vec<CPath, AllocHandle>>,
   }
 
+  #[cfg(feature = "alloc")]
   impl SpawnSpec {
     #[inline]
     pub fn new_in(program: CPath, alloc: AllocHandle) -> Self {

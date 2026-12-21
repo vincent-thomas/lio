@@ -13,6 +13,7 @@ pub(crate) mod sys_valid;
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod testing;
 
+#[cfg(feature = "alloc")]
 use alloc_crate::boxed::Box;
 use core::time::Duration;
 
@@ -22,11 +23,13 @@ pub use crate::handle::{FixedSlot, OpTarget, RawCloseFn, RawHandle};
 use crate::time::Instant;
 
 pub use checked::Checked;
+#[cfg(feature = "alloc")]
+pub use sys::SpawnSpec;
 pub use sys::{
   BufRings, CapFlags, Caps, Completions, Cqe, CqeFlags, DirEntryRef,
   FILE_OFFSET_MAX, Link, OpId, OpMask, OpaqueDrop, OutMut, PathOrFd,
-  ReadDirResult, SpawnSpec, Submission, SysOp, is_supported_socket,
-  is_valid_file_offset, is_valid_file_time,
+  ReadDirResult, Submission, SysOp, is_supported_socket, is_valid_file_offset,
+  is_valid_file_time,
 };
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -64,6 +67,7 @@ pub trait IoBackend {
   fn cancel(&mut self, id: OpId, done: &mut Completions<'_>);
 }
 
+#[cfg(feature = "alloc")]
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<B: IoBackend + ?Sized> IoBackend for Box<B, AllocHandle> {
   #[inline]

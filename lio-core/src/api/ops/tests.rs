@@ -5,6 +5,7 @@ use crate::backend::Checked;
 use crate::backend::sys::{Caps, CqeFlags, FileTime, OpId};
 use crate::backend::testing::{POISON, ScriptedBackend};
 use alloc_crate::rc::Rc;
+use alloc_crate::vec::Vec;
 use core::cell::RefCell;
 
 #[test]

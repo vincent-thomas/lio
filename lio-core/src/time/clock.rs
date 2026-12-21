@@ -1609,7 +1609,7 @@ impl Clock {
 
   pub(crate) fn drain_expired_into(
     &mut self,
-    out: &mut alloc_crate::vec::Vec<TimerId, AllocHandle>,
+    out: &mut crate::alloc::CoreVec<TimerId>,
   ) {
     if !self.pending_has_stale {
       while let Some(id) = self.pop_expired_fast() {
@@ -1692,7 +1692,7 @@ mod tests {
     clock.advance_by(20);
     assert!(clock.remove(11));
 
-    let mut drained = Vec::new_in(test_alloc());
+    let mut drained = crate::alloc::CoreVec::new_in(test_alloc());
     clock.drain_expired_into(&mut drained);
     assert_eq!(drained.as_slice(), &[10, 12]);
     assert!(clock.is_empty());

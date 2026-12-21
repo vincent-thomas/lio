@@ -12,12 +12,11 @@ pub mod ops;
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod tasks;
 
-use alloc_crate::boxed::Box;
-use alloc_crate::vec::Vec;
-use core::alloc::{AllocError, Allocator};
+use core::alloc::{AllocError, Allocator, Layout};
 use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::marker::PhantomData;
+use core::ptr::{self, NonNull};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
@@ -25,11 +24,12 @@ use core::time::Duration;
 use vstd::prelude::*;
 
 use crate::alloc::{
-  AllocDeque, AllocHandle, AllocRc, AllocWeak, try_box_in,
-  try_vec_with_capacity_in,
+  AllocDeque, AllocHandle, AllocRc, AllocWeak, CoreBox, CoreVec,
 };
 use crate::backend::IoBackend;
-use crate::backend::sys::{Caps, Completions, Cqe, OpId, Submission, SysOp};
+use crate::backend::sys::{
+  BufRings, Caps, Completions, Cqe, OpId, Submission, SysOp,
+};
 use crate::driver::ops::{
   BufGroupTable, ErasedBuildFn, FixedTable, MultiOpState, NO_IDX, OpKind,
   OpPool, RacedCleanup, cleanup_raced_cqe,
@@ -452,9 +452,165 @@ mod runtime {
     shared.queues.borrow_mut().buf_returns.push((group, buf_id, buf_ptr, len));
   }
 
+  struct BackendVTable {
+    now: unsafe fn(*const ()) -> Instant,
+    buf_rings: for<'a> unsafe fn(
+      &'a mut ErasedBackend,
+    ) -> Option<&'a mut (dyn BufRings + 'a)>,
+    submit:
+      unsafe fn(*mut (), &[Submission<'_>], &mut Completions<'_>) -> Result<()>,
+    wait:
+      unsafe fn(*mut (), Option<Duration>, &mut Completions<'_>) -> Result<()>,
+    cancel: unsafe fn(*mut (), OpId, &mut Completions<'_>),
+    drop_backend: unsafe fn(NonNull<()>, &AllocHandle),
+  }
+
+  unsafe fn backend_now<B: IoBackend>(ptr: *const ()) -> Instant {
+    // SAFETY: `ptr` points to a live `B`.
+    unsafe { (*ptr.cast::<B>()).now() }
+  }
+
+  unsafe fn backend_buf_rings<'a, B: IoBackend + 'static>(
+    this: &'a mut ErasedBackend,
+  ) -> Option<&'a mut (dyn BufRings + 'a)> {
+    // SAFETY: `this.ptr` points to a uniquely borrowed `B` for `'a`.
+    unsafe { (*this.ptr.as_ptr().cast::<B>()).buf_rings() }
+  }
+
+  unsafe fn backend_submit<B: IoBackend>(
+    ptr: *mut (),
+    batch: &[Submission<'_>],
+    done: &mut Completions<'_>,
+  ) -> Result<()> {
+    // SAFETY: `ptr` points to a uniquely borrowed `B`.
+    unsafe { (*ptr.cast::<B>()).submit(batch, done) }
+  }
+
+  unsafe fn backend_wait<B: IoBackend>(
+    ptr: *mut (),
+    timeout: Option<Duration>,
+    done: &mut Completions<'_>,
+  ) -> Result<()> {
+    // SAFETY: `ptr` points to a uniquely borrowed `B`.
+    unsafe { (*ptr.cast::<B>()).wait(timeout, done) }
+  }
+
+  unsafe fn backend_cancel<B: IoBackend>(
+    ptr: *mut (),
+    id: OpId,
+    done: &mut Completions<'_>,
+  ) {
+    // SAFETY: `ptr` points to a uniquely borrowed `B`.
+    unsafe { (*ptr.cast::<B>()).cancel(id, done) };
+  }
+
+  unsafe fn backend_drop<B: IoBackend>(ptr: NonNull<()>, alloc: &AllocHandle) {
+    struct DeallocBackend<'a, B> {
+      ptr: NonNull<B>,
+      alloc: &'a AllocHandle,
+    }
+    impl<B> Drop for DeallocBackend<'_, B> {
+      fn drop(&mut self) {
+        let layout = Layout::new::<B>();
+        if layout.size() != 0 {
+          // SAFETY: `self.ptr` was allocated from `self.alloc` with `Layout::new::<B>()`.
+          unsafe {
+            self.alloc.deallocate(self.ptr.cast::<u8>(), layout);
+          }
+        }
+      }
+    }
+    let ptr = ptr.cast::<B>();
+    let _guard = DeallocBackend { ptr, alloc };
+    // SAFETY: `ptr` points to a live `B` and `_guard` deallocates after drop.
+    unsafe {
+      ptr::drop_in_place(ptr.as_ptr());
+    }
+  }
+
+  pub(crate) struct ErasedBackend {
+    ptr: NonNull<()>,
+    vtable: &'static BackendVTable,
+    alloc: AllocHandle,
+  }
+
+  impl ErasedBackend {
+    fn try_new<B: IoBackend + 'static>(
+      backend: B,
+      alloc: AllocHandle,
+    ) -> core::result::Result<Self, AllocError> {
+      let layout = Layout::new::<B>();
+      let ptr = if layout.size() == 0 {
+        NonNull::<B>::dangling()
+      } else {
+        alloc.allocate(layout)?.cast::<B>()
+      };
+      // SAFETY: `ptr` is valid and aligned for `B`.
+      unsafe {
+        ptr.as_ptr().write(backend);
+      }
+      Ok(Self {
+        ptr: ptr.cast::<()>(),
+        vtable: &BackendVTable {
+          now: backend_now::<B>,
+          buf_rings: backend_buf_rings::<B>,
+          submit: backend_submit::<B>,
+          wait: backend_wait::<B>,
+          cancel: backend_cancel::<B>,
+          drop_backend: backend_drop::<B>,
+        },
+        alloc,
+      })
+    }
+
+    #[inline]
+    pub(crate) fn now(&self) -> Instant {
+      // SAFETY: `self.ptr` points to a live backend matching `self.vtable`.
+      unsafe { (self.vtable.now)(self.ptr.as_ptr().cast_const()) }
+    }
+
+    #[inline]
+    pub(crate) fn buf_rings(&mut self) -> Option<&mut dyn BufRings> {
+      // SAFETY: `self.ptr` is uniquely borrowed for the returned lifetime.
+      unsafe { (self.vtable.buf_rings)(self) }
+    }
+
+    #[inline]
+    pub(crate) fn submit(
+      &mut self,
+      batch: &[Submission<'_>],
+      done: &mut Completions<'_>,
+    ) -> Result<()> {
+      // SAFETY: `self.ptr` is uniquely borrowed and matches `self.vtable`.
+      unsafe { (self.vtable.submit)(self.ptr.as_ptr(), batch, done) }
+    }
+
+    #[inline]
+    pub(crate) fn wait(
+      &mut self,
+      timeout: Option<Duration>,
+      done: &mut Completions<'_>,
+    ) -> Result<()> {
+      // SAFETY: `self.ptr` is uniquely borrowed and matches `self.vtable`.
+      unsafe { (self.vtable.wait)(self.ptr.as_ptr(), timeout, done) }
+    }
+
+    #[inline]
+    pub(crate) fn cancel(&mut self, id: OpId, done: &mut Completions<'_>) {
+      // SAFETY: `self.ptr` is uniquely borrowed and matches `self.vtable`.
+      unsafe { (self.vtable.cancel)(self.ptr.as_ptr(), id, done) };
+    }
+  }
+
+  impl Drop for ErasedBackend {
+    fn drop(&mut self) {
+      // SAFETY: `self.ptr` was allocated from `self.alloc` for the type in `self.vtable`.
+      unsafe { (self.vtable.drop_backend)(self.ptr, &self.alloc) };
+    }
+  }
+
   pub struct DriverInner {
-    pub(crate) backend:
-      core::mem::ManuallyDrop<Box<dyn IoBackend, AllocHandle>>,
+    pub(crate) backend: core::mem::ManuallyDrop<ErasedBackend>,
     pub(crate) caps: Caps,
     pub(crate) raw_close: RawCloseFn,
     pub(crate) ops: OpPool,
@@ -462,10 +618,10 @@ mod runtime {
     pub(crate) fixed: FixedTable,
     pub(crate) buf_groups: BufGroupTable,
     pub(crate) time: TimeManager,
-    pub(crate) turn_batch: Vec<Submission<'static>, AllocHandle>,
-    pub(crate) completions: Vec<Cqe, AllocHandle>,
-    scratch_cqes: Vec<Cqe, AllocHandle>,
-    fired_timers: Vec<u64, AllocHandle>,
+    pub(crate) turn_batch: CoreVec<Submission<'static>>,
+    pub(crate) completions: CoreVec<Cqe>,
+    scratch_cqes: CoreVec<Cqe>,
+    fired_timers: CoreVec<u64>,
     pub(crate) lease: AllocRc<DriverLease>,
     pub(crate) deferred: AllocRc<SharedDeferred>,
     pub(crate) next_group_id: u32,
@@ -639,11 +795,12 @@ mod runtime {
       if self.turn_batch.is_empty() {
         return Ok(0);
       }
-      let res = self
-        .backend
-        .submit(&self.turn_batch, &mut Completions::new(&mut self.completions));
+      let res = self.backend.submit(
+        &self.turn_batch,
+        &mut Completions::from_core(&mut self.completions),
+      );
       if let Err(err) = res {
-        let mut batch = Vec::new_in(self.alloc.clone());
+        let mut batch = CoreVec::new_in(self.alloc.clone());
         core::mem::swap(&mut batch, &mut self.turn_batch);
         let _ = self.process_completions();
         for sub in &batch {
@@ -681,7 +838,7 @@ mod runtime {
       }
       let mut cqes = core::mem::replace(
         &mut self.scratch_cqes,
-        Vec::new_in(self.alloc.clone()),
+        CoreVec::new_in(self.alloc.clone()),
       );
       core::mem::swap(&mut cqes, &mut self.completions);
       let count = cqes.len();
@@ -1015,7 +1172,7 @@ mod runtime {
             return;
           }
           let mut cancelled =
-            Vec::with_capacity_in(end - pos, self.alloc.clone());
+            CoreVec::with_capacity_in(end - pos, self.alloc.clone());
           for sub in &self.turn_batch[pos..end] {
             cancelled.push(sub.id);
           }
@@ -1027,7 +1184,9 @@ mod runtime {
         }
         slot.turn_batch_idx = NO_IDX;
       }
-      self.backend.cancel(id, &mut Completions::new(&mut self.completions));
+      self
+        .backend
+        .cancel(id, &mut Completions::from_core(&mut self.completions));
       let _ = self.process_completions();
     }
 
@@ -1161,7 +1320,7 @@ mod runtime {
       let op_result = unsafe { build(s_ptr, lease_id, &alloc) };
       match op_result {
         Ok(sys_op) => {
-          let Ok(multi) = try_box_in(
+          let Ok(multi) = CoreBox::try_new_in(
             MultiOpState {
               cqes: AllocDeque::new_in(alloc.clone()),
               terminal: None,
@@ -1219,22 +1378,22 @@ mod runtime {
     }
 
     fn drop_tasks_and_cancel_ops(&mut self) {
-      let mut task_keys = Vec::new_in(self.alloc.clone());
+      let mut task_keys = CoreVec::new_in(self.alloc.clone());
       self.tasks.slots.for_each_occupied_key(|key| task_keys.push(key));
       let mut task_drops =
-        Vec::with_capacity_in(task_keys.len(), self.alloc.clone());
+        CoreVec::with_capacity_in(task_keys.len(), self.alloc.clone());
       for key in task_keys {
         if let Some((_sidx, guard)) = self.tasks.prepare_release(key) {
           task_drops.push(guard);
         }
       }
       drop(task_drops);
-      let mut queued = Vec::new_in(self.alloc.clone());
+      let mut queued = CoreVec::new_in(self.alloc.clone());
       core::mem::swap(&mut queued, &mut self.turn_batch);
       for sub in queued {
         self.handle_cqe(Cqe::err(sub.id, Error::cancelled()));
       }
-      let mut to_cancel = Vec::new_in(self.alloc.clone());
+      let mut to_cancel = CoreVec::new_in(self.alloc.clone());
       self.ops.slots.for_each_occupied_key(|key| to_cancel.push(key));
       for key in to_cancel {
         self.abandon_op(key);
@@ -1267,7 +1426,7 @@ mod runtime {
         any_stuck = true;
         let _ = guard.driver.backend.wait(
           Some(Duration::from_millis(5)),
-          &mut Completions::new(&mut guard.driver.completions),
+          &mut Completions::from_core(&mut guard.driver.completions),
         );
         let _ = guard.driver.process_completions();
       }
@@ -1384,14 +1543,13 @@ mod runtime {
       let caps = backend.capabilities();
       let raw_close = backend.raw_close();
       let origin = backend.now();
-      let boxed_backend: Box<dyn IoBackend, AllocHandle> =
-        try_box_in(backend, handle.clone())
-          .map_err(|AllocError| Error::new(ErrorKind::OutOfMemory))?;
+      let boxed_backend = ErasedBackend::try_new(backend, handle.clone())
+        .map_err(|AllocError| Error::new(ErrorKind::OutOfMemory))?;
       Self::finish_init(boxed_backend, caps, raw_close, origin, config, handle)
     }
 
     fn finish_init(
-      backend: Box<dyn IoBackend, AllocHandle>,
+      backend: ErasedBackend,
       caps: Caps,
       raw_close: RawCloseFn,
       origin: Instant,
@@ -1421,15 +1579,17 @@ mod runtime {
       )
       .map_err(oom)?;
       let turn_batch =
-        try_vec_with_capacity_in(config.op_capacity, handle.clone())
+        CoreVec::try_with_capacity_in(config.op_capacity, handle.clone())
           .map_err(oom)?;
       let completions =
-        try_vec_with_capacity_in(config.op_capacity, handle.clone())
+        CoreVec::try_with_capacity_in(config.op_capacity, handle.clone())
           .map_err(oom)?;
-      let scratch_cqes =
-        try_vec_with_capacity_in(config.op_capacity.min(64), handle.clone())
-          .map_err(oom)?;
-      let fired_timers = Vec::new_in(handle.clone());
+      let scratch_cqes = CoreVec::try_with_capacity_in(
+        config.op_capacity.min(64),
+        handle.clone(),
+      )
+      .map_err(oom)?;
+      let fired_timers = CoreVec::new_in(handle.clone());
       let (deferred, lease) = SharedDeferred::new_pair(&handle)?;
       let deferred_bind = deferred.clone();
       let rc_alloc = handle.clone();
@@ -1588,7 +1748,8 @@ mod runtime {
           let raw_now = d.backend.now();
           d.time.wait_timeout(raw_now, timeout)
         };
-        d.backend.wait(wait_dur, &mut Completions::new(&mut d.completions))?;
+        d.backend
+          .wait(wait_dur, &mut Completions::from_core(&mut d.completions))?;
         progressed += d.process_completions();
         let raw_after = d.backend.now();
         if d.time.is_empty() {

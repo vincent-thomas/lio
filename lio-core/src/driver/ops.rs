@@ -1,10 +1,8 @@
-use alloc_crate::boxed::Box;
-use alloc_crate::vec::Vec;
 use core::alloc::{AllocError, Allocator, Layout};
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
-use crate::alloc::{AllocDeque, AllocHandle, AllocRc};
+use crate::alloc::{AllocDeque, AllocHandle, AllocRc, CoreBox, CoreVec};
 use crate::backend::sys::Cqe;
 use crate::buf::{BufPoolInner, RecvBuf, ReplenishFn};
 use crate::error::{Error, ErrorKind, Reason, Result};
@@ -181,7 +179,7 @@ pub enum OpKind {
     ownership: crate::driver::op_flags::SingleOwnership,
     batch_leader: u32,
   },
-  Multi(Box<MultiOpState, AllocHandle>),
+  Multi(CoreBox<MultiOpState>),
   Timer {
     fired: bool,
     cancelled: bool,
@@ -319,13 +317,13 @@ impl Drop for OpPool {
 pub use super::fixed_table::FixedTable;
 
 pub struct BufGroupTable {
-  groups: Vec<(u16, AllocRc<BufPoolInner>), AllocHandle>,
+  groups: CoreVec<(u16, AllocRc<BufPoolInner>)>,
   alloc: AllocHandle,
 }
 
 impl BufGroupTable {
   pub(crate) fn new_in(alloc: AllocHandle) -> Self {
-    Self { groups: Vec::new_in(alloc.clone()), alloc }
+    Self { groups: CoreVec::new_in(alloc.clone()), alloc }
   }
 
   pub(crate) fn insert(

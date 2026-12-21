@@ -10,9 +10,9 @@ if [[ "${deps_count}" != "0" ]]; then
   exit 1
 fi
 
-features_count="$(jq '.packages[] | select(.name == "lio-core") | .features | length' <<<"${meta}")"
-if [[ "${features_count}" != "0" ]]; then
-  echo "lio-core must have zero features (found ${features_count})." >&2
+features_keys="$(jq -c '.packages[] | select(.name == "lio-core") | .features | keys | sort' <<<"${meta}")"
+if [[ "${features_keys}" != '["alloc","default"]' ]]; then
+  echo "lio-core must only expose the alloc feature (found ${features_keys})." >&2
   exit 1
 fi
 
@@ -149,6 +149,8 @@ for profile in debug release; do
   fi
 done
 
+RUSTFLAGS="-Dwarnings" cargo clippy -p lio-core --no-default-features
 RUSTFLAGS="-Dwarnings" cargo clippy -p lio-core --all-targets
+cargo test -p lio-core --no-default-features --test no_alloc
 RUSTFLAGS="-Dwarnings" cargo clippy -p lio --lib --no-default-features
 RUSTFLAGS="-Dwarnings" cargo clippy -p lio --lib --no-default-features --features std

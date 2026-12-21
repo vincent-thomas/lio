@@ -1181,7 +1181,7 @@ mod imp {
       let sub = Submission { id, op: sys_op, link: Link::None, target_slot };
       if let Err(err) = d.backend.submit(
         core::slice::from_ref(&sub),
-        &mut Completions::new(&mut d.completions),
+        &mut Completions::from_core(&mut d.completions),
       ) {
         let _ = d.process_completions();
         let slot = d.ops.slots.state_mut(key.slot());
