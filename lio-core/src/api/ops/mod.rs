@@ -1,11 +1,10 @@
 //! Concrete [`OpModel`] and [`OpStream`] state types returned by [`crate::api`].
 
-use alloc_crate::vec::Vec;
 use core::ffi::CStr;
 use core::net::SocketAddr;
 use core::time::Duration;
 
-use crate::alloc::AllocHandle;
+use crate::alloc::{AllocHandle, CoreVec};
 use crate::api::{Pid, UnixAddr};
 use crate::backend::sys::{
   CPath, CapFlags, Cqe, FileMode, FileStat, FileTimeUpdate, IntoPath, LinkKind,
@@ -31,11 +30,11 @@ use crate::time::Instant;
 
 mod state {
   use super::{
-    AllocHandle, BuildCtx, CPath, CStr, Cqe, DirHandle, FileMode, FileStat,
-    FileTimeUpdate, FinishCtx, Handle, IoBuf, IoBufMut, IoBytesMut, LinkKind,
-    NetAddr, OpenFlags, ReadDirBuf, RecvFlags, Result, SendFlags, ShutdownHow,
-    SockDomain, SockProto, SockType, SysOp, TargetSpec, UnlinkKind, Vec,
-    WriteFlags,
+    AllocHandle, BuildCtx, CPath, CStr, CoreVec, Cqe, DirHandle, FileMode,
+    FileStat, FileTimeUpdate, FinishCtx, Handle, IoBuf, IoBufMut, IoBytesMut,
+    LinkKind, NetAddr, OpenFlags, ReadDirBuf, RecvFlags, Result, SendFlags,
+    ShutdownHow, SockDomain, SockProto, SockType, SysOp, TargetSpec,
+    UnlinkKind, WriteFlags,
   };
 
   pub struct CloseState {
@@ -184,14 +183,14 @@ mod state {
   }
 
   pub struct FlatSpawnSpec {
-    pub(super) bytes: Vec<u8, AllocHandle>,
+    pub(super) bytes: CoreVec<u8>,
     pub(super) arg_count: usize,
     pub(super) env_count: Option<usize>,
   }
 
   pub struct SpawnState {
     pub(super) spec: Result<FlatSpawnSpec>,
-    pub(super) ptrs: Option<Vec<*const CStr, AllocHandle>>,
+    pub(super) ptrs: Option<CoreVec<*const CStr>>,
   }
 
   type MakeStateFn<Init, S> = fn(Init, AllocHandle) -> S;

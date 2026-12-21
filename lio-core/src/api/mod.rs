@@ -11,7 +11,9 @@ pub mod ops;
 mod pid;
 mod recv_multi_state;
 
+#[cfg(feature = "alloc")]
 use alloc_crate::vec::Vec;
+#[cfg(feature = "alloc")]
 use core::alloc::Allocator;
 use core::time::Duration;
 
@@ -502,6 +504,7 @@ mod constructors {
     Io::new(ops::Spawn::new_lazy(path, argv, envp))
   }
 
+  #[cfg(feature = "alloc")]
   #[inline]
   pub fn spawn_in<P, I, A>(
     path: P,

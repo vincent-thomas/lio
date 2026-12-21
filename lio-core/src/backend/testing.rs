@@ -1,12 +1,13 @@
 //! Deterministic `#![no_std]` [`ScriptedBackend`] for testing models, cancellation, and DMA safety under Miri.
 
+#[cfg(any(feature = "alloc", test))]
 use alloc_crate::vec::Vec;
 use core::cell::RefCell;
 use core::hint::black_box;
 use core::net::Ipv4Addr;
 use core::time::Duration;
 
-use crate::alloc::{AllocDeque, AllocHandle, AllocRc};
+use crate::alloc::{AllocDeque, AllocHandle, AllocRc, CoreVec};
 use crate::backend::IoBackend;
 use crate::backend::sys::{
   BufRings, CapFlags, Caps, Completions, Cqe, CqeFlags, FileStat, Link,
@@ -28,8 +29,8 @@ pub struct RecordedMeta {
 
 struct RecordedOp {
   meta: RecordedMeta,
-  reads: Vec<(*const u8, usize), AllocHandle>,
-  writes: Vec<(*mut u8, usize), AllocHandle>,
+  reads: CoreVec<(*const u8, usize)>,
+  writes: CoreVec<(*mut u8, usize)>,
   stat_out: Option<*mut FileStat>,
   addr_out: Option<*mut Option<NetAddr>>,
   readdir_out: Option<*mut ReadDirResult>,
@@ -40,7 +41,7 @@ struct RingGroup {
   base: *mut u8,
   buf_size: u32,
   count: u16,
-  available: Vec<u16, AllocHandle>,
+  available: CoreVec<u16>,
 }
 
 struct Script {
@@ -48,11 +49,11 @@ struct Script {
   init: Option<usize>,
   caps: Caps,
   now: Instant,
-  pushed: Vec<OpId, AllocHandle>,
-  in_flight: Vec<RecordedOp, AllocHandle>,
-  cancelled: Vec<OpId, AllocHandle>,
+  pushed: CoreVec<OpId>,
+  in_flight: CoreVec<RecordedOp>,
+  cancelled: CoreVec<OpId>,
   ready: AllocDeque<Cqe>,
-  rings: Vec<RingGroup, AllocHandle>,
+  rings: CoreVec<RingGroup>,
   auto: Option<Result<usize>>,
   bytes_read: usize,
   stuck: bool,
@@ -65,11 +66,11 @@ impl Script {
       init: None,
       caps: Caps::NONE,
       now: Instant::ZERO,
-      pushed: Vec::new_in(alloc.clone()),
-      in_flight: Vec::new_in(alloc.clone()),
-      cancelled: Vec::new_in(alloc.clone()),
+      pushed: CoreVec::new_in(alloc.clone()),
+      in_flight: CoreVec::new_in(alloc.clone()),
+      cancelled: CoreVec::new_in(alloc.clone()),
       ready: AllocDeque::new_in(alloc.clone()),
-      rings: Vec::new_in(alloc.clone()),
+      rings: CoreVec::new_in(alloc.clone()),
       auto: None,
       bytes_read: 0,
       stuck: false,
@@ -79,8 +80,10 @@ impl Script {
   }
 
   fn stop_cancelled(&mut self) {
-    let old =
-      core::mem::replace(&mut self.in_flight, Vec::new_in(self.alloc.clone()));
+    let old = core::mem::replace(
+      &mut self.in_flight,
+      CoreVec::new_in(self.alloc.clone()),
+    );
     for rec in old {
       let id = rec.meta.id;
       if self.cancelled.contains(&id) {
@@ -155,6 +158,7 @@ impl ScriptedBackend {
     self.inner.borrow().bytes_read
   }
 
+  #[cfg(any(feature = "alloc", test))]
   pub fn pushed(&self) -> Vec<OpId, AllocHandle> {
     let s = self.inner.borrow();
     let mut out = Vec::with_capacity_in(s.pushed.len(), s.alloc.clone());
@@ -162,6 +166,7 @@ impl ScriptedBackend {
     out
   }
 
+  #[cfg(any(feature = "alloc", test))]
   pub fn in_flight(&self) -> Vec<OpId, AllocHandle> {
     let s = self.inner.borrow();
     let mut out = Vec::with_capacity_in(s.in_flight.len(), s.alloc.clone());
@@ -171,6 +176,7 @@ impl ScriptedBackend {
     out
   }
 
+  #[cfg(any(feature = "alloc", test))]
   pub fn cancelled(&self) -> Vec<OpId, AllocHandle> {
     let s = self.inner.borrow();
     let mut out = Vec::with_capacity_in(s.cancelled.len(), s.alloc.clone());
@@ -188,6 +194,7 @@ impl ScriptedBackend {
       .map(|r| r.meta)
   }
 
+  #[cfg(any(feature = "alloc", test))]
   pub fn available_bufs(&self, group: u16) -> Vec<u16, AllocHandle> {
     let s = self.inner.borrow();
     match s.rings.iter().find(|g| g.group == group) {
@@ -288,7 +295,16 @@ impl ScriptedBackend {
   }
 
   pub fn complete_all(&self, result: Result<usize>) {
-    for id in self.in_flight() {
+    let ids = {
+      let s = self.inner.borrow();
+      let mut out =
+        CoreVec::with_capacity_in(s.in_flight.len(), s.alloc.clone());
+      for rec in &s.in_flight {
+        out.push(rec.meta.id);
+      }
+      out
+    };
+    for id in ids {
       self.complete(id, result);
     }
   }
@@ -302,8 +318,8 @@ fn record_submission(sub: &Submission<'_>, alloc: AllocHandle) -> RecordedOp {
       link: sub.link,
       target_slot: sub.target_slot,
     },
-    reads: Vec::new_in(alloc.clone()),
-    writes: Vec::new_in(alloc),
+    reads: CoreVec::new_in(alloc.clone()),
+    writes: CoreVec::new_in(alloc),
     stat_out: None,
     addr_out: None,
     readdir_out: None,
@@ -447,7 +463,7 @@ impl BufRings for ScriptedBackend {
       return Err(Error::new(ErrorKind::AlreadyExists));
     }
     let mut available =
-      Vec::with_capacity_in(usize::from(count), s.alloc.clone());
+      CoreVec::with_capacity_in(usize::from(count), s.alloc.clone());
     for id in (0..count).rev() {
       available.push(id);
     }
@@ -530,7 +546,7 @@ impl IoBackend for ScriptedBackend {
         s.in_flight.push(rec);
       }
       s.auto.map(|res| {
-        let mut ids = Vec::with_capacity_in(batch.len(), alloc);
+        let mut ids = CoreVec::with_capacity_in(batch.len(), alloc);
         for sub in batch {
           ids.push(sub.id);
         }

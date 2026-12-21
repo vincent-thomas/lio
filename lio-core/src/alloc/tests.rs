@@ -244,20 +244,21 @@ fn try_box_in_sized_unsized_zst_and_oom() {
   // ZST `try_box_in` does not allocate or deallocate.
   let allocs_before = stats.borrow().total_allocs;
   let deallocs_before = stats.borrow().total_deallocs;
-  let zst_box = try_box_in((), handle.clone()).unwrap();
+  let zst_box = CoreBox::try_new_in((), handle.clone()).unwrap();
   assert_eq!(stats.borrow().total_allocs, allocs_before);
   drop(zst_box);
   assert_eq!(stats.borrow().total_deallocs, deallocs_before);
 
-  let mut b =
-    try_box_in(Loud { val: 7, drops: Rc::clone(&drops) }, handle.clone())
-      .unwrap();
+  let mut b = CoreBox::try_new_in(
+    Loud { val: 7, drops: Rc::clone(&drops) },
+    handle.clone(),
+  )
+  .unwrap();
   assert_eq!(b.val, 7);
   b.val = 9;
-  let dyn_box: Box<dyn Speak, AllocHandle> = b;
-  assert_eq!(dyn_box.value(), 9);
+  assert_eq!(b.value(), 9);
   assert_eq!(drops.get(), 0);
-  drop(dyn_box);
+  drop(b);
   assert_eq!(drops.get(), 1);
 
   drop(handle);
@@ -267,8 +268,10 @@ fn try_box_in_sized_unsized_zst_and_oom() {
   let (failing, fstats) = TrackingAlloc::failing_after(1);
   let handle = AllocHandle::new(failing).unwrap();
   let oom_drops = Rc::new(Cell::new(0));
-  let res =
-    try_box_in(Loud { val: 1, drops: Rc::clone(&oom_drops) }, handle.clone());
+  let res = CoreBox::try_new_in(
+    Loud { val: 1, drops: Rc::clone(&oom_drops) },
+    handle.clone(),
+  );
   assert!(res.is_err());
   assert_eq!(oom_drops.get(), 1);
   drop(handle);
@@ -367,8 +370,8 @@ fn std_vec_with_alloc_handle_and_zst() {
 
   // ZST vector never allocates.
   let before = stats.borrow().total_allocs;
-  let mut zv: Vec<(), AllocHandle> =
-    try_vec_with_capacity_in(16, handle.clone()).unwrap();
+  let mut zv: CoreVec<()> =
+    CoreVec::try_with_capacity_in(16, handle.clone()).unwrap();
   assert_eq!(stats.borrow().total_allocs, before);
   zv.push(());
   zv.push(());
@@ -448,26 +451,26 @@ fn alloc_rc_debug_and_vec_helpers_edge_cases() {
   // dropping empty/ZST collections must not call `deallocate`.
   let before_allocs = s1.borrow().total_allocs;
   let before_deallocs = s1.borrow().total_deallocs;
-  let v_zero = try_vec_with_capacity_in::<u32>(0, h1.clone()).unwrap();
-  let v_zst = try_vec_with_capacity_in::<()>(8, h1.clone()).unwrap();
+  let v_zero = CoreVec::<u32>::try_with_capacity_in(0, h1.clone()).unwrap();
+  let v_zst = CoreVec::<()>::try_with_capacity_in(8, h1.clone()).unwrap();
   let d_zero = AllocDeque::<u32>::try_with_capacity_in(0, h1.clone()).unwrap();
   let d_zst = AllocDeque::<()>::try_with_capacity_in(8, h1.clone()).unwrap();
   assert_eq!(s1.borrow().total_allocs, before_allocs);
   drop((v_zero, v_zst, d_zero, d_zst));
   assert_eq!(s1.borrow().total_deallocs, before_deallocs);
 
-  // `try_vec_resize_with` grow from 0 -> 2 -> 5, no-op 5 -> 5, shrink 5 -> 2 -> 0.
+  // `try_resize_with` grow from 0 -> 2 -> 5, no-op 5 -> 5, shrink 5 -> 2 -> 0.
   let drops = Rc::new(Cell::new(0usize));
   let mut next_id = 0usize;
-  let mut v = Vec::new_in(h1.clone());
-  try_vec_resize_with(&mut v, 2, || {
+  let mut v = CoreVec::new_in(h1.clone());
+  v.try_resize_with(2, || {
     let id = next_id;
     next_id += 1;
     Ok(DropItem { id, drops: Rc::clone(&drops) })
   })
   .unwrap();
   assert_eq!(v.len(), 2);
-  try_vec_resize_with(&mut v, 5, || {
+  v.try_resize_with(5, || {
     let id = next_id;
     next_id += 1;
     Ok(DropItem { id, drops: Rc::clone(&drops) })
@@ -475,12 +478,10 @@ fn alloc_rc_debug_and_vec_helpers_edge_cases() {
   .unwrap();
   assert_eq!(v.len(), 5);
   assert_eq!(v.iter().map(|x| x.id).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
-  try_vec_resize_with(&mut v, 5, || {
-    unreachable!("no-op resize must not invoke f")
-  })
-  .unwrap();
+  v.try_resize_with(5, || unreachable!("no-op resize must not invoke f"))
+    .unwrap();
   assert_eq!(drops.get(), 0);
-  try_vec_resize_with(&mut v, 2, || unreachable!()).unwrap();
+  v.try_resize_with(2, || unreachable!()).unwrap();
   assert_eq!(v.len(), 2);
   assert_eq!(drops.get(), 3);
   drop(v);
@@ -501,20 +502,20 @@ fn alloc_rc_and_weak_alloc_handle_preserve_backing_allocator() {
 
   let rc_alloc = AllocRc::alloc_handle(&rc);
   let before = stats.borrow().total_allocs;
-  let b1 = try_box_in(1u64, rc_alloc).unwrap();
+  let b1 = CoreBox::try_new_in(1u64, rc_alloc).unwrap();
   assert_eq!(stats.borrow().total_allocs, before + 1);
   drop(b1);
 
   let weak_alloc = weak.alloc_handle().unwrap();
   let before = stats.borrow().total_allocs;
-  let b2 = try_box_in(2u64, weak_alloc).unwrap();
+  let b2 = CoreBox::try_new_in(2u64, weak_alloc).unwrap();
   assert_eq!(stats.borrow().total_allocs, before + 1);
   drop(b2);
 
   drop(rc);
   let expired_alloc = weak.alloc_handle().unwrap();
   let before = stats.borrow().total_allocs;
-  let b3 = try_box_in(3u64, expired_alloc).unwrap();
+  let b3 = CoreBox::try_new_in(3u64, expired_alloc).unwrap();
   assert_eq!(stats.borrow().total_allocs, before + 1);
   drop(b3);
 
@@ -673,7 +674,7 @@ fn custom_alloc_handles_in_cx_and_build_ctx_and_oversized_spills() {
         let _ = cx.waker();
         return Step::Pending(cx.park());
       }
-      let b = try_box_in(self.1[0], cx.alloc()).unwrap();
+      let b = CoreBox::try_new_in(self.1[0], cx.alloc()).unwrap();
       Step::Done(*b, cx)
     }
   }
@@ -698,7 +699,7 @@ fn custom_alloc_handles_in_cx_and_build_ctx_and_oversized_spills() {
   let lio = Lio::new_with_config(Checked::new(backend), cfg, alloc).unwrap();
 
   let before = stats.borrow().total_allocs;
-  let b_lio = try_box_in(11u64, lio.alloc()).unwrap();
+  let b_lio = CoreBox::try_new_in(11u64, lio.alloc()).unwrap();
   assert_eq!(stats.borrow().total_allocs, before + 1);
   drop(b_lio);
 
@@ -718,7 +719,7 @@ fn custom_alloc_handles_in_cx_and_build_ctx_and_oversized_spills() {
   let big_leaf = Leaf::new(
     [9u64; 17],
     |arr, bctx| {
-      let tmp = try_box_in(arr[16], bctx.alloc()).unwrap();
+      let tmp = CoreBox::try_new_in(arr[16], bctx.alloc()).unwrap();
       assert_eq!(*tmp, 9);
       Ok(SysOp::Nop)
     },

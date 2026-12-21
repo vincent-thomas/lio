@@ -1695,7 +1695,7 @@ pub unsafe extern "C" fn lio_readdir(
   .when_done(move |res| match res {
     Ok(buf) => {
       let entries: Vec<lio_dir_entry_t> = buf
-        .entries
+        .entries()
         .iter()
         .take(buf.result.entries)
         .map(|entry| lio_dir_entry_t {
@@ -1706,7 +1706,7 @@ pub unsafe extern "C" fn lio_readdir(
           ino: entry.ino.unwrap_or(0),
         })
         .collect();
-      let raw = &buf.raw[..buf.result.raw_written];
+      let raw = &buf.raw()[..buf.result.raw_written];
       let eof = i32::from(buf.result.eof);
       match (malloc_copy(raw), malloc_copy(&entries)) {
         (Some(raw_ptr), Some(entries_ptr)) => {

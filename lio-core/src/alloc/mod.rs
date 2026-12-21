@@ -1,7 +1,6 @@
 mod collections;
 pub(crate) use collections::{
-  AllocDeque, AllocRc, AllocWeak, try_box_in, try_vec_resize_with,
-  try_vec_with_capacity_in,
+  AllocDeque, AllocRc, AllocWeak, CoreBox, CoreBytes, CoreVec,
 };
 
 use core::alloc::{AllocError, Allocator, Layout};

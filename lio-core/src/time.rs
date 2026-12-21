@@ -633,7 +633,7 @@ impl TimeManager {
   pub(crate) fn drain_expired_into(
     &mut self,
     raw_now: Instant,
-    out: &mut alloc_crate::vec::Vec<TimerId, AllocHandle>,
+    out: &mut crate::alloc::CoreVec<TimerId>,
   ) {
     if !self.is_empty() {
       self.sample(raw_now);

@@ -11,7 +11,9 @@
 //! - [`batch`] submits `2..=8` independent leaf operations in one backend
 //!   `submit` call.
 
+#[cfg(feature = "alloc")]
 use alloc_crate::vec::Vec;
+#[cfg(feature = "alloc")]
 use core::alloc::Allocator;
 use core::fmt;
 use core::marker::PhantomData;
@@ -29,10 +31,9 @@ use crate::slab::SlabKey;
 use core::cell::RefCell;
 
 mod sealed {
-  use super::{
-    AllocHandle, Allocator, Cx, Handle, Leaf, OpModel, SlabKey, Step, Vec,
-    WeakDriver,
-  };
+  #[cfg(feature = "alloc")]
+  use super::{AllocHandle, Allocator, Vec};
+  use super::{Cx, Handle, Leaf, OpModel, SlabKey, Step, WeakDriver};
 
   pub trait JoinPoll {
     type Output;
@@ -122,8 +123,10 @@ mod sealed {
     }
   }
 
+  #[cfg(feature = "alloc")]
   pub(super) type BatchSlotVec<S, Out> = Vec<BatchSlot<S, Out>, AllocHandle>;
 
+  #[cfg(feature = "alloc")]
   pub struct BatchVecState<L: IntoLeaf, A: Allocator> {
     pub(super) pending: Option<Vec<L, A>>,
     pub(super) started: bool,
@@ -132,6 +135,7 @@ mod sealed {
     pub(super) slots: Option<BatchSlotVec<L::State, L::Out>>,
   }
 
+  #[cfg(feature = "alloc")]
   impl<L: IntoLeaf, A: Allocator> Drop for BatchVecState<L, A> {
     fn drop(&mut self) {
       if let Some(weak) = self.driver.take()
@@ -159,10 +163,12 @@ mod sealed {
   }
 }
 
+#[cfg(feature = "alloc")]
+use sealed::BatchVecState;
 pub(crate) use sealed::IntoLeaf;
 use sealed::{
-  ArmPoll, BatchPoll, BatchSlot, BatchTupleState, BatchVecState, Batchable,
-  JoinArm, JoinPoll, Joinable, SelectArm, SelectPoll,
+  ArmPoll, BatchPoll, BatchSlot, BatchTupleState, Batchable, JoinArm, JoinPoll,
+  Joinable, SelectArm, SelectPoll,
 };
 
 mod batch;

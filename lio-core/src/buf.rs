@@ -7,7 +7,9 @@
 //! tuples, fixed arrays, and `Vec`s of [`IoBytes`] / [`IoBytesMut`] perform
 //! vectored scatter/gather I/O automatically.
 
+#[cfg(feature = "alloc")]
 use alloc_crate::boxed::Box;
+#[cfg(feature = "alloc")]
 use alloc_crate::vec::Vec;
 use core::alloc::Allocator;
 use core::cell::Cell;
@@ -162,8 +164,10 @@ impl<'a> BufSliceMut<'a> {
 }
 
 mod scratch {
+  #[cfg(feature = "alloc")]
+  use super::Vec;
   use super::{
-    AllocHandle, BufSlice, BufSliceMut, MaybeUninit, NonNull, PhantomData, Vec,
+    AllocHandle, BufSlice, BufSliceMut, MaybeUninit, NonNull, PhantomData,
   };
 
   #[repr(C)]
@@ -327,9 +331,11 @@ mod scratch {
     }
   }
 
+  #[cfg(feature = "alloc")]
   #[derive(Debug)]
   pub struct ScratchVec(Vec<RawSlice, AllocHandle>);
 
+  #[cfg(feature = "alloc")]
   impl BufScratch for ScratchVec {
     #[inline]
     fn new_in(alloc: AllocHandle) -> Self {
@@ -337,6 +343,7 @@ mod scratch {
     }
   }
 
+  #[cfg(feature = "alloc")]
   impl ScratchVec {
     #[inline]
     pub fn cursor<'scr, 'buf>(
@@ -365,11 +372,13 @@ mod scratch {
     }
   }
 
+  #[cfg(feature = "alloc")]
   pub struct ScratchVecCursor<'scr, 'buf> {
     vec: &'scr mut Vec<RawSlice, AllocHandle>,
     _lt: PhantomData<&'scr [BufSlice<'buf>]>,
   }
 
+  #[cfg(feature = "alloc")]
   impl<'scr, 'buf> ScratchVecCursor<'scr, 'buf>
   where
     'buf: 'scr,
@@ -392,11 +401,13 @@ mod scratch {
     }
   }
 
+  #[cfg(feature = "alloc")]
   pub struct ScratchVecCursorMut<'scr, 'buf> {
     vec: &'scr mut Vec<RawSlice, AllocHandle>,
     _lt: PhantomData<&'scr mut [BufSliceMut<'buf>]>,
   }
 
+  #[cfg(feature = "alloc")]
   impl<'scr, 'buf> ScratchVecCursorMut<'scr, 'buf>
   where
     'buf: 'scr,
@@ -423,7 +434,9 @@ mod scratch {
   }
 }
 
-pub(crate) use scratch::{BufScratch, InlineScratch, ScratchVec};
+#[cfg(feature = "alloc")]
+pub(crate) use scratch::ScratchVec;
+pub(crate) use scratch::{BufScratch, InlineScratch};
 
 /// Contiguous byte buffer with stable address while pinned inside a driver slot.
 ///
@@ -510,6 +523,7 @@ pub unsafe trait IoBufMut: Sized {
 }
 
 // SAFETY: `Vec<u8, A>` keeps its heap allocation at a stable address.
+#[cfg(feature = "alloc")]
 unsafe impl<A: Allocator> IoBytes for Vec<u8, A> {
   #[inline]
   fn as_slice(&self) -> &[u8] {
@@ -519,6 +533,7 @@ unsafe impl<A: Allocator> IoBytes for Vec<u8, A> {
 
 // SAFETY: `as_uninit_mut` exposes `0..capacity()`, and `set_len` stays within
 // capacity.
+#[cfg(feature = "alloc")]
 unsafe impl<A: Allocator> IoBytesMut for Vec<u8, A> {
   #[inline]
   fn capacity(&self) -> usize {
@@ -542,6 +557,7 @@ unsafe impl<A: Allocator> IoBytesMut for Vec<u8, A> {
 }
 
 // SAFETY: `Box<[u8], A>` keeps its heap allocation at a stable address.
+#[cfg(feature = "alloc")]
 unsafe impl<A: Allocator> IoBytes for Box<[u8], A> {
   #[inline]
   fn as_slice(&self) -> &[u8] {
@@ -550,6 +566,7 @@ unsafe impl<A: Allocator> IoBytes for Box<[u8], A> {
 }
 
 // SAFETY: `Box<[u8], A>` is fully initialized over its entire length.
+#[cfg(feature = "alloc")]
 unsafe impl<A: Allocator> IoBytesMut for Box<[u8], A> {
   #[inline]
   fn capacity(&self) -> usize {
@@ -595,6 +612,7 @@ unsafe impl IoBytes for &'static str {
 }
 
 // SAFETY: `String` keeps its heap allocation at a stable address while not mutated or dropped.
+#[cfg(feature = "alloc")]
 unsafe impl IoBytes for alloc_crate::string::String {
   #[inline]
   fn as_slice(&self) -> &[u8] {
@@ -962,6 +980,7 @@ unsafe impl<B: IoBytesMut, const N: usize> IoBufMut for [B; N] {
 }
 
 // SAFETY: `Vec` elements remain at stable addresses while `self` is not mutated.
+#[cfg(feature = "alloc")]
 unsafe impl<B: IoBytes, A: Allocator> IoBuf for Vec<B, A> {
   type Scratch = ScratchVec;
 
@@ -985,6 +1004,7 @@ unsafe impl<B: IoBytes, A: Allocator> IoBuf for Vec<B, A> {
 }
 
 // SAFETY: `Vec` elements are disjoint `IoBytesMut` buffers while `self` is pinned.
+#[cfg(feature = "alloc")]
 unsafe impl<B: IoBytesMut, A: Allocator> IoBufMut for Vec<B, A> {
   type Scratch = ScratchVec;
 

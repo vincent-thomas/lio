@@ -270,6 +270,7 @@ impl_batch_tuple!(
   (7, L7, S7, O7)
 );
 
+#[cfg(feature = "alloc")]
 impl<L: IntoLeaf, A: Allocator> Batchable for Vec<L, A> {
   type State = BatchVecState<L, A>;
   type Output = Vec<L::Out, AllocHandle>;
@@ -285,6 +286,7 @@ impl<L: IntoLeaf, A: Allocator> Batchable for Vec<L, A> {
   }
 }
 
+#[cfg(feature = "alloc")]
 impl<L: IntoLeaf, A: Allocator> BatchVecState<L, A> {
   fn ensure_slots(&mut self, alloc: &AllocHandle) {
     if let Some(pending) = self.pending.take() {
@@ -306,6 +308,7 @@ impl<L: IntoLeaf, A: Allocator> BatchVecState<L, A> {
   }
 }
 
+#[cfg(feature = "alloc")]
 impl<L: IntoLeaf, A: Allocator> BatchPoll for BatchVecState<L, A> {
   type Output = Vec<L::Out, AllocHandle>;
 

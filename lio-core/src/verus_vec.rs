@@ -1,14 +1,10 @@
-use alloc_crate::boxed::Box;
-use alloc_crate::vec::Vec;
 use core::alloc::AllocError;
 use core::fmt;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use crate::alloc::{
-  AllocHandle, oom, try_box_in, try_vec_resize_with, try_vec_with_capacity_in,
-};
+use crate::alloc::{AllocHandle, CoreBox, CoreVec, oom};
 
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(
@@ -32,7 +28,7 @@ pub struct ExAllocHandle(AllocHandle);
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(T))]
 pub struct AllocBox<T> {
-  inner: Box<T, AllocHandle>,
+  inner: CoreBox<T>,
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -70,7 +66,7 @@ impl<T> AllocBox<T> {
     value: T,
     alloc: AllocHandle,
   ) -> Result<Self, AllocError> {
-    Ok(Self { inner: try_box_in(value, alloc)? })
+    Ok(Self { inner: CoreBox::try_new_in(value, alloc)? })
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
@@ -96,7 +92,7 @@ impl<T> AllocBox<T> {
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verifier::reject_recursive_types(T))]
 pub struct AllocVec<T> {
-  inner: Vec<T, AllocHandle>,
+  inner: CoreVec<T>,
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -148,7 +144,7 @@ impl<T: Copy> AllocVec<T> {
     new_len: usize,
     value: T,
   ) -> Result<(), AllocError> {
-    try_vec_resize_with(&mut self.inner, new_len, || Ok(value))
+    self.inner.try_resize_with(new_len, || Ok(value))
   }
 }
 
@@ -174,7 +170,7 @@ impl<T> AllocVec<T> {
   )]
   #[inline]
   pub(crate) fn new_in(alloc: AllocHandle) -> Self {
-    Self { inner: Vec::new_in(alloc) }
+    Self { inner: CoreVec::new_in(alloc) }
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
@@ -193,7 +189,7 @@ impl<T> AllocVec<T> {
     capacity: usize,
     alloc: AllocHandle,
   ) -> Result<Self, AllocError> {
-    Ok(Self { inner: try_vec_with_capacity_in(capacity, alloc)? })
+    Ok(Self { inner: CoreVec::try_with_capacity_in(capacity, alloc)? })
   }
 
   #[cfg_attr(verus_keep_ghost, verifier::external_body)]
