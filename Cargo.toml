@@ -52,3 +52,7 @@ must_use_candidate = "allow"
 module_name_repetitions = "allow"
 missing_const_for_fn = "allow"
 return_self_not_must_use = "allow"
+
+[profile.profiling]
+inherits = "release"
+debug = true

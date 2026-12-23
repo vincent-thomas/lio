@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "lio-core/src/**"
+      - "lio-core/benches/**"
       - "lio-core/tests/**"
       - "lio-core/Cargo.toml"
       - "lio-core/build.rs"
@@ -61,9 +62,6 @@ jobs:
             echo "::error::PR branch (${PR_HEAD_SHA}) is behind origin/${GITHUB_BASE_REF}; rebase or merge ${GITHUB_BASE_REF} first."
             exit 1
           fi
-
-      - name: Install nightly + miri
-        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
 
       - uses: taiki-e/install-action@v2
         with:
@@ -136,11 +134,29 @@ jobs:
             jq -r '.stages[] | "| `\(.name)` | \(if .skipped then "SKIP" elif .passed then "PASS" else "FAIL" end) | \(.duration_secs)s | \(.detail | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' target/eval-core/report.json
             if jq -e '.benchmarks != null' target/eval-core/report.json >/dev/null; then
               echo ""
-              echo "**Benchmarks** (geomean \`$(jq -r '.benchmarks.geomean_speedup_pct' target/eval-core/report.json)%\`, rounds \`$(jq -r '.benchmarks.rounds' target/eval-core/report.json)\`):"
+              echo "**Hotpath** (geomean \`$(jq -r '.benchmarks.geomean_speedup_pct' target/eval-core/report.json)%\`, alloc improved \`$(jq -r '.benchmarks.alloc_improved' target/eval-core/report.json)\`, rounds \`$(jq -r '.benchmarks.rounds' target/eval-core/report.json)\`):"
               echo ""
-              echo "| Benchmark | Base (ns) | Candidate (ns) | Delta |"
-              echo "|---|---:|---:|---:|"
-              jq -r '.benchmarks.items[] | "| `\(.name)` | \(.base_ns) | \(.candidate_ns) | \(.speedup_pct)%\(if .regressed then " REGRESSION" else "" end) |"' target/eval-core/report.json
+              echo "| Function | Calls | Base (ns) | Cand (ns) | Delta | Allocs | Bytes |"
+              echo "|---|---:|---:|---:|---:|---:|---:|"
+              jq -r '.benchmarks.items[] | "| `\(.name | sub("^lio_core::"; ""))` | \(.calls) | \(.base_ns) | \(.candidate_ns) | \(.speedup_pct)% | \(.candidate_alloc_count // "n/a") | \(.candidate_alloc_bytes // "n/a")\(if .regressed then " REGRESSION" else "" end) |"' target/eval-core/report.json
+              if [[ -f target/eval-core/hotpath-candidate-table.txt ]]; then
+                echo ""
+                echo "<details><summary>Raw hotpath output (candidate)</summary>"
+                echo ""
+                echo '```text'
+                cat target/eval-core/hotpath-candidate-table.txt
+                echo '```'
+                echo "</details>"
+              fi
+              if [[ -f target/eval-core/hotpath-base-table.txt ]]; then
+                echo ""
+                echo "<details><summary>Raw hotpath output (base)</summary>"
+                echo ""
+                echo '```text'
+                cat target/eval-core/hotpath-base-table.txt
+                echo '```'
+                echo "</details>"
+              fi
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -148,4 +164,6 @@ jobs:
         if: always() && hashFiles('target/eval-core/report.json') != ''
         with:
           name: lio-core-eval-report
-          path: target/eval-core/report.json
+          path: |
+            target/eval-core/*.json
+            target/eval-core/*.txt

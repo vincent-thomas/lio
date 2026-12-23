@@ -1,10 +1,4 @@
-#![allow(
-  clippy::print_stdout,
-  clippy::unwrap_used,
-  clippy::expect_used,
-  clippy::too_many_lines,
-  clippy::cast_precision_loss
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 extern crate alloc;
 
@@ -12,7 +6,6 @@ use alloc::alloc::Global;
 use alloc::vec::Vec;
 use core::hint::black_box;
 use core::time::Duration;
-use std::time::Instant;
 
 use lio_core::alloc::{AllocHandle, StaticAlloc};
 use lio_core::api::{self, ops};
@@ -125,42 +118,6 @@ impl IoBackend for DeferredBackend {
   }
 }
 
-struct BenchSample {
-  name: &'static str,
-  iters: u64,
-  total_ns: u128,
-  ns_per_iter: f64,
-}
-
-fn bench(
-  name: &'static str,
-  iters: u64,
-  json: bool,
-  samples: &mut Vec<BenchSample>,
-  mut f: impl FnMut(),
-) {
-  f();
-  let start = Instant::now();
-  for _ in 0..iters {
-    f();
-  }
-  let elapsed = start.elapsed();
-  let total_ns = elapsed.as_nanos();
-  let per_iter_ns = total_ns as f64 / iters as f64;
-  if json {
-    samples.push(BenchSample {
-      name,
-      iters,
-      total_ns,
-      ns_per_iter: per_iter_ns,
-    });
-  } else {
-    println!(
-      "{name:<36} {per_iter_ns:>10.1} ns/iter  ({iters} iters, {elapsed:.2?})"
-    );
-  }
-}
-
 struct GroupDropModel {
   n: usize,
   cancel_each: bool,
@@ -189,6 +146,12 @@ impl OpModel for GroupDropModel {
       }
     }
     Step::Done((), cx)
+  }
+}
+
+fn run_workload(iters: u64, mut f: impl FnMut()) {
+  for _ in 0..iters {
+    f();
   }
 }
 
@@ -284,45 +247,28 @@ fn bench_alloc_handle_clone(iters: usize) {
   }
 }
 
+fn bench_scale() -> u64 {
+  std::env::var("LIO_BENCH_SCALE")
+    .ok()
+    .and_then(|v| v.parse::<u64>().ok())
+    .filter(|&n| n > 0)
+    .unwrap_or(if cfg!(feature = "hotpath-cpu") { 10 } else { 1 })
+}
+
+#[cfg_attr(
+  feature = "hotpath",
+  hotpath::main(percentiles = [50, 95, 99], limit = 0)
+)]
 fn main() {
-  let json = std::env::args().any(|arg| arg == "--json");
-  let mut samples = Vec::new();
-  if !json {
-    println!("=== lio-core benchmarks ===");
-  }
-  bench("group_drop_2000", 5, json, &mut samples, || {
-    bench_group_drop(2000, false);
-  });
-  bench("group_cancel_2000", 5, json, &mut samples, || {
-    bench_group_drop(2000, true);
-  });
-  bench("driver_cancel_queued_1000", 20, json, &mut samples, || {
-    bench_driver_cancel_queued(1000);
-  });
-  bench("nop_submit_complete_10000", 20, json, &mut samples, || {
-    bench_nop_roundtrip(10_000);
-  });
-  bench("batch_64_x_200", 20, json, &mut samples, || bench_batch_64(200));
-  bench("clock_schedule_pop_2000", 50, json, &mut samples, || {
-    bench_clock_schedule_pop(2000);
-  });
-  bench("clock_next_deadline_100k", 20, json, &mut samples, || {
-    bench_clock_next_deadline(100_000);
-  });
-  bench("alloc_handle_clone_1m", 20, json, &mut samples, || {
-    bench_alloc_handle_clone(1_000_000);
-  });
-  if json {
-    print!("{{\"benchmarks\":[");
-    for (idx, s) in samples.iter().enumerate() {
-      if idx > 0 {
-        print!(",");
-      }
-      print!(
-        "{{\"name\":\"{}\",\"iters\":{},\"total_ns\":{},\"ns_per_iter\":{:.3}}}",
-        s.name, s.iters, s.total_ns, s.ns_per_iter
-      );
-    }
-    println!("]}}");
+  let scale = bench_scale();
+  for _ in 0..scale {
+    run_workload(5, || bench_group_drop(2000, false));
+    run_workload(5, || bench_group_drop(2000, true));
+    run_workload(20, || bench_driver_cancel_queued(1000));
+    run_workload(20, || bench_nop_roundtrip(10_000));
+    run_workload(20, || bench_batch_64(200));
+    run_workload(50, || bench_clock_schedule_pop(2000));
+    run_workload(20, || bench_clock_next_deadline(100_000));
+    run_workload(20, || bench_alloc_handle_clone(1_000_000));
   }
 }

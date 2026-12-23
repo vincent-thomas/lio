@@ -177,6 +177,7 @@ fn unlink_dirty_node(
 }
 
 impl<M: OpModel + 'static> Group<M> {
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub fn try_push(
     &mut self,
     cx: &mut Cx<'_>,
@@ -248,6 +249,7 @@ impl<M: OpModel + 'static> Group<M> {
       .unwrap_or_else(|_| panic!("Group::push exceeded Lio task capacity"))
   }
 
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   pub fn cancel(&mut self, key: ChildId) -> bool {
     let Some(rc) = self.driver.upgrade() else {
       return false;
@@ -547,6 +549,7 @@ impl Drop for ChildPollGuard<'_> {
 impl<M: OpModel + 'static> SelectArm for &mut Group<M> {
   type Output = M::Item;
 
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   fn poll_select(&mut self, cx: &mut Cx<'_>) -> ArmPoll<Self::Output> {
     if self.is_empty() {
       return ArmPoll::Disabled;
@@ -598,6 +601,7 @@ fn detach_next_for_drop(
 }
 
 impl<M> Drop for Group<M> {
+  #[cfg_attr(feature = "hotpath", hotpath::measure)]
   fn drop(&mut self) {
     if self.len == 0 {
       return;
